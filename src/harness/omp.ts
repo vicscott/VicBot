@@ -22,7 +22,7 @@ export function create(manifest: Manifest): Adapter {
     spawn(spec): HarnessRun {
       let session: string | null = spec.resume;
       mkdirSync(spec.sessionDir, { recursive: true });
-      const proc = spawnJsonl(ompArgv(manifest.entry.cmd, spec, systemFile(spec)), { cwd: spec.cwd });
+      const proc = spawnJsonl(ompArgv(manifest.entry.cmd, spec, systemFile(spec)), { cwd: spec.cwd, env: spec.env });
       return {
         events: drive(proc, piFamilyParser((id) => (session = id))),
         sessionId: () => session,

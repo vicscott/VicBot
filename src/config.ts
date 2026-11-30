@@ -2,15 +2,84 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Budget, Effort, Route, Trust } from "./types";
 
+/** Keep in sync with package.json; tests/units.test.ts asserts it. */
+export const VERSION = "1.0.0";
+
 export const ROOT = resolve(import.meta.dir, "..");
+/** True inside a `bun build --compile` executable, whose bundle paths are not real directories. */
+export const COMPILED = ROOT.includes("$bunfs") || ROOT.includes("~BUN");
 export const HOME = process.env.VICBOT_HOME ?? join(homedir(), ".vicbot");
 export const DB_PATH = join(HOME, "vicbot-v1.db");
 export const MEMORY_DIR = join(HOME, "memory");
 export const WORK_DIR = join(HOME, "work");
 export const SESSION_DIR = join(HOME, "sessions");
 export const CONTEXT_DIR = join(HOME, "context");
-export const HARNESS_DIR = process.env.VICBOT_HARNESS_DIR ?? join(ROOT, "harnesses");
+export const ATTACHMENT_DIR = join(HOME, "attachments");
+export const LOG_DIR = join(HOME, "logs");
+/** Browser profiles, screenshots and runtime state. Profiles keep cookies per task. */
+export const BROWSER_DIR = join(HOME, "browser");
+/** The daemon holds an exclusive SQLite transaction on this file for its whole lifetime. */
+export const LOCK_PATH = join(HOME, "daemon.lock.db");
+export const HARNESS_DIR = process.env.VICBOT_HARNESS_DIR ?? join(ROOT, "harness");
+/** Third-party harness manifests live here; scanned after the first-party directory. */
+export const USER_HARNESS_DIR = join(HOME, "harness");
 export const TEMPLATE_DIR = join(ROOT, "templates");
+/** Workspace captures and their content-addressed blobs. */
+export const SNAPSHOT_DIR = join(HOME, "snapshots");
+
+const envInt = (name: string, fallback: number, min: number, max: number): number => {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+};
+
+/** The most the daily guard accepts, so a typo cannot turn into an unbounded budget. */
+export const DAILY_CAP_MAX_USD = 100_000;
+
+/**
+ * VICBOT_DAILY_CAP is an optional host-wide spending guard in US dollars. Unset or blank turns it
+ * off. The value must be a plain decimal amount; a bad value is returned as a problem and the
+ * daemon refuses to start rather than silently running without the guard the operator asked for.
+ */
+export function dailyCapUsd(raw: string | undefined = process.env.VICBOT_DAILY_CAP): { usd: number | null; problem: string | null } {
+  const text = (raw ?? "").trim();
+  if (!text) return { usd: null, problem: null };
+  if (!/^\d+(?:\.\d+)?$/.test(text)) {
+    return { usd: null, problem: `VICBOT_DAILY_CAP must be a dollar amount such as 20 or 12.50; got "${text}"` };
+  }
+  const usd = Number(text);
+  if (!Number.isFinite(usd) || usd > DAILY_CAP_MAX_USD) {
+    return { usd: null, problem: `VICBOT_DAILY_CAP must be at most $${DAILY_CAP_MAX_USD}; got "${text}"` };
+  }
+  return { usd: Math.round(usd * 100) / 100, problem: null };
+}
+
+/** Structured event log, separate from the service manager's stdout/stderr capture. */
+export const LOG_FILE = process.env.VICBOT_LOG_FILE ?? join(LOG_DIR, "vicbot.jsonl");
+export const LOG_MAX_BYTES = envInt("VICBOT_LOG_MAX_BYTES", 5 * 1024 * 1024, 1024, 256 * 1024 * 1024);
+export const LOG_MAX_FILES = envInt("VICBOT_LOG_MAX_FILES", 5, 1, 50);
+
+/**
+ * A workspace capture is deliberately bounded. An opted-in run whose folder cannot be captured
+ * within these bounds is stopped and offered a retry without snapshots; it never runs unprotected.
+ * The defaults hold roughly a small source tree, not a dependency tree or a media library.
+ */
+export const SNAPSHOT = {
+  /** Off per task unless the task opts in; this makes new tasks opt in by default. */
+  enabled: process.env.VICBOT_SNAPSHOT === "1",
+  maxFiles: envInt("VICBOT_SNAPSHOT_MAX_FILES", 4_000, 1, 100_000),
+  maxBytes: envInt("VICBOT_SNAPSHOT_MAX_BYTES", 64 * 1024 * 1024, 1024, 1024 * 1024 * 1024),
+  maxFileBytes: envInt("VICBOT_SNAPSHOT_MAX_FILE_BYTES", 16 * 1024 * 1024, 1024, 512 * 1024 * 1024),
+  maxDepth: envInt("VICBOT_SNAPSHOT_MAX_DEPTH", 24, 1, 100),
+  timeoutMs: envInt("VICBOT_SNAPSHOT_TIMEOUT_MS", 8_000, 100, 120_000),
+  /** Paths or change details shown by the API/CLI; the counts always cover the whole scan. */
+  maxChanges: envInt("VICBOT_SNAPSHOT_MAX_CHANGES", 200, 1, 5_000),
+  maxDetailPaths: 500,
+  maxManifestBytes: 8 * 1024 * 1024,
+  /** Names pruned at any depth. Missing dependency/build caches are intentional, not incomplete. */
+  excludedNames: [".git", ".hg", ".svn", ".vicbot", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", ".next", ".nuxt"],
+};
 
 export const HOST = process.env.VICBOT_HOST ?? "127.0.0.1";
 export const PORT = Number(process.env.VICBOT_PORT ?? 7420);
@@ -45,6 +114,11 @@ export const LIMITS = {
   envelopeChars: 4000,
   contextChars: 24000,
   progressChars: 3000,
+  /** The attachment manifest and each attached-file excerpt are whole-droppable context sections. */
+  attachmentManifestChars: 1200,
+  attachmentExcerptChars: 1500,
+  /** Short facts kept per task; the newest lines win. */
+  factsChars: 3000,
   concurrency: Number(process.env.VICBOT_CONCURRENCY ?? 3),
   checkTimeoutSec: 120,
 };
@@ -52,10 +126,45 @@ export const LIMITS = {
 /** Below this router confidence the task waits in needs_route with a card. */
 export const ROUTE_THRESHOLD = 0.5;
 
+/**
+ * The browser capability. It is off only when explicitly disabled; a task still needs the person to
+ * flip its own flag. Public http(s) hosts only, unless a host is allowlisted or private access is
+ * explicitly enabled for local development.
+ */
+export const BROWSER = {
+  enabled: process.env.VICBOT_BROWSER !== "0",
+  /** A Chrome/Chromium/Edge executable. Empty means detect an installed one. */
+  executable: process.env.VICBOT_BROWSER_EXECUTABLE ?? "",
+  /** Start visible. Useful for sites that refuse headless sign-in; needs a desktop session. */
+  headful: process.env.VICBOT_BROWSER_HEADFUL === "1",
+  /** Local development escape hatch. Off by default: a page must not steer the browser into the LAN. */
+  allowPrivate: process.env.VICBOT_BROWSER_ALLOW_PRIVATE === "1",
+  /** Extra hosts the browser may reach even though they are local or private. Exact names or ".suffix". */
+  allowedHosts: (process.env.VICBOT_BROWSER_ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean),
+  proxy: process.env.VICBOT_BROWSER_PROXY ?? "",
+  maxSessions: Number(process.env.VICBOT_BROWSER_SESSIONS ?? 3),
+  idleMs: Number(process.env.VICBOT_BROWSER_IDLE_MS ?? 10 * 60_000),
+  actionMs: Number(process.env.VICBOT_BROWSER_ACTION_MS ?? 45_000),
+  /** Characters of page text returned by one snapshot. */
+  snapshotChars: Number(process.env.VICBOT_BROWSER_SNAPSHOT_CHARS ?? 12_000),
+  maxElements: 80,
+  /** A grant outlives its run only by accident; this bounds the leak if a run never settles. */
+  grantMs: 6 * 60 * 60_000,
+};
+
 /** Starting trust per route. operate starts at workspace; full is granted by the person. */
 export const DEFAULT_TRUST: Record<Route, Trust> = { explore: "read", build: "workspace", operate: "workspace" };
 
-export const TIMERS = { tickMs: 5000, keeperEveryMinutes: 24 * 60, pairCodeMs: 5 * 60_000 };
+export const TIMERS = {
+  tickMs: 5000,
+  keeperEveryMinutes: 24 * 60,
+  pairCodeMs: 5 * 60_000,
+  /** How long SIGTERM waits for in-flight tasks before their harnesses are killed. */
+  shutdownGraceMs: Number(process.env.VICBOT_SHUTDOWN_GRACE_MS ?? 10_000),
+};
 
 export const TEMPLATE_TUNING = {
   minRuns: 10,

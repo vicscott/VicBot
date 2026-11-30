@@ -1,0 +1,14 @@
+{
+  "id": "echo",
+  "name": "Echo (example plugin)",
+  "protocol": "1.0",
+  "entry": { "kind": "stdio", "cmd": ["bun", "run", "./main.ts"] },
+  "probe": ["--version"],
+  "capabilities": { "system": "preamble", "web": false },
+  "routes": ["explore", "build", "operate"],
+  "serves": [],
+  "roles": ["worker"],
+  "rank": 900,
+  "cost": "free",
+  "test": true
+}

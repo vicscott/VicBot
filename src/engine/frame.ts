@@ -1,5 +1,6 @@
 import { db } from "../store";
 import { FINAL, type Frame, type FrameReason, type Task } from "../types";
+import { isIdea } from "./intent";
 
 /**
  * Decides whether a message starts a new conversation or continues one. It runs on every message, so it
@@ -15,14 +16,41 @@ export const FRAMING = {
   similar: 0.4,
   /** Below `similar` but above this, the conversation is offered as an alternative. */
   maybe: 0.2,
+  /** A message with at least this many terms must share three of them, not two, to match a topic. */
+  longMessageTerms: 6,
+  /** An idea opener ("what if…") on a message this long that shares nothing with the last conversation starts a new one. */
+  followupMaxWords: 8,
   candidates: 20,
 };
 
 const NEW = /^\s*(new (task|topic|question|conversation)|unrelated|different (question|topic)|separately)\b|^\s*(新(任务|问题|话题)|另一个问题|另外一个问题|换个(话题|问题)|无关的?问题)/i;
 const FOLLOWUP = /^\s*(and|also|plus|then|so|but|what about|how about|and what|what if|instead|again|same|more (on|about|detail)|go on|continue|keep going|next|why|is (it|that|this)|are (they|those|these)|can (it|you also)|does (it|that)|it|that|this|these|those|them)\b|^\s*(那|那么|还有|另外|再|继续|接着|然后|所以|但是|为什么|上面|刚才|之前|前面|这个|那个|这些|那些|它|他们|第[一二三四五六七八九十\d]+[个条点项]|展开|详细|具体|改成|换成|同样|一样)/i;
-const ACK_WORD = "(?:thanks?(?: you)?(?: (?:so|very) much)?|thx|ty|ok(?:ay)?|got it|great|nice|cool|perfect|awesome|谢谢|多谢|好的?|收到|明白了?|知道了|不错|很好)";
+const ACK_WORD = "(?:thanks?(?: you)?(?: (?:so|very) much)?|thx|ty|ok(?:ay)?|got it|great|nice|cool|perfect|awesome|(?:ha){1,4}h?|lol|lmao|谢谢|多谢|好的?|收到|明白了?|知道了|不错|很好|哈{1,6}|嘿嘿|👍)";
 const ACK = new RegExp(`^\\s*${ACK_WORD}(?:[\\s,，!.。！~]+${ACK_WORD})*[\\s!.。！~]*$`, "i");
+/** A thank-you or sign-off with no question in it. Only used when no conversation is there to take it. */
+const THANKS = /^\s*(?:(?:thanks?|thank you|thx|cheers)\b|谢谢|多谢|感谢)[^?？]{0,80}$/i;
+/** "Thanks, now also check X" is a request, not a sign-off. */
+const ASKS = /\b(?:can|could|would|will|please|also|now|but|next|then|check|find|make|do|send|write)\b|帮|能不能|可以|再|请|还要|接下来/i;
+/** Each reminder is its own timer; word overlap with an earlier reminder does not make it a follow-up. */
+const REMINDER = /^\s*(?:please\s+)?(?:remind me|set (?:a|an) (?:reminder|alarm|timer))\b|^\s*(?:请)?(?:提醒我|帮我设(?:个|一个)?(?:提醒|闹钟))/i;
+const GREETING = /^\s*(hi|hello|hey|hiya|yo|good (?:morning|afternoon|evening|night)|morning|gm|gn|早上好|早安|早|上午好|中午好|下午好|晚上好|晚安|你好|您好|嗨|哈喽|哈啰)(?:\s+(?:there|vicbot))?[\s,，!.。！~]*$/i;
 const MENTION = /#(t[0-9a-f]{10})\b/;
+
+export function isAck(text: string): boolean {
+  return ACK.test(text) || (THANKS.test(text) && !ASKS.test(text));
+}
+
+/** A bare greeting gets a reply from the host; it is not work. Null when the text is more than a greeting. */
+export function greetingReply(text: string): string | null {
+  const m = GREETING.exec(text);
+  if (!m) return null;
+  const word = m[1]!.toLowerCase();
+  if (/[\u3400-\u9fff]/.test(word)) return word === "晚安" ? "晚安！" : `${word === "早" ? "早上好" : word}！有事直接说。`;
+  if (/night|^gn$/.test(word)) return "Good night!";
+  if (/morning|^gm$/.test(word)) return "Good morning! What can I do for you?";
+  if (/afternoon|evening/.test(word)) return `Good ${word.split(" ")[1]}! What can I do for you?`;
+  return "Hi! What can I do for you?";
+}
 
 const STOP = new Set(
   "the and for with that this what which when where how who why are was were you your can could would should will about from into have has had not but all any some more most just like also than then them they their there here our out use using get make need want know does did done its it's i'm let tell give show find please help".split(" "),
@@ -44,12 +72,18 @@ export function terms(text: string): Set<string> {
   return out;
 }
 
-/** The share of the message's terms that the conversation already uses; needs at least two shared terms. */
+/** Message length in words, counting two CJK characters as one word; bigram counts overstate CJK. */
+function wordCount(text: string): number {
+  const cjk = (text.match(CJK_RUN) ?? []).join("").length;
+  return (text.replace(CJK_RUN, " ").match(/[\p{L}\p{N}]+/gu)?.length ?? 0) + Math.ceil(cjk / 2);
+}
+
+/** The share of the message's terms that the conversation already uses; needs two shared terms, three for a long message. */
 export function overlap(message: Set<string>, topic: Set<string>): number {
   if (!message.size) return 0;
   let hit = 0;
   for (const t of message) if (topic.has(t)) hit++;
-  if (hit < Math.min(2, message.size)) return 0;
+  if (hit < Math.min(message.size >= FRAMING.longMessageTerms ? 3 : 2, message.size)) return 0;
   return hit / message.size;
 }
 
@@ -119,6 +153,7 @@ export function decideFrame(input: FrameInput, pool?: Candidate[]): Decision {
     if (usable(t)) return frame(ACK.test(text) && FINAL.includes(t.status) ? "ack" : "continue", t.id, "context", 0.9);
     return frame("new", "", "stopped", 1);
   }
+  if (REMINDER.test(text)) return frame("new", "", "new", 1);
   const list = pool ?? candidates(now);
   const words = terms(text);
   const scored = list.map((c) => ({ c, score: overlap(words, c.topic) })).sort((a, b) => b.score - a.score || b.c.touched - a.c.touched);
@@ -130,7 +165,7 @@ export function decideFrame(input: FrameInput, pool?: Candidate[]): Decision {
     const mine = scored.find((x) => x.c.task.id === recent.task.id)?.score ?? 0;
     if (best && best.c.task.id !== recent.task.id && best.score >= FRAMING.maybe && best.score > mine * 2) return frame("continue", best.c.task.id, "similar", Math.round(best.score * 100) / 100, recent.task.id);
     const other = best && best.c.task.id !== recent.task.id && best.score >= FRAMING.maybe ? best.c.task.id : null;
-    return frame("continue", recent.task.id, "followup", 0.75, other);
+    if (mine > 0 || !isIdea(text) || wordCount(text) <= FRAMING.followupMaxWords) return frame("continue", recent.task.id, "followup", 0.75, other);
   }
   if (best && best.score >= FRAMING.similar) {
     const second = scored[1] && scored[1].score >= FRAMING.similar ? scored[1].c.task.id : null;

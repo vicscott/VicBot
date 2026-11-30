@@ -1,6 +1,7 @@
 import { EXTRA_HOSTS, HOST, PORT, TIMERS } from "./config";
 import type { Actor } from "./engine/tasks";
 import { db, newId } from "./store";
+import { closeStreams } from "./streams";
 import type { Device, Scope } from "./types";
 
 const ALNUM = [[48, 10], [65, 26], [97, 26]].flatMap(([start, n]) => Array.from({ length: n! }, (_, i) => String.fromCharCode(start! + i))).join("");
@@ -51,11 +52,43 @@ export function revokeDevice(id: string, by: Actor): Device {
   if (!device) throw new Error("no such device");
   device.revoked = true;
   db().updateDevice(device);
+  closeStreams(device.id);
   db().ledger({ taskId: null, runId: null, action: "device.revoke", initiator: "person", device: by.device, detail: { id } });
   return device;
 }
 
 const seen = new Map<string, number>();
+
+/**
+ * An extra way to authenticate a request, such as a hosted account session. A provider returns an
+ * actor or null and must not throw for a request it does not recognize. Providers run in the order
+ * they were added and only after the built-in loopback and device-token checks failed, so they can
+ * add identities but never take one away.
+ */
+export type AuthProvider = (req: Request, ip: string | null) => Actor | null;
+
+const providers: AuthProvider[] = [];
+
+/** Adds a provider; the returned function removes it. */
+export function addAuthProvider(provider: AuthProvider): () => void {
+  providers.push(provider);
+  return () => {
+    const i = providers.indexOf(provider);
+    if (i >= 0) providers.splice(i, 1);
+  };
+}
+
+function fromProviders(req: Request, ip: string | null): Actor | null {
+  for (const provider of providers) {
+    try {
+      const actor = provider(req, ip);
+      if (actor) return actor;
+    } catch {
+      // A broken provider denies; it must not open the door or take the daemon down.
+    }
+  }
+  return null;
+}
 
 /**
  * The local browser and CLI on this machine are trusted as a full-scope device: the request must come
@@ -66,9 +99,9 @@ export function authenticate(req: Request, ip: string | null): Actor | null {
   if (ip && LOOPBACK_IPS.has(ip) && LOOPBACK_HOSTS.includes(host) && process.env.VICBOT_LOCAL_TRUST !== "0") return { device: "local", scope: "full" };
   const header = req.headers.get("authorization");
   const token = header?.startsWith("Bearer ") ? header.slice(7) : new URL(req.url).searchParams.get("token");
-  if (!token) return null;
+  if (!token) return fromProviders(req, ip);
   const device = db().deviceByToken(sha256(token));
-  if (!device || device.revoked) return null;
+  if (!device || device.revoked) return fromProviders(req, ip);
   const last = seen.get(device.id) ?? 0;
   if (Date.now() - last > 60_000) {
     seen.set(device.id, Date.now());

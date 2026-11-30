@@ -1,0 +1,106 @@
+import { afterEach, expect, test } from "bun:test";
+import { routes } from "../src/server";
+
+type Handler = () => Response;
+
+const route = (path: string): Handler => routes()[path as keyof ReturnType<typeof routes>] as unknown as Handler;
+
+const previousDev = process.env.VICBOT_DEV;
+afterEach(() => {
+  if (previousDev === undefined) delete process.env.VICBOT_DEV;
+  else process.env.VICBOT_DEV = previousDev;
+});
+
+test("the web manifest is installable and uses same-origin icons", async () => {
+  const res = await route("/manifest.webmanifest")();
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toContain("application/manifest+json");
+  const m = (await res.json()) as {
+    name: string;
+    short_name: string;
+    start_url: string;
+    scope: string;
+    display: string;
+    theme_color: string;
+    icons: { src: string; sizes: string; type: string; purpose?: string }[];
+  };
+  expect(m.name).toBe("VicBot");
+  expect(m.short_name).toBe("VicBot");
+  expect(m.start_url).toBe("/");
+  expect(m.scope).toBe("/");
+  expect(m.display).toBe("standalone");
+  expect(m.theme_color).toBe("#0f1115");
+  expect(m.icons.map((i) => i.sizes)).toEqual(expect.arrayContaining(["192x192", "512x512", "any"]));
+  expect(m.icons.some((i) => i.purpose === "maskable")).toBe(true);
+  for (const icon of m.icons) {
+    expect(icon.src.startsWith("/icons/")).toBe(true);
+    expect(route(icon.src)().status).toBe(200);
+  }
+});
+
+test("icons are served with the right bytes and dimensions", async () => {
+  const pngs: [string, number][] = [
+    ["/icons/icon-192.png", 192],
+    ["/icons/icon-512.png", 512],
+    ["/icons/icon-maskable-512.png", 512],
+    ["/icons/apple-touch-icon.png", 180],
+  ];
+  for (const [path, size] of pngs) {
+    const res = route(path)();
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("cache-control")).toContain("max-age=86400");
+    const buf = new Uint8Array(await res.arrayBuffer());
+    expect([...buf.slice(0, 8)]).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    expect(view.getUint32(16)).toBe(size);
+    expect(view.getUint32(20)).toBe(size);
+  }
+  const svg = route("/icons/icon.svg")();
+  expect(svg.headers.get("content-type")).toBe("image/svg+xml");
+  expect(await svg.text()).toContain("<svg");
+});
+
+test("the service worker caches the shell but never /v1 or credentials", async () => {
+  delete process.env.VICBOT_DEV;
+  const res = route("/sw.js")();
+  expect(res.status).toBe(200);
+  expect(res.headers.get("content-type")).toContain("text/javascript");
+  expect(res.headers.get("cache-control")).toBe("no-store");
+  expect(res.headers.get("service-worker-allowed")).toBe("/");
+  const body = await res.text();
+  expect(body).toContain("vicbot-shell-");
+  expect(body).toContain('url.pathname === "/v1"');
+  expect(body).toContain('url.pathname.startsWith("/v1/")');
+  expect(body).toContain("skipWaiting");
+  expect(body).toContain("caches.keys()");
+  expect(body).not.toContain("localStorage");
+  expect(body).not.toContain("vicbot.token");
+  expect(body).not.toContain("authorization");
+});
+
+test("development serves a worker that clears caches and unregisters", async () => {
+  process.env.VICBOT_DEV = "1";
+  const body = await route("/sw.js")().text();
+  expect(body).toContain("registration.unregister");
+  expect(body).toContain("caches.keys()");
+  expect(body).not.toContain("caches.open");
+});
+
+test("the page declares the manifest, theme and Apple install metadata", async () => {
+  const html = await Bun.file(new URL("../ui/index.html", import.meta.url)).text();
+  expect(html).toContain('rel="manifest"');
+  expect(html).toContain("manifest.webmanifest");
+  expect(html).toContain('name="theme-color" content="#0f1115"');
+  expect(html).toContain('rel="apple-touch-icon"');
+  expect(html).toContain("apple-touch-icon");
+  expect(html).toContain("apple-mobile-web-app-capable");
+  expect(html).toContain("viewport-fit=cover");
+  expect(html).toContain('id="install-btn"');
+  expect(html).toContain('id="auth-banner"');
+  expect(html).toContain('id="auth-pair"');
+  expect(html).toContain('id="offline-banner"');
+  expect(html).toContain('id="outbox"');
+  expect(html).toContain('id="outbox-list"');
+  expect(html).toContain('id="outbox-note"');
+});

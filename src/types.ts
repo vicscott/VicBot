@@ -30,6 +30,11 @@ export type Check =
   | { id: string; kind: "cmd"; cmd: string; timeoutSec?: number }
   | { id: string; kind: "test"; cmd: string; timeoutSec?: number }
   | { id: string; kind: "file"; path: string; contains?: string }
+  | { id: string; kind: "citations"; minCoverage: number; allowEmpty?: boolean }
+  /** Fetch cited public URLs and require a share of 2xx responses. Reachability, not entailment. */
+  | { id: string; kind: "retrieval"; minCoverage: number; maxPages?: number }
+  /** Fetch cited pages, show bounded excerpts to a reviewer, and require a share of supported claims. */
+  | { id: string; kind: "support"; minSupport: number; maxClaims?: number; maxPages?: number; allowEmpty?: boolean }
   | { id: string; kind: "judge"; rubric: string }
   | { id: string; kind: "human"; ask: string };
 
@@ -54,6 +59,16 @@ export interface Brief {
   open_questions: string[];
 }
 
+/**
+ * The task as it stood when a run started. A verdict is judged against this brief, not against a
+ * contract edited after the worker was already running. `hash` makes a later edit visible.
+ */
+export interface RunBrief {
+  goal: string;
+  contract: Contract;
+  hash: string;
+}
+
 export const DECISIONS = ["pass", "rework", "fail", "human", "overflow", "handoff"] as const;
 export type Decision = (typeof DECISIONS)[number];
 
@@ -64,6 +79,8 @@ export interface PlanItem {
   effort: Effort;
   dependsOn: string[];
   artifacts: string[];
+  /** A part-specific gate. Research evidence parts enforce citation coverage before the parent runs. */
+  contract?: Contract;
 }
 
 export interface MemoryWrite {
@@ -71,6 +88,95 @@ export interface MemoryWrite {
   text: string;
   scope: "short" | "long";
   subject?: string;
+}
+
+/**
+ * A filesystem memory write recorded in the same SQLite transaction as an accepted message. The
+ * exact text and destination are captured at intake, then materialized after the commit and replayed
+ * at boot if the process died first. `pending` rows may carry a retryable error; `skipped` means the
+ * file changed after intake and was deliberately left untouched.
+ */
+export interface MemoryEffectRow {
+  id: string;
+  kind: "append" | "write";
+  /** The absolute memory directory the effect was recorded against; replay refuses a different one. */
+  root: string;
+  /** The root's resolved destination when it existed at intake; replay refuses a different one. */
+  rootReal: string | null;
+  /** Path relative to the memory root, validated again when applied. */
+  target: string;
+  /** The exact text to append or write, captured when the message was accepted. */
+  content: string;
+  /** Hash of the target at intake for a `write`; null means the file did not exist. */
+  baseHash: string | null;
+  source: string | null;
+  createdAt: number;
+  attempts: number;
+  status: "pending" | "skipped";
+  error: string | null;
+}
+
+/** One retrievable piece of a long note. The index is derived; the note file remains authoritative. */
+export interface MemoryChunk {
+  id: string;
+  noteKey: string;
+  subject: string;
+  source: string;
+  updated: string;
+  ord: number;
+  text: string;
+  /** Space-separated normalized terms used by FTS5, including CJK bigrams. */
+  terms: string;
+  chars: number;
+  hash: string;
+}
+
+/** Read-only views: long-term memory is inspected, not edited, through the API. */
+export interface MemoryNoteView {
+  key: string;
+  subject: string;
+  source: string;
+  updated: string;
+  chars: number;
+  chunks: number;
+  excerpt: string;
+}
+
+export interface MemoryIndexView {
+  backend: "sqlite-fts5";
+  /** fresh: the index matches the files; unavailable: recall fell back to the files. */
+  status: "fresh" | "unavailable";
+  notes: number;
+  chunks: number;
+  fingerprint: string | null;
+}
+
+export interface MemoryView {
+  catalog: string;
+  notes: MemoryNoteView[];
+  index: MemoryIndexView;
+  chunking: { maxChars: number; overlap: number };
+  retrieval: { exact: string; content: string; fallback: string; rebuild: string };
+  /** True when the note list was cut at 500; `index.notes` is the full count. */
+  truncated: boolean;
+}
+
+export interface MemoryHitView {
+  key: string;
+  subject: string;
+  source: string;
+  updated: string;
+  whole: boolean;
+  ord: number;
+  chunks: number;
+  why: string;
+  excerpt: string;
+}
+
+export interface MemorySearchView {
+  query: string;
+  hits: MemoryHitView[];
+  index: MemoryIndexView;
 }
 
 export interface Verdict {
@@ -114,6 +220,12 @@ export interface Task {
   designated: string | null;
   /** Needs current facts from the web; only harnesses with web search serve it. */
   web?: boolean;
+  /**
+   * Capture the working folder before every worker run and report what changed afterwards. Off
+   * unless the person opts in (or the daemon runs with VICBOT_SNAPSHOT=1). A capture that cannot be
+   * completed stops the run instead of silently proceeding without protection.
+   */
+  snapshot?: boolean;
   visited: Route[];
   escalated: boolean;
   renewals: number;
@@ -133,6 +245,85 @@ export interface Task {
 
 export type RunPurpose = "work" | "continue" | "rework" | "verdict" | "verify" | "chair" | "tune";
 export type PromptKind = "bundle" | "delta" | "recovery";
+
+export type SnapshotEntryKind = "file" | "symlink";
+export type SnapshotChangeKind = "added" | "modified" | "deleted";
+export type SnapshotChangeDetail = "content" | "mode" | "type" | "target";
+
+/** One captured regular file or symlink. Contents live in the blob store, never in the manifest. */
+export interface SnapshotFile {
+  /** POSIX-style path relative to the task's cwd. */
+  path: string;
+  kind: SnapshotEntryKind;
+  /** SHA-256 of the bytes for a regular file; null for a symlink. */
+  hash: string | null;
+  size: number;
+  /** Permission bits for a regular file; 0 for a symlink. */
+  mode: number;
+  /** Link target for a symlink; absent for a regular file. */
+  target?: string;
+  /** Used only to detect concurrent edits during capture; not part of the change comparison. */
+  mtimeMs?: number;
+}
+
+export interface SnapshotSkipped {
+  path: string;
+  reason: string;
+}
+
+export interface SnapshotChangePath {
+  path: string;
+  kind: SnapshotChangeKind;
+  detail?: SnapshotChangeDetail;
+}
+
+/**
+ * What a scan observed after a run, relative to the captured state. This is evidence of a difference,
+ * not proof that the harness caused it: the person or another process may also have edited the tree.
+ */
+export interface SnapshotChanges {
+  observedAt: number;
+  complete: boolean;
+  reason: string | null;
+  added: number;
+  modified: number;
+  deleted: number;
+  paths: SnapshotChangePath[];
+  truncated: boolean;
+}
+
+export interface SnapshotRef {
+  id: string;
+  taskId: string;
+  runId: string;
+  cwd: string;
+  createdAt: number;
+  complete: boolean;
+  files: number;
+  dirs: number;
+  bytes: number;
+  excluded: number;
+  skipped: number;
+  changes: SnapshotChanges | null;
+}
+
+/** On-disk manifest. File contents are addressed separately by hash, not embedded here. */
+export interface SnapshotManifest {
+  version: 1;
+  id: string;
+  taskId: string;
+  runId: string;
+  cwd: string;
+  createdAt: number;
+  complete: boolean;
+  reason: string | null;
+  files: SnapshotFile[];
+  dirs: string[];
+  skipped: SnapshotSkipped[];
+  /** Directory names pruned from the walk. They are intentionally outside the capture. */
+  excluded: string[];
+  bytes: number;
+}
 
 export interface Usage {
   input: number;
@@ -154,13 +345,45 @@ export interface Run {
   initiator: string;
   toolCalls: number;
   usage: Usage;
+  /**
+   * Whether the harness sent at least one usage message. `undefined` on runs recorded before this
+   * flag existed: their recorded values are shown, but their completeness is unknown.
+   */
+  usageReported?: boolean;
+  /** Usage messages received, valid or not. */
+  usageEvents?: number;
+  /** Reported values that were rejected; the run's totals include only accepted values. */
+  usageIssues?: string[];
+  /**
+   * Whether every usage message carried a usable dollar cost. `false` means tokens were reported but
+   * dollars were not (for example codex), so the cost is unknown, not free. `undefined` is legacy.
+   */
+  usageCostReported?: boolean;
+  /** The model the harness said it used, from its usage reports; absent when it never said. */
+  model?: string;
   templateRole: Role;
   templateVersion: number;
   templateHash: string;
   promptKind: PromptKind;
+  /** Present on runs recorded after brief pinning; absent on legacy rows. */
+  brief?: RunBrief;
   verdict: Verdict | null;
   verdictSource: VerdictSource | null;
   final: string | null;
+  /**
+   * The dollar ceiling this run was admitted with. While the run is in flight it is the daily
+   * guard's hold; a run whose harness reports no dollars keeps it as its recorded hold for the day.
+   */
+  reservedCostUsd?: number;
+  /**
+   * True once the harness is about to start; false on a run ended by a cancel during capture or by
+   * a failed capture. Those rows hold no daily allowance. Absent is a legacy row, treated as started.
+   */
+  harnessStarted?: boolean;
+  /** The workspace capture taken before this run, when the task opted in. */
+  snapshot?: SnapshotRef | null;
+  /** Why a requested capture failed. Present only on a run that never started. */
+  snapshotError?: string | null;
   startedAt: number;
   endedAt: number | null;
 }
@@ -185,10 +408,11 @@ export type VEvent =
   | { kind: "text"; text: string }
   | { kind: "thinking"; text: string }
   | { kind: "tool"; id: string; name: string; input: string; phase: "start" | "end"; ok?: boolean; error?: string }
-  | { kind: "usage"; input: number; output: number; cacheRead: number; cost: number }
+  | { kind: "source"; url: string; title?: string; span?: string; accessedAt?: number; tool?: string }
+  | { kind: "usage"; input: number; output: number; cacheRead: number; cost: number; costReported?: boolean; model?: string }
   | { kind: "notice"; text: string }
   | { kind: "error"; text: string }
-  | { kind: "limit"; reason: "budget" | "loop" | "time"; text: string }
+  | { kind: "limit"; reason: "budget" | "cost" | "loop" | "time" | "usage" | "auth"; text: string }
   | { kind: "verdict"; decision: Decision; reason: string; source: VerdictSource }
   | { kind: "check"; checkId: string; check: Check["kind"]; ok: boolean; detail: string }
   | { kind: "handoff"; phase: "asked" | "accepted" | "failed"; route?: Route; taskId?: string; reason: string }
@@ -226,15 +450,89 @@ export interface CardOption {
 export interface Card {
   id: string;
   taskId: string | null;
-  kind: "route" | "question" | "budget" | "blocked" | "contradiction" | "approval" | "result" | "idea";
+  kind: "route" | "question" | "budget" | "blocked" | "contradiction" | "approval" | "result" | "idea" | "proposal" | "plugin" | "telemetry";
   title: string;
   body: string;
   options: CardOption[];
   allowText: boolean;
+  /**
+   * Hidden, durable data for the card's handler — for a proposal card, the exact proposal that was
+   * shown. Never rendered, so approving a card cannot act on a later result.
+   */
+  data?: Record<string, string>;
   status: "open" | "answered" | "expired";
   answer: { option: string | null; text: string | null; device: string } | null;
   createdAt: number;
   answeredAt: number | null;
+}
+
+/**
+ * A user-ordered decision queue. Derived items (open cards and waiting tasks) are not stored; only
+ * their order/importance override and user-created manual decisions are. The queue is person
+ * metadata: it never enters a prompt, a check or an evidence bundle.
+ */
+export type DecisionKind = "card" | "task" | "manual";
+
+export interface DecisionOption {
+  id: string;
+  label: string;
+  irreversible?: boolean;
+}
+
+/** One row in the queue, as returned by `/v1/decisions` and used by the Board. */
+export interface DecisionItem {
+  key: string;
+  kind: DecisionKind;
+  /** Card id or task id; null for a manual decision. */
+  ref: string | null;
+  title: string;
+  detail: string;
+  options: DecisionOption[];
+  allowText: boolean;
+  /** The task waiting on the person; null when the card has no task. */
+  taskId: string | null;
+  rootId: string | null;
+  rootTitle: string | null;
+  /** Card kind, task status, or "manual". */
+  source: string;
+  important: boolean;
+  /** Person-set sort key. Lower comes first; untouched items start at their creation time. */
+  position: number;
+  createdAt: number;
+  updatedAt: number;
+  /** The recorded outcome of a manual decision. */
+  decision: string | null;
+}
+
+export interface DecisionView {
+  items: DecisionItem[];
+  /** The newest decided or dismissed manual decisions, for confirmation. */
+  recent: DecisionItem[];
+  truncated: boolean;
+  basis: string;
+}
+
+/** Stored manual content and overrides. Derived rows carry an empty object. */
+export interface DecisionData {
+  title?: string;
+  detail?: string;
+  options?: DecisionOption[];
+  /** The chosen option id, when the outcome was picked from a list. */
+  option?: string | null;
+  decision?: string | null;
+  decidedAt?: number | null;
+}
+
+export interface DecisionRow {
+  key: string;
+  kind: DecisionKind;
+  ref: string | null;
+  status: "open" | "decided" | "dismissed";
+  priority: number;
+  position: number;
+  data: DecisionData;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface ThreadRow {
@@ -251,6 +549,8 @@ export interface ThreadRow {
   quote?: Quote | null;
   /** How the host framed a person's message: which conversation it went to, and why. */
   frame?: Frame | null;
+  /** What was attached when this message was sent. Display provenance, not a live file handle. */
+  attachments?: AttachmentRef[] | null;
 }
 
 export interface Quote {
@@ -258,6 +558,61 @@ export interface Quote {
   author: "person" | "host";
   taskId: string | null;
   text: string;
+}
+
+/** A plain-text excerpt. Clients render `hit` parts as text, never as HTML. */
+export interface SearchSnippetPart {
+  text: string;
+  hit: boolean;
+}
+
+export interface SearchConversationHit {
+  /** The conversation (root task) id. */
+  id: string;
+  title: string;
+  status: Status;
+  updatedAt: number;
+  /** The newest visible message, so a client can open an old conversation with history. */
+  latestRowId: number | null;
+  snippet: SearchSnippetPart[];
+}
+
+export interface SearchMessageHit {
+  rowId: number;
+  ts: number;
+  author: ThreadRow["author"];
+  kind: ThreadRow["kind"];
+  conversationId: string | null;
+  conversationTitle: string | null;
+  conversationStatus: Status | null;
+  snippet: SearchSnippetPart[];
+}
+
+export interface SearchView {
+  query: string;
+  /** Per-group bound actually applied. */
+  limit: number;
+  conversations: SearchConversationHit[];
+  messages: SearchMessageHit[];
+  /** True when either group had more matches than `limit`. */
+  truncated: boolean;
+  note: string | null;
+}
+
+/** A bounded window around one message, enough to open a search hit outside the newest rows. */
+export interface ThreadContextView {
+  anchorId: number;
+  conversationId: string | null;
+  conversationTitle: string | null;
+  /** Oldest first; includes the anchor. Suppressed rows are omitted. */
+  rows: ThreadRow[];
+  /** The tasks needed to resolve these rows to a conversation. */
+  tasks: Task[];
+  hasOlder: boolean;
+  hasNewer: boolean;
+  /** The nearest message outside each side of the window; null when the window reaches the end. */
+  olderId: number | null;
+  newerId: number | null;
 }
 
 export type FrameReason = "explicit" | "context" | "quote" | "mention" | "followup" | "similar" | "ack" | "new" | "asked-new" | "chosen" | "stopped" | "split" | "merged";
@@ -282,6 +637,77 @@ export interface Note {
   device: string;
   createdAt: number;
   readAt: number | null;
+  /** Files sent with this message; provenance only, never authorization or evidence. */
+  attachments?: AttachmentRef[] | null;
+}
+
+export type AttachmentStatus = "pending" | "ready" | "empty" | "failed";
+
+/** A snapshot kept on the message and note: what was attached when it was sent. */
+export interface AttachmentRef {
+  id: string;
+  name: string;
+  mime: string;
+  bytes: number;
+  status: AttachmentStatus;
+  pages: number | null;
+  textChars: number;
+  textTruncated: boolean;
+  createdAt: number;
+}
+
+export interface Attachment extends AttachmentRef {
+  taskId: string | null;
+  rootId: string | null;
+  error: string | null;
+  updatedAt: number;
+}
+
+/** Full row, only inside the daemon: never sent to the browser or a model. */
+export interface StoredAttachment extends Attachment {
+  sha256: string;
+  device: string;
+  text: string;
+}
+
+/** The bounded excerpt handed to a worker, clearly labelled person-provided and untrusted. */
+export interface AttachmentPrompt extends AttachmentRef {
+  excerpt: string;
+}
+
+export interface AttachmentSnippet {
+  text: string;
+  hit: boolean;
+}
+
+export interface AttachmentHit extends Attachment {
+  snippet: AttachmentSnippet[];
+  rank: number;
+}
+
+export interface AttachmentsView {
+  taskId: string;
+  rootId: string;
+  attachments: Attachment[];
+  truncated: boolean;
+  cap: number;
+}
+
+export interface AttachmentSearchView {
+  query: string;
+  items: AttachmentHit[];
+  truncated: boolean;
+  note: string | null;
+}
+
+export interface AttachmentListView {
+  items: Attachment[];
+  total: number;
+  bytes: number;
+  textChars: number;
+  cap: number;
+  maxBytes: number;
+  maxTextChars: number;
 }
 
 export interface CheckResult {
@@ -317,6 +743,126 @@ export interface TimerRow {
   status: "armed" | "fired" | "cancelled";
 }
 
+export type WatchCadence = "daily" | "weekly";
+
+/** Where a completed watch run is sent after it lands in Home. */
+export type WatchDelivery = "none" | "telegram";
+
+/**
+ * A standing research question. Each firing creates a fresh root task; the watch never reopens an old
+ * conversation. Cadence is host-local wall-clock time (no timezone selection in v1).
+ */
+export interface Watch {
+  id: number;
+  goal: string;
+  cadence: WatchCadence;
+  /** Local wall-clock minutes after midnight, 0..1439. */
+  atMinute: number;
+  /** 0 = Sunday … 6 = Saturday; only for weekly watches. */
+  weekday: number | null;
+  status: "armed" | "paused";
+  /** Per-watch opt-in; "telegram" requires the bridge allowlist and never names a chat id. */
+  delivery: WatchDelivery;
+  nextAt: number;
+  lastRunAt: number | null;
+  lastTaskId: string | null;
+  /** Why the last firing was skipped or failed; cleared by a successful firing. */
+  lastNote: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * A durable outbox row for one watch report and one allowlisted chat. Kept in the database so a
+ * Telegram outage or daemon restart does not lose the report; unique on (task, chat) so retries and
+ * replays cannot enqueue the same message twice.
+ */
+export interface WatchDeliveryRow {
+  id: number;
+  watchId: number;
+  taskId: string;
+  chatId: string;
+  text: string;
+  status: "pending" | "sent" | "failed";
+  attempts: number;
+  nextAt: number;
+  lastError: string | null;
+  createdAt: number;
+  sentAt: number | null;
+}
+
+/**
+ * A deterministic report diff between the two most recent *completed* runs of a watch. It compares
+ * cited source URLs and citation coverage read from the answers; it does not fetch pages, diff page
+ * content, or claim that a fact changed.
+ */
+export interface WatchChange {
+  previousTaskId: string;
+  previousAt: number;
+  currentTaskId: string;
+  currentAt: number;
+  newCount: number;
+  droppedCount: number;
+  commonCount: number;
+  /** Up to 20 URLs, sorted; counts above are complete. */
+  newSources: string[];
+  droppedSources: string[];
+  /** Share of counted claim sentences carrying a citation in each report; 0 when none were counted. */
+  coverageBefore: number;
+  coverageAfter: number;
+  claimsBefore: number;
+  claimsAfter: number;
+  summary: string;
+}
+
+export interface WatchView extends Watch {
+  /** null until two completed runs can be compared. */
+  change: WatchChange | null;
+}
+
+/**
+ * One cited URL across a watch's recent completed runs. Counts come from answer citations, not
+ * page fetches: "absent" means the newest answer did not cite it, not that the page disappeared.
+ */
+export interface WatchSourceMemoryEntry {
+  url: string;
+  /** Completed runs whose answer cited this URL. */
+  seen: number;
+  /** Consecutive most recent completed runs that did not cite it; 0 when the newest run did. */
+  missed: number;
+  firstTaskId: string;
+  firstAt: number;
+  lastTaskId: string;
+  lastAt: number;
+  /** Cited in the newest completed run. */
+  current: boolean;
+  /** First appeared in the newest completed run. */
+  newThisRun: boolean;
+  /** Cited in the newest run after at least one completed run without it. */
+  returned: boolean;
+}
+
+/**
+ * Bounded source memory for a watch, read from the cited URLs in its recent completed answers.
+ * This is not a page-content index and does not prove a source still exists or that its content still
+ * supports the claim.
+ */
+export interface WatchSourceMemory {
+  /** Completed runs considered, newest first; at most 50. */
+  runs: number;
+  distinct: number;
+  recurring: number;
+  currentCount: number;
+  absentCount: number;
+  returnedCount: number;
+  newCount: number;
+  /** At most 50 entries, current sources first, then most recently seen. Counts above cover all. */
+  sources: WatchSourceMemoryEntry[];
+  /** True when more than 50 distinct sources exist; `sources` is truncated, counts are not. */
+  truncated: boolean;
+  summary: string;
+}
+
 export interface LedgerRow {
   id: number;
   ts: number;
@@ -326,6 +872,533 @@ export interface LedgerRow {
   initiator: string;
   device: string | null;
   detail: Record<string, unknown>;
+}
+
+/**
+ * A URL observed in a conversation's record. `consulted` means it appeared in a tool input;
+ * `cited` means it appeared in a task answer. Neither proves the page was fetched, nor that it
+ * supports a claim: the stored tool log is summarized and keeps no response bodies.
+ */
+export interface SourceRef {
+  /** Normalized: lowercase scheme/host, no fragment, no credentials, query preserved. */
+  url: string;
+  /** Stable BibTeX/RIS key derived only from the normalized URL; never from order or conversation. */
+  citationKey: string;
+  host: string;
+  title: string | null;
+  cited: boolean;
+  consulted: boolean;
+  /** The URL was cut off in the record (summarized tool input); do not link to it. */
+  partial: boolean;
+  /** When the URL first and last entered the record, not when the page was accessed. */
+  firstSeen: number;
+  lastSeen: number;
+  taskIds: string[];
+  tools: string[];
+  excerpt: string | null;
+  /** The harness declared it fetched this URL. VicBot records the claim; it did not verify the fetch. */
+  reported: boolean;
+  /** Harness ids, taken from VicBot's run record, that emitted a source event for this URL. */
+  reportedBy: string[];
+  /** Every report kept separately, so an access time is never paired with another report's span. */
+  reports: SourceReport[];
+}
+
+/** One `source` event from a harness. The time, span and tool belong to the same report. */
+export interface SourceReport {
+  /** When the event entered the record, not when the page was accessed. */
+  at: number;
+  /** Access time as claimed by the harness (ms since epoch). Never inferred by VicBot. */
+  accessedAt: number | null;
+  /** The quoted span the harness says it used. Unverified. */
+  span: string | null;
+  tool: string | null;
+  harness: string | null;
+  runId: string | null;
+}
+
+/** One citation marker found in a claim, resolved through the answer's own Sources list. */
+export interface ClaimMarker {
+  marker: string;
+  /** Normalized URL, or null when the marker has no matching entry. */
+  url: string | null;
+}
+
+/** One sentence-like claim from the final answer, with the citations attached to that same sentence. */
+export interface ClaimRef {
+  id: string;
+  taskId: string;
+  text: string;
+  cited: boolean;
+  /** How the citation was found. Proximity and links are extraction, not source entailment. */
+  via: "link" | "url" | "marker" | null;
+  /** Normalized URLs found in the claim itself. */
+  sources: string[];
+  markers: ClaimMarker[];
+  /** Why the claim is uncited, or what remains unresolved. */
+  reason: string;
+  /** An uncited "nothing changed" statement that an allowEmpty citation check does not count. */
+  noChange?: boolean;
+}
+
+export interface CitationView {
+  taskId: string;
+  rootId: string;
+  /** The task whose final answer was read. */
+  answerTaskId: string;
+  answerPresent: boolean;
+  claims: ClaimRef[];
+  cited: number;
+  /** Claims counted for coverage; no-change statements excluded by an allowEmpty check are not counted. */
+  total: number;
+  /** No-change statements present but excluded from coverage. */
+  exempt: number;
+  /** cited / counted total; 0 when there are no counted claims. */
+  coverage: number;
+  /** Every marker in the answer, deduplicated by marker and URL. */
+  markers: ClaimMarker[];
+  /** Marker occurrences that had no matching entry in the answer's Sources list. */
+  unresolved: number;
+  note: string;
+  truncated: boolean;
+}
+
+export interface UsageTotals {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cost: number;
+  runs: number;
+  reportedRuns: number;
+  unreportedRuns: number;
+  unknownRuns: number;
+  partialRuns: number;
+  /** Runs with tokens but no usable dollar report; their cost is excluded from the cost total. */
+  costUnknownRuns: number;
+}
+
+export interface UsageRoot {
+  rootId: string;
+  title: string;
+  status: Status | null;
+  cost: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  runs: number;
+  unreportedRuns: number;
+  unknownRuns: number;
+  partialRuns: number;
+  costUnknownRuns: number;
+  lastEndedAt: number;
+}
+
+export interface UsageRun {
+  id: string;
+  taskId: string;
+  rootId: string;
+  title: string;
+  harness: string;
+  purpose: RunPurpose;
+  outcome: string | null;
+  endedAt: number;
+  usage: Usage;
+  reported: "reported" | "none" | "unknown";
+  costReported: "reported" | "none" | "unknown";
+  partial: boolean;
+  issues: string[];
+}
+
+/**
+ * Host-wide daily spending guard. This is not a provider bill: it stops new runs from starting on
+ * the sum VicBot can account for, and an unreported last increment can exceed it.
+ */
+export interface DailyCapView {
+  /** Null when VICBOT_DAILY_CAP is unset or blank. */
+  limitUsd: number | null;
+  /** A refused configuration value; the daemon does not start while this is non-null. */
+  problem: string | null;
+  /** Recorded dollars from runs that ended today, plus holds for runs whose cost is unknown. */
+  spentUsd: number;
+  recordedUsd: number;
+  /** Holds for ended runs that reported no usable dollar cost, and for runs in flight. */
+  heldUsd: number;
+  reservedUsd: number;
+  remainingUsd: number | null;
+  reached: boolean;
+  /** Next host-local midnight. */
+  resetsAt: number;
+  /** Runs that ended or are in flight today and contributed a hold because cost was unknown. */
+  costUnknownRuns: number;
+  runningRuns: number;
+  /** The day scan hit its row cap; older rows may be missing. */
+  truncated: boolean;
+}
+
+export interface UsageView {
+  asOf: number;
+  scope: { rootId: string | null; title: string | null };
+  /** Host-local midnight that starts "today". */
+  daySince: number;
+  timeZone: string;
+  basis: string;
+  today: UsageTotals;
+  allTime: UsageTotals;
+  byRoot: UsageRoot[];
+  roots: number;
+  rootsTruncated: boolean;
+  recent: UsageRun[];
+  /** Runs in flight are excluded from all totals until they end. */
+  running: number;
+  scannedRuns: number;
+  runLimit: number;
+  truncated: boolean;
+  /** Host-wide, not scoped to the conversation in `scope`. */
+  cap: DailyCapView;
+}
+
+/** A harness as the health console sees it: selectable now, and why it might not be. */
+export interface SystemHarness {
+  id: string;
+  name: string;
+  /** Probe-available and not paused by the start-failure breaker. */
+  available: boolean;
+  probeAvailable: boolean;
+  state: "ok" | "degraded" | "blocked" | "trial";
+  /** Epoch milliseconds when a paused harness may be tried again; null unless blocked. */
+  retryAt: number | null;
+  problem: string | null;
+}
+
+/**
+ * Bounded record counts. These are live `COUNT(*)` reads, not a maintained cache: cheap next to a
+ * SQLite scan of a personal store, and never stale after a crash.
+ */
+export interface SystemCounts {
+  tasks: number;
+  /** Tasks in any non-final status, including children. */
+  openTasks: number;
+  conversations: number;
+  runs: number;
+  runningRuns: number;
+  /** Visible messages; suppressed deliveries are excluded. */
+  messages: number;
+  openCards: number;
+  watchesArmed: number;
+  /** Armed watches whose next run is already due. */
+  watchesDue: number;
+  watchDeliveriesPending: number;
+  attachments: number;
+  attachmentBytes: number;
+  library: number;
+}
+
+/** File sizes are null when the store is in memory or the path is not a regular file. */
+export interface SystemStorage {
+  databaseBytes: number | null;
+  walBytes: number | null;
+  logBytes: number | null;
+  /** Existing active and rotated log files, up to the configured backup count. */
+  logFiles: number;
+}
+
+/**
+ * A read-only operational summary of this daemon. It deliberately carries no absolute paths, no
+ * environment values, no prompts, message text or report text. Counts are exact but approximate in
+ * interpretation: they say how much is stored, not whether the content is good.
+ */
+export interface SystemView {
+  version: string;
+  bun: string;
+  platform: string;
+  arch: string;
+  pid: number;
+  mode: "development" | "production";
+  startedAt: number;
+  uptimeSec: number;
+  time: number;
+  memory: { rss: number; heapUsed: number; heapTotal: number };
+  storage: SystemStorage;
+  counts: SystemCounts;
+  harness: SystemHarness[];
+  /** Host-wide; this is the same view `/v1/usage` reports. */
+  dailyCap: DailyCapView;
+}
+
+/** One sanitized line from the daemon event log. Details are an allowlisted, redacted subset. */
+export interface SystemLogEntry {
+  ts: string;
+  level: "info" | "warn" | "error";
+  event: string;
+  version: string | null;
+  pid: number | null;
+  details: Record<string, string | number>;
+}
+
+export interface SystemLogView {
+  /** Newest first. */
+  entries: SystemLogEntry[];
+  limit: number;
+  /** False when the log file does not exist yet or is not a regular file. */
+  exists: boolean;
+  /** True when older bytes, malformed lines or the limit cut the result. */
+  truncated: boolean;
+  /** Complete lines that were not JSON log records. */
+  malformed: number;
+}
+
+export interface SourcesView {
+  taskId: string;
+  rootId: string;
+  sources: SourceRef[];
+  /** The source list hit its cap. */
+  truncated: boolean;
+  /** The conversation tree hit its task cap, so some tasks were not scanned. */
+  tasksTruncated: boolean;
+  /**
+   * Distinct tool calls seen while scanning. With no sources, a non-zero count means the log shows
+   * activity but emitted no URL records; it is not evidence that nothing was read.
+   */
+  toolCalls: number;
+}
+
+/** A public bibliographic catalog the daemon may query for metadata. */
+export type PaperProvider = "openalex" | "crossref";
+
+/**
+ * A durable source the person chose to keep. It is copied out of a conversation, not a view over it:
+ * later ledger changes do not mutate the saved row. Provenance is the task that supplied it at save
+ * time. Status comes only from an explicit guarded check; `reachable` is not support for a claim.
+ */
+export interface SavedSource {
+  id: string;
+  /** Normalized public http(s) URL; the dedupe key. */
+  url: string;
+  title: string | null;
+  /** The person's note, not page text. */
+  note: string;
+  tags: string[];
+  origin: SavedSourceOrigin;
+  originDetail: string | null;
+  /** Provenance pointer, copied at save time. Never rewritten by later ledger changes. */
+  taskId: string | null;
+  rootId: string | null;
+  createdAt: number;
+  updatedAt: number;
+  status: SavedSourceStatus;
+  checkedAt: number | null;
+  httpStatus: number | null;
+  contentType: string | null;
+  /** Response bytes read by the last check; no body is stored. */
+  bytes: number | null;
+  checkError: string | null;
+  /** Catalog metadata from a paper lookup; absent on older or manually saved rows. */
+  authors?: string[];
+  year?: number | null;
+  venue?: string | null;
+  doi?: string | null;
+  /** Which catalog supplied the metadata. A lookup is not evidence for a claim. */
+  metadataSource?: PaperProvider | null;
+  /** When the metadata was fetched, not when the paper was published. */
+  metadataFetchedAt?: number | null;
+}
+
+export type PaperLookupKind = "doi" | "url" | "title" | "author" | "topic";
+
+export interface PaperLookupParsed {
+  kind: PaperLookupKind;
+  doi?: string;
+  url?: string;
+  title?: string;
+  author?: string;
+  /** The free text after an explicit `topic:` prefix; omitted for title searches. */
+  topic?: string;
+  year?: number;
+}
+
+/** One candidate returned by a metadata catalog; never saved until the person chooses it. */
+export interface PaperCandidate {
+  url: string;
+  title: string;
+  authors: string[];
+  year: number | null;
+  venue: string | null;
+  doi: string | null;
+  /** Provider work type, for example article or conference-paper. */
+  kind: string | null;
+  provider: PaperProvider | "url";
+  /** The query interpretation that surfaced this candidate. */
+  match: PaperLookupKind;
+  /** Set by the daemon when a saved row already has this DOI or URL. */
+  savedId: string | null;
+}
+
+export interface PaperLookupResult {
+  /** The interpretation of the query, shown so the person can correct it. */
+  parsed: PaperLookupParsed;
+  /** True only for an exact DOI or URL; a title or topic is never exact by itself. */
+  exact: boolean;
+  candidates: PaperCandidate[];
+  providers: (PaperProvider | "url")[];
+  fetchedAt: number;
+  /** A provider/fallback message, not an error when candidates are present. */
+  note: string | null;
+}
+
+export type SavedSourceStatus = "unchecked" | "reachable" | "unreadable" | "blocked" | "failed";
+export type SavedSourceOrigin = "manual" | "observed" | "reported" | "cited";
+
+export interface LibraryTag {
+  tag: string;
+  count: number;
+}
+
+export interface LibraryView {
+  items: SavedSource[];
+  /** Every saved source, before the query and tag filters. */
+  total: number;
+  /** Items matching the current filters. */
+  matched: number;
+  tags: LibraryTag[];
+  /** The library refuses new sources at this size. */
+  cap: number;
+}
+
+export interface EvidenceTask {
+  id: string;
+  parentId: string | null;
+  depth: number;
+  title: string;
+  goal: string;
+  role: Role;
+  route: Route | null;
+  effort: Effort;
+  harness: string | null;
+  status: Status;
+  planKey: string | null;
+  statusReason: string | null;
+  result: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** A check plus the best-effort reviewer attribution the record supports. */
+export interface EvidenceCheck extends CheckResult {
+  reviewerHarness: string | null;
+  reviewerRunId: string | null;
+  /** False when the reviewer ran on the worker's own harness; null when no review is attributable. */
+  independent: boolean | null;
+}
+
+/**
+ * One reviewable artifact for a conversation. Everything is read from stored tasks, runs, checks,
+ * events and answers; nothing is fetched and no model is called. Missing facts stay null or absent.
+ */
+export interface EvidenceBundle {
+  format: "vicbot.evidence/1.2";
+  generatedAt: number;
+  requested: string;
+  conversation: { id: string; title: string; goal: string; status: Status; result: string | null };
+  tasks: EvidenceTask[];
+  runs: Run[];
+  checks: EvidenceCheck[];
+  sources: SourceRef[];
+  sourcesTruncated: boolean;
+  tasksTruncated: boolean;
+  /** Claim-level citation extraction from the conversation's final answer. */
+  citations: CitationView;
+  files: { declared: string[]; changed: string[] | null };
+  verdict: { decision: Decision; reason: string; source: VerdictSource; runId: string | null; purpose: RunPurpose | null; at: number } | null;
+  review: { recorded: boolean; independent: boolean | null; note: string };
+  openQuestions: string[];
+}
+
+export interface MarketSkill {
+  id: string;
+  name: string;
+  /** When this skill applies, in one sentence. */
+  when: string;
+  keywords: string[];
+  steps: string[];
+  guardrails: string[];
+}
+
+export interface MarketSource {
+  title: string;
+  url: string;
+  why: string;
+}
+
+export type MarketToolKind = "library" | "cli" | "service" | "dataset" | "other";
+
+export interface MarketTool {
+  name: string;
+  kind: MarketToolKind;
+  url: string | null;
+  note: string;
+}
+
+/**
+ * A declarative domain pack: a specialist persona, task-matched skills, curated reading and tool
+ * links. Installing one never runs code and never changes trust, budget, checks or the verdict rules.
+ */
+export interface MarketPack {
+  format: "vicbot.pack/1";
+  id: string;
+  name: string;
+  version: string;
+  discipline: string;
+  summary: string;
+  tags: string[];
+  persona: { title: string; guidance: string[] };
+  skills: MarketSkill[];
+  sources: MarketSource[];
+  tools: MarketTool[];
+  cautions: string[];
+}
+
+export type MarketOrigin = "bundled" | "local";
+
+/** An installed snapshot. Later catalog edits do not change it until the person reinstalls. */
+export interface MarketInstall {
+  pack: MarketPack;
+  origin: MarketOrigin;
+  source: string;
+  digest: string;
+  enabled: boolean;
+  installedAt: number;
+  updatedAt: number;
+}
+
+export interface MarketProblem {
+  source: string;
+  problem: string;
+}
+
+export interface MarketEntry {
+  pack: MarketPack;
+  origin: MarketOrigin;
+  source: string;
+  digest: string;
+  installed: MarketInstall | null;
+  updateAvailable: boolean;
+  /** False when an installed pack is no longer present in the catalog. */
+  availableInCatalog: boolean;
+}
+
+export interface MarketView {
+  packs: MarketEntry[];
+  disciplines: { discipline: string; count: number }[];
+  installed: number;
+  enabled: number;
+  problems: MarketProblem[];
+}
+
+/** What a task pinned at creation: the pack id/version and the skills matched to its goal. Later turns resolve the id against the current enabled install; `version` is the historical selection. */
+export interface MarketSelection {
+  id: string;
+  version: string;
+  skills: string[];
 }
 
 export interface TemplateRow {
@@ -349,4 +1422,6 @@ export type BusMessage =
   | { type: "event"; taskId: string; event: StoredEvent }
   | { type: "thread"; row: ThreadRow }
   | { type: "card"; card: Card }
-  | { type: "note"; note: Note };
+  | { type: "decisions" }
+  | { type: "note"; note: Note }
+  | { type: "attachment"; action: "uploaded" | "claimed" | "moved" | "released" | "deleted"; ids: string[]; rootId: string | null };

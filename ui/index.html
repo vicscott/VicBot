@@ -2,11 +2,22 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
+    <meta name="description" content="A personal research and work agent that keeps running on your own host." />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="VicBot" />
     <title>VicBot</title>
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
+    <div id="backdrop" aria-hidden="true"></div>
+    <div id="scrim" aria-hidden="true"></div>
     <aside id="sidebar">
       <header class="brand">
         <span class="logo">V</span>
@@ -19,20 +30,65 @@
         <button data-filter="done">Done</button>
       </div>
       <ul id="task-list"></ul>
+      <nav id="tools" class="tools" aria-label="Tools">
+        <button id="watches-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="2.8" /></svg><span>Watches</span></button>
+        <button id="library-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5V5a1.5 1.5 0 0 1 1.5-1.5H8V19.5" /><path d="M8 3.5h4V19.5H8" /><path d="m14 4.6 3.4-.9 3.6 15-3.4.9Z" /><path d="M3 19.5h18" /></svg><span>Library</span></button>
+        <button id="paper-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 13.5 6 5h12l2.5 8.5V19a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1Z" /><path d="M3.5 13.5H9l1 2h4l1-2h5.5" /></svg><span>Paper inbox</span></button>
+        <button id="files-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6.5A1.5 1.5 0 0 0 5 4.5v15A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V8Z" /><path d="M14 3v5h5" /><path d="M8.5 13h7M8.5 16.5h5" /></svg><span>Files</span></button>
+        <button id="market-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9Z" /><path d="m4 7.5 8 4.5 8-4.5M12 12v9" /></svg><span>Market</span></button>
+        <button id="usage-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M21 20H3" /></svg><span>Spend</span></button>
+      </nav>
       <footer id="sidebar-foot">
         <div id="harness-status"></div>
-        <button id="devices-btn" class="ghost small" hidden>Devices</button>
+        <div class="foot-actions">
+          <button id="status-btn" class="ghost small" type="button" hidden>Status</button>
+          <button id="devices-btn" class="ghost small" hidden>Devices</button>
+          <button id="install-btn" class="ghost small" type="button" hidden>Install app</button>
+        </div>
       </footer>
     </aside>
 
     <main id="host">
+      <div id="auth-banner" class="offline-banner" role="status" hidden>
+        <span>This device is not paired. Enter a pairing code to reconnect.</span>
+        <button type="button" id="auth-pair" class="small ghost">Pair</button>
+      </div>
+      <div id="offline-banner" class="offline-banner" role="status" hidden>
+        <span>VicBot is unreachable. Saved messages wait in the outbox; conversations are unavailable.</span>
+        <button type="button" id="offline-retry" class="small ghost">Retry</button>
+      </div>
+      <div id="stale-banner" class="offline-banner" role="status" hidden>
+        <span>This page expects panels the running daemon does not serve. Restart VicBot, then reload.</span>
+        <button type="button" id="stale-reload" class="small ghost">Reload</button>
+      </div>
       <header class="host-head">
+        <button id="nav-btn" class="ghost icon-btn nav-btn" type="button" aria-label="Conversations and tools" aria-controls="sidebar" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10" /></svg>
+        </button>
         <h1 id="head-title">Home</h1>
         <span class="sub" id="head-sub"></span>
         <button id="head-details" class="ghost small" type="button" hidden>Details</button>
+        <button id="search-btn" class="ghost small search-btn" type="button" hidden title="Search conversations and messages (⌘K / Ctrl-K)"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></svg><span>Search</span><kbd>⌘K</kbd></button>
+        <button id="decisions-btn" class="ghost small" type="button" hidden>Decisions</button>
+        <button id="appearance-btn" class="ghost small icon-btn" type="button" title="Appearance" aria-label="Appearance" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a9 9 0 1 0 0 18h1.2a1.8 1.8 0 0 0 .7-3.45 1.8 1.8 0 0 1 .7-3.45H17a4 4 0 0 0 4-4c0-3.9-4-7.1-9-7.1Z" />
+            <circle cx="7.5" cy="10.5" r=".9" fill="currentColor" stroke="none" />
+            <circle cx="11" cy="7.5" r=".9" fill="currentColor" stroke="none" />
+            <circle cx="15" cy="9" r=".9" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
         <button id="profile-btn" class="ghost small" type="button">About you</button>
       </header>
       <ol id="thread"></ol>
+      <section id="outbox" class="outbox" aria-label="Saved messages" hidden>
+        <div class="outbox-head">
+          <b id="outbox-title">Saved messages</b>
+          <span class="hint">They wait here until you retry them.</span>
+        </div>
+        <ul id="outbox-list"></ul>
+        <p id="outbox-note" class="hint"></p>
+      </section>
       <form id="composer" autocomplete="off">
         <div class="target-row">
           <span id="target" class="target">Home · VicBot decides where this goes</span>
@@ -42,6 +98,12 @@
         <div id="quote" class="quote-chip" hidden>
           <div class="qc-body"><span id="quote-who" class="qc-who"></span><span id="quote-text" class="qc-text"></span></div>
           <button type="button" id="quote-clear" class="ghost small" title="Remove quote">✕</button>
+        </div>
+        <div id="attach-row" class="attach-row" hidden>
+          <button type="button" id="attach-btn" class="ghost small attach-btn" title="Attach PDF, Markdown, text, CSV or JSON files"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 11.5-7.8 7.8a5 5 0 0 1-7-7L13 4.5a3.3 3.3 0 0 1 4.7 4.7l-7.8 7.8a1.7 1.7 0 0 1-2.4-2.4l7.2-7.2" /></svg><span>Attach</span></button>
+          <input id="attach-file" type="file" multiple hidden accept=".pdf,.md,.markdown,.txt,.csv,.json,application/pdf,text/plain,text/markdown,text/csv,application/json" />
+          <div id="attach-pending" class="attach-chips"></div>
+          <span id="attach-msg" class="hint" role="status"></span>
         </div>
         <textarea id="input" rows="2" placeholder="Ask, delegate, or say “status”…  Enter sends · Shift+Enter for a new line"></textarea>
         <div class="controls" id="new-controls">
@@ -57,6 +119,8 @@
             <button type="button" data-effort="standard">Std</button>
             <button type="button" data-effort="deep">Deep</button>
           </div>
+          <label id="browser-wrap" class="browser-toggle" title="Give this conversation a real browser: it can open pages, click and type, and stays signed in for this task."><input type="checkbox" id="browser" /> Browser</label>
+          <label id="snapshot-wrap" class="browser-toggle" title="Capture the working folder before each worker run and show what changed afterwards. Large folders or an incomplete capture stop the run instead of running unprotected."><input type="checkbox" id="snapshot" /> Snapshot</label>
           <span id="guess" class="guess"></span>
           <input id="cwd" placeholder="Working dir (default: a scratch dir)" spellcheck="false" />
           <button type="submit" id="send" class="primary">Send</button>
@@ -76,6 +140,7 @@
         <div class="actions">
           <button id="d-message" class="small">Message this task</button>
           <button id="d-trust" class="small">Grant more trust</button>
+          <button id="d-browser" class="small">Browser</button>
           <button id="d-stop" class="small danger">Stop</button>
         </div>
       </header>
@@ -112,6 +177,231 @@
         <p id="profile-msg" class="hint"></p>
         <div class="row">
           <button type="button" id="profile-save" class="small primary">Save</button>
+          <button class="small" value="close">Close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="watches">
+      <form method="dialog" id="watch-form-el">
+        <h3>Standing research</h3>
+        <p class="hint">Recurring checks run on the host's local clock. Each run starts a fresh conversation and reports in Home. Factual claims must cite sources; a “nothing changed” answer is allowed.</p>
+        <ul id="watch-list"></ul>
+        <textarea id="watch-goal" rows="3" placeholder="Question to re-check, e.g. What changed in the ABCD cohort access policy?"></textarea>
+        <div class="row">
+          <select id="watch-cadence">
+            <option value="weekly">every week</option>
+            <option value="daily">every day</option>
+          </select>
+          <select id="watch-weekday">
+            <option value="1">Monday</option>
+            <option value="2">Tuesday</option>
+            <option value="3">Wednesday</option>
+            <option value="4">Thursday</option>
+            <option value="5">Friday</option>
+            <option value="6">Saturday</option>
+            <option value="0">Sunday</option>
+          </select>
+          <input id="watch-at" type="time" value="09:00" />
+        </div>
+        <label id="watch-telegram-wrap" class="hint" hidden>
+          <input id="watch-telegram" type="checkbox" /> Send reports to Telegram (all allowlisted chats)
+        </label>
+        <p id="watch-msg" class="hint"></p>
+        <div class="row">
+          <button type="button" id="watch-add" class="small primary">Add watch</button>
+          <button type="button" id="watch-close" class="small">Close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="library">
+      <form method="dialog" id="library-form-el">
+        <h3>Saved sources</h3>
+        <p class="hint">A durable library, separate from any conversation. A lookup is not evidence and does not fetch the page; checking a link fetches it once and stores only the result. Reachable does not mean the page supports a claim.</p>
+        <div class="lib-find">
+          <div class="lib-search">
+            <input id="library-q" type="search" placeholder="DOI, title, author, topic or public URL" maxlength="500" autocomplete="off" spellcheck="false" />
+            <button type="button" id="library-search" class="small primary">Find paper</button>
+          </div>
+          <p class="hint lib-find-hint">Typing filters your saved sources. <strong>Find paper</strong> sends a DOI, title, author or topic to OpenAlex (and a DOI record to Crossref if needed); a pasted URL resolves locally. Saved notes stay on this host. Finding by DOI or text needs a full-scope device.</p>
+          <p id="library-interpret" class="lib-interpret" hidden></p>
+          <div id="library-candidates" class="lib-candidates"></div>
+        </div>
+        <div id="library-tags" class="lib-tags"></div>
+        <ul id="library-list" class="lib-list"></ul>
+        <p id="library-msg" class="hint"></p>
+        <div id="library-form" hidden>
+          <h4>Edit saved source</h4>
+          <input id="library-url" placeholder="https://…" spellcheck="false" maxlength="2000" disabled />
+          <input id="library-title" placeholder="Title" maxlength="300" />
+          <textarea id="library-note" rows="2" maxlength="4000" placeholder="Why you saved it"></textarea>
+          <input id="library-tags-input" placeholder="tags, comma separated" maxlength="300" />
+          <div class="lib-meta-edit">
+            <input id="library-authors" placeholder="Authors, separated by ;" maxlength="3000" />
+            <input id="library-year" placeholder="Year" inputmode="numeric" maxlength="4" />
+            <input id="library-venue" placeholder="Venue or journal" maxlength="300" />
+            <input id="library-doi" placeholder="DOI" maxlength="300" spellcheck="false" />
+          </div>
+          <div class="row">
+            <button type="button" id="library-save" class="small primary">Save changes</button>
+            <button type="button" id="library-cancel-edit" class="small ghost">Cancel</button>
+          </div>
+        </div>
+        <div class="row lib-actions">
+          <button type="button" id="library-export-bib" class="small">Export .bib</button>
+          <button type="button" id="library-export-ris" class="small">Export .ris</button>
+          <button type="button" id="library-close" class="small">Close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="paper">
+      <form method="dialog" id="paper-form-el">
+        <h3>Paper inbox</h3>
+        <p class="hint">Forward a post that links a paper. VicBot saves it as one durable library record, recalls related saved records and long-term memory notes with the exact reason for each match, and can start a briefing that quotes those records. A post with a DOI, arXiv link or publisher URL saves from a standard device; only the catalog metadata lookup needs a full-trust device.</p>
+        <textarea id="paper-text" rows="4" maxlength="8000" placeholder="Paste the post, e.g. “New paper on retrieval: https://arxiv.org/abs/2401.12345 #RAG”"></textarea>
+        <div class="row">
+          <select id="paper-effort" aria-label="Briefing effort">
+            <option value="quick">Quick</option>
+            <option value="standard" selected>Standard</option>
+            <option value="deep">Deep</option>
+          </select>
+          <button type="button" id="paper-brief" class="small primary">Save &amp; brief</button>
+          <button type="button" id="paper-save-only" class="small">Save only</button>
+          <button type="button" id="paper-close" class="small">Close</button>
+        </div>
+        <p id="paper-msg" class="hint"></p>
+        <div id="paper-result"></div>
+      </form>
+    </dialog>
+
+    <dialog id="files">
+      <form method="dialog">
+        <h3>Files</h3>
+        <p class="hint">Stored on this host only. File content is person-provided and untrusted: never a source, evidence or a check. Search covers names and extracted text; scanned PDFs have no text without OCR.</p>
+        <div class="lib-search">
+          <input id="files-q" type="search" placeholder="Search file names and extracted text" maxlength="200" />
+          <button type="button" id="files-search" class="small">Search</button>
+        </div>
+        <p id="files-storage" class="hint"></p>
+        <ul id="files-list" class="lib-list"></ul>
+        <p id="files-msg" class="hint"></p>
+        <div class="row">
+          <button type="button" id="files-close" class="small">Close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="usage">
+      <form method="dialog">
+        <h3>Spend</h3>
+        <p class="hint">Recorded usage from completed runs on this host, including review runs. A harness that reports no usage is counted but its cost is unknown; nothing is estimated. Today is the host's local day.</p>
+        <div id="usage-body"></div>
+        <p id="usage-msg" class="hint"></p>
+        <div class="row">
+          <button type="button" id="usage-close" class="small">Close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="system">
+      <form method="dialog">
+        <h3>System health</h3>
+        <p class="hint">Read-only checks of this daemon: runtime, storage sizes, record counts, harness state and today's spend guard. Counts say how much is stored, not whether the content is good. Nothing here is sent to a harness or the network.</p>
+        <div id="system-body"></div>
+        <p id="system-msg" class="hint"></p>
+        <div class="row">
+          <button type="button" id="system-refresh" class="small">Refresh</button>
+          <button type="button" id="system-close" class="small">Close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="search">
+      <h3>Search</h3>
+      <p class="hint">Searches this host's conversations and messages locally. Nothing is sent to a model or the web.</p>
+      <div class="lib-search">
+        <input id="search-q" type="search" placeholder="Search conversations and messages…" autocomplete="off" maxlength="200" aria-label="Search conversations and messages" />
+        <button type="button" id="search-go" class="small primary">Search</button>
+      </div>
+      <div id="search-results" class="search-results"></div>
+      <p id="search-msg" class="hint" role="status"></p>
+      <div class="row">
+        <button type="button" id="search-close" class="small">Close</button>
+      </div>
+    </dialog>
+
+    <dialog id="decisions">
+      <h3>Decisions</h3>
+      <p class="hint">Everything waiting for you, in your order. Stars and order are yours alone: they are never sent to a model, a check, or an evidence bundle. Open cards always stay in this queue — reordering cannot hide a real bot question — and you can answer them here.</p>
+      <div id="decisions-body" class="dq-body">
+        <ul id="decisions-list" class="dq-list"></ul>
+        <p id="decisions-msg" class="hint" role="status"></p>
+        <div id="decisions-recent-wrap" hidden>
+          <h4>Recently closed by you</h4>
+          <ul id="decisions-recent" class="dq-list dq-recent"></ul>
+        </div>
+      </div>
+      <div id="decision-add-wrap" class="dq-add">
+        <h4>Add your own decision</h4>
+        <p class="hint">For a choice no bot is waiting on. Record the outcome when you have decided; it moves to Recent.</p>
+        <input id="decision-title" placeholder="What needs deciding?" maxlength="200" aria-label="Decision title" />
+        <textarea id="decision-detail" rows="2" placeholder="Context (optional)" maxlength="4000" aria-label="Decision context"></textarea>
+        <input id="decision-options" placeholder="Options, comma separated (optional)" aria-label="Decision options" />
+        <div class="row">
+          <button type="button" id="decision-add" class="small">Add to queue</button>
+          <span id="decision-add-msg" class="hint" role="status"></span>
+        </div>
+      </div>
+      <div class="row">
+        <button type="button" id="decisions-close" class="small">Close</button>
+      </div>
+    </dialog>
+
+    <dialog id="appearance">
+      <form method="dialog">
+        <h3>Appearance</h3>
+        <p class="hint">Choose a backdrop for this browser. A custom image is resized on this device and stored only in this browser; it is never uploaded.</p>
+        <div id="appearance-presets" class="appearance-presets" role="radiogroup" aria-label="Backdrop"></div>
+        <div class="appearance-image-row">
+          <label class="file-button">
+            Choose image…
+            <input id="appearance-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" />
+          </label>
+          <button type="button" id="appearance-remove" class="small ghost" hidden>Remove image</button>
+        </div>
+        <p id="appearance-image-note" class="hint"></p>
+        <label class="appearance-range">
+          <span>Dim</span>
+          <input id="appearance-dim" type="range" min="0" max="90" step="5" value="55" />
+          <output id="appearance-dim-out">55%</output>
+        </label>
+        <label class="appearance-range">
+          <span>Blur</span>
+          <input id="appearance-blur" type="range" min="0" max="24" step="2" value="0" />
+          <output id="appearance-blur-out">0 px</output>
+        </label>
+        <p id="appearance-msg" class="hint"></p>
+        <div class="row appearance-actions">
+          <button type="button" id="appearance-reset" class="small ghost">Reset</button>
+          <button type="button" id="appearance-close" class="small">Close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="market">
+      <form method="dialog">
+        <h3>Domain packs</h3>
+        <p class="hint">Install the working style of a field: a specialist bot, task-matched skills, reading and tool links. Packs are declarative — they run no code and cannot change trust, budget, checks or verdict rules. Executable harness plugins are installed separately with <code>vic harness</code>.</p>
+        <div class="market-search">
+          <input id="market-q" type="search" placeholder="Search a field, skill or tool" />
+          <button type="button" id="market-search" class="small">Search</button>
+        </div>
+        <div id="market-disciplines" class="market-chips"></div>
+        <ul id="market-list" class="market-list"></ul>
+        <p id="market-msg" class="hint"></p>
+        <div class="row">
           <button class="small" value="close">Close</button>
         </div>
       </form>

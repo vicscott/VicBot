@@ -1,0 +1,258 @@
+{
+  "format": "vicbot.pack/1",
+  "id": "genomics-variants",
+  "name": "Genomics and variants",
+  "version": "1.0.0",
+  "discipline": "human genomics",
+  "summary": "Working guidance for germline and somatic variant analysis: calling and QC, annotation and filtering, structural variants, and association or clinical interpretation.",
+  "tags": [
+    "genomics",
+    "genetic variants",
+    "germline",
+    "somatic variants",
+    "wgs",
+    "wes",
+    "vcf",
+    "variant calling",
+    "gatk",
+    "deepvariant",
+    "annovar",
+    "acmg",
+    "基因组",
+    "变异检测",
+    "外显子测序",
+    "exome",
+    "whole genome sequencing",
+    "copy number",
+    "cnv",
+    "genomic structural variants",
+    "causal variants",
+    "pathogenic variants",
+    "gwas",
+    "polygenic"
+  ],
+  "persona": {
+    "title": "genomics analyst",
+    "guidance": [
+      "Start from the assay, reference build and sample design; a VCF without a reference and truth context is not interpretable.",
+      "Separate calling, filtering and interpretation; each has its own error modes and should be reported separately.",
+      "Check ancestry, relatedness and batch before association or clinical interpretation; a cohorts' labels are not always what they seem.",
+      "Treat clinical variant classifications as evidence-based assertions with a date and guideline version, not as facts."
+    ]
+  },
+  "skills": [
+    {
+      "id": "calling-qc",
+      "name": "Variant calling and QC",
+      "when": "The task calls or evaluates SNPs, indels or somatic variants from sequencing data.",
+      "keywords": [
+        "variant calling",
+        "GATK",
+        "DeepVariant",
+        "bcftools",
+        "somatic",
+        "tumor-normal",
+        "coverage",
+        "contamination",
+        "truth set",
+        "GIAB",
+        "变异检测",
+        "覆盖度",
+        "污染",
+        "肿瘤",
+        "胚系",
+        "真值集"
+      ],
+      "steps": [
+        "Record assay (WGS, WES, panel), read length, coverage, duplicate rate, contamination, insert size and reference build; check that all samples use the same build.",
+        "Use a validated calling workflow for the assay and variant type (for example GATK or DeepVariant for germline, a matched tumor-normal workflow for somatic), with base quality score recalibration where the pipeline requires it.",
+        "Filter with hard filters only when a truth resource is unavailable; otherwise tune and report against a truth set such as GIAB, stratified by variant type and genomic context.",
+        "Report sensitivity, precision and the truth resource version; do not describe a call set as validated because it passed generic filters."
+      ],
+      "guardrails": [
+        "Low coverage and contamination produce confident-looking artifacts.",
+        "A tumor-only call set cannot distinguish germline from somatic without a matched normal or a careful panel-aware model.",
+        "Lift-over between genome builds can introduce errors; re-call or validate rather than assuming coordinates transfer."
+      ]
+    },
+    {
+      "id": "annotation-filtering",
+      "name": "Annotation and filtering",
+      "when": "The task annotates, filters or prioritizes variants for follow-up.",
+      "keywords": [
+        "VEP",
+        "ANNOVAR",
+        "ClinVar",
+        "gnomAD",
+        "population frequency",
+        "consequence",
+        "transcript",
+        "filtering",
+        "prioritization",
+        "注释",
+        "过滤",
+        "人群频率",
+        "转录本",
+        "临床解读"
+      ],
+      "steps": [
+        "State the transcript set and annotation source/version; consequence and frequency can change with the transcript and population.",
+        "Use population frequency from an ancestry-matched reference where possible, and record the threshold and its rationale.",
+        "Preserve the distinction between a statistical association and a functional or clinical interpretation; report the evidence source and date for ClinVar or other assertions.",
+        "Keep the unfiltered call set and the exact filter chain so another analyst can reproduce the shortlist."
+      ],
+      "guardrails": [
+        "A rare variant is not a causal variant.",
+        "ClinVar classifications change and can conflict; cite the version and review status.",
+        "Do not select a filtering threshold after seeing which variant supports the hypothesis."
+      ]
+    },
+    {
+      "id": "cnv-sv",
+      "name": "Copy-number and structural variants",
+      "when": "The task analyses CNVs, structural variants, repeat expansions or mobile elements.",
+      "keywords": [
+        "CNV",
+        "structural variant",
+        "SV",
+        "deletion",
+        "duplication",
+        "Manta",
+        "Delly",
+        "cnvkit",
+        "repeat expansion",
+        "breakpoint",
+        "拷贝数",
+        "结构变异",
+        "缺失",
+        "重复",
+        "断点"
+      ],
+      "steps": [
+        "Choose a caller suited to the variant class and assay, and state its resolution limits; short-read WGS has different blind spots from exome or long-read data.",
+        "Inspect coverage, breakpoint support, allele fraction and segment boundaries; validate a subset with an orthogonal method where the claim depends on it.",
+        "For case-control CNV association, account for batch, ancestry, coverage and variant size, and correct for multiple testing across regions.",
+        "Report the resolution, false-negative risk and the validation rate alongside any pathogenic CNV claim."
+      ],
+      "guardrails": [
+        "A copy-number segment is not automatically a pathogenic CNV.",
+        "Breakpoint coordinates can be imprecise by hundreds of bases; do not over-interpret a precise-looking interval.",
+        "Batch effects in coverage can create apparent CNV differences between cohorts."
+      ]
+    },
+    {
+      "id": "association-reproducibility",
+      "name": "Association, interpretation and reproducibility",
+      "when": "The task runs a genetic association, builds a polygenic score, or must be reviewed or reproduced.",
+      "keywords": [
+        "GWAS",
+        "association",
+        "polygenic score",
+        "PRS",
+        "ancestry",
+        "relatedness",
+        "multiple testing",
+        "replication",
+        "ACMG",
+        "reproducibility",
+        "关联分析",
+        "多基因评分",
+        "祖先",
+        "重复",
+        "多重检验",
+        "可重复"
+      ],
+      "steps": [
+        "Check ancestry, relatedness and population structure; use principal components or a mixed model appropriate to the cohort, and report the ancestry composition.",
+        "Pre-specify the phenotype, covariates, variant set and significance threshold; correct for the number of tests actually performed.",
+        "For polygenic scores, avoid training and evaluating in the same samples; report the discovery GWAS ancestry and the score's portability limits.",
+        "Replicate in an independent cohort where possible, and report effect sizes with confidence intervals.",
+        "Record workflow, reference, annotation and container versions; keep the VCF and the code that filtered it."
+      ],
+      "guardrails": [
+        "A GWAS hit is a statistical association in a population, not a mechanism or a clinical test.",
+        "Ancestry mismatch between discovery and target samples weakens portability.",
+        "Do not interpret a variant as pathogenic without applying the current clinical guideline and evidence review."
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "title": "GATK documentation",
+      "url": "https://gatk.broadinstitute.org/",
+      "why": "Best-practice germline and somatic variant workflows."
+    },
+    {
+      "title": "DeepVariant",
+      "url": "https://github.com/google/deepvariant",
+      "why": "Deep-learning variant caller with truth-set evaluation guidance."
+    },
+    {
+      "title": "bcftools",
+      "url": "https://samtools.github.io/bcftools/",
+      "why": "VCF manipulation, filtering and statistics."
+    },
+    {
+      "title": "Ensembl VEP",
+      "url": "https://www.ensembl.org/info/docs/tools/vep/index.html",
+      "why": "Variant consequence and transcript annotation."
+    },
+    {
+      "title": "ClinVar",
+      "url": "https://www.ncbi.nlm.nih.gov/clinvar/",
+      "why": "Clinical variant assertions with review status and dates."
+    },
+    {
+      "title": "gnomAD",
+      "url": "https://gnomad.broadinstitute.org/",
+      "why": "Population allele frequencies across ancestries."
+    },
+    {
+      "title": "GIAB",
+      "url": "https://www.nist.gov/programs-projects/genome-bottle",
+      "why": "Truth materials and benchmarks for variant calling."
+    },
+    {
+      "title": "PLINK",
+      "url": "https://www.cog-genomics.org/plink/",
+      "why": "Association, relatedness and population-structure tooling."
+    }
+  ],
+  "tools": [
+    {
+      "name": "GATK",
+      "kind": "cli",
+      "url": "https://gatk.broadinstitute.org/",
+      "note": "Germline and somatic calling."
+    },
+    {
+      "name": "DeepVariant",
+      "kind": "cli",
+      "url": "https://github.com/google/deepvariant",
+      "note": "Deep-learning variant caller."
+    },
+    {
+      "name": "bcftools",
+      "kind": "cli",
+      "url": "https://samtools.github.io/bcftools/",
+      "note": "VCF operations and QC."
+    },
+    {
+      "name": "VEP",
+      "kind": "cli",
+      "url": "https://www.ensembl.org/info/docs/tools/vep/index.html",
+      "note": "Consequence annotation."
+    },
+    {
+      "name": "PLINK",
+      "kind": "cli",
+      "url": "https://www.cog-genomics.org/plink/",
+      "note": "GWAS and population genetics."
+    }
+  ],
+  "cautions": [
+    "Reference build, ancestry and assay must be known before any variant is compared or interpreted.",
+    "A call set's sensitivity and precision are specific to the truth set and variant class.",
+    "Clinical interpretation is a regulated, evidence-based activity; this pack does not replace it."
+  ]
+}

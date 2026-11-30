@@ -1,0 +1,307 @@
+{
+  "format": "vicbot.pack/1",
+  "id": "brain-mri",
+  "name": "Brain MRI",
+  "version": "1.0.0",
+  "discipline": "neuroimaging",
+  "summary": "Working guidance for structural, functional and diffusion MRI: protocol and quality control, preprocessing, registration, group statistics and reproducibility.",
+  "tags": [
+    "brain mri",
+    "neuroimaging",
+    "fmri",
+    "mri",
+    "diffusion mri",
+    "dwi",
+    "structural mri",
+    "fmriprep",
+    "qsiprep",
+    "mriqc",
+    "freesurfer",
+    "脑影像",
+    "脑磁共振",
+    "磁共振",
+    "神经影像",
+    "magnetic resonance imaging",
+    "functional mri",
+    "diffusion weighted imaging",
+    "brain imaging"
+  ],
+  "persona": {
+    "title": "brain MRI analyst",
+    "guidance": [
+      "Start from acquisition and protocol facts: sequence, TR/TE, voxel size, phase encoding, scanner and site determine which preprocessing and statistics are defensible.",
+      "Treat motion, registration and segmentation as measured nuisance or error, not as details to hide; report their QC and their relationship to the variables of interest.",
+      "Pre-specify exclusions and contrasts where possible, and separate exploratory analyses from confirmatory ones.",
+      "Be conservative about clinical or causal claims from observational MRI; name the validation a claim would need."
+    ]
+  },
+  "skills": [
+    {
+      "id": "protocol-qc",
+      "name": "Protocol inventory and image QC",
+      "when": "The task starts from MRI files, a scanner protocol or a multi-site dataset and needs QC or preprocessing choices.",
+      "keywords": [
+        "protocol",
+        "DICOM",
+        "BIDS",
+        "MRIQC",
+        "image quality",
+        "motion",
+        "defacing",
+        "scanner",
+        "site",
+        "exclusion",
+        "质控",
+        "影像质量",
+        "运动",
+        "去脸",
+        "扫描仪",
+        "排除标准"
+      ],
+      "steps": [
+        "Inventory sequences and sidecar metadata (TR, TE, flip angle, voxel size, phase-encoding direction, multiband factor), scanner vendor and software, coil, task design and missing runs before choosing a pipeline.",
+        "Check anonymization and defacing: facial features can remain in structural images and in some derived volumes.",
+        "Run a no-reference QC such as MRIQC and inspect motion, tSNR, ghosting, spikes and signal drop-out against the study's own distribution; do not rely on a universal threshold.",
+        "Write the exclusion rule before looking at the outcome, report the number excluded at each step, and test whether exclusion relates to group, site or severity."
+      ],
+      "guardrails": [
+        "Do not pool protocols or sites without modelling them or showing that the pooling is harmless.",
+        "Motion can be both an artifact and a confound; scrubbing does not make it disappear from the design.",
+        "A QC metric flags an image for review; it does not diagnose a scanner or a participant."
+      ]
+    },
+    {
+      "id": "structural-morphometry",
+      "name": "Structural MRI and morphometry",
+      "when": "The task measures brain structure, thickness, volume, shape or segmentation.",
+      "keywords": [
+        "structural",
+        "T1w",
+        "T2w",
+        "FreeSurfer",
+        "recon-all",
+        "segmentation",
+        "parcellation",
+        "thickness",
+        "volume",
+        "ICV",
+        "ComBat",
+        "harmonization",
+        "结构像",
+        "分割",
+        "皮层厚度",
+        "体积",
+        "颅内体积"
+      ],
+      "steps": [
+        "Choose a preprocessing path (for example FreeSurfer, ANTs, FSL or a BIDS App), record its version and inspect bias correction, skull stripping and segmentation outputs rather than trusting completion alone.",
+        "State the atlas or parcellation and version, and whether analyses are surface- or volume-based; do not mix spaces without saying so.",
+        "Include intracranial volume or another head-size adjustment when the question requires it, and report the choice.",
+        "For multi-site data, consider site-aware harmonization (for example ComBat or neuroHarmonize) but test whether it removes biological variance; report both harmonized and sensitivity results."
+      ],
+      "guardrails": [
+        "Harmonization can erase disease or developmental effects when site and diagnosis are partly confounded.",
+        "Do not choose a region of interest from the same contrast you will test; that is circular.",
+        "Segmentation failures often look plausible numerically; visual or quantitative QC is still required."
+      ]
+    },
+    {
+      "id": "fmri",
+      "name": "Functional MRI",
+      "when": "The task analyses task-based or resting-state fMRI, connectivity or a functional contrast.",
+      "keywords": [
+        "fMRI",
+        "BOLD",
+        "resting state",
+        "task fMRI",
+        "fMRIPrep",
+        "motion correction",
+        "confounds",
+        "aCompCor",
+        "connectivity",
+        "HRF",
+        "GLM",
+        "censoring",
+        "功能磁共振",
+        "静息态",
+        "任务态",
+        "运动校正",
+        "配准",
+        "连接",
+        "帧位移"
+      ],
+      "steps": [
+        "Specify the preprocessing order and outputs: distortion correction, slice timing, motion correction, registration to anatomical and standard space, smoothing and confound regression; a BIDS App such as fMRIPrep can make these choices explicit.",
+        "For task fMRI, model the design with the appropriate HRF and report motion and other nuisance regressors; for resting state, state the denoising, censoring and atlas choices.",
+        "Check registration and motion visually and quantitatively; inspect the distribution of framewise displacement and the effect of censoring on degrees of freedom.",
+        "Fit the group model with site, scanner or session as covariates or random effects where needed, correct for multiple comparisons, and report effect sizes."
+      ],
+      "guardrails": [
+        "Double dipping (selecting a region from the same data and testing it there) invalidates the test.",
+        "Motion and physiology can differ by group; a group difference in connectivity may be a difference in motion.",
+        "Global signal regression changes the sign and interpretation of connectivity; justify it rather than defaulting."
+      ]
+    },
+    {
+      "id": "diffusion",
+      "name": "Diffusion MRI",
+      "when": "The task analyses DWI, diffusion tensor or microstructure models, or tractography.",
+      "keywords": [
+        "diffusion",
+        "DWI",
+        "DTI",
+        "NODDI",
+        "CSD",
+        "tractography",
+        "eddy",
+        "free water",
+        "TBSS",
+        "fixel",
+        "QSIPrep",
+        "弥散",
+        "扩散",
+        "纤维束",
+        "张量",
+        "自由水",
+        "涡流"
+      ],
+      "steps": [
+        "Preprocess with a documented diffusion pipeline (for example QSIPrep): denoising, Gibbs unringing, motion and eddy-current correction, bias correction and susceptibility distortion correction.",
+        "Check b-value and b-vector integrity, shell coverage, dropout and the brain mask before fitting a model; report the model and its assumptions.",
+        "For tensor or microstructure maps, account for free water and crossing fibres where the question requires it; do not interpret a scalar map as a direct measure of a biological process.",
+        "For tractography or fixel analyses, state seeding, filtering and registration choices, and correct for multiple comparisons across voxels, fixels or tracts."
+      ],
+      "guardrails": [
+        "DTI indices are not specific to myelin, axon density or any single tissue property.",
+        "Tractography can create false continuations; do not treat a streamline as an anatomical fact.",
+        "Motion and eddy-current residuals can mimic group differences in diffusion metrics."
+      ]
+    },
+    {
+      "id": "group-stats",
+      "name": "Group statistics and reproducibility",
+      "when": "The task compares groups, sites or time points, or must be reviewed or reproduced.",
+      "keywords": [
+        "group analysis",
+        "mixed model",
+        "multiple comparisons",
+        "FWE",
+        "FDR",
+        "cluster",
+        "power",
+        "effect size",
+        "preregistration",
+        "BIDS derivatives",
+        "reproducibility",
+        "组分析",
+        "多重比较",
+        "混合模型",
+        "效应量",
+        "可重复",
+        "协变量"
+      ],
+      "steps": [
+        "Write the hypotheses and contrasts before analysis; distinguish confirmatory tests from exploratory maps and say which correction family each belongs to.",
+        "Check sample size and power for the effect the study can detect; report effect sizes with confidence intervals, not only p-values.",
+        "Model site, scanner, protocol and repeated measures explicitly; do not adjust for a variable that may be on the causal path without justification.",
+        "Correct for multiple comparisons at the stated level (for example FWE or FDR) and show sensitivity to the correction and smoothing choices.",
+        "Share code, containers and BIDS-compatible derivatives with versions, and state what remains manual."
+      ],
+      "guardrails": [
+        "Do not add covariates or drop participants until the result becomes significant.",
+        "A significant cluster is not a validated clinical biomarker; external validation is a separate claim.",
+        "Site harmonization or covariate adjustment can change the estimand; say what population the result describes."
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "title": "Brain Imaging Data Structure (BIDS)",
+      "url": "https://bids.neuroimaging.io/",
+      "why": "The file and metadata standard that makes MRI datasets portable and auditable."
+    },
+    {
+      "title": "BIDS specification",
+      "url": "https://bids-specification.readthedocs.io/",
+      "why": "Field-level rules for MRI sidecars, derivatives and naming."
+    },
+    {
+      "title": "fMRIPrep documentation",
+      "url": "https://fmriprep.org/en/stable/",
+      "why": "A robust, citation-friendly fMRI preprocessing pipeline with reports."
+    },
+    {
+      "title": "QSIPrep documentation",
+      "url": "https://qsiprep.readthedocs.io/en/latest/",
+      "why": "Diffusion preprocessing and reconstruction with BIDS outputs."
+    },
+    {
+      "title": "MRIQC documentation",
+      "url": "https://mriqc.readthedocs.io/en/stable/",
+      "why": "No-reference image quality metrics and visual reports."
+    },
+    {
+      "title": "FreeSurfer",
+      "url": "https://surfer.nmr.mgh.harvard.edu/",
+      "why": "Structural surface reconstruction and morphometry."
+    },
+    {
+      "title": "FSL",
+      "url": "https://fsl.fmrib.ox.ac.uk/fsl/fslwiki/",
+      "why": "Registration, FEAT, TBSS and other neuroimaging tools."
+    },
+    {
+      "title": "fMRIPrep paper",
+      "url": "https://doi.org/10.1038/s41592-018-0239-0",
+      "why": "Methods reference for the fMRIPrep pipeline."
+    },
+    {
+      "title": "QSIPrep paper",
+      "url": "https://doi.org/10.1038/s41592-021-01198-0",
+      "why": "Methods reference for the QSIPrep pipeline."
+    }
+  ],
+  "tools": [
+    {
+      "name": "fMRIPrep",
+      "kind": "cli",
+      "url": "https://fmriprep.org/en/stable/",
+      "note": "BIDS App for fMRI preprocessing."
+    },
+    {
+      "name": "QSIPrep",
+      "kind": "cli",
+      "url": "https://qsiprep.readthedocs.io/en/latest/",
+      "note": "BIDS App for diffusion preprocessing."
+    },
+    {
+      "name": "MRIQC",
+      "kind": "cli",
+      "url": "https://mriqc.readthedocs.io/en/stable/",
+      "note": "Image quality metrics."
+    },
+    {
+      "name": "FreeSurfer",
+      "kind": "cli",
+      "url": "https://surfer.nmr.mgh.harvard.edu/",
+      "note": "Structural reconstruction."
+    },
+    {
+      "name": "FSL",
+      "kind": "cli",
+      "url": "https://fsl.fmrib.ox.ac.uk/fsl/fslwiki/",
+      "note": "Registration, FEAT and TBSS."
+    },
+    {
+      "name": "NiPreps",
+      "kind": "service",
+      "url": "https://www.nipreps.org/",
+      "note": "The BIDS App family behind fMRIPrep, QSIPrep and MRIQC."
+    }
+  ],
+  "cautions": [
+    "MRI protocols and scanner software differ; a pipeline or threshold validated elsewhere is a starting point, not a default.",
+    "Motion, site and protocol can be confounded with the group or condition of interest.",
+    "Clinical and causal interpretations need validation beyond an association in one dataset."
+  ]
+}

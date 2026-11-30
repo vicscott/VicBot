@@ -48,6 +48,8 @@ export interface HarnessPolicy {
   web: boolean;
   maxToolCalls: number;
   maxMinutes: number;
+  /** The run's share of the root budget, in dollars. Enforced from usage events. */
+  maxCost: number;
 }
 
 export interface RunSpec {
@@ -59,6 +61,8 @@ export interface RunSpec {
   policy: HarnessPolicy;
   resume: string | null;
   sessionDir: string;
+  /** Per-run environment additions, such as a task-scoped browser grant. */
+  env?: Record<string, string>;
 }
 
 export interface HarnessRun {

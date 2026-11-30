@@ -1,0 +1,237 @@
+{
+  "format": "vicbot.pack/1",
+  "id": "spatial-omics",
+  "name": "Spatial transcriptomics",
+  "version": "1.0.0",
+  "discipline": "spatial biology",
+  "summary": "Working guidance for spot-based and imaging-based spatial transcriptomics: platform QC, deconvolution, spatial statistics, neighbourhoods and reproducibility.",
+  "tags": [
+    "spatial transcriptomics",
+    "spatial omics",
+    "spatial biology",
+    "spatially variable",
+    "spatial deconvolution",
+    "cell type deconvolution",
+    "visium",
+    "xenium",
+    "cosmx",
+    "merfish",
+    "slide-seq",
+    "空间转录组",
+    "空间组学",
+    "imaging mass cytometry",
+    "spatial proteomics"
+  ],
+  "persona": {
+    "title": "spatial transcriptomics analyst",
+    "guidance": [
+      "Start from what a measurement unit contains: a Visium spot is a mixture, a segmented cell is a segmentation hypothesis, and both need platform-specific QC.",
+      "Keep image, coordinates and expression linked; registration and segmentation choices change biological conclusions.",
+      "Use spatial statistics that respect autocorrelation and report the null model, not only a coloured map.",
+      "Treat deconvolution and neighbourhood labels as models with uncertainty; where possible validate with orthogonal imaging or histology."
+    ]
+  },
+  "skills": [
+    {
+      "id": "platform-qc",
+      "name": "Platform and image QC",
+      "when": "The task starts from Visium, Xenium, CosMx, MERFISH or another spatial dataset and needs QC or preprocessing choices.",
+      "keywords": [
+        "Visium",
+        "Xenium",
+        "CosMx",
+        "MERFISH",
+        "Space Ranger",
+        "segmentation",
+        "tissue coverage",
+        "background",
+        "registration",
+        "H&E",
+        "质控",
+        "分割",
+        "配准",
+        "背景",
+        "组织覆盖"
+      ],
+      "steps": [
+        "Record platform, chemistry, resolution, panel or probe set, tissue species and section, and whether the table is spot-level, cell-level or both.",
+        "Inspect tissue coverage, library complexity, background or negative-control probes, and counts per spot or cell; apply platform-aware filters and report retained spots or cells.",
+        "Register the expression coordinates to the histology image and check the alignment; segmentation and registration errors are not random noise.",
+        "Review whether the tissue region, section or donor is confounded with the condition; if so, no normalization can recover a clean contrast."
+      ],
+      "guardrails": [
+        "Do not compare spot-level and cell-level data as if they measured the same unit.",
+        "A segmentation mask can split one cell or merge neighbours; report segmentation quality and sensitivity.",
+        "Low counts at the tissue edge are often technical, not a biological boundary."
+      ]
+    },
+    {
+      "id": "normalization-deconvolution",
+      "name": "Normalization and deconvolution",
+      "when": "The task normalizes spatial counts, estimates cell-type composition or compares expression across sections.",
+      "keywords": [
+        "normalization",
+        "deconvolution",
+        "cell2location",
+        "RCTD",
+        "SPOTlight",
+        "composition",
+        "spot mixture",
+        "counts",
+        "scale",
+        "归一化",
+        "反卷积",
+        "细胞组成",
+        "混合"
+      ],
+      "steps": [
+        "Keep raw counts, choose a normalization suited to the platform, and check whether section, depth or tissue composition drives the leading components.",
+        "For spot data, state that each spot is a mixture; deconvolve with a matched single-cell reference and report reference coverage and uncertainty (for example cell2location or RCTD).",
+        "If the question is cell-type composition, validate deconvolution against an orthogonal estimate where possible and avoid treating proportions as independent observations.",
+        "For imaging-based panels, account for panel size and gene selection in normalization and in any cross-platform comparison."
+      ],
+      "guardrails": [
+        "Deconvolution cannot recover cell types absent from the reference.",
+        "Compositional changes can be driven by tissue area, cell density or segmentation, not only by biology.",
+        "Do not compare normalized expression across sections without checking batch and reference effects."
+      ]
+    },
+    {
+      "id": "spatial-statistics",
+      "name": "Spatial statistics and neighbourhoods",
+      "when": "The task measures spatial autocorrelation, domains, gradients, cell neighbourhoods or spatially variable genes.",
+      "keywords": [
+        "Moran",
+        "Geary",
+        "spatially variable",
+        "neighbourhood",
+        "niche",
+        "domain",
+        "autocorrelation",
+        "permutation",
+        "Squidpy",
+        "Giotto",
+        "空间自相关",
+        "邻域",
+        "空间可变基因",
+        "空间域",
+        "置换检验"
+      ],
+      "steps": [
+        "Choose the spatial unit and graph deliberately (k-nearest neighbours, radius, Delaunay or a grid) and report the choice; results can change with it.",
+        "Test spatially variable genes or autocorrelation with a null that preserves the spatial structure (for example a permutation or rotation scheme), not an independent-gene null.",
+        "For neighbourhood or niche analyses, define labels and adjacency before testing, and correct for multiple comparisons across genes, regions or cell-type pairs.",
+        "Validate spatial patterns across sections or donors; a pattern in one section is an observation, not a reproducible tissue architecture."
+      ],
+      "guardrails": [
+        "Cells are not independent; a cell-level test that ignores spatial autocorrelation is anti-conservative.",
+        "Selecting a region from the same map and then testing it inflates significance.",
+        "Neighbourhood labels derived from the same clustering and then tested as fixed truth are circular."
+      ]
+    },
+    {
+      "id": "spatial-de-reproducibility",
+      "name": "Spatial differential expression and reproducibility",
+      "when": "The task compares conditions in spatial data, or must be reviewed or reproduced.",
+      "keywords": [
+        "differential expression",
+        "pseudobulk",
+        "mixed model",
+        "multiple testing",
+        "reproducibility",
+        "BIDS",
+        "SpatialData",
+        "version",
+        "差异表达",
+        "多重检验",
+        "可重复",
+        "伪批量"
+      ],
+      "steps": [
+        "Define the experimental unit (section, donor or animal); aggregate or model at that level, with section and donor as covariates or random effects.",
+        "Report effect sizes, confidence intervals and the multiple-testing correction for genes, domains or neighbourhoods.",
+        "Show sensitivity to segmentation, normalization, reference and neighbourhood parameters.",
+        "Store coordinates, images, segmentation and versions together; a table without its geometry is not a reproducible spatial result."
+      ],
+      "guardrails": [
+        "Do not treat spots or cells as biological replicates for a donor-level condition.",
+        "A differentially expressed gene in one section may reflect tissue composition or segmentation.",
+        "Share derived objects only with the coordinate and image provenance needed to interpret them."
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "title": "Squidpy documentation",
+      "url": "https://squidpy.readthedocs.io/",
+      "why": "Spatial graph, neighbourhood and spatially variable gene tools built on AnnData."
+    },
+    {
+      "title": "SpatialData documentation",
+      "url": "https://spatialdata.scverse.org/",
+      "why": "A data model for images, coordinates and expression together."
+    },
+    {
+      "title": "Giotto Suite",
+      "url": "https://giottosuite.com/",
+      "why": "Spatial omics analysis and visualization."
+    },
+    {
+      "title": "cell2location",
+      "url": "https://cell2location.readthedocs.io/",
+      "why": "Bayesian deconvolution of spatial spots with uncertainty."
+    },
+    {
+      "title": "Space Ranger",
+      "url": "https://www.10xgenomics.com/support/software/space-ranger",
+      "why": "Visium processing, alignment and spot-level outputs."
+    },
+    {
+      "title": "Xenium documentation",
+      "url": "https://www.10xgenomics.com/support/software/xenium-onboard-analysis",
+      "why": "Imaging-based Xenium run outputs and analysis."
+    },
+    {
+      "title": "Seurat spatial vignettes",
+      "url": "https://satijalab.org/seurat/articles/spatial_vignette",
+      "why": "Common Visium and spatial workflows in R."
+    }
+  ],
+  "tools": [
+    {
+      "name": "Squidpy",
+      "kind": "library",
+      "url": "https://squidpy.readthedocs.io/",
+      "note": "Spatial statistics in Python."
+    },
+    {
+      "name": "Giotto Suite",
+      "kind": "library",
+      "url": "https://giottosuite.com/",
+      "note": "Spatial omics toolkit."
+    },
+    {
+      "name": "SpatialData",
+      "kind": "library",
+      "url": "https://spatialdata.scverse.org/",
+      "note": "Image, coordinate and table data model."
+    },
+    {
+      "name": "cell2location",
+      "kind": "library",
+      "url": "https://cell2location.readthedocs.io/",
+      "note": "Spot deconvolution."
+    },
+    {
+      "name": "Space Ranger",
+      "kind": "cli",
+      "url": "https://www.10xgenomics.com/support/software/space-ranger",
+      "note": "Visium processing."
+    }
+  ],
+  "cautions": [
+    "Platform units differ; spot mixtures and segmented cells are not interchangeable.",
+    "Spatial autocorrelation makes many standard tests anti-conservative.",
+    "Deconvolution depends on the reference and should carry uncertainty."
+  ]
+}

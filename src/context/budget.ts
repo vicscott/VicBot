@@ -5,6 +5,8 @@ export interface Section {
   cutOrder?: number;
   /** Which end survives a cut. */
   keep?: "head" | "tail";
+  /** Drop the whole section instead of emitting a sliced envelope. Used for untrusted file text. */
+  whole?: boolean;
 }
 
 /** Cuts sections in a fixed order until the total fits, and reports what was cut. */
@@ -15,6 +17,13 @@ export function fitContext(sections: Section[], maxChars: number): { sections: S
   const order = out.filter((s) => s.cutOrder !== undefined).sort((a, b) => a.cutOrder! - b.cutOrder!);
   for (const s of order) {
     if (total <= maxChars) break;
+    if (s.whole) {
+      const before = s.text.length;
+      s.text = "";
+      total -= before;
+      cut.push(s.name);
+      continue;
+    }
     const over = total - maxChars;
     const room = Math.max(0, s.text.length - over - 40);
     const before = s.text.length;

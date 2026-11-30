@@ -56,7 +56,9 @@ export function codexParser(onSession: (id: string) => void) {
       }
       case "turn.completed": {
         const u = (line.usage ?? {}) as Record<string, unknown>;
-        return [{ kind: "usage", input: Number(u.input_tokens ?? 0), output: Number(u.output_tokens ?? 0), cacheRead: Number(u.cached_input_tokens ?? 0), cost: 0 }];
+        const n = (v: unknown) => (v === undefined || v === null ? 0 : typeof v === "number" ? v : Number.NaN);
+        // Codex reports tokens but not dollars. Zero here is "not reported", not a free run.
+        return [{ kind: "usage", input: n(u.input_tokens), output: n(u.output_tokens), cacheRead: n(u.cached_input_tokens), cost: 0, costReported: false }];
       }
       case "turn.failed":
         return [{ kind: "error", text: String((line.error as Record<string, unknown> | undefined)?.message ?? "turn failed") }];
@@ -76,7 +78,7 @@ export function create(manifest: Manifest): Adapter {
     spawn(spec): HarnessRun {
       let session: string | null = spec.resume;
       const prompt = spec.system ? `${spec.system}\n\n${spec.prompt}` : spec.prompt;
-      const proc = spawnJsonl(codexArgv(manifest.entry.cmd, spec), { cwd: spec.cwd, stdin: prompt });
+      const proc = spawnJsonl(codexArgv(manifest.entry.cmd, spec), { cwd: spec.cwd, stdin: prompt, env: spec.env });
       return {
         events: drive(proc, codexParser((id) => (session = id))),
         sessionId: () => session,

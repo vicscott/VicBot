@@ -5,7 +5,8 @@ import type { Adapter, HarnessRun, Manifest } from "./types";
 
 /**
  * The degradation harness: zero capabilities, a fixed reply, a verdict tag in its text.
- * Markers in the prompt steer it for tests: `#null:<decision>`, `#null:write=<path>`, `#null:plan`, `#null:long` (a long structured answer).
+ * Markers in the prompt steer it for tests: `#null:<decision>`, `#null:write=<path>`, `#null:plan`,
+ * `#null:long` (a long structured answer) and `#null:cite` (an answer with claim citations).
  */
 export function create(manifest: Manifest): Adapter {
   return {
@@ -33,6 +34,9 @@ export function create(manifest: Manifest): Adapter {
             writeFileSync(target, `written by null at ${Date.now()}\n`);
             yield { kind: "tool", id: "w1", name: "write", input: write, phase: "end", ok: true };
           }
+        }
+        if (/## Research part/.test(text) && !isVerify && !isChair) {
+          yield { kind: "notice", text: "research parts received" };
         }
         if (/#null:loop/.test(text) && !isVerify && !isChair) {
           for (let i = 0; i < 4 && !killed; i++) {
@@ -63,12 +67,22 @@ export function create(manifest: Manifest): Adapter {
               brief: { goal: "continue the work", done_when: "it works", constraints: [], artifacts: [], tried: ["null"], open_questions: [] },
             };
           else if (decision) verdict = { decision, reason: `null ${decision}` };
+          if (/#null:remember\b/.test(text) && !decision) {
+            verdict = { ...verdict, remember: [{ key: "null-fact", text: "remembered after the gate", scope: "short" }] };
+          }
         }
         yield { kind: "session", id: `null-${spec.runId}`, state: "live" };
         const body = Object.keys(verdict).length ? `\n<verdict>${JSON.stringify(verdict)}</verdict>` : "";
-        const reply = /#null:long/.test(text) && !isVerify && !isChair ? LONG : "null harness reply.";
+        const reply =
+          /#null:long/.test(text) && !isVerify && !isChair
+            ? LONG
+            : /#null:cite\b/.test(text) && !isVerify && !isChair
+              ? CITED
+              : settled && /#null:cited-rework\b/.test(text) && !isVerify && !isChair
+                ? CITED
+                : "null harness reply.";
         yield { kind: "text", text: `${reply}${body}` };
-        yield { kind: "usage", input: 100, output: 10, cacheRead: 80, cost: 0 };
+        yield { kind: "usage", input: 100, output: 10, cacheRead: 80, cost: 0, costReported: true };
         yield { kind: "exit", code: 0 };
       }
       return { events: events(), sessionId: () => null, kill: () => void (killed = true) };
@@ -98,4 +112,15 @@ const LONG = [
   "| Generation R | 0–18 | MRI | GWAS, methylation |",
   "",
   "Overall, apply to ABCD now and open a conversation with Generation R in parallel.",
+].join("\n");
+
+const CITED = [
+  "**Conclusion:** The policy took effect in 2024 ([Official record](https://example.com/policy)).",
+  "",
+  "The official record reports a start date of January 2024 ([Official record](https://example.com/policy)).",
+  "A second review disagrees on the exact month [2].",
+  "The effect on small businesses is not clear from the record.",
+  "",
+  "## Sources",
+  "[2] Review — https://example.com/review",
 ].join("\n");

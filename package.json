@@ -8,6 +8,7 @@
   },
   "scripts": {
     "start": "bun src/cli.ts serve",
+    "build": "bun build --compile src/cli.ts --outfile dist/vic",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
@@ -16,5 +17,9 @@
     "typescript": "latest"
   },
   "description": "A personal agent platform: one always-ready host, background tasks on pi, codex and omp.",
-  "license": "MIT"
+  "license": "FSL-1.1-MIT",
+  "dependencies": {
+    "playwright-core": "^1.65.1",
+    "unpdf": "^2.2.3"
+  }
 }

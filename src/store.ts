@@ -3,23 +3,38 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { bus } from "./bus";
 import { DB_PATH } from "./config";
+import { FINAL } from "./types";
 import type {
+  Attachment,
+  AttachmentStatus,
   Card,
   CheckResult,
+  DecisionData,
+  DecisionRow,
   Device,
   InboxEvent,
   InboxKind,
   LedgerRow,
+  MarketInstall,
+  MemoryChunk,
+  MemoryEffectRow,
   Note,
   Run,
+  SavedSource,
   Session,
   Status,
+  StoredAttachment,
   StoredEvent,
+  SystemCounts,
   Task,
   TemplateRow,
   ThreadRow,
   TimerRow,
   VEvent,
+  Watch,
+  WatchCadence,
+  WatchDelivery,
+  WatchDeliveryRow,
 } from "./types";
 
 const SCHEMA = `
@@ -34,17 +49,72 @@ CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id 
 CREATE UNIQUE INDEX IF NOT EXISTS inbox_dedupe ON inbox(dedupe) WHERE dedupe IS NOT NULL;
 CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(status, task_id);
 CREATE TABLE IF NOT EXISTS timers (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT NOT NULL, due_at INTEGER NOT NULL, every_minutes INTEGER, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'armed');
-CREATE TABLE IF NOT EXISTS thread (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, author TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, task_id TEXT, card_id TEXT, pointer TEXT, delivery TEXT NOT NULL, quote TEXT, frame TEXT);
+CREATE TABLE IF NOT EXISTS library (id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, data TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS library_updated ON library(updated_at DESC);
+CREATE TABLE IF NOT EXISTS market (id TEXT PRIMARY KEY, data TEXT NOT NULL, installed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS watches (id INTEGER PRIMARY KEY AUTOINCREMENT, goal TEXT NOT NULL, cadence TEXT NOT NULL, at_minute INTEGER NOT NULL, weekday INTEGER, status TEXT NOT NULL DEFAULT 'armed', delivery TEXT NOT NULL DEFAULT 'none', next_at INTEGER NOT NULL, last_run_at INTEGER, last_task_id TEXT, last_note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS watches_due ON watches(status, next_at);
+CREATE TABLE IF NOT EXISTS watch_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, watch_id INTEGER NOT NULL, task_id TEXT NOT NULL, chat_id TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, last_error TEXT, created_at INTEGER NOT NULL, sent_at INTEGER, UNIQUE(task_id, chat_id));
+CREATE INDEX IF NOT EXISTS watch_deliveries_due ON watch_deliveries(status, next_at);
+CREATE TABLE IF NOT EXISTS thread (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, author TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, task_id TEXT, card_id TEXT, pointer TEXT, delivery TEXT NOT NULL, quote TEXT, frame TEXT, attachments TEXT);
+CREATE INDEX IF NOT EXISTS thread_task ON thread(task_id, id);
 CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, task_id TEXT, status TEXT NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS decisions (key TEXT PRIMARY KEY, kind TEXT NOT NULL, ref TEXT, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, position REAL NOT NULL, data TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS decisions_status ON decisions(status, position);
 CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, run_id TEXT, ts INTEGER NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_task ON events(task_id, seq);
 CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, task_id TEXT, run_id TEXT, action TEXT NOT NULL, initiator TEXT NOT NULL, device TEXT, detail TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ledger_action_ts ON ledger(action, ts);
 CREATE TABLE IF NOT EXISTS checks (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, run_id TEXT, check_id TEXT NOT NULL, kind TEXT NOT NULL, ok INTEGER NOT NULL, detail TEXT NOT NULL, attempt INTEGER NOT NULL, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pair_codes (code_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS idempotency (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, response TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_effects (id TEXT PRIMARY KEY, kind TEXT NOT NULL, root TEXT NOT NULL, root_real TEXT, target TEXT NOT NULL, content TEXT NOT NULL, base_hash TEXT, source TEXT, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', error TEXT);
+CREATE INDEX IF NOT EXISTS memory_effects_pending ON memory_effects(status, created_at);
 CREATE TABLE IF NOT EXISTS templates (role TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (role, version));
+CREATE TABLE IF NOT EXISTS attachments (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, device TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', pages INTEGER, text TEXT NOT NULL DEFAULT '', text_chars INTEGER NOT NULL DEFAULT 0, text_truncated INTEGER NOT NULL DEFAULT 0, error TEXT, task_id TEXT, root_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS attachments_sha ON attachments(sha256);
+CREATE INDEX IF NOT EXISTS attachments_root ON attachments(root_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS attachments_task ON attachments(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS attachments_status ON attachments(status, created_at DESC);
+CREATE TABLE IF NOT EXISTS memory_chunks (id TEXT PRIMARY KEY, note_key TEXT NOT NULL, subject TEXT NOT NULL, source TEXT NOT NULL, updated TEXT NOT NULL, ord INTEGER NOT NULL, text TEXT NOT NULL, terms TEXT NOT NULL, chars INTEGER NOT NULL, hash TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS memory_chunks_note ON memory_chunks(note_key);
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(chunk_id UNINDEXED, terms, tokenize='porter unicode61 remove_diacritics 2');
+CREATE VIRTUAL TABLE IF NOT EXISTS attachment_fts USING fts5(name, text, content='attachments', content_rowid='seq', tokenize='porter unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS attachment_fts_ai AFTER INSERT ON attachments BEGIN
+  INSERT INTO attachment_fts(rowid, name, text) VALUES (new.seq, new.name, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS attachment_fts_ad AFTER DELETE ON attachments BEGIN
+  INSERT INTO attachment_fts(attachment_fts, rowid, name, text) VALUES ('delete', old.seq, old.name, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS attachment_fts_au AFTER UPDATE OF name, text ON attachments BEGIN
+  INSERT INTO attachment_fts(attachment_fts, rowid, name, text) VALUES ('delete', old.seq, old.name, old.text);
+  INSERT INTO attachment_fts(rowid, name, text) VALUES (new.seq, new.name, new.text);
+END;
+CREATE TABLE IF NOT EXISTS index_meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE VIRTUAL TABLE IF NOT EXISTS thread_fts USING fts5(text, content='thread', content_rowid='id', tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS thread_fts_ai AFTER INSERT ON thread BEGIN
+  INSERT INTO thread_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS thread_fts_ad AFTER DELETE ON thread BEGIN
+  INSERT INTO thread_fts(thread_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+CREATE TRIGGER IF NOT EXISTS thread_fts_au AFTER UPDATE OF text ON thread BEGIN
+  INSERT INTO thread_fts(thread_fts, rowid, text) VALUES ('delete', old.id, old.text);
+  INSERT INTO thread_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS task_fts USING fts5(title, goal, tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS task_fts_ai AFTER INSERT ON tasks WHEN new.parent_id IS NULL BEGIN
+  INSERT INTO task_fts(rowid, title, goal) VALUES (new.rowid, json_extract(new.data, '$.title'), json_extract(new.data, '$.goal'));
+END;
+CREATE TRIGGER IF NOT EXISTS task_fts_au AFTER UPDATE OF data ON tasks WHEN new.parent_id IS NULL AND old.parent_id IS NULL BEGIN
+  DELETE FROM task_fts WHERE rowid = old.rowid;
+  INSERT INTO task_fts(rowid, title, goal) VALUES (new.rowid, json_extract(new.data, '$.title'), json_extract(new.data, '$.goal'));
+END;
+CREATE TRIGGER IF NOT EXISTS task_fts_ad AFTER DELETE ON tasks WHEN old.parent_id IS NULL BEGIN
+  DELETE FROM task_fts WHERE rowid = old.rowid;
+END;
 `;
 
 export function newId(prefix = ""): string {
@@ -53,6 +123,51 @@ export function newId(prefix = ""): string {
 
 type Row = Record<string, unknown>;
 const parse = <T>(row: Row | null | undefined): T | null => (row ? (JSON.parse(row.data as string) as T) : null);
+
+function toDecision(r: Row): DecisionRow {
+  return {
+    key: r.key as string,
+    kind: r.kind as DecisionRow["kind"],
+    ref: (r.ref as string | null) ?? null,
+    status: r.status as DecisionRow["status"],
+    priority: r.priority as number,
+    position: r.position as number,
+    data: JSON.parse(r.data as string) as DecisionData,
+    createdAt: r.created_at as number,
+    updatedAt: r.updated_at as number,
+  };
+}
+
+function toAttachment(r: Row): Attachment {
+  return {
+    id: r.id as string,
+    name: r.name as string,
+    mime: r.mime as string,
+    bytes: r.bytes as number,
+    status: r.status as AttachmentStatus,
+    pages: (r.pages as number | null) ?? null,
+    textChars: r.text_chars as number,
+    textTruncated: !!(r.text_truncated as number),
+    createdAt: r.created_at as number,
+    updatedAt: r.updated_at as number,
+    taskId: (r.task_id as string | null) ?? null,
+    rootId: (r.root_id as string | null) ?? null,
+    error: (r.error as string | null) ?? null,
+  };
+}
+
+function toLedger(r: Row): LedgerRow {
+  return {
+    id: r.id as number,
+    ts: r.ts as number,
+    taskId: (r.task_id as string | null) ?? null,
+    runId: (r.run_id as string | null) ?? null,
+    action: r.action as string,
+    initiator: r.initiator as string,
+    device: (r.device as string | null) ?? null,
+    detail: JSON.parse(r.detail as string) as Record<string, unknown>,
+  };
+}
 
 function toThread(r: Row): ThreadRow {
   return {
@@ -67,18 +182,83 @@ function toThread(r: Row): ThreadRow {
     delivery: r.delivery as ThreadRow["delivery"],
     quote: r.quote ? (JSON.parse(r.quote as string) as ThreadRow["quote"]) : null,
     frame: r.frame ? (JSON.parse(r.frame as string) as ThreadRow["frame"]) : null,
+    attachments: r.attachments ? (JSON.parse(r.attachments as string) as ThreadRow["attachments"]) : null,
+  };
+}
+
+/** A message search row: the stored row, its conversation, and the matcher's plain snippet markup. */
+export interface ThreadHitRow {
+  row: ThreadRow;
+  snippetRaw: string;
+  rank: number;
+  conversationId: string | null;
+  conversationTitle: string | null;
+  conversationStatus: string | null;
+}
+
+function toThreadHit(r: Row): ThreadHitRow {
+  return {
+    row: toThread(r),
+    snippetRaw: (r.snippet_raw as string) ?? "",
+    rank: Number(r.rank ?? 0),
+    conversationId: (r.conv_id as string | null) ?? null,
+    conversationTitle: (r.conv_title as string | null) ?? null,
+    conversationStatus: (r.conv_status as string | null) ?? null,
+  };
+}
+
+/** A conversation search row. Title and goal are read from the task JSON by the query itself. */
+export interface TaskHitRow {
+  id: string;
+  title: string;
+  goal: string;
+  status: string;
+  updatedAt: number;
+  snippetRaw: string;
+  rank: number;
+}
+
+function toTaskHit(r: Row): TaskHitRow {
+  return {
+    id: r.task_id as string,
+    title: (r.title as string | null) ?? "",
+    goal: (r.goal as string | null) ?? "",
+    status: r.status as string,
+    updatedAt: r.updated_at as number,
+    snippetRaw: (r.snippet_raw as string) ?? "",
+    rank: Number(r.rank ?? 0),
   };
 }
 
 export class Store {
   readonly db: Database;
+  /** The SQLite file, or `:memory:`. Used only for honest size reporting, never exposed raw. */
+  readonly path: string;
 
   constructor(path = DB_PATH) {
+    this.path = path;
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path, { create: true, strict: true });
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA);
     this.migrate();
+    this.backfillThreadIndex();
+  }
+
+  /**
+   * Indexes every thread row once, on the first open after the search index exists. The marker is
+   * written in the same transaction, so an interrupted rebuild is retried instead of leaving a
+   * permanent partial index behind.
+   */
+  private backfillThreadIndex(): void {
+    const done = this.db.query("SELECT value FROM index_meta WHERE name = 'thread_fts_backfill'").get();
+    if (done) return;
+    this.tx(() => {
+      this.db.exec("INSERT INTO thread_fts(thread_fts) VALUES('rebuild')");
+      this.db
+        .query("INSERT INTO index_meta (name, value) VALUES ('thread_fts_backfill', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value")
+        .run(String(Date.now()));
+    });
   }
 
   /** Additive migrations for databases created by earlier versions. */
@@ -86,6 +266,26 @@ export class Store {
     const cols = new Set((this.db.query("PRAGMA table_info(thread)").all() as Row[]).map((c) => c.name as string));
     for (const col of ["quote", "frame"]) if (!cols.has(col)) this.db.exec(`ALTER TABLE thread ADD COLUMN ${col} TEXT`);
     if (!cols.has("frame")) this.attachOrphans();
+    const watchCols = new Set((this.db.query("PRAGMA table_info(watches)").all() as Row[]).map((c) => c.name as string));
+    if (!watchCols.has("delivery")) this.db.exec("ALTER TABLE watches ADD COLUMN delivery TEXT NOT NULL DEFAULT 'none'");
+    if (!cols.has("attachments")) this.db.exec("ALTER TABLE thread ADD COLUMN attachments TEXT");
+    // Rows journaled before the memory root was recorded carry an empty root and are refused by
+    // replay rather than guessed into some directory.
+    const effectCols = new Set((this.db.query("PRAGMA table_info(memory_effects)").all() as Row[]).map((c) => c.name as string));
+    if (!effectCols.has("root")) this.db.exec("ALTER TABLE memory_effects ADD COLUMN root TEXT NOT NULL DEFAULT ''");
+    if (!effectCols.has("root_real")) this.db.exec("ALTER TABLE memory_effects ADD COLUMN root_real TEXT");
+    // Skipped rows are an audit trail; older ones may still carry the text that was never written.
+    this.db.exec("UPDATE memory_effects SET content = '' WHERE status = 'skipped' AND content <> ''");
+    // A standalone FTS table cannot rebuild itself from a content table, so compare a cheap count.
+    // A mismatch means this is the first open after the index appeared, or an interrupted backfill.
+    const indexed = (this.db.query("SELECT COUNT(*) AS n FROM task_fts").get() as Row).n as number;
+    const roots = (this.db.query("SELECT COUNT(*) AS n FROM tasks WHERE parent_id IS NULL").get() as Row).n as number;
+    if (indexed !== roots) {
+      this.tx(() => {
+        this.db.exec("DELETE FROM task_fts");
+        this.db.exec("INSERT INTO task_fts(rowid, title, goal) SELECT rowid, json_extract(data, '$.title'), json_extract(data, '$.goal') FROM tasks WHERE parent_id IS NULL");
+      });
+    }
   }
 
   /** Before conversations, a message that started a task was stored without its task. Attach it once. */
@@ -101,6 +301,18 @@ export class Store {
 
   tx<T>(fn: () => T): T {
     return this.db.transaction(fn)();
+  }
+
+  /** Fold the WAL back into the main file so a copy of the directory is self-contained. */
+  checkpoint(): void {
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {}
+  }
+
+  close(): void {
+    this.checkpoint();
+    this.db.close();
   }
 
   // ── tasks ──────────────────────────────────────────────────────────────
@@ -120,6 +332,53 @@ export class Store {
 
   tasks(limit = 300): Task[] {
     return (this.db.query("SELECT data FROM tasks ORDER BY updated_at DESC LIMIT ?").all(limit) as Row[]).map((r) => parse<Task>(r)!);
+  }
+
+  /** Tasks carrying `meta.kind`, newest creation first. The keeper uses this to avoid duplicate work. */
+  tasksByKind(kind: string, limit = 50): Task[] {
+    return (
+      this.db
+        .query("SELECT data FROM tasks WHERE json_extract(data, '$.meta.kind') = ? ORDER BY json_extract(data, '$.createdAt') DESC, rowid DESC LIMIT ?")
+        .all(kind, limit) as Row[]
+    ).map((r) => parse<Task>(r)!);
+  }
+
+  /**
+   * The follow-up task a review created, however old. A newest-N scan is a display convenience;
+   * the one-task rule must not lose an old review's follow-up after later activity or when a
+   * legacy review has no `proposalTask` link recorded, so this lookup is deliberately uncapped.
+   */
+  improvementFor(reviewId: string): Task | null {
+    const row = this.db
+      .query("SELECT data FROM tasks WHERE json_extract(data, '$.meta.kind') = 'self-improvement' AND json_extract(data, '$.meta.proposalFrom') = ? ORDER BY rowid LIMIT 1")
+      .get(reviewId) as Row | null;
+    return row ? (parse<Task>(row) ?? null) : null;
+  }
+
+  /**
+   * Every run a watch ever fired, newest firing first. Watch tasks copy the watch id into their meta;
+   * filtering in SQL avoids a full task scan and keeps the comparison correct after a busy period.
+   */
+  watchRuns(watchId: number, limit = 100): Task[] {
+    return (
+      this.db
+        .query("SELECT data FROM tasks WHERE json_extract(data, '$.meta.watch') = ? ORDER BY json_extract(data, '$.createdAt') DESC, rowid DESC LIMIT ?")
+        .all(String(watchId), limit) as Row[]
+    ).map((r) => parse<Task>(r)!);
+  }
+
+  /**
+   * Accepted watch runs only, newest first. The status and non-empty answer are filtered in SQL
+   * before the limit, so a burst of failed firings cannot hide an older completed run.
+   */
+  watchCompletedRuns(watchId: number, limit = 100): Task[] {
+    return (
+      this.db
+        .query(
+          "SELECT data FROM tasks WHERE json_extract(data, '$.meta.watch') = ? AND status = 'done' AND length(trim(coalesce(json_extract(data, '$.result'), ''))) > 0 ORDER BY json_extract(data, '$.createdAt') DESC, rowid DESC LIMIT ?",
+        )
+        .all(String(watchId), limit) as Row[]
+    ).map((r) => parse<Task>(r)!);
   }
 
   children(parentId: string): Task[] {
@@ -177,6 +436,42 @@ export class Store {
 
   runsWhere(status: Run["status"]): Run[] {
     return (this.db.query("SELECT data FROM runs WHERE status = ?").all(status) as Row[]).map((r) => parse<Run>(r)!);
+  }
+
+  /** Completed-run scan size, optionally before the scope filter so a busy root is not hidden. */
+  runCount(rootId: string | null = null): number {
+    const row = rootId
+      ? this.db.query("SELECT COUNT(*) AS n FROM runs JOIN tasks ON tasks.id = runs.task_id WHERE tasks.root_id = ?").get(rootId)
+      : this.db.query("SELECT COUNT(*) AS n FROM runs").get();
+    return (row as { n: number }).n;
+  }
+
+  /**
+   * Newest run rows first, each with its conversation root resolved in SQL. A scoped query filters by
+   * root before LIMIT, so unrelated runs cannot fill the window and hide an older conversation's spend.
+   */
+  runsNewest(limit: number, rootId: string | null = null): { run: Run; rootId: string }[] {
+    const select = "SELECT runs.data AS data, COALESCE(tasks.root_id, runs.task_id) AS root FROM runs";
+    const rows = (
+      rootId
+        ? this.db.query(`${select} JOIN tasks ON tasks.id = runs.task_id WHERE tasks.root_id = ? ORDER BY runs.rowid DESC LIMIT ?`).all(rootId, limit)
+        : this.db.query(`${select} LEFT JOIN tasks ON tasks.id = runs.task_id ORDER BY runs.rowid DESC LIMIT ?`).all(limit)
+    ) as { data: string; root: string }[];
+    return rows.map((r) => ({ run: JSON.parse(r.data) as Run, rootId: r.root }));
+  }
+
+  /**
+   * The rows a daily spending guard needs: every run in flight, plus runs that ended since a
+   * host-local day start. Unlike runsNewest, unrelated history cannot push today's rows out of the
+   * window. The caller labels the result truncated when it hits the row cap.
+   */
+  runsForCap(daySince: number, limit: number): Run[] {
+    const rows = this.db
+      .query(
+        "SELECT data FROM runs WHERE status = 'running' OR (status = 'ended' AND COALESCE(json_extract(data,'$.endedAt'), json_extract(data,'$.startedAt')) >= ?) ORDER BY rowid DESC LIMIT ?",
+      )
+      .all(daySince, limit) as { data: string }[];
+    return rows.map((r) => JSON.parse(r.data) as Run);
   }
 
   putSession(session: Session): Session {
@@ -258,6 +553,13 @@ export class Store {
     return (this.db.query("SELECT * FROM inbox WHERE task_id = ? ORDER BY id").all(taskId) as Row[]).map(toInbox);
   }
 
+  /** Tasks whose answer was sent but not yet consumed by the worker (pending or claimed). */
+  tasksWithQueuedAnswer(): Set<string> {
+    return new Set(
+      (this.db.query("SELECT DISTINCT task_id FROM inbox WHERE kind = 'answer' AND status <> 'done'").all() as Row[]).map((r) => r.task_id as string),
+    );
+  }
+
   // ── timers ─────────────────────────────────────────────────────────────
 
   addTimer(t: Omit<TimerRow, "id" | "status">): number {
@@ -287,14 +589,153 @@ export class Store {
     this.db.query("UPDATE timers SET status = 'cancelled' WHERE task_id = ? AND status = 'armed'").run(taskId);
   }
 
+  // ── watches (standing research) ────────────────────────────────────────
+
+  addWatch(w: { goal: string; cadence: WatchCadence; atMinute: number; weekday: number | null; delivery: WatchDelivery; nextAt: number }): Watch {
+    const now = Date.now();
+    const res = this.db
+      .query("INSERT INTO watches (goal, cadence, at_minute, weekday, delivery, next_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(w.goal, w.cadence, w.atMinute, w.weekday, w.delivery, w.nextAt, now, now);
+    return this.watch(Number(res.lastInsertRowid))!;
+  }
+
+  watch(id: number): Watch | null {
+    const row = this.db.query("SELECT * FROM watches WHERE id = ?").get(id) as Row | null;
+    return row ? toWatch(row) : null;
+  }
+
+  watches(): Watch[] {
+    return (this.db.query("SELECT * FROM watches ORDER BY status, next_at, id").all() as Row[]).map(toWatch);
+  }
+
+  dueWatches(now: number): Watch[] {
+    return (this.db.query("SELECT * FROM watches WHERE status = 'armed' AND next_at <= ? ORDER BY next_at").all(now) as Row[]).map(toWatch);
+  }
+
+  /** Compare-and-set the due slot, so two ticks (or a delayed restart) cannot fire the same occurrence twice. */
+  claimWatch(id: number, expectedNextAt: number, nextAt: number, now: number): boolean {
+    return this.db.query("UPDATE watches SET next_at = ?, last_run_at = ?, last_note = NULL, updated_at = ? WHERE id = ? AND status = 'armed' AND next_at = ?").run(nextAt, now, now, id, expectedNextAt).changes === 1;
+  }
+
+  patchWatch(id: number, patch: Partial<Pick<Watch, "status" | "delivery" | "nextAt" | "lastTaskId" | "lastNote">>): Watch | null {
+    const w = this.watch(id);
+    if (!w) return null;
+    const next = { ...w, ...patch, updatedAt: Date.now() };
+    this.db
+      .query("UPDATE watches SET status = ?, delivery = ?, next_at = ?, last_task_id = ?, last_note = ?, updated_at = ? WHERE id = ?")
+      .run(next.status, next.delivery, next.nextAt, next.lastTaskId, next.lastNote, next.updatedAt, id);
+    return this.watch(id);
+  }
+
+  deleteWatch(id: number): boolean {
+    this.db.query("DELETE FROM watch_deliveries WHERE watch_id = ?").run(id);
+    return this.db.query("DELETE FROM watches WHERE id = ?").run(id).changes === 1;
+  }
+
+  // ── watch delivery outbox ──────────────────────────────────────────────
+
+  /** Idempotent per (task, chat): an event replay cannot enqueue the same report twice. */
+  queueWatchDelivery(w: { watchId: number; taskId: string; chatId: string; text: string; now?: number }): boolean {
+    const now = w.now ?? Date.now();
+    const res = this.db
+      .query("INSERT OR IGNORE INTO watch_deliveries (watch_id, task_id, chat_id, text, status, attempts, next_at, created_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)")
+      .run(w.watchId, w.taskId, w.chatId, w.text, now, now);
+    return res.changes === 1;
+  }
+
+  dueWatchDeliveries(now: number, limit = 20): WatchDeliveryRow[] {
+    return (
+      this.db
+        .query("SELECT * FROM watch_deliveries WHERE status = 'pending' AND next_at <= ? ORDER BY next_at, id LIMIT ?")
+        .all(now, limit) as Row[]
+    ).map(toWatchDelivery);
+  }
+
+  watchDeliveries(watchId: number, limit = 100): WatchDeliveryRow[] {
+    return (
+      this.db
+        .query("SELECT * FROM watch_deliveries WHERE watch_id = ? ORDER BY id DESC LIMIT ?")
+        .all(watchId, limit) as Row[]
+    ).map(toWatchDelivery);
+  }
+
+  markWatchDeliverySent(id: number, now = Date.now()): void {
+    this.db.query("UPDATE watch_deliveries SET status = 'sent', sent_at = ?, last_error = NULL WHERE id = ?").run(now, id);
+  }
+
+  retryWatchDelivery(id: number, attempts: number, nextAt: number, error: string, failed: boolean): void {
+    this.db
+      .query("UPDATE watch_deliveries SET status = ?, attempts = ?, next_at = ?, last_error = ? WHERE id = ?")
+      .run(failed ? "failed" : "pending", attempts, nextAt, error.slice(0, 500), id);
+  }
+
+  /** Turning delivery off should not send a report that is already queued. */
+  clearPendingWatchDeliveries(watchId: number): number {
+    return this.db.query("DELETE FROM watch_deliveries WHERE watch_id = ? AND status = 'pending'").run(watchId).changes;
+  }
+
+  // ── saved sources: a durable library, separate from the ledger ─────────
+
+  savedSource(id: string): SavedSource | null {
+    return parse<SavedSource>(this.db.query("SELECT data FROM library WHERE id = ?").get(id) as Row | null);
+  }
+
+  savedSourceByUrl(url: string): SavedSource | null {
+    return parse<SavedSource>(this.db.query("SELECT data FROM library WHERE url = ?").get(url) as Row | null);
+  }
+
+  savedSources(limit = 2000): SavedSource[] {
+    return (this.db.query("SELECT data FROM library ORDER BY updated_at DESC, rowid DESC LIMIT ?").all(limit) as Row[]).map((r) => parse<SavedSource>(r)!);
+  }
+
+  countSavedSources(): number {
+    return (this.db.query("SELECT COUNT(*) AS n FROM library").get() as Row).n as number;
+  }
+
+  putSavedSource(source: SavedSource): SavedSource {
+    this.db
+      .query(
+        "INSERT INTO library (id, url, data, created_at, updated_at) VALUES ($id, $url, $data, $created, $updated) ON CONFLICT(id) DO UPDATE SET url = $url, data = $data, updated_at = $updated",
+      )
+      .run({ id: source.id, url: source.url, data: JSON.stringify(source), created: source.createdAt, updated: source.updatedAt });
+    return source;
+  }
+
+  deleteSavedSource(id: string): boolean {
+    return this.db.query("DELETE FROM library WHERE id = ?").run(id).changes === 1;
+  }
+
+  // ── domain packs: installed snapshots, separate from the catalog ──────
+
+  marketInstall(id: string): MarketInstall | null {
+    return parse<MarketInstall>(this.db.query("SELECT data FROM market WHERE id = ?").get(id) as Row | null);
+  }
+
+  marketInstalls(): MarketInstall[] {
+    return (this.db.query("SELECT data FROM market ORDER BY updated_at DESC, rowid DESC").all() as Row[]).map((r) => parse<MarketInstall>(r)!);
+  }
+
+  putMarketInstall(install: MarketInstall): MarketInstall {
+    this.db
+      .query(
+        "INSERT INTO market (id, data, installed_at, updated_at) VALUES ($id, $data, $installed, $updated) ON CONFLICT(id) DO UPDATE SET data = $data, updated_at = $updated",
+      )
+      .run({ id: install.pack.id, data: JSON.stringify(install), installed: install.installedAt, updated: install.updatedAt });
+    return install;
+  }
+
+  deleteMarketInstall(id: string): boolean {
+    return this.db.query("DELETE FROM market WHERE id = ?").run(id).changes === 1;
+  }
+
   // ── thread (the host's outbox) ─────────────────────────────────────────
 
   addThread(row: Omit<ThreadRow, "id" | "ts">): ThreadRow {
     const ts = Date.now();
     const res = this.db
-      .query("INSERT INTO thread (ts, author, kind, text, task_id, card_id, pointer, delivery, quote, frame) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(ts, row.author, row.kind, row.text, row.taskId, row.cardId, row.pointer, row.delivery, row.quote ? JSON.stringify(row.quote) : null, row.frame ? JSON.stringify(row.frame) : null);
-    const full: ThreadRow = { ...row, quote: row.quote ?? null, frame: row.frame ?? null, id: Number(res.lastInsertRowid), ts };
+      .query("INSERT INTO thread (ts, author, kind, text, task_id, card_id, pointer, delivery, quote, frame, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(ts, row.author, row.kind, row.text, row.taskId, row.cardId, row.pointer, row.delivery, row.quote ? JSON.stringify(row.quote) : null, row.frame ? JSON.stringify(row.frame) : null, row.attachments ? JSON.stringify(row.attachments) : null);
+    const full: ThreadRow = { ...row, quote: row.quote ?? null, frame: row.frame ?? null, attachments: row.attachments ?? null, id: Number(res.lastInsertRowid), ts };
     bus.emit({ type: "thread", row: full });
     return full;
   }
@@ -322,6 +763,170 @@ export class Store {
   thread(after = 0, limit = 200): ThreadRow[] {
     const rows = this.db.query("SELECT * FROM thread WHERE id > ? ORDER BY id DESC LIMIT ?").all(after, limit) as Row[];
     return rows.reverse().map(toThread);
+  }
+
+  // ── local search and message context ───────────────────────────────────
+  // Both indexes are derived: the triggers keep them current, and suppressing a row is a query
+  // filter rather than an index rewrite, so a suppressed row can never be opened by accident.
+
+  searchThreadFts(match: string, limit: number): ThreadHitRow[] {
+    const rows = this.db
+      .query(
+        `SELECT th.*, snippet(thread_fts, 0, ?, ?, '…', 12) AS snippet_raw, bm25(thread_fts) AS rank,
+                COALESCE(t.root_id, th.task_id) AS conv_id,
+                COALESCE(json_extract(rt.data, '$.title'), json_extract(t.data, '$.title')) AS conv_title,
+                COALESCE(rt.status, t.status) AS conv_status
+         FROM thread_fts
+         JOIN thread th ON th.id = thread_fts.rowid
+         LEFT JOIN tasks t ON t.id = th.task_id
+         LEFT JOIN tasks rt ON rt.id = t.root_id
+         WHERE thread_fts MATCH ? AND th.delivery <> 'suppressed'
+         ORDER BY rank, th.id DESC
+         LIMIT ?`,
+      )
+      .all("\u0001", "\u0002", match, limit) as Row[];
+    return rows.map(toThreadHit);
+  }
+
+  searchThreadLike(patterns: string[], limit: number): ThreadHitRow[] {
+    const where = patterns.map(() => "th.text LIKE ? ESCAPE '\\'").join(" AND ");
+    const rows = this.db
+      .query(
+        `SELECT th.*, '' AS snippet_raw, 0 AS rank,
+                COALESCE(t.root_id, th.task_id) AS conv_id,
+                COALESCE(json_extract(rt.data, '$.title'), json_extract(t.data, '$.title')) AS conv_title,
+                COALESCE(rt.status, t.status) AS conv_status
+         FROM thread th
+         LEFT JOIN tasks t ON t.id = th.task_id
+         LEFT JOIN tasks rt ON rt.id = t.root_id
+         WHERE th.delivery <> 'suppressed' AND ${where}
+         ORDER BY th.id DESC
+         LIMIT ?`,
+      )
+      .all(...patterns, limit) as Row[];
+    return rows.map(toThreadHit);
+  }
+
+  searchTaskFts(match: string, limit: number): TaskHitRow[] {
+    const rows = this.db
+      .query(
+        `SELECT t.id AS task_id, t.status, t.updated_at, json_extract(t.data, '$.title') AS title, json_extract(t.data, '$.goal') AS goal,
+                snippet(task_fts, 1, ?, ?, '…', 16) AS snippet_raw, bm25(task_fts, 10.0, 1.0) AS rank
+         FROM task_fts
+         JOIN tasks t ON t.rowid = task_fts.rowid
+         WHERE task_fts MATCH ? AND t.parent_id IS NULL AND json_extract(t.data, '$.meta.mergedInto') IS NULL
+         ORDER BY rank, t.updated_at DESC
+         LIMIT ?`,
+      )
+      .all("\u0001", "\u0002", match, limit) as Row[];
+    return rows.map(toTaskHit);
+  }
+
+  searchTaskLike(patterns: string[], limit: number): TaskHitRow[] {
+    const where = patterns.map(() => "(json_extract(t.data, '$.title') LIKE ? ESCAPE '\\' OR json_extract(t.data, '$.goal') LIKE ? ESCAPE '\\')").join(" AND ");
+    const args = patterns.flatMap((p) => [p, p]);
+    const rows = this.db
+      .query(
+        `SELECT t.id AS task_id, t.status, t.updated_at, json_extract(t.data, '$.title') AS title, json_extract(t.data, '$.goal') AS goal,
+                '' AS snippet_raw, 0 AS rank
+         FROM tasks t
+         WHERE t.parent_id IS NULL AND json_extract(t.data, '$.meta.mergedInto') IS NULL AND ${where}
+         ORDER BY t.updated_at DESC
+         LIMIT ?`,
+      )
+      .all(...args, limit) as Row[];
+    return rows.map(toTaskHit);
+  }
+
+  /** The row plus the conversation it belongs to, however old the task is. */
+  threadContextOf(id: number): { row: ThreadRow; conversationId: string | null; conversationTitle: string | null } | null {
+    const r = this.db
+      .query(
+        `SELECT th.*, COALESCE(t.root_id, th.task_id) AS conv_id, COALESCE(json_extract(rt.data, '$.title'), json_extract(t.data, '$.title')) AS conv_title
+         FROM thread th
+         LEFT JOIN tasks t ON t.id = th.task_id
+         LEFT JOIN tasks rt ON rt.id = t.root_id
+         WHERE th.id = ?`,
+      )
+      .get(id) as Row | null;
+    if (!r) return null;
+    return { row: toThread(r), conversationId: (r.conv_id as string | null) ?? null, conversationTitle: (r.conv_title as string | null) ?? null };
+  }
+
+  /** Every task in one conversation, including a root whose own row is gone from `tasks`. */
+  conversationTaskIds(conversationId: string): string[] {
+    const rows = this.db.query("SELECT id FROM tasks WHERE id = ? OR root_id = ?").all(conversationId, conversationId) as Row[];
+    const ids = rows.map((r) => r.id as string);
+    return ids.includes(conversationId) ? ids : [conversationId, ...ids];
+  }
+
+  /**
+   * A bounded window around one message, oldest first. The anchor is always included; `hasOlder`
+   * and `hasNewer` say whether the conversation continues beyond the window. A null `taskIds`
+   * means the row has no conversation (Home), so the window is over the host-wide feed.
+   */
+  threadWindow(
+    anchorId: number,
+    taskIds: string[] | null,
+    before: number,
+    after: number,
+  ): { rows: ThreadRow[]; hasOlder: boolean; hasNewer: boolean; olderId: number | null; newerId: number | null } {
+    const filter = taskIds && taskIds.length ? ` AND task_id IN (${taskIds.map(() => "?").join(", ")})` : "";
+    const args = taskIds && taskIds.length ? taskIds : [];
+    const older = this.db.query(`SELECT * FROM thread WHERE delivery <> 'suppressed' AND id < ?${filter} ORDER BY id DESC LIMIT ?`).all(anchorId, ...args, before + 1) as Row[];
+    const newer = this.db.query(`SELECT * FROM thread WHERE delivery <> 'suppressed' AND id > ?${filter} ORDER BY id ASC LIMIT ?`).all(anchorId, ...args, after + 1) as Row[];
+    const anchor = this.db.query("SELECT * FROM thread WHERE id = ?").get(anchorId) as Row | null;
+    const rows = [...older.slice(0, before).reverse(), ...(anchor ? [anchor] : []), ...newer.slice(0, after)].map(toThread);
+    return {
+      rows,
+      hasOlder: older.length > before,
+      hasNewer: newer.length > after,
+      // The first row beyond each side of the window. A client that already holds that row knows the
+      // view is contiguous there; otherwise it can say a gap exists.
+      olderId: (older[before]?.id as number | undefined) ?? null,
+      newerId: (newer[after]?.id as number | undefined) ?? null,
+    };
+  }
+
+  tasksByIds(ids: string[]): Task[] {
+    if (!ids.length) return [];
+    const marks = ids.map(() => "?").join(", ");
+    return (this.db.query(`SELECT data FROM tasks WHERE id IN (${marks})`).all(...ids) as Row[]).map((r) => parse<Task>(r)!);
+  }
+
+  /** The newest visible message in a conversation, or null when it has none. */
+  latestThreadId(conversationId: string): number | null {
+    const row = this.db
+      .query(
+        `SELECT MAX(th.id) AS id FROM thread th JOIN tasks t ON t.id = th.task_id
+         WHERE (t.root_id = ? OR t.id = ?) AND th.delivery <> 'suppressed'`,
+      )
+      .get(conversationId, conversationId) as Row | null;
+    return (row?.id as number | null) ?? null;
+  }
+
+  /**
+   * One bounded operational snapshot. Each count is a live query; no content is read. Suppressed
+   * messages and merged conversations are excluded exactly as the shell excludes them.
+   */
+  systemCounts(now = Date.now()): SystemCounts {
+    const one = (sql: string, ...args: (string | number)[]): number => (this.db.query(sql).get(...args) as { n: number }).n;
+    const finalMarks = FINAL.map(() => "?").join(", ");
+    return {
+      tasks: one("SELECT COUNT(*) AS n FROM tasks"),
+      openTasks: one(`SELECT COUNT(*) AS n FROM tasks WHERE status NOT IN (${finalMarks})`, ...FINAL),
+      conversations: one("SELECT COUNT(*) AS n FROM tasks WHERE parent_id IS NULL AND json_extract(data, '$.meta.mergedInto') IS NULL"),
+      runs: one("SELECT COUNT(*) AS n FROM runs"),
+      runningRuns: one("SELECT COUNT(*) AS n FROM runs WHERE status = 'running'"),
+      messages: one("SELECT COUNT(*) AS n FROM thread WHERE delivery <> 'suppressed'"),
+      openCards: one("SELECT COUNT(*) AS n FROM cards WHERE status = 'open'"),
+      watchesArmed: one("SELECT COUNT(*) AS n FROM watches WHERE status = 'armed'"),
+      watchesDue: one("SELECT COUNT(*) AS n FROM watches WHERE status = 'armed' AND next_at <= ?", now),
+      watchDeliveriesPending: one("SELECT COUNT(*) AS n FROM watch_deliveries WHERE status = 'pending'"),
+      attachments: one("SELECT COUNT(*) AS n FROM attachments"),
+      attachmentBytes: one("SELECT COALESCE(SUM(bytes), 0) AS n FROM attachments"),
+      library: one("SELECT COUNT(*) AS n FROM library"),
+    };
   }
 
   // ── cards: first answer wins ───────────────────────────────────────────
@@ -366,6 +971,87 @@ export class Store {
     }
   }
 
+  // ── decisions: the person's order over needs, never model input ────────
+
+  putDecisionRow(row: DecisionRow): DecisionRow {
+    row.updatedAt = Date.now();
+    this.db
+      .query("INSERT INTO decisions (key, kind, ref, status, priority, position, data, created_at, updated_at) VALUES ($key, $kind, $ref, $status, $priority, $position, $data, $created, $updated) ON CONFLICT(key) DO UPDATE SET status = $status, priority = $priority, position = $position, data = $data, updated_at = $updated")
+      .run({ key: row.key, kind: row.kind, ref: row.ref, status: row.status, priority: row.priority, position: row.position, data: JSON.stringify(row.data), created: row.createdAt, updated: row.updatedAt });
+    bus.emit({ type: "decisions" });
+    return row;
+  }
+
+  /** Batch form for a reorder: one transaction and one bus invalidation, not one per item. */
+  putDecisionRows(rows: DecisionRow[]): void {
+    if (!rows.length) return;
+    const now = Date.now();
+    this.tx(() => {
+      const q = this.db.query("INSERT INTO decisions (key, kind, ref, status, priority, position, data, created_at, updated_at) VALUES ($key, $kind, $ref, $status, $priority, $position, $data, $created, $updated) ON CONFLICT(key) DO UPDATE SET status = $status, priority = $priority, position = $position, data = $data, updated_at = $updated");
+      for (const row of rows) {
+        row.updatedAt = now;
+        q.run({ key: row.key, kind: row.kind, ref: row.ref, status: row.status, priority: row.priority, position: row.position, data: JSON.stringify(row.data), created: row.createdAt, updated: now });
+      }
+    });
+    bus.emit({ type: "decisions" });
+  }
+
+  decisionRow(key: string): DecisionRow | null {
+    const r = this.db.query("SELECT * FROM decisions WHERE key = ?").get(key) as Row | null;
+    return r ? toDecision(r) : null;
+  }
+
+  decisionRows(opts: { status?: DecisionRow["status"]; kind?: DecisionRow["kind"]; order?: "position" | "updated"; limit?: number } = {}): DecisionRow[] {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (opts.status) (where.push("status = ?"), args.push(opts.status));
+    if (opts.kind) (where.push("kind = ?"), args.push(opts.kind));
+    // Same-millisecond updates are common in tests and fast clients; insertion order breaks the tie.
+    const order = opts.order === "updated" ? "updated_at DESC, rowid DESC" : "position, created_at, key";
+    const sql = `SELECT * FROM decisions ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY ${order} LIMIT ?`;
+    return (this.db.query(sql).all(...args, opts.limit ?? 500) as Row[]).map(toDecision);
+  }
+
+  /** Forget open marks whose card/task no longer appears, so resolved work cannot grow the table. */
+  pruneDerivedDecisions(keep: string[]): void {
+    if (keep.length) {
+      const marks = keep.map(() => "?").join(",");
+      this.db.query(`DELETE FROM decisions WHERE status = 'open' AND kind != 'manual' AND key NOT IN (${marks})`).run(...keep);
+    } else {
+      this.db.query("DELETE FROM decisions WHERE status = 'open' AND kind != 'manual'").run();
+    }
+  }
+
+  /** Open marks for exactly these keys. Keeps stale overrides out of the scan entirely. */
+  decisionRowsFor(keys: string[]): DecisionRow[] {
+    if (!keys.length) return [];
+    // A Board can hold more cards than a single SQLite statement has bind parameters.
+    const out: DecisionRow[] = [];
+    for (let i = 0; i < keys.length; i += 500) {
+      const chunk = keys.slice(i, i + 500);
+      const marks = chunk.map(() => "?").join(",");
+      out.push(...(this.db.query(`SELECT * FROM decisions WHERE status = 'open' AND key IN (${marks})`).all(...chunk) as Row[]).map(toDecision));
+    }
+    return out;
+  }
+
+  decisionCount(opts: { status?: DecisionRow["status"]; kind?: DecisionRow["kind"] } = {}): number {
+    const where: string[] = [];
+    const args: string[] = [];
+    if (opts.status) (where.push("status = ?"), args.push(opts.status));
+    if (opts.kind) (where.push("kind = ?"), args.push(opts.kind));
+    return (this.db.query(`SELECT COUNT(*) AS n FROM decisions ${where.length ? "WHERE " + where.join(" AND ") : ""}`).get(...args) as { n: number }).n;
+  }
+
+  /** Closed manual decisions, newest first. Filtering happens in SQL, so open rows cannot crowd them out. */
+  recentDecisionRows(limit = 10): DecisionRow[] {
+    return (this.db.query("SELECT * FROM decisions WHERE kind = 'manual' AND status != 'open' ORDER BY updated_at DESC, rowid DESC LIMIT ?").all(limit) as Row[]).map(toDecision);
+  }
+
+  openCardCount(): number {
+    return (this.db.query("SELECT COUNT(*) AS n FROM cards WHERE status = 'open'").get() as { n: number }).n;
+  }
+
   // ── notes: messages queued to a running task ───────────────────────────
 
   putNote(note: Note): Note {
@@ -398,6 +1084,177 @@ export class Store {
     });
   }
 
+  // ── attachments: local blobs, metadata, FTS index ──────────────────────
+
+  putAttachment(a: StoredAttachment): void {
+    this.db
+      .query(
+        "INSERT INTO attachments (id, sha256, name, mime, bytes, device, status, pages, text, text_chars, text_truncated, error, task_id, root_id, created_at, updated_at) VALUES ($id, $sha, $name, $mime, $bytes, $device, $status, $pages, $text, $chars, $truncated, $error, $task, $root, $created, $updated)",
+      )
+      .run({
+        id: a.id,
+        sha: a.sha256,
+        name: a.name,
+        mime: a.mime,
+        bytes: a.bytes,
+        device: a.device,
+        status: a.status,
+        pages: a.pages,
+        text: a.text,
+        chars: a.textChars,
+        truncated: a.textTruncated ? 1 : 0,
+        error: a.error,
+        task: a.taskId,
+        root: a.rootId,
+        created: a.createdAt,
+        updated: a.updatedAt,
+      });
+  }
+
+  attachment(id: string): Attachment | null {
+    const r = this.db.query("SELECT * FROM attachments WHERE id = ?").get(id) as Row | null;
+    return r ? toAttachment(r) : null;
+  }
+
+  storedAttachment(id: string): StoredAttachment | null {
+    const r = this.db.query("SELECT * FROM attachments WHERE id = ?").get(id) as Row | null;
+    if (!r) return null;
+    const a = toAttachment(r);
+    return { ...a, sha256: r.sha256 as string, device: r.device as string, text: r.text as string };
+  }
+
+  /** In the same order as `ids`, skipping rows that do not exist. */
+  attachmentsByIds(ids: string[]): StoredAttachment[] {
+    if (!ids.length) return [];
+    const marks = ids.map(() => "?").join(",");
+    const rows = this.db.query(`SELECT * FROM attachments WHERE id IN (${marks})`).all(...ids) as Row[];
+    const byId = new Map(rows.map((r) => [r.id as string, r]));
+    return ids.flatMap((id) => {
+      const r = byId.get(id);
+      if (!r) return [];
+      const a = toAttachment(r);
+      return [{ ...a, sha256: r.sha256 as string, device: r.device as string, text: r.text as string }];
+    });
+  }
+
+  attachmentsForRoot(rootId: string, limit = 100): Attachment[] {
+    return (
+      this.db.query("SELECT * FROM attachments WHERE root_id = ? AND status IN ('ready', 'empty', 'failed') ORDER BY created_at DESC, seq DESC LIMIT ?").all(rootId, limit) as Row[]
+    ).map(toAttachment);
+  }
+
+  unclaimedAttachments(limit = 100): Attachment[] {
+    return (
+      this.db.query("SELECT * FROM attachments WHERE task_id IS NULL AND status IN ('ready', 'empty', 'failed') ORDER BY created_at DESC, seq DESC LIMIT ?").all(limit) as Row[]
+    ).map(toAttachment);
+  }
+
+  /** Claim unclaimed files for one message. All ids or none: a partial claim rolls back. */
+  claimAttachments(ids: string[], taskId: string, rootId: string, device: string): number {
+    if (!ids.length) return 0;
+    return this.tx(() => {
+      const marks = ids.map(() => "?").join(",");
+      const res = this.db
+        .query(`UPDATE attachments SET task_id = ?, root_id = ?, updated_at = ? WHERE id IN (${marks}) AND task_id IS NULL AND device = ? AND status IN ('ready', 'empty', 'failed')`)
+        .run(taskId, rootId, Date.now(), ...ids, device);
+      if (res.changes !== ids.length) throw new Error("an attachment was already claimed or is still uploading");
+      return res.changes;
+    });
+  }
+
+  /** Move existing files with their message to another conversation. Missing ids are ignored. */
+  moveAttachments(ids: string[], taskId: string, rootId: string): number {
+    if (!ids.length) return 0;
+    const marks = ids.map(() => "?").join(",");
+    return this.db.query(`UPDATE attachments SET task_id = ?, root_id = ?, updated_at = ? WHERE id IN (${marks})`).run(taskId, rootId, Date.now(), ...ids).changes;
+  }
+
+  /**
+   * Return files to the unclaimed pool, e.g. when their only message was withdrawn. The root
+   * predicate makes a stale note snapshot powerless over a file another conversation now owns.
+   */
+  releaseAttachments(ids: string[], rootId: string): number {
+    if (!ids.length) return 0;
+    const marks = ids.map(() => "?").join(",");
+    return this.db.query(`UPDATE attachments SET task_id = NULL, root_id = NULL, updated_at = ? WHERE id IN (${marks}) AND root_id = ?`).run(Date.now(), ...ids, rootId).changes;
+  }
+
+  /**
+   * Attachment ids still named by another *queued* note. A delivered (read) note is provenance,
+   * like a thread-row snapshot, and must not block a later move or withdrawal.
+   */
+  queuedNoteAttachmentIds(excludeNoteId: string): Set<string> {
+    const rows = this.db.query("SELECT data FROM notes WHERE status = 'queued' AND id != ?").all(excludeNoteId) as Row[];
+    const ids = new Set<string>();
+    for (const row of rows) for (const a of parse<Note>(row)?.attachments ?? []) ids.add(a.id);
+    return ids;
+  }
+
+  /** Tell every connected client that attachment ownership changed, so stale chips and panes refresh. */
+  attachmentChanged(action: "uploaded" | "claimed" | "moved" | "released" | "deleted", ids: string[], rootId: string | null): void {
+    const unique = [...new Set(ids)];
+    if (unique.length) bus.emit({ type: "attachment", action, ids: unique, rootId });
+  }
+
+  /** Pending uploads from a crashed process, for startup reconciliation. */
+  pendingAttachmentRows(): Array<{ id: string; sha256: string }> {
+    return (this.db.query("SELECT id, sha256 FROM attachments WHERE status = 'pending'").all() as Row[]).map((r) => ({
+      id: r.id as string,
+      sha256: r.sha256 as string,
+    }));
+  }
+
+  /** Every hash a row still references, for sweeping unreferenced blobs. */
+  attachmentShas(): Set<string> {
+    return new Set((this.db.query("SELECT DISTINCT sha256 FROM attachments").all() as Row[]).map((r) => r.sha256 as string));
+  }
+
+  finishAttachment(
+    id: string,
+    patch: { status: AttachmentStatus; pages: number | null; text: string; textChars: number; textTruncated: boolean; error: string | null },
+  ): boolean {
+    return (
+      this.db
+        .query("UPDATE attachments SET status = ?, pages = ?, text = ?, text_chars = ?, text_truncated = ?, error = ?, updated_at = ? WHERE id = ?")
+        .run(patch.status, patch.pages, patch.text, patch.textChars, patch.textTruncated ? 1 : 0, patch.error, Date.now(), id).changes > 0
+    );
+  }
+
+  deleteAttachment(id: string): boolean {
+    // bun:sqlite counts the FTS trigger's writes in `changes`, so compare against zero, not one.
+    return this.db.query("DELETE FROM attachments WHERE id = ?").run(id).changes > 0;
+  }
+
+  countBySha(sha: string): number {
+    return (this.db.query("SELECT COUNT(*) AS n FROM attachments WHERE sha256 = ?").get(sha) as Row).n as number;
+  }
+
+  countAttachments(): number {
+    return (this.db.query("SELECT COUNT(*) AS n FROM attachments").get() as Row).n as number;
+  }
+
+  /** Distinct blobs, so identical bytes stored once are not counted twice. */
+  attachmentBytes(): number {
+    return (this.db.query("SELECT COALESCE(SUM(bytes), 0) AS n FROM (SELECT sha256, MAX(bytes) AS bytes FROM attachments GROUP BY sha256)").get() as Row).n as number;
+  }
+
+  totalTextChars(): number {
+    return (this.db.query("SELECT COALESCE(SUM(text_chars), 0) AS n FROM attachments").get() as Row).n as number;
+  }
+
+  searchAttachmentRows(match: string, limit: number): Array<Attachment & { snippetRaw: string; rank: number }> {
+    const rows = this.db
+      .query(
+        "SELECT a.*, snippet(attachment_fts, -1, ?, ?, '…', 12) AS snippet_raw, bm25(attachment_fts, 10.0, 1.0) AS rank FROM attachment_fts JOIN attachments a ON a.seq = attachment_fts.rowid WHERE attachment_fts MATCH ? ORDER BY rank LIMIT ?",
+      )
+      .all("\u0001", "\u0002", match, limit) as Row[];
+    return rows.map((r) => ({ ...toAttachment(r), snippetRaw: (r.snippet_raw as string) ?? "", rank: Number(r.rank) }));
+  }
+
+  failInterruptedUploads(): number {
+    return this.db.query("UPDATE attachments SET status = 'failed', error = 'upload interrupted by a restart', updated_at = ? WHERE status = 'pending'").run(Date.now()).changes;
+  }
+
   // ── transcript, ledger, checks ─────────────────────────────────────────
 
   event(taskId: string, runId: string | null, event: VEvent): StoredEvent {
@@ -428,16 +1285,20 @@ export class Store {
     const rows = taskId
       ? this.db.query("SELECT * FROM ledger WHERE task_id = ? ORDER BY id DESC LIMIT ?").all(taskId, limit)
       : this.db.query("SELECT * FROM ledger ORDER BY id DESC LIMIT ?").all(limit);
-    return (rows as Row[]).map((r) => ({
-      id: r.id as number,
-      ts: r.ts as number,
-      taskId: (r.task_id as string | null) ?? null,
-      runId: (r.run_id as string | null) ?? null,
-      action: r.action as string,
-      initiator: r.initiator as string,
-      device: (r.device as string | null) ?? null,
-      detail: JSON.parse(r.detail as string) as Record<string, unknown>,
-    }));
+    return (rows as Row[]).map(toLedger);
+  }
+
+  /**
+   * Rows with one of these actions since a time, newest first. The self-review scan uses this rather
+   * than the newest N rows overall, so routine run rows cannot crowd eligible failures out of view.
+   */
+  ledgerActions(actions: readonly string[], since: number, limit = 2000): LedgerRow[] {
+    if (!actions.length) return [];
+    const marks = actions.map(() => "?").join(", ");
+    const rows = this.db
+      .query(`SELECT * FROM ledger WHERE action IN (${marks}) AND ts >= ? ORDER BY id DESC LIMIT ?`)
+      .all(...actions, since, limit);
+    return (rows as Row[]).map(toLedger);
   }
 
   addCheck(c: Omit<CheckResult, "id" | "ts">): CheckResult {
@@ -503,6 +1364,66 @@ export class Store {
     this.db.query("INSERT OR REPLACE INTO idempotency (id, ts, response) VALUES (?, ?, ?)").run(id, Date.now(), JSON.stringify(response ?? null));
   }
 
+  // ── memory effects ─────────────────────────────────────────────────────
+
+  putMemoryEffect(effect: MemoryEffectRow): void {
+    this.db
+      .query("INSERT OR REPLACE INTO memory_effects (id, kind, root, root_real, target, content, base_hash, source, created_at, attempts, status, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(effect.id, effect.kind, effect.root, effect.rootReal, effect.target, effect.content, effect.baseHash, effect.source, effect.createdAt, effect.attempts, effect.status, effect.error);
+  }
+
+  memoryEffect(id: string): MemoryEffectRow | null {
+    const row = this.db.query("SELECT * FROM memory_effects WHERE id = ?").get(id) as Row | null;
+    return row ? toMemoryEffect(row) : null;
+  }
+
+  memoryEffects(status?: "pending" | "skipped", limit = 100): MemoryEffectRow[] {
+    const rows = status
+      ? (this.db.query("SELECT * FROM memory_effects WHERE status = ? ORDER BY created_at, id LIMIT ?").all(status, limit) as Row[])
+      : (this.db.query("SELECT * FROM memory_effects ORDER BY created_at, id LIMIT ?").all(limit) as Row[]);
+    return rows.map(toMemoryEffect);
+  }
+
+  pendingMemoryEffects(limit = 100): MemoryEffectRow[] {
+    return this.memoryEffects("pending", limit);
+  }
+
+  /** Pending journal size, used to bound the queue and to report replay backlog. */
+  memoryEffectBacklog(): { count: number; bytes: number } {
+    const row = this.db
+      .query("SELECT COUNT(*) AS count, COALESCE(SUM(LENGTH(CAST(content AS BLOB))), 0) AS bytes FROM memory_effects WHERE status = 'pending'")
+      .get() as Row;
+    return { count: row.count as number, bytes: row.bytes as number };
+  }
+
+  /** Removal is the completion marker; replay recognises an already-materialized effect first. */
+  finishMemoryEffect(id: string): void {
+    this.db.query("DELETE FROM memory_effects WHERE id = ?").run(id);
+  }
+
+  /** A skipped row keeps its reason for inspection but no longer stores the text that was not written. */
+  skipMemoryEffect(id: string, error: string): void {
+    this.db.query("UPDATE memory_effects SET status = 'skipped', content = '', error = ? WHERE id = ?").run(error, id);
+  }
+
+  /** Newest skipped rows first, so a kept or dropped write can be inspected without SQL. */
+  recentSkippedMemoryEffects(limit = 10): MemoryEffectRow[] {
+    const rows = this.db.query("SELECT * FROM memory_effects WHERE status = 'skipped' ORDER BY created_at DESC, id DESC LIMIT ?").all(limit) as Row[];
+    return rows.map(toMemoryEffect);
+  }
+
+  /** Bound the skipped history and drop any text it still carries; it is an audit trail. */
+  pruneSkippedMemoryEffects(keep = 1000): void {
+    this.db.exec("UPDATE memory_effects SET content = '' WHERE status = 'skipped' AND content <> ''");
+    this.db
+      .query("DELETE FROM memory_effects WHERE status = 'skipped' AND id NOT IN (SELECT id FROM memory_effects WHERE status = 'skipped' ORDER BY created_at DESC, id DESC LIMIT ?)")
+      .run(keep);
+  }
+
+  failMemoryEffect(id: string, error: string): void {
+    this.db.query("UPDATE memory_effects SET attempts = attempts + 1, error = ? WHERE id = ?").run(error, id);
+  }
+
   // ── templates ──────────────────────────────────────────────────────────
 
   putTemplate(t: TemplateRow): void {
@@ -517,6 +1438,78 @@ export class Store {
       : this.db.query("SELECT data FROM templates ORDER BY role, version").all();
     return (rows as Row[]).map((r) => parse<TemplateRow>(r)!);
   }
+
+  // ── long-term memory: derived chunks and FTS5 index ─────────────────────
+
+  /** Rebuild the whole index in one transaction. The note files remain the source of truth. */
+  replaceMemoryChunks(chunks: MemoryChunk[]): number {
+    return this.tx(() => {
+      this.db.exec("DELETE FROM memory_fts; DELETE FROM memory_chunks;");
+      const insert = this.db.query(
+        "INSERT INTO memory_chunks (id, note_key, subject, source, updated, ord, text, terms, chars, hash) VALUES ($id, $note, $subject, $source, $updated, $ord, $text, $terms, $chars, $hash)",
+      );
+      const fts = this.db.query("INSERT INTO memory_fts (chunk_id, terms) VALUES (?, ?)");
+      for (const c of chunks) {
+        insert.run({
+          id: c.id,
+          note: c.noteKey,
+          subject: c.subject,
+          source: c.source,
+          updated: c.updated,
+          ord: c.ord,
+          text: c.text,
+          terms: c.terms,
+          chars: c.chars,
+          hash: c.hash,
+        });
+        fts.run(c.id, c.terms);
+      }
+      return chunks.length;
+    });
+  }
+
+  /** BM25 candidates. `score` is flipped to a positive number: higher is better. */
+  searchMemoryChunks(query: string, limit = 48): { id: string; score: number }[] {
+    if (!query.trim()) return [];
+    const rows = this.db
+      .query("SELECT chunk_id, bm25(memory_fts) AS score FROM memory_fts WHERE terms MATCH ? ORDER BY score LIMIT ?")
+      .all(query, limit) as Row[];
+    return rows.map((r) => ({ id: r.chunk_id as string, score: -(r.score as number) }));
+  }
+
+  /** Chunks in the same order as `ids`, skipping missing rows. */
+  memoryChunks(ids: string[]): MemoryChunk[] {
+    if (!ids.length) return [];
+    const marks = ids.map(() => "?").join(",");
+    const rows = this.db.query(`SELECT * FROM memory_chunks WHERE id IN (${marks})`).all(...ids) as Row[];
+    const byId = new Map(rows.map((r) => [r.id as string, r]));
+    return ids.flatMap((id) => {
+      const r = byId.get(id);
+      if (!r) return [];
+      return [
+        {
+          id: r.id as string,
+          noteKey: r.note_key as string,
+          subject: r.subject as string,
+          source: r.source as string,
+          updated: r.updated as string,
+          ord: r.ord as number,
+          text: r.text as string,
+          terms: r.terms as string,
+          chars: r.chars as number,
+          hash: r.hash as string,
+        },
+      ];
+    });
+  }
+
+  memoryChunkCount(): number {
+    return (this.db.query("SELECT COUNT(*) AS n FROM memory_chunks").get() as Row).n as number;
+  }
+
+  memoryFtsCount(): number {
+    return (this.db.query("SELECT COUNT(*) AS n FROM memory_fts").get() as Row).n as number;
+  }
 }
 
 function toInbox(r: Row): InboxEvent {
@@ -528,6 +1521,57 @@ function toInbox(r: Row): InboxEvent {
     dedupe: (r.dedupe as string | null) ?? null,
     status: r.status as InboxEvent["status"],
     createdAt: r.created_at as number,
+  };
+}
+
+function toMemoryEffect(r: Row): MemoryEffectRow {
+  return {
+    id: r.id as string,
+    kind: r.kind as "append" | "write",
+    root: (r.root as string | null) ?? "",
+    rootReal: (r.root_real as string | null) ?? null,
+    target: r.target as string,
+    content: r.content as string,
+    baseHash: (r.base_hash as string | null) ?? null,
+    source: (r.source as string | null) ?? null,
+    createdAt: r.created_at as number,
+    attempts: r.attempts as number,
+    status: r.status as "pending" | "skipped",
+    error: (r.error as string | null) ?? null,
+  };
+}
+
+function toWatch(r: Row): Watch {
+  return {
+    id: r.id as number,
+    goal: r.goal as string,
+    cadence: r.cadence as WatchCadence,
+    atMinute: r.at_minute as number,
+    weekday: r.weekday === null ? null : (r.weekday as number),
+    status: r.status as Watch["status"],
+    delivery: r.delivery === "telegram" ? "telegram" : "none",
+    nextAt: r.next_at as number,
+    lastRunAt: r.last_run_at === null ? null : (r.last_run_at as number),
+    lastTaskId: r.last_task_id === null ? null : (r.last_task_id as string),
+    lastNote: r.last_note === null ? null : (r.last_note as string),
+    createdAt: r.created_at as number,
+    updatedAt: r.updated_at as number,
+  };
+}
+
+function toWatchDelivery(r: Row): WatchDeliveryRow {
+  return {
+    id: r.id as number,
+    watchId: r.watch_id as number,
+    taskId: r.task_id as string,
+    chatId: r.chat_id as string,
+    text: r.text as string,
+    status: r.status as WatchDeliveryRow["status"],
+    attempts: r.attempts as number,
+    nextAt: r.next_at as number,
+    lastError: r.last_error === null ? null : (r.last_error as string),
+    createdAt: r.created_at as number,
+    sentAt: r.sent_at === null ? null : (r.sent_at as number),
   };
 }
 
@@ -554,4 +1598,12 @@ export function db(): Store {
 export function useStore(store: Store): Store {
   current = store;
   return store;
+}
+
+/** Checkpoints and closes the process-wide store; the next db() call opens a fresh one. */
+export function closeDb(): void {
+  if (!current) return;
+  const store = current;
+  current = null;
+  store.close();
 }

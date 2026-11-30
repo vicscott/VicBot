@@ -1,0 +1,365 @@
+import { lookup as dnsLookup } from "node:dns/promises";
+import { claimsForAnswer } from "./citations";
+import { terms } from "./engine/frame";
+import { clip, normalizeUrl } from "./urls";
+import type { Check, Task } from "./types";
+
+/**
+ * An opt-in retrieval check: fetch the public URLs cited in the final answer and report whether they
+ * were reached. It is reachability, not entailment. Term overlap is reported as an advisory lexical
+ * signal and never decides the check. Response bodies are never stored.
+ */
+
+export const RETRIEVAL = {
+  timeoutMs: 10_000,
+  maxBytes: 1_000_000,
+  maxRedirects: 4,
+  maxPages: 12,
+  maxTextChars: 400_000,
+  /** Below this share of claim terms, the advisory note calls the overlap low. */
+  lowTerms: 0.34,
+};
+
+export interface FetchedPage {
+  url: string;
+  finalUrl: string | null;
+  status: number | null;
+  contentType: string | null;
+  bytes: number;
+  /** Visible text for text pages; null for binary or unreadable responses. Never persisted. */
+  text: string | null;
+  error: string | null;
+  /** The URL policy refused before any request was made. */
+  blocked: boolean;
+}
+
+export interface FetchDeps {
+  /** Test seam; production uses the system resolver. */
+  lookup?: (host: string) => Promise<{ address: string }[]>;
+  /** Test seam; production uses global fetch. */
+  request?: (url: string, init: RequestInit) => Promise<Response>;
+  timeoutMs?: number;
+  maxBytes?: number;
+}
+
+const defaultLookup = async (host: string): Promise<{ address: string }[]> => dnsLookup(host, { all: true, verbatim: true });
+
+function privateV4(ip: string): boolean {
+  const p = ip.split(".").map(Number);
+  if (p.length !== 4 || p.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = p as [number, number, number, number];
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    // IETF protocol assignments and the three IPv4 documentation ranges; 192.0.0.192 is a
+    // cloud metadata address, and none of these hosts serve public content.
+    (a === 192 && b === 0) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
+    a >= 224
+  );
+}
+
+/** Expand an IPv6 literal to eight hextets, accepting a dotted IPv4 suffix. */
+function ipv6Hextets(raw: string): number[] | null {
+  let s = raw.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const dotted = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(s);
+  if (dotted) {
+    const v4 = dotted[2]!.split(".").map(Number);
+    if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    s = `${dotted[1]}${(((v4[0]! << 8) | v4[1]!) >>> 0).toString(16)}:${(((v4[2]! << 8) | v4[3]!) >>> 0).toString(16)}`;
+  }
+  if (!s.includes(":")) return null;
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves[1] ? halves[1].split(":") : [];
+  if (![...head, ...tail].every((g) => /^[0-9a-f]{1,4}$/.test(g))) return null;
+  const fill = 8 - head.length - tail.length;
+  if (fill < 0 || (halves.length === 1 && fill !== 0)) return null;
+  return [...head.map((g) => Number.parseInt(g, 16)), ...Array<number>(fill).fill(0), ...tail.map((g) => Number.parseInt(g, 16))];
+}
+
+const v4FromPair = (hi: number, lo: number) => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+
+export function privateAddress(ip: string): boolean {
+  const s = ip.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!s.includes(":")) return privateV4(s);
+  if (s === "::" || s === "::1") return true;
+  if (/^f[cd]/.test(s)) return true; // unique local
+  if (/^fe[89a-f]/.test(s)) return true; // link-local and deprecated site-local
+  if (/^ff/.test(s)) return true; // multicast
+  if (s.startsWith("2001:db8")) return true; // documentation
+  const g = ipv6Hextets(s);
+  if (!g) return true; // malformed IPv6: fail closed
+  const embedded = v4FromPair(g[6]!, g[7]!);
+  const prefix = g.slice(0, 6);
+  // IPv4-compatible (::a.b.c.d), IPv4-mapped (::ffff:a.b.c.d), IPv4-translated
+  // (::ffff:0:a.b.c.d) and the NAT64 well-known prefix (64:ff9b::/96).
+  const compatible = prefix.every((x) => x === 0);
+  const mapped = prefix.every((x, i) => (i === 5 ? x === 0xffff : x === 0));
+  const translated = prefix.every((x, i) => (i === 4 ? x === 0xffff : x === 0));
+  const nat64 = g[0] === 0x64 && g[1] === 0xff9b && prefix.slice(2).every((x) => x === 0);
+  if (compatible || mapped || translated || nat64) return privateV4(embedded);
+  // Other 64:ff9b subprefixes are local-use NAT64 prefixes, not the global well-known prefix.
+  if (g[0] === 0x64 && g[1] === 0xff9b) return true;
+  if (g[0] === 0x2002) return privateV4(v4FromPair(g[1]!, g[2]!)); // 6to4 embeds IPv4 in bits 16-47
+  return false;
+}
+
+const LOCAL_SUFFIX = /\.(local|internal|lan|home\.arpa|localhost)$/i;
+const SPECIAL_HOSTS = new Set(["local", "internal", "lan", "home.arpa", "localhost"]);
+
+/** Special-use names that never point at public content, with or without a leading label. */
+export function localHostname(host: string): boolean {
+  return SPECIAL_HOSTS.has(host) || LOCAL_SUFFIX.test(host);
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  }) as Promise<T>;
+}
+
+/**
+ * Normalize a URL and refuse anything that is not a public web address on a standard port. Every
+ * redirect target must pass through here again. DNS is resolved before the request; a determined
+ * rebinding attack between resolution and connection is not fully preventable with the runtime fetch.
+ */
+export async function assertPublicUrl(raw: string, lookup: (host: string) => Promise<{ address: string }[]> = defaultLookup): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("blocked: not a public http(s) URL");
+  }
+  if (parsed.username || parsed.password) throw new Error("blocked: credentials in the URL");
+  const normalized = normalizeUrl(raw);
+  if (!normalized) throw new Error("blocked: not a public http(s) URL");
+  const u = new URL(normalized);
+  if (u.port !== "" && u.port !== "80" && u.port !== "443") throw new Error("blocked: only ports 80 and 443 are allowed");
+  const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host || localHostname(host)) throw new Error("blocked: local hostname");
+  let addrs: { address: string }[];
+  try {
+    addrs = await withTimeout(lookup(host), 5_000, "blocked: DNS lookup timed out");
+  } catch (err) {
+    const message = (err as Error).message;
+    throw new Error(message.startsWith("blocked:") ? message : `blocked: cannot resolve ${clip(host, 100)}`);
+  }
+  if (!addrs.length) throw new Error("blocked: host did not resolve");
+  for (const a of addrs) if (privateAddress(a.address)) throw new Error("blocked: address is private, loopback or link-local");
+  return u;
+}
+
+const codePoint = (n: number): string => (Number.isInteger(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : "");
+
+/** Fold a small set of HTML entities; page text is for term overlap only, never displayed. */
+export function htmlToText(html: string): string {
+  return html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, h: string) => codePoint(Number.parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d: string) => codePoint(Number(d)))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const READABLE = /^(text\/html|application\/xhtml\+xml|text\/plain|text\/markdown)\b/i;
+const TEXT_ANY = /^text\/[a-z0-9.+-]+\b/i;
+
+async function readCapped(res: Response, maxBytes: number): Promise<{ bytes: number; text: string }> {
+  const reader = res.body?.getReader();
+  if (!reader) return { bytes: 0, text: "" };
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    const room = maxBytes - bytes;
+    if (room <= 0) {
+      await reader.cancel();
+      break;
+    }
+    const piece = value.length > room ? value.slice(0, room) : value;
+    chunks.push(piece);
+    bytes += piece.length;
+    if (piece.length < value.length) {
+      await reader.cancel();
+      break;
+    }
+  }
+  const joined = new Uint8Array(bytes);
+  let at = 0;
+  for (const c of chunks) {
+    joined.set(c, at);
+    at += c.length;
+  }
+  return { bytes, text: new TextDecoder().decode(joined) };
+}
+
+/** Fetch one public page with manual redirects, a hard timeout and a byte cap. It never stores the body. */
+export async function fetchPage(raw: string, deps: FetchDeps = {}): Promise<FetchedPage> {
+  const request = deps.request ?? ((url: string, init: RequestInit) => fetch(url, init));
+  const lookup = deps.lookup ?? defaultLookup;
+  const timeoutMs = deps.timeoutMs ?? RETRIEVAL.timeoutMs;
+  const maxBytes = deps.maxBytes ?? RETRIEVAL.maxBytes;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let current = raw;
+  try {
+    for (let hop = 0; hop <= RETRIEVAL.maxRedirects; hop++) {
+      let u: URL;
+      try {
+        u = await assertPublicUrl(current, lookup);
+      } catch (err) {
+        return { url: raw, finalUrl: null, status: null, contentType: null, bytes: 0, text: null, error: (err as Error).message, blocked: true };
+      }
+      let res: Response;
+      try {
+        res = await request(u.toString(), {
+          redirect: "manual",
+          signal: controller.signal,
+          headers: { "user-agent": "VicBot/1.0 (local research check)", accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1" },
+        });
+      } catch (err) {
+        const aborted = controller.signal.aborted;
+        return {
+          url: raw,
+          finalUrl: u.toString(),
+          status: null,
+          contentType: null,
+          bytes: 0,
+          text: null,
+          error: aborted ? `timed out after ${Math.round(timeoutMs / 1000)}s` : `request failed: ${clip((err as Error).message, 200)}`,
+          blocked: false,
+        };
+      }
+      const status = res.status;
+      const contentType = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase() || null;
+      if (status >= 300 && status < 400) {
+        const location = res.headers.get("location");
+        if (!location) return { url: raw, finalUrl: u.toString(), status, contentType, bytes: 0, text: null, error: `HTTP ${status} without a Location header`, blocked: false };
+        if (hop === RETRIEVAL.maxRedirects) return { url: raw, finalUrl: u.toString(), status, contentType, bytes: 0, text: null, error: "too many redirects", blocked: false };
+        current = new URL(location, u).toString();
+        continue;
+      }
+      if (status < 200 || status >= 300) {
+        return { url: raw, finalUrl: u.toString(), status, contentType, bytes: 0, text: null, error: `HTTP ${status}`, blocked: false };
+      }
+      if (!contentType || !(READABLE.test(contentType) || TEXT_ANY.test(contentType))) {
+        return { url: raw, finalUrl: u.toString(), status, contentType, bytes: 0, text: null, error: null, blocked: false };
+      }
+      const body = await readCapped(res, maxBytes);
+      const text = (contentType.includes("html") ? htmlToText(body.text) : body.text.replace(/\s+/g, " ").trim()).slice(0, RETRIEVAL.maxTextChars);
+      return { url: raw, finalUrl: u.toString(), status, contentType, bytes: body.bytes, text, error: null, blocked: false };
+    }
+    return { url: raw, finalUrl: null, status: null, contentType: null, bytes: 0, text: null, error: "too many redirects", blocked: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Lexical overlap between a claim's distinctive terms and a page; null when the claim has no terms. */
+export function termOverlap(claim: string, pageText: string): { share: number; matched: string[]; total: number } {
+  const clean = claim
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/\[\^?\d+\]/g, " ");
+  const want = [...terms(clean)].slice(0, 24);
+  if (!want.length) return { share: 0, matched: [], total: 0 };
+  const hay = pageText.toLowerCase();
+  const matched = want.filter((t) => hay.includes(t) || hay.includes(`${t}s`));
+  return { share: matched.length / want.length, matched, total: want.length };
+}
+
+export type PageFetcher = (url: string) => Promise<FetchedPage>;
+
+function pageFor(url: string, err: Error): FetchedPage {
+  return { url, finalUrl: null, status: null, contentType: null, bytes: 0, text: null, error: clip(err.message, 200), blocked: false };
+}
+
+/**
+ * The check itself. A page counts when it returned a 2xx response, regardless of whether its text was
+ * readable. Term overlap is reported but never changes pass/fail.
+ */
+export async function retrievalCheck(task: Pick<Task, "id" | "result">, check: Extract<Check, { kind: "retrieval" }>, fetcher: PageFetcher = fetchPage): Promise<{ ok: boolean; detail: string }> {
+  const found = claimsForAnswer(task.result ?? "", task.id);
+  const claimsByUrl = new Map<string, string[]>();
+  for (const claim of found.claims) {
+    for (const url of claim.sources) {
+      const list = claimsByUrl.get(url) ?? [];
+      if (!list.includes(claim.text)) list.push(claim.text);
+      claimsByUrl.set(url, list);
+    }
+  }
+  const urls = [...claimsByUrl.keys()];
+  if (!urls.length) return { ok: false, detail: "no cited URLs were found in the final answer, so there is nothing to retrieve" };
+  const maxPages = Math.min(RETRIEVAL.maxPages, Math.max(1, check.maxPages ?? 8));
+  const checked = urls.slice(0, maxPages);
+  const pages = await Promise.all(
+    checked.map(async (url) => {
+      try {
+        return await fetcher(url);
+      } catch (err) {
+        return pageFor(url, err as Error);
+      }
+    }),
+  );
+  const reached = pages.filter((p) => p.status !== null && p.status >= 200 && p.status < 300);
+  const pct = Math.round((reached.length / checked.length) * 100);
+  const min = Math.round(check.minCoverage * 100);
+  const failures = pages.filter((p) => !(p.status !== null && p.status >= 200 && p.status < 300));
+  const readable = pages.filter((p) => p.text !== null);
+  let compared = 0;
+  let low = 0;
+  for (const page of readable) {
+    const shares = (claimsByUrl.get(page.url) ?? [])
+      .map((claim) => termOverlap(claim, page.text!))
+      .filter((o) => o.total > 0)
+      .map((o) => o.share);
+    if (!shares.length) continue;
+    compared += 1;
+    if (Math.max(...shares) < RETRIEVAL.lowTerms) low += 1;
+  }
+  const notes = [
+    `${reached.length}/${checked.length} cited page(s) returned a 2xx response (${pct}%${min ? ` vs ${min}% minimum` : ""})`,
+    `retrieval only, not entailment`,
+    urls.length > checked.length ? `checked the first ${checked.length} of ${urls.length} cited URLs` : "",
+    failures.length
+      ? `failed: ${failures
+          .slice(0, 3)
+          .map((p) => `${clip(p.url, 120)} (${p.error ?? (p.status ? `HTTP ${p.status}` : "no response")})`)
+          .join("; ")}${failures.length > 3 ? `; and ${failures.length - 3} more` : ""}`
+      : "",
+    readable.length
+      ? compared
+        ? low
+          ? `lexical overlap with the claim was low (<${Math.round(RETRIEVAL.lowTerms * 100)}%) on ${low} of ${compared} readable page(s); that is a review signal, not proof`
+          : `lexical overlap was at least ${Math.round(RETRIEVAL.lowTerms * 100)}% on all ${compared} readable page(s); this is not proof of support`
+        : "readable pages had no distinctive claim terms to compare"
+      : "no readable text pages; only reachability was checked",
+  ].filter(Boolean);
+  return { ok: reached.length / checked.length + 1e-9 >= check.minCoverage, detail: notes.join("; ") };
+}

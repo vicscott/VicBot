@@ -1,25 +1,54 @@
+import { existsSync, writeFileSync } from "node:fs";
+import { promptsForTurn } from "../attachments";
+import { browserEnabled, grantBrowser, revokeBrowserRun } from "../browser";
 import { LIMITS } from "../config";
 import { buildBundle } from "../context/bundle";
 import { project } from "../context/project";
+import { observationRecord, suppliedContext } from "../evidence";
+import type { Installed } from "../harness/registry";
+import type { ServeRole } from "../harness/types";
+import { fetchPage, type PageFetcher } from "../retrieval";
 import { db, newId } from "../store";
+import { parseSupportReview, prepareSupport, scoreSupport, supportPrompt, type SupportCheck, type SupportOutcome } from "../support";
 import { pick, propose as proposeTemplate, score } from "../templates";
-import { STATUSES, type Brief, type Check, type InboxEvent, type Note, type Role, type Run, type RunPurpose, type Status, type Task, type Verdict } from "../types";
+import { STATUSES, type Brief, type Check, type InboxEvent, type Note, type Role, type Run, type RunPurpose, type SnapshotChanges, type Status, type Task, type Verdict } from "../types";
 import { kick } from "../wake/kick";
 import { remember } from "../wake/memory";
+import { watchBaselineExtra } from "../watch";
 import { changedArtifacts, takeBaseline, type Baseline } from "./baseline";
-import { charge, remaining, reserve } from "./budget";
-import { execute } from "./execute";
+import { briefChanged, captureBrief } from "./brief";
+import { charge, remaining } from "./budget";
+import { admitRun, withAdmission } from "./spend";
+import { execute, type Executed } from "./execute";
 import { briefText, handoff } from "./handoff";
 import { hostQuiet, hostSay, openCard } from "./host";
-import { interrupted } from "./live";
+import { clearReservedNotes, interrupted, markShutdownAbort, registerScan, releaseNoteReservation, reserveNote, scansBlocked } from "./live";
 import { coordinate, createChildren } from "./plan";
-import { policyFor, selectHarness } from "./policy";
+import { researchPlan, researchTemplate, type ResearchPart } from "./research";
+import { noHarnessHint, noHarnessReason, policyFor, selectHarness } from "./policy";
 import { sessionDir, strictResume } from "./session";
 import { settle } from "./settle";
+import type { CaptureResult } from "./snapshot";
+import { captureSnapshotAsync, observeChangesAsync } from "./snapshot-async";
 import { clearVerdict, readVerdict, stripVerdict } from "./verdict";
 import { verify } from "./verify";
 
 const OPEN: Status[] = STATUSES.filter((s) => s !== "cancelled");
+
+/**
+ * Test-only pause after the post-run shutdown check and before scan registration. It makes the
+ * narrow shutdown race deterministic: the process can receive SIGTERM while this turn is between
+ * deciding to rescan and owning an abort handle. Production never sets the variable.
+ */
+async function holdBeforeRescanRegistration(): Promise<void> {
+  const barrier = process.env.VICBOT_SNAPSHOT_TEST_RESCAN_GATE;
+  if (!barrier) return;
+  try {
+    writeFileSync(`${barrier}.started`, String(process.pid));
+  } catch {}
+  const end = Date.now() + 30_000;
+  while (!existsSync(`${barrier}.release`) && Date.now() < end) await Bun.sleep(10);
+}
 
 interface TurnCtx {
   notes: Note[];
@@ -28,6 +57,24 @@ interface TurnCtx {
   origin?: RunPurpose;
   priorFinal?: string | null;
   baseline?: Baseline | null;
+}
+
+/**
+ * Usage is evidence, not an estimate. A run that reported nothing is marked unknown rather than
+ * described as free, and a partly rejected report says so in the transcript.
+ */
+function recordUsageNotice(taskId: string, runId: string, ex: Executed, maxCost: number): void {
+  if (!ex.usageEvents) {
+    db().event(taskId, runId, {
+      kind: "notice",
+      text: `The harness reported no usage for this run. Its cost and tokens are unknown, and the $${maxCost.toFixed(2)} cost ceiling could not be checked against reported usage.`,
+    });
+  } else if (ex.usageIssues.length) {
+    db().event(taskId, runId, {
+      kind: "notice",
+      text: `Some reported usage was rejected (${ex.usageIssues.join("; ")}). Totals include only accepted values, so this run's spend may be undercounted.`,
+    });
+  }
 }
 
 const ASK: Record<RunPurpose, string> = {
@@ -60,6 +107,11 @@ function short(text: string, n = 600): string {
   return text.length > n ? text.slice(0, n - 1) + "…" : text;
 }
 
+/** A rescan that could not finish is an incomplete record, never an empty clean tree. */
+function incompleteChanges(reason: string): SnapshotChanges {
+  return { observedAt: Date.now(), complete: false, reason, added: 0, modified: 0, deleted: 0, paths: [], truncated: false };
+}
+
 /** One job: a batch of inbox events for one task. Decides the purpose of the next turn and runs it. */
 export async function wake(taskId: string, batch: InboxEvent[]): Promise<void> {
   const store = db();
@@ -74,6 +126,10 @@ export async function wake(taskId: string, batch: InboxEvent[]): Promise<void> {
   if (!work.length || !task.route || task.status === "waiting_child") return;
   const start = work.find((e) => e.kind === "start");
   const rework = work.find((e) => e.kind === "rework");
+  // Boot requeues a claimed start when the process died, then adds a recover event for a task that
+  // had reached a run. The start is still useful for its context blocks, but it must not choose the
+  // work purpose again: the task already ran, and boot recovery is a continue with a restart note.
+  const startIntent = work.some((e) => e.kind === "recover") ? undefined : start;
   const ctx: TurnCtx = { notes: [], extra: [], initiator: "engine" };
   for (const e of work) {
     if (typeof e.payload.initiator === "string") ctx.initiator = e.payload.initiator;
@@ -83,17 +139,51 @@ export async function wake(taskId: string, batch: InboxEvent[]): Promise<void> {
     if (e.kind === "recover") ctx.extra.push({ name: "recover", text: "## Restart\nVicBot restarted while this task was running. Check the working root for what was already done before you continue." });
   }
   if (rework) ctx.extra.push({ name: "rework", text: String(rework.payload.block ?? ""), source: "checks" });
+  // Engine-provided context (a paper intake's exact records, for example). The API never sets this;
+  // submit() does, and every block stays bounded and labeled as untrusted by buildBundle.
+  let provided = Array.isArray(start?.payload.context) ? start.payload.context : [];
+  if (!provided.length && start) {
+    // A retry or renewal can enqueue a bare start. The intake blocks it was created with still
+    // apply, so restore them from the durable inbox rather than silently dropping the records.
+    const past = store.inbox(task.id).filter((e) => e.kind === "start" && Array.isArray(e.payload.context)).at(-1);
+    provided = (past?.payload.context as unknown[] | undefined) ?? [];
+  }
+  for (const c of provided) {
+    if (!c || typeof c !== "object") continue;
+    const block = c as { name?: unknown; text?: unknown; source?: unknown };
+    if (typeof block.name !== "string" || typeof block.text !== "string" || !block.text.trim()) continue;
+    ctx.extra.push({ name: block.name.slice(0, 40), text: block.text.slice(0, 6000), ...(typeof block.source === "string" ? { source: block.source.slice(0, 40) } : {}) });
+  }
+  const parts = Array.isArray(start?.payload.parts) ? (start.payload.parts as ResearchPart[]) : [];
+  for (const p of parts) {
+    if (!p || typeof p !== "object" || typeof p.key !== "string") continue;
+    ctx.extra.push({ name: `research-${p.key}`, text: `## Research part ${p.key}: ${p.title ?? ""}\n${p.result ?? "(no answer)"}`, source: "engine" });
+  }
+  const previousId = start && typeof start.payload.baselineTaskId === "string" ? start.payload.baselineTaskId : null;
+  const baseline = watchBaselineExtra(task.meta, previousId ? store.task(previousId) : null);
+  if (baseline) ctx.extra.push(baseline);
+  if (startIntent && task.meta.research === "1" && (startIntent.payload.chair || !store.children(task.id).some((k) => k.planKey))) {
+    const plan = researchPlan(task);
+    const template = researchTemplate(task);
+    store.event(task.id, null, {
+      kind: "notice",
+      text: `Research plan (${template.label}): ${plan.map((p) => p.key).join(", ")}; the final answer is synthesized and citation-checked.`,
+    });
+    createChildren(task, plan);
+    return;
+  }
   let purpose: RunPurpose;
-  if (start && (start.payload.chair || (task.shape === "orchestrated" && !store.children(task.id).some((k) => k.planKey)))) {
+  if (startIntent && (startIntent.payload.chair || (task.shape === "orchestrated" && !store.children(task.id).some((k) => k.planKey)))) {
     purpose = "chair";
-    if (start.payload.evidence) ctx.extra.push({ name: "evidence", text: String(start.payload.evidence), source: "engine" });
-  } else if (start) purpose = task.role === "tune" ? "tune" : "work";
+    if (startIntent.payload.evidence) ctx.extra.push({ name: "evidence", text: String(startIntent.payload.evidence), source: "engine" });
+  } else if (startIntent) purpose = task.role === "tune" ? "tune" : "work";
   else if (rework) purpose = "rework";
   else purpose = "continue";
   for (const n of store.notes(task.id, "queued")) {
     const read = store.moveNote(n.id, "queued", "read");
     if (!read) continue;
     ctx.notes.push(read);
+    reserveNote(task.id, n.id);
     store.event(task.id, null, { kind: "steer", noteId: n.id, text: n.text, phase: "read" });
   }
   if (purpose === "continue" && !ctx.notes.length && !ctx.extra.length) return;
@@ -105,60 +195,208 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
   const origin = ctx.origin ?? purpose;
   const role: Role = origin === "chair" ? "chair" : task.role;
   const serveRole = origin === "chair" ? "chair" : role === "tune" ? "tune" : "worker";
+  // A turn starts because the task is being resumed or routed onward, so every card that asked
+  // about the state it is leaving is stale. Retire them before any early return below can park the
+  // task in a different state. Proposal and idea cards are not included: they act on a finished
+  // result and re-check the task's status when answered, so keeping them open is deliberate.
+  for (const kind of ["route", "question", "approval", "blocked", "budget"] as const) store.expireCards(task.id, kind);
+  // A once-read message must not vanish when this turn cannot start a run. Put it back so a later
+  // resume (after a budget extension, or once a harness is installed) still delivers it.
+  const releaseNotes = () => {
+    for (const n of ctx.notes) {
+      store.moveNote(n.id, "read", "queued");
+      releaseNoteReservation(task.id, n.id);
+    }
+  };
+  let delivered = false;
+  try {
+  if (scansBlocked()) {
+    markShutdownAbort(task.id);
+    releaseNotes();
+    return;
+  }
   const h = selectHarness({ route: task.route!, effort: task.effort, role: serveRole, designated: task.designated, web: task.web });
   if (!h) {
-    const why = task.designated ? `@${task.designated} is not installed or not available` : `no available harness serves ${task.route}/${task.effort}`;
+    const gap = { route: task.route!, effort: task.effort, role: serveRole as ServeRole, designated: task.designated };
+    const why = noHarnessReason(gap);
+    const hint = noHarnessHint(gap) ?? "Install one, or pick another route.";
     store.transition(task.id, OPEN, "needs_route", {}, why);
-    hostSay(`#${task.id} is waiting: ${why}. Install one, or pick another route.`, task.id);
+    hostSay(`#${task.id} is waiting: ${why}. ${hint}`, task.id);
+    releaseNotes();
     return;
   }
   const harnessId = h.manifest.id;
   const root = rootOf(task);
-  const res = reserve(root, task.effort);
-  if (!res) return blockOnBudget(task, "the task's budget is used up");
-  const trust = origin === "chair" || role === "tune" ? "read" : task.trust;
-  const web = !!task.web && h.manifest.capabilities.web;
-  if (task.web && !web && purpose === "work") store.event(task.id, null, { kind: "notice", text: `This task needs current facts, but ${harnessId} has no web search. The answer will rely on what the model already knows.` });
-  const policy = policyFor(task.effort, trust, res, web);
-  const continuing = purpose === "continue" || purpose === "rework" || purpose === "verdict";
-  const plan = strictResume(task, h, continuing);
-  if (plan.kind === "recovery") store.event(task.id, null, { kind: "session", id: plan.session.id, state: "lost", note: plan.note });
-  const template = pick(role);
-  const bundle = buildBundle({
-    task,
-    template,
-    kind: plan.kind,
-    ask: ASK[purpose],
-    notes: ctx.notes,
-    extra: ctx.extra,
-    lastResult: task.result ?? lastWorkRun(task.id)?.final ?? null,
-    remaining: remaining(root),
+  const admission = admitRun(root, task.effort, { owner: task.id });
+  const res = admission.reserve;
+  if (!res) {
+    releaseNotes();
+    if (admission.reason === "daily-cap" || admission.reason === "daily-cap-config") return blockOnDailyCap(task, admission.detail);
+    return blockOnBudget(task, "the task's budget is used up");
+  }
+  const prepared = withAdmission(admission, () => {
+    const trust = origin === "chair" || role === "tune" ? "read" : task.trust;
+    const web = !!task.web && h.manifest.capabilities.web;
+    if (task.web && !web && purpose === "work") store.event(task.id, null, { kind: "notice", text: `This task needs current facts, but ${harnessId} has no web search. The answer will rely on what the model already knows.` });
+    const policy = policyFor(task.effort, trust, res, web);
+    const continuing = purpose === "continue" || purpose === "rework" || purpose === "verdict";
+    const plan = strictResume(task, h, continuing);
+    if (plan.kind === "recovery") store.event(task.id, null, { kind: "session", id: plan.session.id, state: "lost", note: plan.note });
+    // A read-trust run can only reach the browser when its harness can still run a command under a
+    // read-only policy. omp and pi drop bash from their read tool set; codex's read-only sandbox keeps
+    // command execution. Without one, skip the grant rather than promise a tool the run cannot use.
+    const browserTask = serveRole === "worker" && browserEnabled(task);
+    const browserCapable = browserTask && (trust !== "read" || h.manifest.capabilities.sandbox.includes("read-only"));
+    if (browserTask && !browserCapable) {
+      store.event(task.id, null, { kind: "notice", text: `${harnessId} cannot run commands at read trust, so this run has no read-only browser. Grant workspace trust, or designate a harness with a read-only sandbox.` });
+    }
+    const template = pick(role);
+    const bundle = buildBundle({
+      task,
+      template,
+      kind: plan.kind,
+      ask: ASK[purpose],
+      notes: ctx.notes,
+      extra: ctx.extra,
+      lastResult: task.result ?? lastWorkRun(task.id)?.final ?? null,
+      remaining: remaining(root),
+      attachments: promptsForTurn(root.id),
+      browser: browserCapable,
+    });
+    const proj = project(bundle, h.manifest);
+    // The run row is written only when the capture succeeds and the task moves to working. Other-
+    // wise a scan in progress would be visible as a running run while the task is still resting.
+    const run: Run = {
+      id: newId("r_"),
+      taskId: task.id,
+      harness: harnessId,
+      sessionId: plan.session.id,
+      purpose,
+      effort: task.effort,
+      trust,
+      status: "running",
+      outcome: null,
+      initiator: ctx.initiator,
+      toolCalls: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cost: 0 },
+      usageReported: false,
+      usageEvents: 0,
+      usageIssues: [],
+      usageCostReported: false,
+      reservedCostUsd: res.cost,
+      harnessStarted: false,
+      templateRole: role,
+      templateVersion: template.version,
+      templateHash: template.hash,
+      promptKind: plan.kind,
+      brief: captureBrief(task),
+      verdict: null,
+      verdictSource: null,
+      final: null,
+      startedAt: Date.now(),
+      endedAt: null,
+    };
+    return { trust, policy, plan, browserTask, browserCapable, template, bundle, proj, run };
   });
-  const proj = project(bundle, h.manifest);
-  const run: Run = store.putRun({
-    id: newId("r_"),
-    taskId: task.id,
-    harness: harnessId,
-    sessionId: plan.session.id,
-    purpose,
-    effort: task.effort,
-    trust,
-    status: "running",
-    outcome: null,
-    initiator: ctx.initiator,
-    toolCalls: 0,
-    usage: { input: 0, output: 0, cacheRead: 0, cost: 0 },
-    templateRole: role,
-    templateVersion: template.version,
-    templateHash: template.hash,
-    promptKind: plan.kind,
-    verdict: null,
-    verdictSource: null,
-    final: null,
-    startedAt: Date.now(),
-    endedAt: null,
-  });
-  if (!store.transition(task.id, OPEN, "working", { harness: harnessId }, `${purpose} on ${harnessId}`)) return;
+  const { trust, policy, plan, browserTask, browserCapable, template, bundle, proj, run } = prepared;
+  let captured: CaptureResult | null = null;
+  try {
+    // Capture before the task leaves its resting state and before clearVerdict() touches the folder.
+    // The cwd lease is held by this turn, and the scan runs on a worker so health checks, cancellation
+    // and unrelated tasks stay responsive while a large tree is read.
+    const snapshotWanted = task.snapshot === true && (purpose === "work" || purpose === "continue" || purpose === "rework" || purpose === "verdict");
+    // A cancel or interrupt can land while the worker is scanning. The task state is the authority:
+    // end this run without starting a harness, and never turn that into a blocked card.
+    const stopBeforeHarness = (): string | null => {
+      const status = store.task(task.id)?.status;
+      const outcome = status === "cancelled" ? "cancelled" : interrupted.has(task.id) ? "interrupted" : null;
+      if (!outcome) return null;
+      interrupted.delete(task.id);
+      // No harness started, so the ended row must not hold the admitted cost against the daily guard.
+      Object.assign(run, { status: "ended", outcome, endedAt: Date.now(), reservedCostUsd: 0, harnessStarted: false });
+      store.putRun(run);
+      admission.release();
+      store.event(task.id, run.id, { kind: "run", runId: run.id, phase: "end", harness: harnessId, purpose, outcome });
+      releaseNotes();
+      return outcome;
+    };
+    if (snapshotWanted && scansBlocked()) {
+      interrupted.add(task.id);
+      markShutdownAbort(task.id);
+      stopBeforeHarness();
+      return;
+    }
+    if (snapshotWanted) {
+      const controller = new AbortController();
+      const unregister = registerScan(task.id, () => controller.abort());
+      if (!unregister) {
+        interrupted.add(task.id);
+        markShutdownAbort(task.id);
+        stopBeforeHarness();
+        return;
+      }
+      try {
+        try {
+          captured = await captureSnapshotAsync(task, run.id, {}, controller.signal);
+        } catch (err) {
+          if (stopBeforeHarness()) return;
+          admission.release();
+          throw err;
+        }
+        run.snapshot = captured.ref;
+        if (scansBlocked()) interrupted.add(task.id);
+        if (stopBeforeHarness()) return;
+        store.ledger({ taskId: task.id, runId: run.id, action: "snapshot.capture", initiator: ctx.initiator, device: null, detail: { files: captured.ref.files, dirs: captured.ref.dirs, bytes: captured.ref.bytes, excluded: captured.ref.excluded } });
+      } catch (err) {
+        const reason = `could not capture ${task.cwd} before the run: ${(err as Error).message}. Nothing ran.`;
+        run.status = "ended";
+        run.outcome = "snapshot-failed";
+        run.endedAt = Date.now();
+        run.snapshotError = reason;
+        // No harness started; the failed capture must not hold the admitted cost against the guard.
+        run.reservedCostUsd = 0;
+        run.harnessStarted = false;
+        store.putRun(run);
+        admission.release();
+        store.event(task.id, run.id, { kind: "error", text: reason });
+        store.ledger({ taskId: task.id, runId: run.id, action: "snapshot.fail", initiator: ctx.initiator, device: null, detail: { reason } });
+        // Settle first so the notes still marked read are not turned into an immediate wake-up by
+        // settle()'s final-status note delivery; release them afterwards so they survive the block.
+        settle(task.id, "blocked", reason);
+        releaseNotes();
+        openCard({
+          taskId: task.id,
+          kind: "blocked",
+          title: `#${task.id} could not take a workspace snapshot`,
+          body: `${reason}\n\nFree space or reduce the folder, retry, or retry without snapshots. A successful capture lists excluded folders (VCS metadata and dependency caches) in \`vic snapshots ${task.id} --run <run>\`.`,
+          options: [{ id: "retry", label: "Try again" }, { id: "no-snapshot", label: "Retry without snapshots" }, { id: "close", label: "Close it" }],
+          allowText: true,
+        });
+        return;
+      } finally {
+        unregister();
+      }
+    }
+    const moved = withAdmission(admission, () => {
+      if (!store.transition(task.id, OPEN, "working", { harness: harnessId }, `${purpose} on ${harnessId}`)) return false;
+      // The notes are now part of this run's prompt. A later cancel must not withdraw them or release
+      // attachments that the run has already consumed.
+      clearReservedNotes(task.id);
+      delivered = true;
+      // The row is persisted only now, on the way into the harness. Earlier ends record false.
+      run.harnessStarted = true;
+      store.putRun(run);
+      return true;
+    });
+    if (!moved) {
+      releaseNotes();
+      admission.release();
+      return;
+    }
+    admission.release();
+  } finally {
+    admission.release();
+  }
   store.event(task.id, run.id, { kind: "run", runId: run.id, phase: "start", harness: harnessId, purpose, promptKind: plan.kind, templateHash: template.hash });
   store.event(task.id, run.id, { kind: "context", promptKind: plan.kind, chars: (proj.system?.length ?? 0) + proj.prompt.length, stableChars: proj.stableChars, cut: bundle.cut });
   if (purpose === "work" && trust !== "read" && !h.manifest.capabilities.sandbox.length) {
@@ -168,21 +406,93 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
   const baseline = ctx.baseline ?? (purpose === "work" || purpose === "continue" || purpose === "rework" ? takeBaseline(task) : null);
   clearVerdict(task.cwd);
   const started = Date.now();
-  const ex = await execute(task, h, run, { runId: run.id, cwd: task.cwd, system: proj.system, prompt: proj.prompt, policy, resume: plan.resume, sessionDir: sessionDir(task, harnessId) }, policy, plan.session);
+  // A worker run gets the task's browser, if the person enabled it. The token is bound to this run
+  // and task; reviewer and chair runs never receive one. One ceiling covers the harness and the
+  // browser: each side sees the other's live count and execute sees the browser's spent actions.
+  const browser = browserCapable
+    ? grantBrowser({ taskId: task.id, runId: run.id, act: trust !== "read", limit: policy.maxToolCalls, harnessCalls: () => run.toolCalls })
+    : null;
+  const ex = await execute(
+    task,
+    h,
+    run,
+    { runId: run.id, cwd: task.cwd, system: proj.system, prompt: proj.prompt, policy, resume: plan.resume, sessionDir: sessionDir(task, harnessId), env: browser?.env },
+    policy,
+    plan.session,
+    browser?.spent,
+  );
+  ex.toolCalls += revokeBrowserRun(run.id);
+  if (captured) {
+    // The diff is what a scan observed after the run, not proof the harness made every change. It
+    // is recorded even for a cancelled or failed run: partial edits are exactly what a person wants
+    // to see. An unscannable tree leaves an explicit incomplete change record.
+    let changes: SnapshotChanges;
+    if (scansBlocked()) {
+      // Do not let the run reach a terminal verdict without its change record. Remaining in
+      // `working` makes boot emit a recover event; the next turn can rescan and reconcile instead
+      // of the task silently finishing with an incomplete diff.
+      interrupted.add(task.id);
+      changes = incompleteChanges("the daemon is shutting down; the rescan was not started");
+    } else {
+      await holdBeforeRescanRegistration();
+      const controller = new AbortController();
+      const unregister = registerScan(task.id, () => controller.abort());
+      if (!unregister) {
+        interrupted.add(task.id);
+        changes = incompleteChanges("the daemon is shutting down; the rescan was not started");
+      } else {
+        try {
+          changes = await observeChangesAsync(captured.manifest, {}, controller.signal);
+        } catch (err) {
+          changes = incompleteChanges(`the rescan could not finish: ${(err as Error).message}`);
+        } finally {
+          unregister();
+        }
+      }
+    }
+    captured.ref.changes = changes;
+    run.snapshot = captured.ref;
+    store.putRun(run);
+    store.ledger({
+      taskId: task.id,
+      runId: run.id,
+      action: "snapshot.changes",
+      initiator: ctx.initiator,
+      device: null,
+      detail: { complete: changes.complete, added: changes.added, modified: changes.modified, deleted: changes.deleted },
+    });
+  }
 
   const fresh = store.task(task.id)!;
   const rootNow = rootOf(fresh);
-  store.patchTask(rootNow.id, { used: charge(rootNow, { toolCalls: ex.toolCalls, minutes: ex.minutes, cost: ex.usage.cost }) });
-  const after = store.patchTask(task.id, {
-    tokens: fresh.tokens + ex.usage.input + ex.usage.output,
-    inputTokens: fresh.inputTokens + ex.usage.input,
-    cacheRead: fresh.cacheRead + ex.usage.cacheRead,
-    cost: fresh.cost + ex.usage.cost,
-  })!;
+  const after = fresh;
   const endRun = (outcome: string, verdict: Verdict | null = null, source: Run["verdictSource"] = null) => {
-    Object.assign(run, { status: "ended", outcome, toolCalls: ex.toolCalls, usage: ex.usage, final: ex.final, endedAt: Date.now(), verdict, verdictSource: source });
+    Object.assign(run, {
+      status: "ended",
+      outcome,
+      toolCalls: ex.toolCalls,
+      usage: ex.usage,
+      usageReported: ex.usageEvents > 0,
+      usageEvents: ex.usageEvents,
+      usageIssues: ex.usageIssues,
+      usageCostReported: ex.usageCostReported,
+      final: ex.final,
+      endedAt: Date.now(),
+      verdict,
+      verdictSource: source,
+    });
     store.putRun(run);
+    // Charge only after the run is marked ended. A live view of the task while the run was
+    // running added the run's counters to these totals; charging first would count them twice.
+    store.patchTask(rootNow.id, { used: charge(rootNow, { toolCalls: ex.toolCalls, minutes: ex.minutes, cost: ex.usage.cost }) });
+    store.patchTask(task.id, {
+      tokens: fresh.tokens + ex.usage.input + ex.usage.output,
+      inputTokens: fresh.inputTokens + ex.usage.input,
+      cacheRead: fresh.cacheRead + ex.usage.cacheRead,
+      cost: fresh.cost + ex.usage.cost,
+    });
     store.event(task.id, run.id, { kind: "run", runId: run.id, phase: "end", harness: harnessId, purpose, outcome });
+    recordUsageNotice(task.id, run.id, ex, policy.maxCost);
     store.ledger({ taskId: task.id, runId: run.id, action: "run.end", initiator: ctx.initiator, device: null, detail: { outcome, toolCalls: ex.toolCalls, input: ex.usage.input, cacheRead: ex.usage.cacheRead, cost: ex.usage.cost } });
   };
 
@@ -195,6 +505,8 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
   if (ex.limit) {
     endRun(ex.limit.reason);
     store.event(task.id, run.id, { kind: "limit", reason: ex.limit.reason, text: ex.limit.text });
+    if (ex.limit.reason === "usage") return blockOnUsage(store.task(task.id) ?? after, ex.limit.text);
+    if (ex.limit.reason === "auth") return blockOnAuth(store.task(task.id) ?? after, harnessId, ex.limit.text);
     return blockOnBudget(after, ex.limit.text);
   }
   if (ex.trip) {
@@ -220,9 +532,13 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
   endRun(verdict.decision, verdict, read.source);
   store.event(task.id, run.id, { kind: "verdict", decision: verdict.decision, reason: verdict.reason, source: read.source });
   if (read.source !== "file") store.ledger({ taskId: task.id, runId: run.id, action: "verdict.fallback", initiator: "engine", device: null, detail: { source: read.source, note: read.note ?? null } });
-  for (const m of verdict.remember ?? []) remember(task.id, m);
   const text = stripVerdict((purpose === "verdict" && ctx.priorFinal ? ctx.priorFinal : ex.final) ?? "");
   await gate(store.task(task.id)!, run, verdict, origin, baseline, text);
+  } finally {
+    // Any early return or exception before the run transitioned leaves the read notes deliverable.
+    // Once delivered, the run owns them; a later cancel must not withdraw history.
+    if (!delivered) releaseNotes();
+  }
 }
 
 async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseline: Baseline | null, final: string): Promise<void> {
@@ -250,10 +566,11 @@ async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseli
   }
   switch (v.decision) {
     case "pass": {
-      if (baseline && task.contract.artifacts.length && !changedArtifacts(task, baseline).length) {
-        const detail = `a pass was filed, but none of ${task.contract.artifacts.join(", ")} changed`;
+      const gateContract = run.brief?.contract ?? task.contract;
+      if (baseline && gateContract.artifacts.length && !changedArtifacts({ ...task, contract: gateContract }, baseline).length) {
+        const detail = `a pass was filed, but none of ${gateContract.artifacts.join(", ")} changed`;
         recordCheck(task, run, "artifacts", "file", false, detail);
-        return reworkOrEscalate(task, [{ id: "artifacts", detail }], final);
+        return reworkOrEscalate({ ...task, contract: gateContract }, [{ id: "artifacts", detail }], final);
       }
       if (store.notes(task.id, "queued").some((n) => n.mode !== "fold")) {
         store.transition(task.id, OPEN, "queued", { result: final }, "new messages arrived during the run");
@@ -267,11 +584,13 @@ async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseli
         hostQuiet(`#${task.id} will check back in ${v.wake.afterMinutes} min`, task.id);
         return;
       }
-      return finish(task, run, final);
+      await finish(task, run, final);
+      rememberAccepted(task.id, v);
+      return;
     }
     case "rework":
       recordCheck(task, run, "self", "judge", false, v.reason);
-      return reworkOrEscalate(task, [{ id: "self", detail: v.reason }], final);
+      return reworkOrEscalate({ ...task, contract: run.brief?.contract ?? task.contract }, [{ id: "self", detail: v.reason }], final);
     case "fail":
       scoreLast(task, false);
       settle(task.id, "failed", v.reason, { result: final || task.result });
@@ -289,12 +608,28 @@ async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseli
 export async function finish(task: Task, run: Run | null, result: string): Promise<void> {
   const store = db();
   if (!store.transition(task.id, OPEN, "verifying", { result })) return;
-  const { outcomes, human } = await verify(store.task(task.id)!, (check) => review(task, check, result));
+  const current = store.task(task.id)!;
+  // The verdict belongs to the brief this run was given. A contract edited after the run started
+  // must not retroactively judge work the worker never saw; the next turn uses the new contract.
+  const pinned: Task = run?.brief ? { ...current, contract: run.brief.contract } : current;
+  if (run?.brief && briefChanged(run.brief, current)) {
+    store.event(current.id, run.id, { kind: "notice", text: "The contract changed after this run started; this verdict uses the brief the run was given. The next turn uses the current contract." });
+  }
+  const { outcomes, human } = await verify(pinned, (check) => (check.kind === "support" ? supportReview(pinned, check, result) : review(pinned, check, result)));
   const now = store.task(task.id)!;
   if (now.status === "cancelled") return;
-  for (const o of outcomes) recordCheck(task, run, o.check.id, o.check.kind, o.ok, o.detail);
+  for (const o of outcomes) recordCheck(pinned, run, o.check.id, o.check.kind, o.ok, o.detail);
   const failed = outcomes.filter((o) => !o.ok);
-  if (failed.length) return reworkOrEscalate(now, failed.map((o) => ({ id: o.check.id, detail: o.detail })), result);
+  if (failed.length) {
+    const blocked = failed.find((o) => o.blocked);
+    if (blocked) {
+      // A review stopped by the host guard is not a missing or broken reviewer; it needs the
+      // guard's own card, whose retry does not pretend to fund the host.
+      if (blocked.detail.includes("daily spending guard")) return blockOnDailyCap(now, blocked.detail);
+      return blockOnReview(now, blocked.detail);
+    }
+    return reworkOrEscalate({ ...now, contract: pinned.contract }, failed.map((o) => ({ id: o.check.id, detail: o.detail })), result);
+  }
   if (human.length) {
     openCard({
       taskId: task.id,
@@ -363,6 +698,69 @@ export function escalate(task: Task, reason: string, brief?: Brief): void {
   kick();
 }
 
+/** Model-authored memory waits for acceptance: a pass that reworks, blocks or fails writes nothing. */
+export function rememberAccepted(taskId: string, verdict: Verdict): void {
+  const task = db().task(taskId);
+  if (!task || task.status !== "done") return;
+  for (const m of verdict.remember ?? []) remember(taskId, m);
+}
+
+/** A judge check that could not run blocks for a person; retrying the work cannot install a reviewer. */
+function blockOnReview(task: Task, why: string): void {
+  const body = `${why}\n\nA review needs a harness that serves the verify role and files a verdict (\`vic harness list\` shows what is installed). Check the reviewer, or edit the contract to drop the judge or support check, then choose Try again.`;
+  settle(task.id, "blocked", `review unavailable: ${why}`);
+  openCard({
+    taskId: task.id,
+    kind: "blocked",
+    title: `#${task.id} needs a review verdict`,
+    body,
+    options: [
+      { id: "retry", label: "Try again" },
+      { id: "close", label: "Close it" },
+    ],
+    allowText: true,
+  });
+}
+
+/**
+ * A harness that reports malformed usage is stopped, not trusted: the rejected amount could otherwise
+ * slip past the dollar ceiling. The task blocks with a card because retrying the same harness repeats
+ * the report; a person must fix or replace it.
+ */
+function blockOnUsage(task: Task, why: string): void {
+  settle(task.id, "blocked", `usage: ${why}`);
+  openCard({
+    taskId: task.id,
+    kind: "blocked",
+    title: `#${task.id} stopped: invalid usage`,
+    body: `${why}\n\nFix or replace the harness before trying again; the same report would stop the next run too.`,
+    options: [
+      { id: "retry", label: "Try again" },
+      { id: "close", label: "Close it" },
+    ],
+    allowText: true,
+  });
+}
+
+/**
+ * A provider that refuses the credentials blocks the task instead of asking for a verdict: the
+ * follow-up turn would hit the same refusal and turn a configuration problem into a task failure.
+ */
+function blockOnAuth(task: Task, harness: string, why: string): void {
+  settle(task.id, "blocked", `auth: ${why}`);
+  openCard({
+    taskId: task.id,
+    kind: "blocked",
+    title: `#${task.id} stopped: ${harness} credentials rejected`,
+    body: `${why}\n\nFix the API key or model for ${harness}, then try again.`,
+    options: [
+      { id: "retry", label: "Try again" },
+      { id: "close", label: "Close it" },
+    ],
+    allowText: true,
+  });
+}
+
 /** A spent budget blocks with a card. It never escalates: a bigger shape would spend more. */
 function blockOnBudget(task: Task, why: string): void {
   settle(task.id, "blocked", `budget: ${why}`);
@@ -379,76 +777,243 @@ function blockOnBudget(task: Task, why: string): void {
   });
 }
 
+/**
+ * The host's daily guard is not the task's budget. It must never offer the budget card's Extend
+ * action, which would quietly raise a limit the person set for the whole machine.
+ */
+function blockOnDailyCap(task: Task, why: string): void {
+  settle(task.id, "blocked", `daily cap: ${why}`);
+  openCard({
+    taskId: task.id,
+    kind: "blocked",
+    title: `#${task.id} is waiting for the daily spending guard`,
+    body: `${why}\n\nNothing is wrong with the task. Choose Try again after the next local day starts, or raise VICBOT_DAILY_CAP and restart the daemon first.`,
+    options: [
+      { id: "retry", label: "Try again" },
+      { id: "close", label: "Close it" },
+    ],
+    allowText: false,
+  });
+}
+
 function waitInput(task: Task, ask: string, final?: string): void {
   const store = db();
-  openCard({ taskId: task.id, kind: "question", title: `#${task.id} asks: ${short(ask, 140)}`, body: ask, options: [], allowText: true });
+  // The body is the question. Keep the title a label so the drawer, the Board and the discussion
+  // do not each render the same ask twice.
+  openCard({ taskId: task.id, kind: "question", title: `#${task.id} needs your answer`, body: ask, options: [], allowText: true });
   store.transition(task.id, OPEN, "waiting_input", final ? { result: final } : {}, short(ask, 200));
 }
 
-/** The independent review: another harness when one is installed, read trust, a fresh session. */
-async function review(task: Task, check: Extract<Check, { kind: "judge" }>, result: string): Promise<{ ok: boolean; detail: string }> {
+interface VerifyRun {
+  final: string | null;
+  harness: string;
+  /** Empty, or a parenthetical saying the worker's own harness had to review. */
+  same: string;
+  templateVersion: number;
+  run: Run;
+  started: number;
+}
+
+type VerifyAttempt = { ran: true; value: VerifyRun } | { ran: false; blocked: boolean; detail: string };
+
+/**
+ * One read-trust verify session: another harness when one is installed, a fresh session, the standard
+ * budget share. It records the run but leaves the verdict to the caller, because a support review
+ * files a <support> block rather than a work verdict.
+ */
+async function startVerifyRun(
+  current: Task,
+  checkId: string,
+  ask: string,
+  extra: { name: string; text: string; source?: string; chars?: number }[],
+  preset?: Installed,
+): Promise<VerifyAttempt> {
   const store = db();
-  const current = store.task(task.id) ?? task;
+  const latest = store.task(current.id);
+  if ((latest ?? current).status === "cancelled") {
+    return { ran: false, blocked: false, detail: "the task was cancelled; the review did not start" };
+  }
   const worker = current.harness;
-  const h = selectHarness({ route: current.route ?? "explore", effort: current.effort, role: "verify", exclude: worker ? [worker] : [], web: current.web });
-  if (!h) return { ok: true, detail: "no reviewer harness is available; the review was skipped" };
-  const res = reserve(rootOf(current), "standard");
-  if (!res) return { ok: false, detail: "no budget left for the review" };
-  const policy = policyFor("standard", "read", res, !!current.web && h.manifest.capabilities.web);
-  const template = pick("verify");
-  const artifacts = current.contract.artifacts.length ? `\nArtifacts to inspect: ${current.contract.artifacts.join(", ")}` : "";
-  const bundle = buildBundle({
-    task: current,
-    template,
-    kind: "bundle",
-    ask: ASK.verify,
-    extra: [
-      { name: "check", text: `## Check "${check.id}"\n${check.rubric}${artifacts}${worker ? `\nThe work was done by ${worker}.` : ""}` },
-      { name: "work", text: result || "(the worker gave no text answer; inspect the working root)", source: "worker" },
-    ],
+  const h = preset ?? selectHarness({ route: current.route ?? "explore", effort: current.effort, role: "verify", exclude: worker ? [worker] : [], web: current.web });
+  if (!h) {
+    const gap = { route: current.route ?? "explore", effort: current.effort, role: "verify" as const };
+    const hint = noHarnessHint(gap) ?? "Install a harness that serves the verify role, or remove the check.";
+    return {
+      ran: false,
+      blocked: true,
+      detail: `no reviewer harness is available for ${current.route ?? "explore"}/verify, so check "${checkId}" could not run: ${noHarnessReason(gap)}. ${hint}`,
+    };
+  }
+  const admission = admitRun(rootOf(current), "standard", { owner: current.id });
+  const res = admission.reserve;
+  if (!res) {
+    const detail =
+      admission.reason === "daily-cap" || admission.reason === "daily-cap-config"
+        ? `${admission.detail} The work is not failed, but the check cannot run.`
+        : "no budget left for the review; the work is not failed, but the check cannot run";
+    return { ran: false, blocked: true, detail };
+  }
+  const { policy, template, proj, session, run } = withAdmission(admission, () => {
+    const policy = policyFor("standard", "read", res, !!current.web && h.manifest.capabilities.web);
+    const template = pick("verify");
+    // A reviewer must be able to read the full answer and every supplied record; the ordinary
+    // 24k turn budget can otherwise cut exactly the material its contract refers to.
+    const bundle = buildBundle({ task: current, template, kind: "bundle", ask, extra, maxChars: 36_000 });
+    const proj = project(bundle, h.manifest);
+    const session = store.putSession({ id: newId("s_"), taskId: `${current.id}:verify`, harness: h.manifest.id, nativeId: null, cwd: current.cwd, state: "live", lostReason: null, createdAt: Date.now(), usedAt: Date.now() });
+    const run = store.putRun({
+      id: newId("r_"),
+      taskId: current.id,
+      harness: h.manifest.id,
+      sessionId: session.id,
+      purpose: "verify",
+      effort: "standard",
+      trust: "read",
+      status: "running",
+      outcome: null,
+      initiator: "engine",
+      toolCalls: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cost: 0 },
+      usageReported: false,
+      usageEvents: 0,
+      usageIssues: [],
+      usageCostReported: false,
+      reservedCostUsd: res.cost,
+      harnessStarted: true,
+      templateRole: "verify",
+      templateVersion: template.version,
+      templateHash: template.hash,
+      promptKind: "bundle",
+      brief: captureBrief(current),
+      verdict: null,
+      verdictSource: null,
+      final: null,
+      startedAt: Date.now(),
+      endedAt: null,
+    });
+    return { policy, template, proj, session, run };
   });
-  const proj = project(bundle, h.manifest);
-  const session = store.putSession({ id: newId("s_"), taskId: `${task.id}:verify`, harness: h.manifest.id, nativeId: null, cwd: current.cwd, state: "live", lostReason: null, createdAt: Date.now(), usedAt: Date.now() });
-  const run: Run = store.putRun({
-    id: newId("r_"),
-    taskId: task.id,
-    harness: h.manifest.id,
-    sessionId: session.id,
-    purpose: "verify",
-    effort: "standard",
-    trust: "read",
-    status: "running",
-    outcome: null,
-    initiator: "engine",
-    toolCalls: 0,
-    usage: { input: 0, output: 0, cacheRead: 0, cost: 0 },
-    templateRole: "verify",
-    templateVersion: template.version,
-    templateHash: template.hash,
-    promptKind: "bundle",
-    verdict: null,
-    verdictSource: null,
-    final: null,
-    startedAt: Date.now(),
-    endedAt: null,
-  });
-  store.event(task.id, run.id, { kind: "run", runId: run.id, phase: "start", harness: h.manifest.id, purpose: "verify", promptKind: "bundle", templateHash: template.hash });
+  admission.release();
+  store.event(current.id, run.id, { kind: "run", runId: run.id, phase: "start", harness: h.manifest.id, purpose: "verify", promptKind: "bundle", templateHash: template.hash });
   clearVerdict(current.cwd);
   const started = Date.now();
   const ex = await execute(current, h, run, { runId: run.id, cwd: current.cwd, system: proj.system, prompt: proj.prompt, policy, resume: null, sessionDir: sessionDir(current, h.manifest.id) + "-verify" }, policy, session);
-  const rootNow = rootOf(store.task(task.id)!);
+  const rootNow = rootOf(store.task(current.id)!);
   store.patchTask(rootNow.id, { used: charge(rootNow, { toolCalls: ex.toolCalls, minutes: ex.minutes, cost: ex.usage.cost }) });
-  const t = store.task(task.id)!;
-  store.patchTask(task.id, { tokens: t.tokens + ex.usage.input + ex.usage.output, inputTokens: t.inputTokens + ex.usage.input, cacheRead: t.cacheRead + ex.usage.cacheRead, cost: t.cost + ex.usage.cost });
-  interrupted.delete(task.id);
-  const read = readVerdict(current.cwd, started, ex.final);
-  const v = read.verdict;
-  const ok = !v || v.decision === "pass";
-  Object.assign(run, { status: "ended", outcome: v?.decision ?? "no-verdict", toolCalls: ex.toolCalls, usage: ex.usage, final: ex.final, endedAt: Date.now(), verdict: v, verdictSource: read.source });
+  const t = store.task(current.id)!;
+  store.patchTask(current.id, { tokens: t.tokens + ex.usage.input + ex.usage.output, inputTokens: t.inputTokens + ex.usage.input, cacheRead: t.cacheRead + ex.usage.cacheRead, cost: t.cost + ex.usage.cost });
+  const stopped = interrupted.delete(current.id);
+  Object.assign(run, {
+    status: "ended",
+    toolCalls: ex.toolCalls,
+    usage: ex.usage,
+    usageReported: ex.usageEvents > 0,
+    usageEvents: ex.usageEvents,
+    usageIssues: ex.usageIssues,
+    usageCostReported: ex.usageCostReported,
+    final: ex.final,
+    endedAt: Date.now(),
+  });
   store.putRun(run);
-  store.event(task.id, run.id, { kind: "run", runId: run.id, phase: "end", harness: h.manifest.id, purpose: "verify", outcome: run.outcome ?? undefined });
-  score("verify", template.version, !!v);
-  const same = h.manifest.id === worker ? " (same harness as the worker: no other was available)" : "";
-  if (!v) return { ok, detail: `${h.manifest.id} filed no review verdict; not counted against the work${same}` };
-  return { ok, detail: `${h.manifest.id}: ${v.reason}${same}` };
+  recordUsageNotice(current.id, run.id, ex, policy.maxCost);
+  // A limit or a loop trip is not a verdict about the work. Block instead of retrying or blaming
+  // the worker; usage limits already fail closed through the same path.
+  const endVerify = (outcome: string) => {
+    Object.assign(run, { outcome });
+    store.putRun(run);
+    store.event(current.id, run.id, { kind: "run", runId: run.id, phase: "end", harness: h.manifest.id, purpose: "verify", outcome });
+  };
+  if (stopped) {
+    endVerify("stopped");
+    return { ran: false, blocked: false, detail: "the review was stopped on purpose; it was not retried" };
+  }
+  if (ex.limit) {
+    endVerify("limit");
+    return { ran: false, blocked: true, detail: `${ex.limit.text}; the review did not finish, so the work is neither passed nor failed` };
+  }
+  if (ex.trip) {
+    endVerify("loop");
+    return { ran: false, blocked: true, detail: `the review was stopped by the loop guard (${ex.trip}); the work is neither passed nor failed` };
+  }
+  return {
+    ran: true,
+    value: {
+      final: ex.final,
+      harness: h.manifest.id,
+      same: h.manifest.id === worker ? " (same harness as the worker: no other was available)" : "",
+      templateVersion: template.version,
+      run,
+      started,
+    },
+  };
+}
+
+/** The independent review: another harness when one is installed, read trust, a fresh session. */
+export async function review(task: Task, check: Extract<Check, { kind: "judge" }>, result: string): Promise<{ ok: boolean; detail: string; blocked?: boolean }> {
+  const store = db();
+  const current = store.task(task.id) ?? task;
+  const worker = current.harness;
+  const artifacts = current.contract.artifacts.length ? `\nArtifacts to inspect: ${current.contract.artifacts.join(", ")}` : "";
+  const record = observationRecord(current.id);
+  const supplied = suppliedContext(current.id);
+  const extras = [
+    { name: "check", text: `## Check "${check.id}"\n${check.rubric}${artifacts}${worker ? `\nThe work was done by ${worker}.` : ""}` },
+    { name: "work", text: result || "(the worker gave no text answer; inspect the working root)", source: "worker", chars: 12_000 },
+    ...(supplied ? [{ name: "supplied", text: supplied, source: "task", chars: 12_400 }] : []),
+    ...(record ? [{ name: "record", text: record, source: "transcript" }] : []),
+  ];
+  // One retry on a reviewer that ended without a verdict: a crash or a transient death is not a
+  // failure of the work, and sending the worker back cannot fix a review that never happened.
+  let last = "";
+  for (let attemptNo = 1; attemptNo <= 2; attemptNo++) {
+    const attempt = await startVerifyRun(current, check.id, ASK.verify, extras);
+    if (!attempt.ran) return { ok: false, blocked: attempt.blocked ?? true, detail: attempt.detail };
+    const ran = attempt.value;
+    const read = readVerdict(current.cwd, ran.started, ran.final);
+    const v = read.verdict;
+    Object.assign(ran.run, { outcome: v?.decision ?? "no-verdict", verdict: v, verdictSource: read.source });
+    store.putRun(ran.run);
+    store.event(current.id, ran.run.id, { kind: "run", runId: ran.run.id, phase: "end", harness: ran.harness, purpose: "verify", outcome: ran.run.outcome ?? undefined });
+    score("verify", ran.templateVersion, !!v);
+    if (v) return { ok: v.decision === "pass", detail: `${ran.harness}: ${v.reason}${ran.same}` };
+    last = `${ran.harness} filed no review verdict; a review without a verdict is not passed${ran.same}`;
+    if (attemptNo === 1) {
+      const latest = store.task(current.id);
+      if (!latest || latest.status !== "verifying") return { ok: false, detail: `the task left verification (${latest?.status ?? "missing"}); the review was not retried` };
+      store.event(current.id, ran.run.id, { kind: "notice", text: `${ran.harness} ended without a verdict; retrying the review once.` });
+    }
+  }
+  return { ok: false, blocked: true, detail: `${last}. The review was retried once and did not run to a verdict; the work is not failed, but it is not approved either.` };
+}
+
+/**
+ * Support review: fetch bounded excerpts, ask an independent verify-role harness for strict per-claim
+ * labels, then score in the daemon. A missing reviewer blocks; a missing or malformed block fails
+ * closed. The result is model judgement, not proof, and no page body is persisted.
+ */
+export async function supportReview(task: Task, check: SupportCheck, result: string, fetcher: PageFetcher = fetchPage): Promise<SupportOutcome> {
+  const store = db();
+  const current = store.task(task.id) ?? task;
+  const prepared = await prepareSupport(current.result ?? result, current.id, check, fetcher);
+  if ("outcome" in prepared) return prepared.outcome;
+  const packet = prepared.packet;
+  const worker = current.harness;
+  const h = selectHarness({ route: current.route ?? "explore", effort: current.effort, role: "verify", exclude: worker ? [worker] : [], web: current.web });
+  if (!h) {
+    const gap = { route: current.route ?? "explore", effort: current.effort, role: "verify" as const };
+    const hint = noHarnessHint(gap) ?? "Install a harness that serves the verify role, or remove the check.";
+    return { ok: false, blocked: true, detail: `no reviewer harness is available for ${current.route ?? "explore"}/verify, so check "${check.id}" could not run: ${noHarnessReason(gap)}. ${hint}` };
+  }
+  const attempt = await startVerifyRun(current, check.id, supportPrompt(packet), [], h);
+  if (!attempt.ran) return { ok: false, blocked: attempt.blocked, detail: attempt.detail };
+  const ran = attempt.value;
+  const parsed = parseSupportReview(ran.final, packet);
+  const outcome: SupportOutcome = parsed.ok
+    ? scoreSupport(packet, parsed.verdicts, check, { harness: ran.harness, same: ran.same })
+    : { ok: false, detail: `${parsed.error}; reviewed by ${ran.harness}${ran.same}` };
+  Object.assign(ran.run, { outcome: outcome.ok ? "support-pass" : "support-fail", verdict: null, verdictSource: null });
+  store.putRun(ran.run);
+  store.event(current.id, ran.run.id, { kind: "run", runId: ran.run.id, phase: "end", harness: ran.harness, purpose: "verify", outcome: ran.run.outcome ?? undefined });
+  score("verify", ran.templateVersion, outcome.ok);
+  return outcome;
 }

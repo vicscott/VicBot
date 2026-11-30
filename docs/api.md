@@ -1,0 +1,300 @@
+# HTTP API contract
+
+VicBot is one daemon. The browser shell, the CLI, Telegram and any native client all use the same
+`/v1` HTTP API. This document is the human-readable companion to the machine contract at
+`GET /v1/openapi.json`.
+
+The OpenAPI document is generated from the daemon's live route table, not maintained separately.
+`tests/api-contract.test.ts` fails when a route is served without an operation, when a documented path
+no longer exists, when a handler's scope and the document disagree, when a `$ref` is unresolved, or
+when an example does not satisfy its schema. The served document is therefore a description of what
+this build actually does.
+
+## Get the document
+
+```sh
+curl -fsS http://127.0.0.1:7420/v1/openapi.json -o vicbot-openapi.json
+```
+
+The route is open: it contains route shapes, not conversation data, so a client project can generate
+types before pairing. It is OpenAPI 3.1.
+
+Generate TypeScript types with the standard toolchain (no VicBot dependency is added):
+
+```sh
+bunx openapi-typescript vicbot-openapi.json -o vicbot-api.d.ts
+```
+
+The document is the source for path types, request bodies and component schemas. Client code should
+still treat unknown object fields as allowed; see [Compatibility](#compatibility).
+
+## Base URL and transport
+
+- Default: `http://127.0.0.1:7420`. `VICBOT_HOST` and `VICBOT_PORT` change the bind address and port.
+- There is no built-in TLS. On a private network, terminate TLS in front of the daemon (for example
+  Tailscale Serve or Caddy) and add the external host to `VICBOT_ALLOWED_HOSTS` ([pwa.md](pwa.md)).
+- JSON requests need a `Content-Type` containing the case-sensitive substring `application/json`.
+  Extra JSON fields are ignored; missing or malformed bodies return `400`.
+- There are no CORS headers and no `OPTIONS` preflight. Native clients do not need CORS; a browser on
+  another origin cannot read the API directly.
+- The listener has no idle timeout, because SSE connections are long-lived. Request bodies above
+  about 21 MiB are rejected by the runtime with a bare `413`, before the JSON error handler.
+- No WebSocket and no application-level `Range` or multipart support. Attachment upload is raw bytes.
+
+## Authentication
+
+A loopback request is the local machine actor with **full** scope when all three hold:
+
+1. the peer address is `127.0.0.1`, `::1` or `::ffff:127.0.0.1`;
+2. the `Host` header is exactly one of the loopback `host:port` forms for the configured port;
+3. `VICBOT_LOCAL_TRUST` is not `0`.
+
+That actor is not a device row, cannot be revoked, and is recorded in the ledger as device `local`.
+
+Every other client redeems a one-time pairing code:
+
+```sh
+# on the host (local full scope)
+vic pair --scope standard          # prints an 8-character code, valid 5 minutes
+
+# on the client
+curl -fsS -X POST http://host:7420/v1/devices/pair \
+  -H 'content-type: application/json' \
+  -d '{"code":"ABCD2345","name":"phone"}'
+```
+
+The response is `{"device": …, "token": "vb_…"}`. The token is shown once; the host stores only its
+SHA-256 hash. Send it as:
+
+```http
+Authorization: Bearer vb_…
+```
+
+The scheme text and the single space are case-sensitive. For `EventSource` and other clients that
+cannot set headers, `?token=vb_…` is accepted on every guarded route. If both are present, the header
+wins. Tokens do not expire; revoke a device to invalidate one.
+
+The Host allowlist and the non-GET Origin rule are checked before authentication. A bad Host or Origin
+is a plain-text `403` (`Bad host` / `Bad origin`) and is not JSON.
+
+## Scopes
+
+Every operation carries `x-vicbot-scope` in the OpenAPI document.
+
+| Scope | Meaning |
+|---|---|
+| `full` | Everything, including pairing and revoking devices, reloading harness plugins, non-URL paper lookup, checking a saved link, creating/changing watches, full trust and host-command checks. |
+| `standard` | Everything except those full-only actions. Can save, edit and remove library rows, upload files, install packs and answer every ordinary card. |
+| `notify` | Read everything, export, and answer `question`/`approval` cards. Cannot write anything else. |
+
+Scope is fixed when a pairing code is created. There is no endpoint to change it; revoke and re-pair.
+The loopback actor is always full (unless local trust is disabled). Pairing a device needs full scope,
+so a phone cannot mint another device.
+
+There is no per-conversation ACL: any paired device, including notify, can read every conversation,
+attachment, library row and watch. The only ownership check is at attach time: a file uploaded by one
+device cannot be attached by another.
+
+## Errors
+
+api handlers return a JSON envelope with an HTTP status:
+
+```json
+{ "error": "no such task" }
+```
+
+| Status | Use |
+|---|---|
+| `400` | Validation or handler error: missing field, bad enum, malformed body, unknown card/option, a command check set by a non-full device, a bad pairing code. |
+| `401` | No valid token and not the trusted loopback actor. No `WWW-Authenticate` header. |
+| `403` | Bad Host/Origin (plain text), insufficient scope (JSON), or a notify device attempting a write (JSON). |
+| `404` | Unknown task, saved source, watch, pack or attachment. Unknown paths are plain-text `Not found` from the runtime fallback and are outside this contract. |
+| `409` | Attachment claim/state conflict, cancelled conversation, file cap, or full store. |
+| `413` | Upload or request too large. |
+| `415` | Unsupported file type or failed PDF/text content check. |
+| `429` | More than one attachment upload at a time (one active, one waiter). |
+| `500` | Blob write failure during upload. |
+| `503` | The daemon is shutting down and the request is not a GET. |
+
+Errors thrown by engine authority checks are generally `400`, not `403`; the OpenAPI operation lists
+the statuses that route can return. Do not infer success from the absence of a field: response shapes
+use `null` for "known absent" and omit optional fields that older rows do not have.
+
+## Server-sent events
+
+`GET /v1/stream?cursor=<lastThreadRowId>` returns `text/event-stream`.
+
+- Opens with the comment `: ready`.
+- With a non-zero cursor, replays up to 500 missed thread rows as `{"type":"thread","row":…}`.
+- Then forwards live `BusMessage` frames.
+- Sends `: ping` every 15 seconds.
+- Every frame is a default SSE message (`data: <json>\n\n`); there is no `event:` or `id:` field.
+- The server does not send `retry:` and does not implement `Last-Event-ID`. `EventSource` reconnects
+  itself; reconnect with the last thread-row id as `cursor`.
+
+`BusMessage` is one of:
+
+```text
+{type:"task", task}
+{type:"event", taskId, event: StoredEvent}
+{type:"thread", row: ThreadRow}
+{type:"card", card}
+{type:"decisions"}                                  // no other fields: refetch /v1/decisions
+{type:"note", note}
+{type:"attachment", action, ids, rootId}
+```
+
+Replay covers only thread rows. After a gap or reconnect, refetch tasks, cards, the open task detail
+and files; do not assume those arrived in the missed stream. Revoking a device stops further updates
+on the streams it opened and closes them; a reconnect or any later request with its token returns 401.
+Bytes already sent or buffered on the client cannot be recalled.
+
+## Routes
+
+Scope is the minimum. "paired" means any paired device, including notify.
+
+| Method and path | Scope | Purpose |
+|---|---|---|
+| `GET /healthz` | open | Liveness and version; no private data. |
+| `GET /v1/openapi.json` | open | This contract. |
+| `GET /v1/meta` | paired | Version, actor, harness probe/runtime health, mapping, bounds, capability flags (`telegram`, `wechat`). |
+| `POST /v1/harness/reload` | full | Re-scan and re-probe plugins; publishes atomically. |
+| `GET /v1/stream` | paired | SSE; see above. |
+| `GET /v1/thread?after=` | paired | Up to 300 thread rows after a cursor. |
+| `GET /v1/tasks` | paired | Up to 300 conversations, newest update first. |
+| `GET /v1/tasks/:id` | paired | Task, runs, events, checks, notes, cards, sessions, children, parent, ledger. |
+| `GET /v1/tasks/:id/snapshots/:runId` | paired | One run's workspace capture: captured paths and observed changes; never contents or hashes. |
+| `GET /v1/tasks/:id/snapshots/:runId/restore` | paired | Read-only restore preview: planned writes/deletes/directories, blob checks and blockers. Never writes. 409 while a task works in that folder; 429 when two previews already run; 503 during shutdown. |
+| `GET /v1/tasks/:id/usage` | paired | Spend scoped to the conversation root. |
+| `GET /v1/tasks/:id/team` | paired | Discussion and Board, read from the record. |
+| `GET /v1/tasks/:id/sources` | paired | Source ledger; observations, not a fetch log. |
+| `GET /v1/tasks/:id/citations` | paired | Claim-level citation extraction; not entailment. |
+| `GET /v1/tasks/:id/evidence?format=` | paired | EvidenceBundle JSON, or md/html/bibtex/bib/ris file. The HTML reading copy is self-contained and not a generated PDF. |
+| `GET /v1/tasks/:id/attachments` | paired | Files attached to the conversation. |
+| `GET /v1/browser` | paired | Open task browser sessions; no tokens or profile paths. |
+| `POST /v1/browser/:action` | paired* | One browser action. *A harness uses its per-run `x-vicbot-browser` grant instead of a device token. |
+| `POST /v1/tasks/:id/browser` | standard | Enable/disable the browser for a task; trust decides act vs read. |
+| `GET /v1/usage` | paired | Recorded spend across all conversations, plus the host-wide daily guard (`cap`). |
+| `GET /v1/cards?open=1` | paired | Cards, newest first, cap 200. |
+| `GET /v1/decisions` | paired | Person-ordered decision queue. |
+| `GET /v1/library?q=&tag=` | paired | Saved sources with tag counts. |
+| `POST /v1/library` | standard | Save a URL and optional catalog metadata; URL/DOI dedupe. |
+| `POST /v1/library/lookup` | standard* | One-box paper lookup. *A non-URL query needs full. |
+| `GET /v1/library/export?format=` | paired | BibTeX/RIS attachment; never fetches. |
+| `POST /v1/library/:id/update` | standard | Edit fields; blank clears, metadata becomes manual. |
+| `POST /v1/library/:id/delete` | standard | Delete the saved row only. |
+| `POST /v1/library/:id/check` | full | One guarded fetch; stores status, not the page. |
+| `POST /v1/papers` | standard* | Forward a post: save one record, recall related rows and notes, optionally start a briefing. Memory notes come from the chunk index and are quoted as their best-matching chunk (`ord`/`chunks`). A WeChat article link is not fetched by default; set `VICBOT_WECHAT_READ_ARTICLES=1` to read the page. Only a DOI, arXiv id or publisher link makes it a paper. *A DOI or arXiv catalog lookup needs full; the identifier URL still saves on standard. |
+| `GET /v1/attachments` | paired | Unclaimed files. |
+| `POST /v1/attachments` | standard | Raw upload; name in `x-vicbot-name`. |
+| `GET /v1/attachments/search?q=` | paired | FTS5 search with snippets. |
+| `GET /v1/attachments/:id` | paired | Download bytes. |
+| `POST /v1/attachments/:id/delete` | standard | Delete an unclaimed file; unknown id returns `{removed:false}`. |
+| `GET /v1/market?q=&discipline=` | paired | Domain packs and install state. |
+| `POST /v1/market/:id/install` | standard | Install a snapshot. |
+| `POST /v1/market/:id/remove` | standard | Remove an install. |
+| `POST /v1/market/:id/enable` | standard | Enable/disable for future tasks. |
+| `GET /v1/templates` | paired | Frozen template versions and pass counts. |
+| `GET /v1/profile` | paired | Standing instructions text. |
+| `GET /v1/memory` | paired | Long-term memory catalog, every note's metadata and the derived FTS5 index status. Read-only. |
+| `GET /v1/memory/search?q=` | paired | The exact recall a task bundle receives: whole note on a key/subject match, otherwise the best chunk with the shared terms named. Local; no model call or network. |
+| `GET /v1/watches` | paired | Watches plus report diffs. |
+| `POST /v1/watches` | full | Create a standing research watch. |
+| `GET /v1/watches/:id/sources` | paired | Bounded cited-source memory. |
+| `POST /v1/watches/:id/pause` | full | Stop future firings. |
+| `POST /v1/watches/:id/resume` | full | Re-arm. |
+| `POST /v1/watches/:id/delivery` | full | Set Telegram delivery. |
+| `POST /v1/watches/:id/delete` | full | Delete the watch. |
+| `POST /v1/events` | paired* | The one write endpoint. *Notify may only answer question/approval cards; preview is read-only; profile, keeper, full trust, irreversible options and host-command checks need full. |
+| `GET /v1/devices` | full | Device records without hashes. |
+| `POST /v1/devices/code` | full | Create a single-use code. |
+| `POST /v1/devices/pair` | open | Redeem a code; returns the token once. |
+| `POST /v1/devices/:id/revoke` | full | Revoke a device. |
+
+`GET /v1/meta` lists each harness with `probeAvailable` (the probe result), `available` (selectable
+now: probe-available and not paused), `problem` (the probe failure, if any), and `health`
+(`state` of `ok`, `degraded`, `blocked` or `trial`, plus `failures`, `problem`, `retryAt`,
+`retryInMs` and `lastFailureAt`). A blocked harness is excluded from `mapping` until its cooldown
+ends. The same array is also returned under the pre-rename `harnesses` key so cached shells and older
+CLIs keep working; new clients read `harness`. The state is in memory and cleared by a successful
+reload or a restart.
+
+### Writes
+
+`POST /v1/events` is the single write endpoint. Its body is a discriminated union on `type`:
+`say`, `reframe`, `route`, `cancel`, `withdraw`, `contract`, `trust`, `snapshot`, `answer`,
+`decision-add`, `decision-important`, `decision-move`, `decision-decide`, `decision-dismiss`,
+`preview`, `profile`, `keeper`. `say` accepts `snapshot: true` to capture the target task's
+workspace, or `false` to opt out explicitly, including when the daemon default is on; `snapshot`
+toggles the flag for future runs of an existing task.
+
+Every variant accepts an optional `id`. Retrying with the same id from the same device returns the
+stored prior result without running the action again. Ids are kept without a TTL, so use a fresh UUID
+per real action.
+
+The exact request variants and required fields are in the OpenAPI schema `EventRequest`. The response
+shape depends on the action; `EventResponse` lists the possibilities and the operation description
+names them.
+
+## Pagination and caps
+
+There is no generic page token. Each collection states its bound in the schema or description:
+
+- tasks and thread rows: 300 per request; page the thread with `after` (the SSE replay uses `cursor`,
+  is separate from GET pagination, and covers at most 500 rows)
+- cards: 200
+- attachments: 100 unclaimed, 20 per conversation, 10 per message
+- sources: 500 per conversation, scanning at most 60 tasks
+- claims: 200
+- snapshot detail: 500 captured paths and directories, 100 excluded/skipped entries, 200 change
+  paths; counts still cover the whole scan
+- restore preview: 200 planned paths and 20 blob issues listed; counts cover the whole plan, and
+  blob verification is bounded by the snapshot byte limit
+- library: 2,000 rows; the dialog renders 200
+- decision queue: 200 open cards, 300 waiting tasks, 500 manual decisions
+- watch source memory: 50 recent completed runs, 50 listed sources
+- long-term memory: 500 notes in `GET /v1/memory` (`truncated` when cut), a 2,400-character prompt
+  catalog, and at most 5 recalled notes per search
+- usage: 20,000 scanned runs; `truncated` and `scannedRuns` say when the scan hit the cap. The
+  daily guard scans the same bound, marks its own `cap.truncated` and refuses new runs while it is
+  truncated, because it cannot prove headroom from an incomplete total
+
+A `truncated` flag means the list was cut but the summary counts may still be complete. Do not paginate
+by re-requesting with an offset; the API does not support it.
+
+## Compatibility
+
+- The `/v1` JSON contract is additive. Clients must ignore unknown object fields and unknown enum
+  values. Removing a field, changing its meaning or changing a required field requires a new path
+  prefix.
+- `EvidenceBundle.format` is `vicbot.evidence/1.2`; `MarketPack.format` is `vicbot.pack/1`. These
+  payloads version themselves independently of the path.
+- `GET /v1/meta` `capabilities` is how a client discovers feature availability. Hide a control when a
+  capability is absent or false rather than assuming the newest daemon. `telegram` and `wechat` are
+  top-level booleans for the two chat bridges.
+- Optional fields may be absent on older rows. `undefined` is not serialized; read a missing optional
+  field as unknown, not as false or zero.
+- The OpenAPI `info.version` matches the daemon version. The route shapes are the stable part; the
+  document itself may gain operations and fields.
+
+## What the contract does not claim
+
+- Source observations are not fetches. `SourcesView` and `SourceRef` record what appeared in a
+  conversation; a harness-reported fetch is labeled unverified. `SourcesView.toolCalls` counts tool
+  calls seen while scanning, so an empty `sources` list with a non-zero count means activity without
+  emitted URL records, not that nothing was read.
+- Citation extraction is same-sentence matching, not entailment. `CitationView` does not judge whether
+  a page supports a claim.
+- A library check is reachability, not support. A DOI is an identity, not evidence.
+- Spend is reported, not billed. Missing cost is labeled unknown, never zero. The daily guard stops
+  on recorded dollars plus holds for cost-unknown runs; it cannot see an unreported final increment
+  and is not a provider-side limit.
+- Domain packs and saved notes are guidance or provenance; they never change trust, budget, checks or
+  verdicts through the API.
+
+## Files and tests
+
+- `src/openapi.ts` — route-scope marking, operation metadata, schemas and document generation.
+- `src/server.ts` — `api()` attaches the scope; `/v1/openapi.json` serves the document.
+- `tests/api-contract.test.ts` — route/scope drift, `$ref` resolution, example validation, array and
+  header shapes, and open serving of the document.

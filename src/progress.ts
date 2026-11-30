@@ -79,6 +79,13 @@ export function stepOf(ev: VEvent, runId: string | null = null): Step | null {
       if (ev.phase === "start") return { key, text: describeTool(ev.name, ev.input), tone: "busy" };
       return { key, text: describeTool(ev.name, ev.input), tone: ev.ok === false ? "bad" : "ok" };
     }
+    case "source": {
+      let host = ev.url;
+      try {
+        host = new URL(ev.url).hostname;
+      } catch {}
+      return { key: null, text: `Recorded a source: ${clip(host, 70)}`, tone: "info" };
+    }
     case "verdict":
       return { key: null, text: `Verdict: ${ev.decision}${ev.reason ? ` · ${clip(ev.reason, 90)}` : ""}`, tone: ev.decision === "pass" ? "ok" : ev.decision === "fail" ? "bad" : "info" };
     case "check":

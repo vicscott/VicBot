@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { BOUNDS, WORK_DIR } from "../config";
+import { BOUNDS, SNAPSHOT, WORK_DIR } from "../config";
+import { pinPacks } from "../market";
 import { db, newId } from "../store";
 import type { Contract, Effort, Mode, Role, Route, Shape, Task, Trust } from "../types";
 import { propose } from "./contract";
@@ -15,8 +16,11 @@ export interface NewTask {
   shape?: Shape;
   designated?: string | null;
   web?: boolean;
+  /** Capture the working folder before each worker run. Children inherit their parent's choice. */
+  snapshot?: boolean;
   cwd?: string;
   contract?: Contract;
+  contractTier?: Task["contractTier"];
   parent?: Task;
   trust?: Trust;
   ceiling?: Trust;
@@ -53,12 +57,28 @@ export function createTask(input: NewTask): Task {
   const route = input.route;
   const trust = input.trust ?? (route ? defaultTrust(route) : "read");
   const base = BOUNDS[input.effort];
+  const meta = { ...(input.meta ?? {}) };
+  if (!meta.packs) {
+    // A child inherits the parent's selection even when that selection is empty. Without the
+    // explicit "[]", a pack installed after the parent started could enter through a child goal.
+    if (parent) meta.packs = parent.meta.packs ?? "[]";
+    else {
+      const pinned = pinPacks(input.goal);
+      if (pinned.length) meta.packs = JSON.stringify(pinned);
+    }
+  }
+  // Work that belongs to a browser-enabled conversation keeps the capability; the child's own trust
+  // still decides whether it may act or only read.
+  if (parent?.meta.browser === "1") {
+    if (!meta.browser) meta.browser = "1";
+    if (!meta.browserMode && parent.meta.browserMode) meta.browserMode = parent.meta.browserMode;
+  }
   const task: Task = {
     id,
     title: input.title ?? titleOf(input.goal),
     goal: input.goal,
     contract: input.contract ?? propose(input.goal, route, input.effort),
-    contractTier: input.contract ? "edited" : "auto",
+    contractTier: input.contractTier ?? (input.contract ? "edited" : "auto"),
     shape: input.shape ?? "single",
     route,
     effort: input.effort,
@@ -77,12 +97,13 @@ export function createTask(input: NewTask): Task {
     harness: null,
     designated: input.designated ?? null,
     web: input.web ?? parent?.web ?? false,
+    snapshot: input.snapshot ?? parent?.snapshot ?? (SNAPSHOT.enabled || undefined),
     visited: input.visited ?? (route ? [route] : []),
     escalated: false,
     renewals: 0,
     reworks: 0,
     loopTrips: 0,
-    meta: input.meta ?? {},
+    meta,
     budget: { toolCalls: base.toolCalls * ROOT_FACTOR, minutes: base.minutes * ROOT_FACTOR, cost: base.cost * ROOT_FACTOR },
     used: { toolCalls: 0, minutes: 0, cost: 0 },
     result: null,

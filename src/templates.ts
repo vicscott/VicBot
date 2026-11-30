@@ -1,7 +1,8 @@
 import { readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { TEMPLATE_DIR, TEMPLATE_TUNING } from "./config";
+import { join, resolve } from "node:path";
+import { COMPILED, TEMPLATE_DIR, TEMPLATE_TUNING } from "./config";
 import { db } from "./store";
+import { TEMPLATE_TEXT } from "./templates-embedded";
 import type { Role, TemplateRow } from "./types";
 
 export const ROLES: Role[] = ["explore", "build", "operate", "verify", "chair", "tune"];
@@ -29,8 +30,32 @@ function section(md: string, name: string): string {
   return (m?.[1] ?? "").trim();
 }
 
+/** A compiled executable has no `templates/` directory; its copied files are bundled text. */
+function templateText(name: string, dir: string): string {
+  try {
+    return readFileSync(join(dir, name), "utf8");
+  } catch (err) {
+    if (COMPILED && resolve(dir) === resolve(TEMPLATE_DIR)) {
+      const embedded = TEMPLATE_TEXT[name.replace(/\.md$/, "")];
+      if (embedded !== undefined) return embedded;
+    }
+    throw err;
+  }
+}
+
+function templateRoles(dir: string): Set<string> {
+  try {
+    return new Set(readdirSync(dir).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)));
+  } catch (err) {
+    if (COMPILED && resolve(dir) === resolve(TEMPLATE_DIR)) {
+      return new Set(Object.keys(TEMPLATE_TEXT).filter((name) => name !== "protocol"));
+    }
+    throw err;
+  }
+}
+
 export function readSource(role: Role, dir = TEMPLATE_DIR): Source {
-  const raw = readFileSync(join(dir, `${role}.md`), "utf8");
+  const raw = templateText(`${role}.md`, dir);
   const generation = Number(/^---[\s\S]*?^generation:\s*(\d+)/m.exec(raw)?.[1] ?? 1);
   const md = raw.replace(/^---[\s\S]*?---\n/, "");
   return { role, protocol: section(md, "Protocol"), policy: section(md, "Policy"), generation };
@@ -39,7 +64,7 @@ export function readSource(role: Role, dir = TEMPLATE_DIR): Source {
 const generationOf = (row: TemplateRow) => row.generation ?? 1;
 
 export function commonProtocol(dir = TEMPLATE_DIR): string {
-  return readFileSync(join(dir, "protocol.md"), "utf8").trim();
+  return templateText("protocol.md", dir).trim();
 }
 
 /** The stable prefix for a role. No ids, no clock: the same version renders the same bytes. */
@@ -55,7 +80,7 @@ export function render(row: TemplateRow, common = commonProtocol()): string {
 export function seedTemplates(dir = TEMPLATE_DIR): string[] {
   const warnings: string[] = [];
   const store = db();
-  const roles = new Set(readdirSync(dir).filter((f) => f.endsWith(".md")).map((f) => f.slice(0, -3)));
+  const roles = templateRoles(dir);
   for (const role of ROLES) {
     if (!roles.has(role)) {
       warnings.push(`templates/${role}.md is missing`);

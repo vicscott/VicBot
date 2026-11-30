@@ -1,9 +1,10 @@
 import { beforeEach, expect, test } from "bun:test";
-import { cpSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { authenticate, createPairCode, redeemPairCode, revokeDevice } from "../src/auth";
-import { HARNESS_DIR, TEMPLATE_DIR } from "../src/config";
+import { HARNESS_DIR, TEMPLATE_DIR, VERSION } from "../src/config";
 import { describeTool, stepOf, thought } from "../src/progress";
 import { decideFrame, overlap, terms, type Candidate } from "../src/engine/frame";
 import { isIdea } from "../src/engine/intent";
@@ -14,7 +15,10 @@ import { fitContext } from "../src/context/budget";
 import { project } from "../src/context/project";
 import { createTask } from "../src/engine/create";
 import { LoopGuard } from "../src/engine/loopguard";
+import { coordinate, createChildren, validatePlan } from "../src/engine/plan";
 import { lowerTrust, policyFor, selectHarness } from "../src/engine/policy";
+import { settle } from "../src/engine/settle";
+import { pinnedSubquestions, researchPlan, researchSubquestions, researchTemplate, type ResearchPlanKey } from "../src/engine/research";
 import { normalize, readVerdict, stripVerdict } from "../src/engine/verdict";
 import { codexArgv, codexParser } from "../src/harness/codex";
 import { parseManifest } from "../src/harness/manifest";
@@ -25,10 +29,26 @@ import { route } from "../src/router";
 import { db, Store, useStore } from "../src/store";
 import { decide, pick, propose, score, seedTemplates } from "../src/templates";
 import { ensureMemory, remember, rebuildManifest } from "../src/wake/memory";
+import type { PlanItem } from "../src/types";
 
 const manifests = readdirSync(HARNESS_DIR)
   .filter((f) => f.endsWith(".json"))
   .map((f) => parseManifest(JSON.parse(readFileSync(join(HARNESS_DIR, f), "utf8"))));
+test("serve rules and long command tokens are rejected at parse time", () => {
+  const base = { id: "x", protocol: "1.0", entry: { kind: "stdio", cmd: ["x"] }, routes: ["explore"] };
+  expect(() => parseManifest({ ...base, serves: [null] })).toThrow("serves[0] must be an object");
+  expect(() => parseManifest({ ...base, serves: [{ roll: "verify" }] })).toThrow("unknown field roll");
+  expect(() => parseManifest({ ...base, serves: [{ role: "nope" }] })).toThrow("unknown role nope");
+  expect(() => parseManifest({ ...base, entry: { kind: "stdio", cmd: ["x".repeat(2048)] } })).toThrow("entry.cmd tokens");
+});
+
+test("a non-array roles field is rejected instead of silently becoming worker", () => {
+  const base = { id: "x", protocol: "1.0", entry: { kind: "stdio", cmd: ["x"] }, routes: ["explore"] };
+  expect(() => parseManifest({ ...base, roles: "worker" })).toThrow("roles must be a string array");
+  expect(() => parseManifest({ ...base, roles: [] })).toThrow("roles must name at least one role");
+  expect(parseManifest({ ...base }).roles).toEqual(["worker"]);
+});
+
 const installed = (ids: string[]): Installed[] =>
   manifests.filter((m) => ids.includes(m.id)).map((m) => ({ manifest: m, adapter: { manifest: m, spawn: () => { throw new Error("unused"); } }, available: true, version: "t", problem: null }));
 
@@ -134,12 +154,195 @@ test("loop guard: the same call three times trips", () => {
   expect(g.observe(call)?.reason).toContain("3×");
 });
 
+test("router: explicit deep research gets a bounded research shape, not a chair", () => {
+  const deep = route("deep research the policy evidence");
+  expect(deep).toMatchObject({ route: "explore", effort: "deep", shape: "orchestrated", research: true, web: true });
+  expect(route("brief literature review on statins").effort).toBe("standard");
+  expect(route("research the options for a message queue").research).toBe(false);
+  expect(route("@codex deep research this").research).toBe(false);
+});
+
+test("research templates are chosen deterministically from the request and pinned on the task", () => {
+  const key = (goal: string, meta?: Record<string, string>) => researchTemplate({ goal, meta }).key;
+  expect(key("deep research the policy effect")).toBe("general");
+  expect(key("deep research React vs Vue for a small team")).toBe("comparison");
+  expect(key("deep research VS Code extension security")).toBe("general");
+  expect(key("deep research the unemployment rate by region")).toBe("quantitative");
+  expect(key("deep research interest rates and housing")).toBe("quantitative");
+  expect(key("deep research how the committee rates the proposals")).toBe("general");
+  expect(key("deep research 比较 React 和 Vue")).toBe("comparison");
+  expect(key("deep research 各地区的统计数据")).toBe("quantitative");
+  // Comparison wins when a question also mentions data.
+  expect(key("compare the datasets for the two regions")).toBe("comparison");
+  // A stored plan wins over new wording; an unknown value falls back to the heuristic.
+  expect(key("deep research the policy", { researchPlan: "quantitative" })).toBe("quantitative");
+  expect(key("deep research the policy", { researchPlan: "made-up" })).toBe("general");
+});
+
+test("each research template is bounded, independent and leaves synthesis to the parent", () => {
+  const shapes: [ResearchPlanKey, string[]][] = [
+    ["general", ["scope", "evidence", "critique"]],
+    ["comparison", ["criteria", "options", "counter"]],
+    ["quantitative", ["definitions", "data", "checks"]],
+  ];
+  for (const [planKey, keys] of shapes) {
+    const meta = { research: "1", researchPlan: planKey };
+    const plan = researchPlan({ goal: "deep research the question", meta });
+    expect(researchTemplate({ goal: "deep research the question", meta }).key).toBe(planKey);
+    expect(plan.map((p) => p.key)).toEqual(keys);
+    expect(plan.length).toBeLessThanOrEqual(6);
+    expect(plan.every((p) => p.dependsOn.length === 0 && p.route === "explore")).toBe(true);
+    expect(plan.filter((p) => p.contract).map((p) => p.key)).toEqual([keys[1]!, keys[2]!]);
+    expect(validatePlan(plan)).toBeNull();
+    expect(plan.every((p) => p.goal.includes("deep research the question"))).toBe(true);
+    expect(plan.some((p) => /final report|final recommendation/.test(p.goal))).toBe(true);
+  }
+});
+
+test("sub-question fan-out extracts only explicit, bounded lists and ignores code, quotes and sources", () => {
+  const two = "deep research the policy:\n1. What changed in 2026?\n2. Who is affected?";
+  expect(researchSubquestions(two)).toEqual(["What changed in 2026?", "Who is affected?"]);
+  const three = "deep research the policy\n1) how the rule is applied\n2) which firms are covered\n3) what the appeals path is";
+  expect(researchSubquestions(three)).toHaveLength(3);
+  expect(researchSubquestions("deep research the policy\n1. only one question here")).toBeNull();
+  expect(researchSubquestions("deep research the policy\n1. first question here\n2. second question here\n3. third question here\n4. fourth question here")).toBeNull();
+  // A source-style line is skipped, not counted as an item or as a fourth sub-question.
+  expect(researchSubquestions("deep research the policy\n1. first question here\n2. second question here\n3. third question here\n4. https://example.org/source")).toHaveLength(3);
+  // An over-long item falls back instead of being silently dropped.
+  expect(researchSubquestions(`deep research the policy\n1. first question here\n2. second question here\n3. ${"long ".repeat(70)}`)).toBeNull();
+  expect(researchSubquestions(`deep research the policy\n1. first question here\n2. second question here\n3. third question here\n4. ${"long ".repeat(70)}`)).toBeNull();
+  expect(researchSubquestions("deep research the policy\n1. Introduction\n2. Methods\n3. Results")).toBeNull();
+  expect(researchSubquestions("deep research the policy\n> 1. quoted question here?\n> 2. another quoted question?")).toBeNull();
+  expect(researchSubquestions("deep research the policy\n```\n1. code line here\n2. another code line\n```")).toBeNull();
+  expect(researchSubquestions("deep research the policy\n| 1. table question |\n| 2. another table question |")).toBeNull();
+  expect(researchSubquestions("deep research the policy\n1. https://example.org/a\n2. https://example.org/b")).toBeNull();
+  expect(researchSubquestions("deep research the policy\n- What changed?\n- Who is affected?")).toEqual(["What changed?", "Who is affected?"]);
+  expect(researchSubquestions("deep research the policy\n- scope\n- evidence")).toBeNull();
+  expect(researchSubquestions("deep research the policy\n1、政策有什么变化？\n2、谁受到影响？")).toEqual(["政策有什么变化？", "谁受到影响？"]);
+  // A quotation list added after the request is not scanned by creation, but the validator also refuses junk.
+  expect(pinnedSubquestions({ researchFanout: "not json" })).toBeNull();
+  expect(pinnedSubquestions({ researchFanout: "[]" })).toBeNull();
+  expect(pinnedSubquestions({ researchFanout: JSON.stringify(["one", "two"]) })).toBeNull();
+  expect(pinnedSubquestions({ researchFanout: JSON.stringify(["What changed in 2026?", "Who is affected?"]) })).toHaveLength(2);
+});
+
+test("a pinned fan-out splits the general evidence part without changing synthesis or verification", () => {
+  const subs = ["What changed in 2026?", "Who is affected?"];
+  const meta = { research: "1", researchPlan: "general", researchFanout: JSON.stringify(subs) };
+  // The goal has no list: the stored meta alone reproduces the fan-out on a renewal.
+  const plan = researchPlan({ goal: "deep research the policy", meta });
+  expect(plan.map((p) => p.key)).toEqual(["scope", "evidence-1", "evidence-2", "critique"]);
+  expect(plan.length).toBeLessThanOrEqual(6);
+  expect(plan.every((p) => p.dependsOn.length === 0 && p.route === "explore")).toBe(true);
+  expect(plan.filter((p) => p.contract).map((p) => p.key)).toEqual(["evidence-1", "evidence-2", "critique"]);
+  expect(plan[0]!.goal).toContain("already names these sub-questions");
+  expect(plan[1]!.goal).toContain(subs[0]!);
+  expect(plan[2]!.goal).toContain(subs[1]!);
+  expect(plan.every((p) => p.goal.includes("deep research the policy"))).toBe(true);
+  expect(validatePlan(plan)).toBeNull();
+  // Invalid or absent metadata falls back to the ordinary single-evidence general plan.
+  const broken = researchPlan({ goal: "deep research the policy", meta: { ...meta, researchFanout: "[]" } });
+  expect(broken.map((p) => p.key)).toEqual(["scope", "evidence", "critique"]);
+  // Other templates ignore fan-out metadata.
+  const comparison = researchPlan({ goal: "compare React and Vue", meta: { researchPlan: "comparison", researchFanout: JSON.stringify(subs) } });
+  expect(comparison.map((p) => p.key)).toEqual(["criteria", "options", "counter"]);
+  const quantitative = researchPlan({ goal: "deep research the unemployment rate", meta: { researchPlan: "quantitative", researchFanout: JSON.stringify(subs) } });
+  expect(quantitative.map((p) => p.key)).toEqual(["definitions", "data", "checks"]);
+});
+
+test("a three-sub-question fan-out stays within the plan-child cap", () => {
+  const subs = ["What changed in 2026?", "Who is affected?", "When does it apply?"];
+  const plan = researchPlan({
+    goal: "deep research the policy",
+    meta: { research: "1", researchPlan: "general", researchFanout: JSON.stringify(subs) },
+  });
+  expect(plan.map((p) => p.key)).toEqual(["scope", "evidence-1", "evidence-2", "evidence-3", "critique"]);
+  expect(plan.length).toBe(5);
+  expect(plan.filter((p) => p.contract).map((p) => p.key)).toEqual(["evidence-1", "evidence-2", "evidence-3", "critique"]);
+  expect(validatePlan(plan)).toBeNull();
+});
+
+const twoParts: PlanItem[] = [
+  { key: "a", goal: "part a", route: "explore", effort: "quick", dependsOn: [], artifacts: [] },
+  { key: "b", goal: "part b", route: "explore", effort: "quick", dependsOn: [], artifacts: [] },
+];
+
+test("a blocked plan part waits for the person instead of cancelling the plan", () => {
+  const parent = createTask({ goal: "plan the work", route: "explore", effort: "standard" });
+  expect(createChildren(parent, twoParts)).toBeNull();
+  const kids = db().children(parent.id);
+  expect(kids.map((k) => k.status)).toEqual(["queued", "queued"]);
+
+  settle(kids[0]!.id, "blocked", "needs a person");
+  coordinate(db().task(parent.id)!);
+  const waiting = db().task(parent.id)!;
+  expect(waiting.status).toBe("waiting_child");
+  expect(waiting.renewals).toBe(0);
+  expect(waiting.statusReason).toContain("part a blocked");
+  expect(db().task(kids[1]!.id)!.status).toBe("queued");
+
+  // Retrying the blocked part and finishing both parts resumes the plan.
+  db().transition(kids[0]!.id, ["blocked"], "queued");
+  settle(kids[0]!.id, "done", "fixed", { result: "A" });
+  settle(kids[1]!.id, "done", "done", { result: "B" });
+  coordinate(db().task(parent.id)!);
+  const ready = db().task(parent.id)!;
+  expect(ready.status).toBe("queued");
+  expect(ready.statusReason).toContain("verifying");
+});
+
+test("a failed plan part still renews the plan", () => {
+  const parent = createTask({ goal: "plan the work", route: "explore", effort: "standard" });
+  expect(createChildren(parent, twoParts)).toBeNull();
+  const kids = db().children(parent.id);
+  settle(kids[0]!.id, "failed", "it broke");
+  coordinate(db().task(parent.id)!);
+  const renewed = db().task(parent.id)!;
+  expect(renewed.status).toBe("queued");
+  expect(renewed.renewals).toBe(1);
+  expect(db().task(kids[1]!.id)!.status).toBe("cancelled");
+});
+
+test("a blocked handoff child does not strand its parent", () => {
+  const parent = createTask({ goal: "parent", route: "explore", effort: "standard" });
+  const child = createTask({ goal: "child", route: "build", effort: "standard", parent });
+  db().transition(parent.id, "any", "waiting_child", {}, "handed off");
+  settle(child.id, "blocked", "needs input");
+  coordinate(db().task(parent.id)!);
+  expect(db().task(parent.id)!.status).toBe("waiting_child");
+  expect(db().task(parent.id)!.statusReason).toContain("handoff");
+
+  db().transition(child.id, ["blocked"], "queued");
+  settle(child.id, "done", "fixed", { result: "done" });
+  coordinate(db().task(parent.id)!);
+  expect(db().task(parent.id)!.status).toBe("done");
+});
+
 test("router: designation, shape and effort", () => {
   expect(route("@codex look into this").designated).toBe("codex");
   expect(route("@codex look into this").shape).toBe("designated");
   expect(route("break it down and build the api").shape).toBe("orchestrated");
   expect(route("implement the parser in src/parse.ts").route).toBe("build");
+  expect(route("run the failing tests").route).toBe("build");
+  expect(route("the tests are failing").route).toBe("build");
+  expect(route("How do I choose a pseudobulk differential expression test for my scRNA-seq study?").route).toBe("explore");
   expect(route("thoroughly research vector databases").effort).toBe("deep");
+});
+
+test("router: read-only is a permission constraint, not a brevity request", () => {
+  const prompt =
+    "Read-only diagnostic: explain how to start the VicBot daemon, its default local port, and two Linux/Windows behaviors that are still unverified. Base the answer on README.md and docs/daemon.md, cite both files, and do not edit any file.";
+  const decision = route(prompt);
+  expect(decision.route).toBe("explore");
+  expect(decision.effort).toBe("standard");
+  expect(decision.reason).not.toContain("asked for brevity");
+  expect(route(prompt.replace("Read-only", "Read only")).effort).toBe("standard");
+  // Explicit brevity and depth still win. The quick example is long enough that the separate
+  // short-request fallback cannot produce "quick" if explicit keyword detection breaks.
+  const explicitlyQuick =
+    "Quickly explain how to start the daemon, its default local port, and two Linux/Windows behaviors that are still unverified. Base the answer on README.md and docs/daemon.md, cite both files, and do not edit any file.";
+  expect(route(explicitlyQuick).effort).toBe("quick");
+  expect(route("thoroughly explain how to start the daemon").effort).toBe("deep");
 });
 
 test("router: current facts need the web and at least standard effort; CJK counts heavier", () => {
@@ -210,7 +413,28 @@ test("pairing: one-time codes, hashed tokens, scopes, revoke", () => {
 
 test("memory: one fact per file, manifest rebuilt from files", () => {
   remember("t1", { key: "Editor Pref", text: "uses vim", scope: "long", subject: "editor" });
-  expect(rebuildManifest()).toContain("editor-pref [editor]: uses vim");
+  expect(rebuildManifest()).toContain("editor-pref [editor] (from #t1): uses vim");
+});
+
+test("a memory_effects table from before the root column is migrated without losing rows", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vicbot-migrate-"));
+  const path = join(dir, "legacy.db");
+  const raw = new Database(path, { create: true });
+  raw.exec("CREATE TABLE memory_effects (id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL, content TEXT NOT NULL, base_hash TEXT, source TEXT, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', error TEXT)");
+  raw.exec("INSERT INTO memory_effects (id, kind, target, content, source, created_at) VALUES ('fx_legacy', 'append', 'short/t/told.md', 'line\n', 't', 1)");
+  raw.close();
+  const store = new Store(path);
+  try {
+    const legacy = store.memoryEffect("fx_legacy");
+    expect(legacy?.root).toBe("");
+    expect(legacy?.content).toBe("line\n");
+    store.putMemoryEffect({ ...legacy!, id: "fx_new", root: "/tmp/memory" });
+    expect(store.memoryEffect("fx_new")?.root).toBe("/tmp/memory");
+    expect(store.memoryEffectBacklog()).toEqual({ count: 2, bytes: 10 });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("framing heuristics: CJK bigrams, follow-up words, and close calls", () => {
@@ -229,6 +453,26 @@ test("framing heuristics: CJK bigrams, follow-up words, and close calls", () => 
   expect(decideFrame({ text: "新问题：哪些青少年队列有脑影像", now }, pool)).toMatchObject({ decision: "new", reason: "asked-new" });
   expect(decideFrame({ text: "ok thanks", now }, pool).reason).toBe("ack");
   expect(decideFrame({ text: "how does Bun compare to Deno", now: now + 2 * 60 * 60_000 }, pool)).toMatchObject({ decision: "new" });
+});
+
+test("framing: reminders, long follow-up-looking requests and two-word overlaps start new conversations", () => {
+  const remind = createTask({ goal: "Remind me in 20 minutes to send the IRB amendment email", route: "operate", effort: "quick" });
+  const paper = createTask({ goal: "Find recent papers on imaging transcriptomics with the Allen Human Brain Atlas", route: "explore", effort: "standard" });
+  const now = Date.now();
+  const pool: Candidate[] = [
+    { task: remind, touched: now - 60_000, topic: terms(remind.goal) },
+    { task: paper, touched: now - 10 * 60_000, topic: terms(paper.goal) },
+  ];
+  expect(decideFrame({ text: "Remind me in 10 minutes to drink water.", now }, pool).decision).toBe("new");
+  expect(decideFrame({ text: "What if VicBot sent me a weekly digest of new cohort data releases?", now }, pool).decision).toBe("new");
+  expect(decideFrame({ text: "Suggest 5 short names for a GitHub repo about imaging transcriptomics", now }, pool).decision).toBe("new");
+  expect(decideFrame({ text: "What are the main pitfalls when using the Allen Human Brain Atlas for imaging work?", now }, pool)).toMatchObject({ decision: "continue", taskId: paper.id });
+  expect(decideFrame({ text: "and why?", now }, pool)).toMatchObject({ decision: "continue", taskId: remind.id, reason: "followup" });
+});
+
+test("the reported version matches package.json", () => {
+  const pkg = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string };
+  expect(VERSION).toBe(pkg.version);
 });
 
 test("ideas are told apart from requests", () => {

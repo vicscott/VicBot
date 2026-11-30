@@ -1,7 +1,33 @@
 import { BOUNDS } from "../config";
-import type { Budget, Effort, Task } from "../types";
+import type { Budget, Effort, Run, Task } from "../types";
 
 export type Reserve = Budget;
+
+/** What the runs still in flight have spent, for views that must not wait for a run to end. */
+export interface LiveUsage {
+  toolCalls: number;
+  minutes: number;
+  cost: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+}
+
+export function liveUsage(runs: Run[], now = Date.now()): LiveUsage | null {
+  const running = runs.filter((r) => r.status === "running");
+  if (!running.length) return null;
+  return running.reduce<LiveUsage>(
+    (sum, r) => ({
+      toolCalls: sum.toolCalls + r.toolCalls,
+      minutes: sum.minutes + Math.max(0, now - r.startedAt) / 60_000,
+      cost: sum.cost + r.usage.cost,
+      input: sum.input + r.usage.input,
+      output: sum.output + r.usage.output,
+      cacheRead: sum.cacheRead + r.usage.cacheRead,
+    }),
+    { toolCalls: 0, minutes: 0, cost: 0, input: 0, output: 0, cacheRead: 0 },
+  );
+}
 
 export function remaining(root: Task): Budget {
   return {

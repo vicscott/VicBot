@@ -1,7 +1,10 @@
 import { LIMITS } from "../config";
 import { LEASE_MS } from "../engine/execute";
 import { wake } from "../engine/loop";
+import { dailyCapReason, dailyCapSnapshot, releaseAdmissionsFor } from "../engine/spend";
 import { db } from "../store";
+import { consumeShutdownAbort, resetScanGate } from "../engine/live";
+import { logEvent } from "../log";
 import { setKicker } from "./kick";
 
 const WORKER = `w-${process.pid}`;
@@ -10,11 +13,33 @@ let timer: Timer | null = null;
 let scheduled = false;
 let stopped = false;
 
+let capNoticeDay = "";
+const capNoticed = new Set<string>();
+
+/** A queued task learns why it is waiting at most once per local day, not once per one-second tick. */
+function deferredByDailyCap(store: ReturnType<typeof db>): boolean {
+  const now = Date.now();
+  const cap = dailyCapSnapshot(now);
+  if (!cap.reached) return false;
+  const day = new Date(now).toDateString();
+  if (day !== capNoticeDay) {
+    capNoticeDay = day;
+    capNoticed.clear();
+  }
+  for (const taskId of store.pendingTasks()) {
+    if (capNoticed.has(taskId)) continue;
+    capNoticed.add(taskId);
+    store.event(taskId, null, { kind: "notice", text: `Waiting for the daily spending guard. ${dailyCapReason(cap)}` });
+  }
+  return true;
+}
+
 /** Claims runnable tasks up to the concurrency limit. A task with a job, or whose cwd has one, waits. */
 export function tick(): void {
   scheduled = false;
   if (stopped) return;
   const store = db();
+  if (deferredByDailyCap(store)) return;
   for (const taskId of store.pendingTasks()) {
     if (running.size >= LIMITS.concurrency) return;
     if (running.has(taskId)) continue;
@@ -30,19 +55,48 @@ export function tick(): void {
       continue;
     }
     running.add(taskId);
+    // The lease covers the whole claimed job, not just the harness. Capture, rescan, context building
+    // and other awaits can all take time before execute() starts renewing it.
+    const lease = setInterval(() => {
+      try {
+        store.renewJob(taskId, LEASE_MS);
+      } catch {}
+    }, 30_000);
     void wake(taskId, batch)
       .catch((err: Error) => {
         console.error(`task ${taskId}:`, err);
-        store.event(taskId, null, { kind: "error", text: `engine error: ${err.message}` });
-        store.transition(taskId, ["working", "verifying", "queued"], "failed", {}, `engine error: ${err.message}`);
+        logEvent("error", "task.engine_error", { taskId, error: err.message });
+        failOnEngineError(taskId, err);
       })
       .finally(() => {
-        store.finishInbox(batch.map((e) => e.id));
+        clearInterval(lease);
+        // A shutdown abort before a harness started leaves the claimed start for the next boot.
+        // After a run exists, finishing the old start is safer: boot already turns the working task
+        // into a recover event instead of replaying the original work.
+        const shutdownAbort = consumeShutdownAbort(taskId);
+        const current = store.task(taskId);
+        const preserve = shutdownAbort && !!current && current.status !== "working" && current.status !== "verifying";
+        if (!preserve) store.finishInbox(batch.map((e) => e.id));
         store.releaseJob(taskId);
         running.delete(taskId);
         kickSoon();
       });
   }
+}
+
+/**
+ * A throw inside wake() is an engine failure, not a task verdict. It ends the task through the same
+ * narrow transition as before, and records the same ledger row settle() writes: the keeper's
+ * evidence scan reads failures from the ledger, so an unrecorded crash would be invisible to it.
+ */
+export function failOnEngineError(taskId: string, err: Error): void {
+  const store = db();
+  // A thrown turn never reaches its normal release points; do not let its admission hold the day.
+  releaseAdmissionsFor(taskId);
+  const reason = `engine error: ${err.message}`;
+  store.event(taskId, null, { kind: "error", text: reason });
+  const failed = store.transition(taskId, ["working", "verifying", "queued"], "failed", {}, reason);
+  if (failed) store.ledger({ taskId, runId: null, action: "task.failed", initiator: "engine", device: null, detail: { reason } });
 }
 
 function kickSoon(): void {
@@ -70,6 +124,13 @@ export function settleOrphans(): number {
 }
 
 export function startWorker(): void {
+  // A daemon process exits after shutdown. This reset only matters when a test or an embedding
+  // starts a new lifetime in the same module instance; it never clears a scan that is still owned.
+  if (!resetScanGate()) {
+    console.error("VicBot: refusing to start worker while a snapshot scan is still registered");
+    stopped = true;
+    return;
+  }
   stopped = false;
   setKicker(kickSoon);
   timer ??= setInterval(tick, 1000);
