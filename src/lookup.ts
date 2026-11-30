@@ -1,0 +1,624 @@
+import { assertPublicUrl, htmlToText } from "./retrieval";
+import type { PaperCandidate, PaperLookupParsed, PaperLookupResult, PaperProvider } from "./types";
+import { clip, normalizeUrl } from "./urls";
+
+/**
+ * Paper lookup for the saved-source library.
+ *
+ * A DOI or URL is an identifier and resolves to one candidate. A title, author or topic is a search:
+ * the result is always a small set of metadata candidates, never an automatic save or a claim that a
+ * paper is the one the person meant. The daemon is the only caller of the fixed OpenAlex and Crossref
+ * endpoints; the raw query is sent in a POST body, is not written to the ledger, and is kept in the
+ * short-lived cache only as a hash. Provider fields are untrusted data and are reduced to bounded
+ * one-line text before they leave this module.
+ *
+ * OpenAlex is preferred because its title and author filters are materially better than Crossref's
+ * bibliographic search. Crossref is the fallback for a DOI record and for provider failure.
+ */
+
+export const LOOKUP = {
+  timeoutMs: 8_000,
+  maxBytes: 512_000,
+  maxCandidates: 3,
+  maxQueryChars: 500,
+  maxTitleChars: 300,
+  maxAuthorChars: 200,
+  maxAuthors: 50,
+  maxVenueChars: 300,
+  maxDoiChars: 300,
+  cacheMs: 5 * 60_000,
+  cacheEntries: 50,
+};
+
+export interface LookupDeps {
+  /** Test seam; production uses global fetch. */
+  request?: (url: string, init: RequestInit) => Promise<Response>;
+  /** Test seam for the DNS check used by assertPublicUrl. */
+  lookupHost?: (host: string) => Promise<{ address: string }[]>;
+  now?: () => number;
+  openAlexKey?: string;
+}
+
+const OPENALEX = "https://api.openalex.org/works";
+const CROSSREF = "https://api.crossref.org/works";
+const ALLOWED_HOSTS = new Set(["api.openalex.org", "api.crossref.org"]);
+const OPENALEX_SELECT = "id,doi,title,publication_year,authorships,primary_location,type,cited_by_count";
+const CONTROL = /[\u0000-\u001F\u007F-\u009F​-‏‪-‮⁠-⁯﻿]+/g;
+const DOI_RE = /(10\.\d{4,9}\/[^\s"'<>]+)/i;
+const ARXIV_RE = /(?:arxiv:\s*|arxiv\.org\/(?:abs|pdf)\/)([a-z-]+\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?/i;
+const YEAR = "(1[5-9]\\d{2}|20\\d{2}|21\\d{2})";
+
+type Json = Record<string, unknown>;
+
+interface ProviderFailure {
+  provider: PaperProvider;
+  status: number | null;
+  message: string;
+}
+
+class ProviderHttpError extends Error {
+  constructor(
+    readonly provider: PaperProvider,
+    readonly status: number,
+    readonly retryAfter: string | null,
+  ) {
+    super(`${provider} returned HTTP ${status}`);
+  }
+}
+
+const asRecord = (value: unknown): Json | null => (value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : null);
+const asArray = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
+const asText = (value: unknown): string => (typeof value === "string" ? value : "");
+
+/** Provider strings are untrusted: remove markup, controls, bidi tricks and line breaks, then cap. */
+function clean(value: unknown, max: number): string {
+  return clip(htmlToText(asText(value)).replace(CONTROL, " ").replace(/\s+/g, " ").trim(), max);
+}
+
+function queryText(raw: unknown): string {
+  if (typeof raw !== "string") throw new Error("enter a title, author, DOI or topic");
+  const text = raw.replace(CONTROL, " ").replace(/\s+/g, " ").trim();
+  if (!text) throw new Error("enter a title, author, DOI or topic");
+  if (text.length > LOOKUP.maxQueryChars) throw new Error(`the query is longer than ${LOOKUP.maxQueryChars} characters`);
+  return text;
+}
+
+/** A year at either end of a free-text query is a filter hint, not part of the title phrase. */
+function splitYear(text: string): { text: string; year?: number } {
+  const leading = new RegExp(`^${YEAR}\\s+(.+)$`).exec(text);
+  if (leading) return { text: leading[2]!, year: Number(leading[1]) };
+  const trailing = new RegExp(`^(.+?)\\s+${YEAR}$`).exec(text);
+  if (trailing) return { text: trailing[1]!, year: Number(trailing[2]) };
+  return { text };
+}
+
+const textKey = (value: string): string => clean(value, 1_000).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+function tokens(value: string): string[] {
+  return textKey(value)
+    .split(" ")
+    .filter((t) => t.length > 1);
+}
+
+function similarity(a: string, b: string): number {
+  const left = tokens(a);
+  const right = tokens(b);
+  if (!left.length || !right.length) return 0;
+  if (textKey(a) === textKey(b)) return 1;
+  const want = new Set(left);
+  const seen = new Set(right);
+  let matched = 0;
+  for (const token of want) if (seen.has(token)) matched += 1;
+  return matched / Math.max(want.size, seen.size);
+}
+
+function authorOverlap(want: string, authors: string[]): number {
+  const needle = tokens(want);
+  if (!needle.length) return 0;
+  let best = 0;
+  for (const author of authors) {
+    const have = new Set(tokens(author));
+    const hit = needle.filter((t) => have.has(t)).length / needle.length;
+    best = Math.max(best, hit);
+  }
+  return best;
+}
+
+function trimDoi(raw: string): string {
+  let doi = raw.trim().replace(/^doi:\s*/i, "").replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "");
+  try {
+    doi = decodeURIComponent(doi);
+  } catch {
+    // Keep the original text; validDoi will reject malformed encodings.
+  }
+  for (;;) {
+    const before = doi;
+    doi = doi.replace(/[.,;:!?'"]+$/, "");
+    for (const [open, close] of [["(", ")"], ["[", "]"], ["{", "}"]] as const) {
+      if (doi.endsWith(close) && doi.split(open).length < doi.split(close).length) doi = doi.slice(0, -1);
+    }
+    if (doi === before) break;
+  }
+  return doi;
+}
+
+function validDoi(doi: string): boolean {
+  return doi.length <= LOOKUP.maxDoiChars && /^10\.\d{4,9}\/\S+$/.test(doi) && !/[\u0000-\u001F\u007F-\u009F\s]/.test(doi);
+}
+
+/** Canonical DOI for storage and comparison: decoded, lowercased, without a DOI URL prefix. */
+export function normalizeDoi(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const doi = trimDoi(value.replace(CONTROL, ""));
+  return validDoi(doi) ? doi.toLowerCase() : null;
+}
+
+function canonicalDoi(raw: string): string | null {
+  return normalizeDoi(raw);
+}
+
+/** Parse one box into an identifier or a search. DOI URLs and arXiv IDs become canonical DOIs. */
+export function parseLookupQuery(raw: unknown): PaperLookupParsed {
+  const query = queryText(raw);
+  // Explicit prefixes win over URL parsing: `title:` and `author:` otherwise look like a scheme.
+  const authorOnly = /^author:\s*(.+)$/i.exec(query);
+  if (authorOnly) return { kind: "author", author: clean(authorOnly[1], LOOKUP.maxAuthorChars) };
+  const titleOnly = /^title:\s*(.+)$/i.exec(query);
+  if (titleOnly) return { kind: "title", title: clean(titleOnly[1], LOOKUP.maxTitleChars) };
+  const topicOnly = /^topic:\s*(.+)$/i.exec(query);
+  if (topicOnly) {
+    const topic = splitYear(clean(topicOnly[1], LOOKUP.maxQueryChars));
+    return { kind: "topic", topic: topic.text, ...(topic.year ? { year: topic.year } : {}) };
+  }
+
+  let u: URL | null = null;
+  try {
+    u = new URL(query);
+  } catch {
+    u = null;
+  }
+  if (u && (u.protocol === "http:" || u.protocol === "https:")) {
+    if (u.username || u.password) throw new Error("credentials in a URL cannot be looked up");
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "doi.org" || host === "dx.doi.org") {
+      let doi: string | null = null;
+      try {
+        doi = canonicalDoi(decodeURIComponent(u.pathname.replace(/^\/+/, "")));
+      } catch {
+        doi = null;
+      }
+      if (doi) return { kind: "doi", doi };
+    }
+    if (host === "arxiv.org") {
+      const m = /^\/(?:abs|pdf)\/([a-z-]+\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?$/i.exec(u.pathname);
+      if (m) return { kind: "doi", doi: `10.48550/arxiv.${m[1]}` };
+    }
+    const normalized = normalizeUrl(query);
+    if (normalized) return { kind: "url", url: normalized };
+  }
+
+  const doiMatch = DOI_RE.exec(query);
+  if (doiMatch) {
+    const doi = canonicalDoi(doiMatch[1]!);
+    if (doi) return { kind: "doi", doi };
+  }
+
+  const arxiv = ARXIV_RE.exec(query);
+  if (arxiv) return { kind: "doi", doi: `10.48550/arxiv.${arxiv[1]}` };
+
+  // A dangerous or non-web scheme is not a paper query; do not send it to a provider as free text.
+  if (u && /^(?:javascript|data|file|ftp|ftps|mailto|blob|ws|wss):$/i.test(u.protocol)) {
+    throw new Error("only public http(s) URLs, DOIs or paper queries can be looked up");
+  }
+
+  const quoted = /["“”]([^"“”]{3,})["“”]/.exec(query);
+  if (quoted) {
+    const title = clean(quoted[1], LOOKUP.maxTitleChars);
+    const rest = clean(query.replace(quoted[0], " "), LOOKUP.maxAuthorChars);
+    const by = /^by\s+(.+)$/i.exec(rest);
+    return { kind: "title", title, ...(by ? { author: clean(by[1], LOOKUP.maxAuthorChars) } : {}) };
+  }
+
+  const by = /^(.+?)\s+by\s+(.+)$/i.exec(query);
+  if (by) {
+    const title = splitYear(clean(by[1], LOOKUP.maxTitleChars));
+    return {
+      kind: "title",
+      title: title.text,
+      author: clean(by[2], LOOKUP.maxAuthorChars),
+      ...(title.year ? { year: title.year } : {}),
+    };
+  }
+
+  const free = splitYear(query);
+  // A short name-like query is more likely an author than a title. The interpretation is shown in
+  // the UI, and the person can still refine it with title: or a quoted phrase.
+  if (/^[\p{Lu}][\p{L}'-]+(?:\s+[\p{Lu}][\p{L}'-]+){0,2}$/u.test(free.text)) {
+    return { kind: "author", author: free.text, ...(free.year ? { year: free.year } : {}) };
+  }
+  // Free text searches titles. That is the best single interpretation for a pasted paper title and
+  // still works for topic keywords; `topic:` opts into OpenAlex's broader title/abstract search.
+  return { kind: "title", title: clean(free.text, LOOKUP.maxTitleChars), ...(free.year ? { year: free.year } : {}) };
+}
+
+/**
+ * A DOI is a path, not a filter value: OpenAlex's filter parser splits on commas, which are legal in
+ * a DOI suffix. The direct `/works/https://doi.org/...` form also makes "this DOI or nothing"
+ * explicit, so a lookup cannot drift into a title search.
+ */
+function openAlexUrl(parsed: PaperLookupParsed, query: string, key?: string): string {
+  const params = new URLSearchParams();
+  params.set("per-page", "10");
+  params.set("select", OPENALEX_SELECT);
+  const apiKey = key ?? process.env.VICBOT_OPENALEX_KEY;
+  if (apiKey) params.set("api_key", apiKey);
+  if (parsed.kind === "doi" && parsed.doi) {
+    return `${OPENALEX}/https://doi.org/${doiPath(parsed.doi)}${apiKey ? `?api_key=${encodeURIComponent(apiKey)}` : ""}`;
+  }
+  if (parsed.kind === "title" && parsed.title) {
+    const filter = [`title.search:${parsed.title}`];
+    if (parsed.author) filter.push(`raw_author_name.search:${parsed.author}`);
+    params.set("filter", filter.join(","));
+  } else if (parsed.kind === "author" && parsed.author) {
+    const filter = [`raw_author_name.search:${parsed.author}`];
+    if (parsed.year) filter.push(`publication_year:${parsed.year}`);
+    params.set("filter", filter.join(","));
+    params.set("sort", "cited_by_count:desc");
+  } else {
+    params.set("search", parsed.topic ?? query);
+  }
+  return `${OPENALEX}?${params.toString()}`;
+}
+
+/** OpenAlex's DOI path keeps the registrant/suffix slash while encoding anything that would break a URL. */
+function doiPath(doi: string): string {
+  return doi
+    .split("/")
+    .map((part) => encodeURIComponent(part))
+    .join("/");
+}
+
+/**
+ * Crossref is only a DOI record lookup. Its title and topic search is not reliable enough to put in
+ * front of someone as "the three most likely papers"; OpenAlex is the discovery engine, and an empty
+ * OpenAlex search says no result rather than substituting unrelated Crossref records.
+ */
+function crossrefUrl(doi: string): string {
+  return `${CROSSREF}/${encodeURIComponent(doi)}`;
+}
+
+async function readJson(url: string, provider: PaperProvider, deps: LookupDeps): Promise<unknown> {
+  const target = await assertPublicUrl(url, deps.lookupHost);
+  if (!ALLOWED_HOSTS.has(target.hostname)) throw new Error(`unexpected metadata host ${target.hostname}`);
+  const request = deps.request ?? ((u: string, init: RequestInit) => fetch(u, init));
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LOOKUP.timeoutMs);
+  try {
+    const res = await request(target.toString(), {
+      redirect: "error",
+      signal: controller.signal,
+      headers: { "user-agent": "VicBot/1.0 (library lookup)", accept: "application/json" },
+    });
+    if (!res.ok) throw new ProviderHttpError(provider, res.status, res.headers.get("retry-after"));
+    if (!res.body) throw new Error("empty metadata response");
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > LOOKUP.maxBytes) {
+        controller.abort();
+        throw new Error("metadata response is too large");
+      }
+      chunks.push(value);
+    }
+    const body = new TextDecoder().decode(concat(chunks));
+    return JSON.parse(body) as unknown;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function concat(chunks: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
+
+function doiFromProvider(value: unknown): string | null {
+  const raw = clean(value, LOOKUP.maxDoiChars);
+  return raw ? normalizeDoi(raw) : null;
+}
+
+function yearFrom(value: unknown): number | null {
+  const n = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+  return Number.isInteger(n) && n >= 1000 && n <= 2100 ? n : null;
+}
+
+function urlFor(doi: string | null, fallback: unknown): string | null {
+  if (doi) return normalizeUrl(`https://doi.org/${doiPath(doi)}`);
+  return normalizeUrl(asText(fallback));
+}
+
+function openAlexCandidate(value: unknown, match: PaperLookupParsed["kind"]): PaperCandidate | null {
+  const work = asRecord(value);
+  if (!work) return null;
+  const doi = doiFromProvider(work.doi);
+  const url = urlFor(doi, work.id);
+  if (!url) return null;
+  const title = clean(work.title, LOOKUP.maxTitleChars) || clean(work.display_name, LOOKUP.maxTitleChars) || doi || url;
+  const authors = asArray(work.authorships)
+    .map((a) => clean(asRecord(asRecord(a)?.author)?.display_name, LOOKUP.maxAuthorChars))
+    .filter(Boolean)
+    .slice(0, LOOKUP.maxAuthors);
+  const source = asRecord(asRecord(work.primary_location)?.source);
+  return {
+    url,
+    title,
+    authors,
+    year: yearFrom(work.publication_year),
+    venue: clean(source?.display_name, LOOKUP.maxVenueChars) || null,
+    doi,
+    kind: clean(work.type, 40) || null,
+    provider: "openalex",
+    match,
+    savedId: null,
+  };
+}
+
+function crossrefCandidate(value: unknown, match: PaperLookupParsed["kind"]): PaperCandidate | null {
+  const work = asRecord(value);
+  if (!work) return null;
+  const doi = doiFromProvider(work.DOI);
+  const url = urlFor(doi, work.URL);
+  if (!url) return null;
+  const title = clean(asArray(work.title)[0], LOOKUP.maxTitleChars) || doi || url;
+  const authors = asArray(work.author)
+    .map((a) => {
+      const person = asRecord(a);
+      if (!person) return "";
+      return clean([asText(person.given), asText(person.family)].filter(Boolean).join(" ") || person.name, LOOKUP.maxAuthorChars);
+    })
+    .filter(Boolean)
+    .slice(0, LOOKUP.maxAuthors);
+  const issued = asRecord(work.issued);
+  const parts = asArray(issued?.["date-parts"]);
+  const first = asArray(parts[0]);
+  return {
+    url,
+    title,
+    authors,
+    year: yearFrom(first[0]),
+    venue: clean(asArray(work["container-title"])[0], LOOKUP.maxVenueChars) || null,
+    doi,
+    kind: clean(work.type, 40) || null,
+    provider: "crossref",
+    match,
+    savedId: null,
+  };
+}
+
+const EXCLUDED_TYPES = new Set(["component", "dataset", "paratext", "peer-review", "libguides", "reference-entry", "standard"]);
+const DEMOTED_TYPES = new Set(["review", "editorial", "erratum", "retraction", "letter"]);
+const DEMOTED_TITLE = /^(?:review of|faculty opinions recommendation|correction(?: to)?|corrigendum|erratum|retraction|comment on|figure\b|table\b)/i;
+
+/** A search should not offer a dataset or a review-of-a-paper as the paper; a DOI lookup keeps what it finds. */
+function usable(candidate: PaperCandidate): boolean {
+  const kind = (candidate.kind ?? "").toLowerCase();
+  return !EXCLUDED_TYPES.has(kind) && !/(?:^|-)(?:component|dataset|paratext|peer-review)$/.test(kind);
+}
+
+function demoted(candidate: PaperCandidate): boolean {
+  return DEMOTED_TYPES.has((candidate.kind ?? "").toLowerCase()) || DEMOTED_TITLE.test(candidate.title);
+}
+
+function score(candidate: PaperCandidate, parsed: PaperLookupParsed): number {
+  let value = 0;
+  let titleSim = 0;
+  if (parsed.title) {
+    titleSim = similarity(parsed.title, candidate.title);
+    value += titleSim * 50;
+    if (titleSim === 1) value += 20;
+  }
+  if (parsed.author) value += authorOverlap(parsed.author, candidate.authors) * 40;
+  if (parsed.year && candidate.year === parsed.year) value += 5;
+  if (candidate.doi) value += 1;
+  if (parsed.kind === "author") value += authorOverlap(parsed.author ?? "", candidate.authors) * 20;
+  // A review or editorial is usually a poor answer next to the paper it discusses, but it is the
+  // right answer when its title is what the person actually typed.
+  if (demoted(candidate) && titleSim < 0.95) value -= 25;
+  return value;
+}
+
+function dedupe(candidates: PaperCandidate[]): PaperCandidate[] {
+  const seen = new Set<string>();
+  const out: PaperCandidate[] = [];
+  for (const candidate of candidates) {
+    const key = candidate.doi
+      ? `doi:${candidate.doi.toLowerCase()}`
+      : `title:${textKey(candidate.title)}|${candidate.year ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(candidate);
+  }
+  return out;
+}
+
+function sortCandidates(candidates: PaperCandidate[], parsed: PaperLookupParsed): PaperCandidate[] {
+  return candidates
+    .map((candidate, index) => ({ candidate, index, value: score(candidate, parsed) }))
+    .sort((a, b) => b.value - a.value || a.index - b.index)
+    .map((row) => row.candidate);
+}
+
+const label = (provider: PaperProvider): string => (provider === "openalex" ? "OpenAlex" : "Crossref");
+
+function failureNote(failures: ProviderFailure[], hasCandidates: boolean): string | null {
+  if (!failures.length) return null;
+  const rateLimited = failures.find((f) => f.status === 429);
+  if (rateLimited) {
+    return hasCandidates
+      ? `${label(rateLimited.provider)} is rate-limiting lookups; these results came from the other catalog.`
+      : `${label(rateLimited.provider)} is rate-limiting lookups. Try again shortly.`;
+  }
+  if (failures.length >= 2) return "OpenAlex and Crossref are unavailable right now. Try again later, or save a paper URL directly.";
+  const one = failures[0]!;
+  return hasCandidates
+    ? `${label(one.provider)} was unavailable; showing results from the other catalog.`
+    : `${label(one.provider)} is unavailable right now. Try again later, or save a paper URL directly.`;
+}
+
+function notFound(err: unknown): boolean {
+  return err instanceof ProviderHttpError && err.status === 404;
+}
+
+async function runLookup(parsed: PaperLookupParsed, query: string, deps: LookupDeps): Promise<PaperLookupResult> {
+  const now = deps.now ?? Date.now;
+  if (parsed.kind === "url" && parsed.url) {
+    const url = parsed.url;
+    return {
+      parsed,
+      exact: true,
+      candidates: [
+        {
+          url,
+          title: new URL(url).hostname,
+          authors: [],
+          year: null,
+          venue: null,
+          doi: null,
+          kind: null,
+          provider: "url",
+          match: "url",
+          savedId: null,
+        },
+      ],
+      providers: ["url"],
+      fetchedAt: now(),
+      note: null,
+    };
+  }
+
+  const failures: ProviderFailure[] = [];
+  let candidates: PaperCandidate[] = [];
+  let provider: PaperProvider | null = null;
+
+  if (parsed.kind === "doi" && parsed.doi) {
+    const want = parsed.doi.toLowerCase();
+    // OpenAlex indexes Crossref, DataCite and arXiv DOIs; Crossref is the fallback for a DOI that
+    // OpenAlex does not have. A returned DOI must equal the requested DOI; a near match is not saved.
+    try {
+      const json = await readJson(openAlexUrl(parsed, query, deps.openAlexKey), "openalex", deps);
+      const work = asRecord(json);
+      const one = work ? openAlexCandidate(work, parsed.kind) : null;
+      if (one && one.doi?.toLowerCase() === want) {
+        candidates = [one];
+        provider = "openalex";
+      }
+    } catch (err) {
+      if (!notFound(err)) failures.push(failureOf("openalex", err));
+    }
+    if (!candidates.length) {
+      try {
+        const json = await readJson(crossrefUrl(parsed.doi), "crossref", deps);
+        const work = asRecord(asRecord(json)?.message);
+        const one = work ? crossrefCandidate(work, parsed.kind) : null;
+        if (one && one.doi?.toLowerCase() === want) {
+          candidates = [one];
+          provider = "crossref";
+        }
+      } catch (err) {
+        if (!notFound(err)) failures.push(failureOf("crossref", err));
+      }
+    }
+  } else {
+    try {
+      const json = await readJson(openAlexUrl(parsed, query, deps.openAlexKey), "openalex", deps);
+      const results = asArray(asRecord(json)?.results);
+      candidates = results.map((item) => openAlexCandidate(item, parsed.kind)).filter((c): c is PaperCandidate => !!c);
+      provider = "openalex";
+    } catch (err) {
+      if (!notFound(err)) failures.push(failureOf("openalex", err));
+    }
+  }
+
+  candidates = dedupe(candidates).filter(usable);
+  candidates = sortCandidates(candidates, parsed);
+  // When one title match is clearly stronger than the rest, do not pad the answer with weakly
+  // related works just to reach three. A weak query still gets three options to choose from.
+  if (parsed.title && tokens(parsed.title).length >= 2 && candidates.length > 1) {
+    const top = score(candidates[0]!, parsed);
+    if (top >= 30) candidates = candidates.filter((candidate) => score(candidate, parsed) >= top * 0.55);
+  }
+  candidates = candidates.slice(0, LOOKUP.maxCandidates);
+  const exact = parsed.kind === "doi" && candidates.length > 0;
+  let note = failureNote(failures, candidates.length > 0);
+  if (!candidates.length && !note) {
+    note =
+      parsed.kind === "doi"
+        ? `No catalog record was found for DOI ${parsed.doi}. Check the DOI, or search by title.`
+        : "No matching paper was found. Try a DOI, a more specific title, or “title by author”.";
+  }
+  return {
+    parsed,
+    exact,
+    candidates,
+    providers: candidates.length && provider ? [provider] : [],
+    fetchedAt: now(),
+    note,
+  };
+}
+
+function failureOf(provider: PaperProvider, err: unknown): ProviderFailure {
+  if (err instanceof ProviderHttpError) return { provider, status: err.status, message: err.message };
+  const message = (err as Error)?.name === "AbortError" ? "timed out" : ((err as Error)?.message ?? "request failed");
+  return { provider, status: null, message: message.slice(0, 200) };
+}
+
+const cache = new Map<string, { at: number; value: PaperLookupResult }>();
+const inFlight = new Map<string, Promise<PaperLookupResult>>();
+
+function hash(value: string): string {
+  return new Bun.CryptoHasher("sha256").update(value).digest("hex");
+}
+
+/** Test seam: an in-memory cache should not leak between tests. */
+export function clearLookupCache(): void {
+  cache.clear();
+  inFlight.clear();
+}
+
+/**
+ * Resolve a query to at most three metadata candidates. The raw query is never returned or logged;
+ * only the parsed interpretation and the provider records are. Identical in-flight queries coalesce,
+ * and a successful result is cached for a short time under a hash of the query.
+ */
+export async function lookupPapers(raw: unknown, deps: LookupDeps = {}): Promise<PaperLookupResult> {
+  const query = queryText(raw);
+  const parsed = parseLookupQuery(query);
+  const key = parsed.kind === "doi" ? `doi:${parsed.doi?.toLowerCase()}` : `query:${hash(query)}`;
+  const now = deps.now ?? Date.now;
+  const cached = cache.get(key);
+  if (cached && now() - cached.at < LOOKUP.cacheMs) return cached.value;
+  const pending = inFlight.get(key);
+  if (pending) return pending;
+  const promise = runLookup(parsed, query, deps)
+    .then((value) => {
+      cache.set(key, { at: now(), value });
+      while (cache.size > LOOKUP.cacheEntries) {
+        const oldest = cache.keys().next().value as string | undefined;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+      }
+      return value;
+    })
+    .finally(() => inFlight.delete(key));
+  inFlight.set(key, promise);
+  return promise;
+}

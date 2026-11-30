@@ -28,10 +28,15 @@ export function piFamilyParser(onSession: (id: string) => void) {
         }
         const u = msg.usage as Record<string, unknown> | undefined;
         if (u) {
-          const cacheRead = Number(u.cacheRead ?? 0);
-          const input = Number(u.input ?? 0) + cacheRead + Number(u.cacheWrite ?? 0);
-          const cost = Number((u.cost as Record<string, unknown> | undefined)?.total ?? 0);
-          out.push({ kind: "usage", input, output: Number(u.output ?? 0), cacheRead, cost });
+          const n = (v: unknown) => (v === undefined || v === null ? 0 : typeof v === "number" ? v : Number.NaN);
+          const cacheRead = n(u.cacheRead);
+          const input = n(u.input) + cacheRead + n(u.cacheWrite);
+          const total = (u.cost as Record<string, unknown> | undefined)?.total;
+          // Present means reported even when malformed: validation must reject a string or NaN
+          // rather than let it pass as "cost unknown".
+          const costReported = total !== undefined && total !== null;
+          const model = typeof msg.model === "string" && msg.model ? msg.model.slice(0, 80) : undefined;
+          out.push({ kind: "usage", input, output: n(u.output), cacheRead, cost: n(total), costReported, ...(model ? { model } : {}) });
         }
         if (msg.stopReason === "error" && typeof msg.errorMessage === "string") out.push({ kind: "error", text: msg.errorMessage });
         return out;
@@ -71,7 +76,7 @@ export function create(manifest: Manifest): Adapter {
     spawn(spec): HarnessRun {
       let session: string | null = spec.resume;
       mkdirSync(spec.sessionDir, { recursive: true });
-      const proc = spawnJsonl(piArgv(manifest.entry.cmd, spec, systemFile(spec)), { cwd: spec.cwd });
+      const proc = spawnJsonl(piArgv(manifest.entry.cmd, spec, systemFile(spec)), { cwd: spec.cwd, env: spec.env });
       return {
         events: drive(proc, piFamilyParser((id) => (session = id))),
         sessionId: () => session,

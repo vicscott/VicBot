@@ -1,0 +1,11 @@
+name = "vicbot-telemetry"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vicbot-telemetry"
+# Replace with the id printed by `wrangler d1 create vicbot-telemetry`.
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# ADMIN_TOKEN is a secret: `wrangler secret put ADMIN_TOKEN`. It protects GET /v1/summary.

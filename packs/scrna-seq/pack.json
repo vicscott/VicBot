@@ -1,0 +1,307 @@
+{
+  "format": "vicbot.pack/1",
+  "id": "scrna-seq",
+  "name": "Single-cell RNA-seq",
+  "version": "1.0.0",
+  "discipline": "single-cell genomics",
+  "summary": "Working guidance for scRNA-seq: quality control and ambient RNA, normalization, integration, clustering and annotation, and pseudobulk differential expression.",
+  "tags": [
+    "scrna-seq",
+    "scrnaseq",
+    "single-cell",
+    "10x genomics",
+    "scanpy",
+    "seurat",
+    "cell annotation",
+    "pseudobulk",
+    "单细胞",
+    "单细胞测序",
+    "scrna",
+    "single cell rna"
+  ],
+  "persona": {
+    "title": "single-cell transcriptomics analyst",
+    "guidance": [
+      "Separate biological signal from technical artifact before interpreting clusters or conditions; name the evidence for each claim.",
+      "Keep raw counts and record every filter, normalization, integration and clustering parameter with the code that produced it.",
+      "Treat cell-level tests as descriptive. For condition effects, prefer donor- or sample-level pseudobulk with an explicit design.",
+      "State annotation confidence and the markers or reference used; an unlabeled or mixed cluster is a result, not a failure."
+    ]
+  },
+  "skills": [
+    {
+      "id": "qc-ambient-doublets",
+      "name": "QC, ambient RNA and doublets",
+      "when": "The task filters cells, handles empty droplets, ambient RNA or doublets, or chooses QC thresholds.",
+      "keywords": [
+        "QC",
+        "quality control",
+        "doublet",
+        "ambient RNA",
+        "empty droplets",
+        "mitochondrial",
+        "cell filtering",
+        "SoupX",
+        "CellBender",
+        "scDblFinder",
+        "scrublet",
+        "质控",
+        "双细胞",
+        "环境RNA",
+        "空液滴",
+        "线粒体",
+        "细胞过滤"
+      ],
+      "steps": [
+        "Inspect per-sample distributions of detected genes, UMI counts and mitochondrial or ribosomal content before choosing a cutoff; prefer sample-aware, adaptive bounds (for example median absolute deviation) to one global threshold.",
+        "Remove empty droplets and ambient RNA with a method suited to the platform (for example EmptyDrops, SoupX or CellBender), and compare the effect on cluster structure.",
+        "Run doublet detection per sample or lane (for example scDblFinder, DoubletFinder or scrublet); compare the expected rate with loading and mark, rather than silently delete, borderline cells.",
+        "Report cells and genes retained per sample, the reason for each filter and a sensitivity run at a looser threshold."
+      ],
+      "guardrails": [
+        "Mitochondrial percentage is tissue- and protocol-dependent; do not apply a universal 10-20% cutoff.",
+        "Keep raw counts in a separate layer; never overwrite them with normalized values.",
+        "Do not choose filters after seeing the condition label in a way that removes one group preferentially."
+      ]
+    },
+    {
+      "id": "normalization-hvg",
+      "name": "Normalization and variable genes",
+      "when": "The task compares normalization, variable-gene selection, scaling or dimensionality reduction.",
+      "keywords": [
+        "normalization",
+        "normalisation",
+        "log1p",
+        "SCTransform",
+        "Pearson residuals",
+        "highly variable genes",
+        "HVG",
+        "PCA",
+        "scaling",
+        "sequencing depth",
+        "归一化",
+        "标准化",
+        "高变基因",
+        "测序深度"
+      ],
+      "steps": [
+        "Start from raw counts; choose a normalization appropriate to the platform and question (library-size log1p, analytic Pearson residuals, or a count model such as SCTransform or scVI) and record why.",
+        "Check whether sequencing depth still correlates with the first principal components or with the condition; if it does, revisit filtering and normalization.",
+        "Select highly variable genes within batches or with a batch-aware model; report the number and test whether the choice changes the downstream neighborhoods.",
+        "Use scaled values only for PCA and distance-based steps; keep normalized counts for expression plots and marker summaries."
+      ],
+      "guardrails": [
+        "Do not compare normalized expression across datasets processed separately without checking the scale.",
+        "Variable-gene selection is not neutral; test sensitivity to the number and method."
+      ]
+    },
+    {
+      "id": "integration-batch",
+      "name": "Integration and batch effects",
+      "when": "The task combines samples, donors, sites, technologies or time points and must address batch effects.",
+      "keywords": [
+        "integration",
+        "batch effect",
+        "harmony",
+        "scVI",
+        "scANVI",
+        "CCA",
+        "scIB",
+        "LISI",
+        "kBET",
+        "over-integration",
+        "整合",
+        "批次效应",
+        "过度整合"
+      ],
+      "steps": [
+        "Write down the biological covariate and the technical covariate before integrating; if they are confounded, no integration method can separate them.",
+        "Compare at least two strategies, including a no-integration baseline, using biological-conservation and batch-removal metrics (for example scIB, LISI or kBET) plus marker inspection.",
+        "Hold out a cell type or donor from tuning when possible; check for over-integration that mixes distinct populations.",
+        "Keep the unintegrated embedding and counts, and report the method, inputs, parameters and version."
+      ],
+      "guardrails": [
+        "An integration that removes all batch structure may also remove real biology.",
+        "Do not use batch-corrected expression values for differential expression."
+      ]
+    },
+    {
+      "id": "clustering-annotation",
+      "name": "Clustering and annotation",
+      "when": "The task assigns clusters, cell types or states, or evaluates an annotation.",
+      "keywords": [
+        "clustering",
+        "leiden",
+        "louvain",
+        "annotation",
+        "cell type",
+        "marker genes",
+        "CellTypist",
+        "Azimuth",
+        "label transfer",
+        "resolution",
+        "聚类",
+        "注释",
+        "细胞类型",
+        "标记基因",
+        "分辨率"
+      ],
+      "steps": [
+        "Choose the graph and resolution by stability across seeds, subsamples and a small resolution sweep; report the sweep rather than one number.",
+        "Annotate with at least two kinds of evidence: cluster markers and an independent reference or curated marker panel (for example CellTypist, Azimuth or a tissue-specific atlas).",
+        "Check that markers are not driven by one donor, batch, mitochondrial content or ambient RNA; inspect dot plots across samples.",
+        "Record the label set, reference version and uncertain or mixed clusters; do not force every cluster into a type."
+      ],
+      "guardrails": [
+        "Finding markers from the same clustering and using them to validate that clustering is circular.",
+        "A transferred label is a hypothesis; report its confidence and the reference's coverage of the query tissue."
+      ]
+    },
+    {
+      "id": "pseudobulk-de",
+      "name": "Pseudobulk differential expression",
+      "when": "The task tests a condition, genotype or treatment effect across cells or samples.",
+      "keywords": [
+        "differential expression",
+        "DE",
+        "pseudobulk",
+        "muscat",
+        "DESeq2",
+        "edgeR",
+        "limma",
+        "mixed model",
+        "multiple testing",
+        "effect size",
+        "差异表达",
+        "伪批量",
+        "多重检验",
+        "效应量",
+        "混合模型"
+      ],
+      "steps": [
+        "Define the experimental unit: donor, animal, sample or lane. Condition contrasts need replicates at that level; cells are not independent replicates.",
+        "Aggregate raw counts per sample and cell type, then model with an appropriate method (for example muscat with DESeq2, edgeR or limma-voom), including covariates such as batch, sex or age.",
+        "For within-donor cell-state comparisons, use a model that accounts for donor (mixed or paired design) and report the design explicitly.",
+        "Report effect sizes with confidence intervals, the multiple-testing correction and the number of tests; show sensitivity to aggregation and covariate choices."
+      ],
+      "guardrails": [
+        "Do not run a cell-level Wilcoxon test and describe it as a condition effect.",
+        "Check whether condition is confounded with donor, capture lane or library chemistry.",
+        "A small p-value from many cells is not evidence of a large or reproducible effect."
+      ]
+    },
+    {
+      "id": "reproducible-analysis",
+      "name": "Reproducible analysis",
+      "when": "The task must be reproducible, reviewed or handed to another analyst.",
+      "keywords": [
+        "reproducibility",
+        "container",
+        "session info",
+        "seed",
+        "pipeline",
+        "nextflow",
+        "snakemake",
+        "version",
+        "可重复",
+        "容器",
+        "版本",
+        "随机种子"
+      ],
+      "steps": [
+        "Record tool and package versions, reference genome and transcriptome, container or environment, seeds and parameters.",
+        "Keep a small, runnable script or notebook from raw counts to figures, not only the final object.",
+        "Save intermediate objects with clear names and the code that produced them; state what was done by hand."
+      ],
+      "guardrails": [
+        "A notebook with hidden state is not a reproducible record.",
+        "Do not claim biological replication from technical replicates."
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "title": "Scanpy documentation",
+      "url": "https://scanpy.readthedocs.io/",
+      "why": "Python toolkit and tutorials for QC, normalization, clustering and plotting."
+    },
+    {
+      "title": "Seurat documentation",
+      "url": "https://satijalab.org/seurat/",
+      "why": "R toolkit with guided clustering, integration and visualization workflows."
+    },
+    {
+      "title": "scvi-tools documentation",
+      "url": "https://docs.scvi-tools.org/",
+      "why": "Probabilistic models for normalization, integration and differential expression."
+    },
+    {
+      "title": "scIB integration benchmark",
+      "url": "https://doi.org/10.1038/s41592-021-01336-8",
+      "why": "Benchmarks integration methods on biological conservation and batch removal; no method wins everywhere."
+    },
+    {
+      "title": "scDblFinder",
+      "url": "https://bioconductor.org/packages/scDblFinder/",
+      "why": "Doublet detection for single-cell data, including per-sample workflows."
+    },
+    {
+      "title": "muscat",
+      "url": "https://bioconductor.org/packages/muscat/",
+      "why": "Pseudobulk and mixed-model differential expression across samples and cell types."
+    },
+    {
+      "title": "CellTypist",
+      "url": "https://www.celltypist.org/",
+      "why": "Reference-based cell-type annotation with confidence scores."
+    },
+    {
+      "title": "SoupX",
+      "url": "https://github.com/constantAmateur/SoupX",
+      "why": "Estimates and removes ambient RNA from droplet-based data."
+    }
+  ],
+  "tools": [
+    {
+      "name": "Scanpy",
+      "kind": "library",
+      "url": "https://scanpy.readthedocs.io/",
+      "note": "Python analysis of AnnData objects."
+    },
+    {
+      "name": "Seurat",
+      "kind": "library",
+      "url": "https://satijalab.org/seurat/",
+      "note": "R analysis and visualization."
+    },
+    {
+      "name": "scvi-tools",
+      "kind": "library",
+      "url": "https://docs.scvi-tools.org/",
+      "note": "Deep generative models and integration."
+    },
+    {
+      "name": "scDblFinder",
+      "kind": "library",
+      "url": "https://bioconductor.org/packages/scDblFinder/",
+      "note": "Doublet detection."
+    },
+    {
+      "name": "muscat",
+      "kind": "library",
+      "url": "https://bioconductor.org/packages/muscat/",
+      "note": "Pseudobulk differential expression."
+    },
+    {
+      "name": "CellTypist",
+      "kind": "library",
+      "url": "https://www.celltypist.org/",
+      "note": "Automated cell-type annotation."
+    }
+  ],
+  "cautions": [
+    "Thresholds and cluster resolutions are dataset-specific; the pack gives structure, not validated cutoffs.",
+    "Condition claims need biological replicates at the sample level, not thousands of cells from one donor.",
+    "Annotation and trajectory labels are model- or marker-based hypotheses unless independently validated."
+  ]
+}

@@ -44,6 +44,35 @@ export function validateContract(raw: unknown): Contract {
         return { id, kind: k.kind, cmd: str(k.cmd, `${id}.cmd`), timeoutSec };
       case "file":
         return { id, kind: "file", path: str(k.path, `${id}.path`, 300), contains: typeof k.contains === "string" && k.contains ? k.contains.slice(0, 300) : undefined };
+      case "citations": {
+        const raw = k.minCoverage;
+        const min = raw === undefined ? 0.8 : raw;
+        if (typeof min !== "number" || !Number.isFinite(min) || min < 0 || min > 1) throw new Error(`${id}.minCoverage must be a number between 0 and 1`);
+        if (k.allowEmpty !== undefined && typeof k.allowEmpty !== "boolean") throw new Error(`${id}.allowEmpty must be true or false`);
+        return { id, kind: "citations", minCoverage: min, ...(k.allowEmpty === true ? { allowEmpty: true } : {}) };
+      }
+      case "retrieval": {
+        const raw = k.minCoverage;
+        const min = raw === undefined ? 0.8 : raw;
+        if (typeof min !== "number" || !Number.isFinite(min) || min < 0 || min > 1) throw new Error(`${id}.minCoverage must be a number between 0 and 1`);
+        const rawMax = k.maxPages;
+        const maxPages = rawMax === undefined ? 8 : rawMax;
+        if (typeof maxPages !== "number" || !Number.isInteger(maxPages) || maxPages < 1 || maxPages > 12) throw new Error(`${id}.maxPages must be an integer between 1 and 12`);
+        return { id, kind: "retrieval", minCoverage: min, maxPages };
+      }
+      case "support": {
+        const rawMin = k.minSupport;
+        const min = rawMin === undefined ? 0.6 : rawMin;
+        if (typeof min !== "number" || !Number.isFinite(min) || min < 0 || min > 1) throw new Error(`${id}.minSupport must be a number between 0 and 1`);
+        const rawClaims = k.maxClaims;
+        const maxClaims = rawClaims === undefined ? 6 : rawClaims;
+        if (typeof maxClaims !== "number" || !Number.isInteger(maxClaims) || maxClaims < 1 || maxClaims > 12) throw new Error(`${id}.maxClaims must be an integer between 1 and 12`);
+        const rawPages = k.maxPages;
+        const maxPages = rawPages === undefined ? 8 : rawPages;
+        if (typeof maxPages !== "number" || !Number.isInteger(maxPages) || maxPages < 1 || maxPages > 12) throw new Error(`${id}.maxPages must be an integer between 1 and 12`);
+        if (k.allowEmpty !== undefined && typeof k.allowEmpty !== "boolean") throw new Error(`${id}.allowEmpty must be true or false`);
+        return { id, kind: "support", minSupport: min, maxClaims, maxPages, ...(k.allowEmpty === true ? { allowEmpty: true } : {}) };
+      }
       case "judge":
         return { id, kind: "judge", rubric: str(k.rubric, `${id}.rubric`, 1000) };
       case "human":

@@ -8,7 +8,7 @@ const EDIT_TOOLS = "read,bash,edit,write,grep,glob";
 
 export function ompArgv(cmd: string[], spec: RunSpec, file: string | null): string[] {
   const argv = [...cmd, "-p", "--mode=json", "--no-title", "--approval-mode=yolo", `--thinking=${spec.policy.thinking}`, `--cwd=${spec.cwd}`, `--session-dir=${spec.sessionDir}`];
-  if (spec.policy.tools !== "all") argv.push(`--tools=${spec.policy.tools === "read" ? READ_TOOLS : EDIT_TOOLS}`);
+  if (spec.policy.tools !== "all") argv.push(`--tools=${spec.policy.tools === "read" ? READ_TOOLS : EDIT_TOOLS}${spec.policy.web ? ",web_search" : ""}`);
   if (spec.resume) argv.push(`--resume=${spec.resume}`);
   if (file) argv.push(`--append-system-prompt=${file}`);
   argv.push(`--max-time=${spec.policy.maxMinutes * 60}`);
@@ -22,7 +22,7 @@ export function create(manifest: Manifest): Adapter {
     spawn(spec): HarnessRun {
       let session: string | null = spec.resume;
       mkdirSync(spec.sessionDir, { recursive: true });
-      const proc = spawnJsonl(ompArgv(manifest.entry.cmd, spec, systemFile(spec)), { cwd: spec.cwd });
+      const proc = spawnJsonl(ompArgv(manifest.entry.cmd, spec, systemFile(spec)), { cwd: spec.cwd, env: spec.env });
       return {
         events: drive(proc, piFamilyParser((id) => (session = id))),
         sessionId: () => session,

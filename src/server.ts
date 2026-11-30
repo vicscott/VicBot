@@ -1,19 +1,58 @@
 import type { Server } from "bun";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import index from "../ui/index.html";
 import { allowedHosts, authenticate, createPairCode, redeemPairCode, revokeDevice } from "./auth";
-import { bus } from "./bus";
-import { BOUNDS, HOST, LIMITS, PORT, ROUTE_THRESHOLD } from "./config";
+import { ATTACHMENTS, AttachmentError, blobPath, previewAttachments, removeAttachment, searchAttachments, startupAttachments, taskAttachments, unclaimedView, uploadAttachment } from "./attachments";
+import { SearchError, searchView, threadContext } from "./search";
+import { logTail, systemView, SystemLogError } from "./system";
+import { browserView, closeBrowsers, grantFor, runBrowserAction, setTaskBrowser, BrowserError } from "./browser";
+import { bus, deferBus } from "./bus";
+import { BOUNDS, dailyCapUsd, HOST, LIMITS, PORT, ROUTE_THRESHOLD, SNAPSHOT, VERSION } from "./config";
+import { acquireLock } from "./daemon/lock";
+import { installLifecycle, shutdownSignal, stopping } from "./daemon/lifecycle";
+import { conversationOf, decideFrame } from "./engine/frame";
+import { ideaGoal, isIdea } from "./engine/intent";
+import { openCard, withQuote } from "./engine/host";
+import { citationsFor } from "./citations";
+import { addDecision, decideManual, decisionsView, dismissManual, moveDecision, setDecisionImportant } from "./engine/decisions";
+import { annotateSaved, checkSource, exportLibrary, libraryView, removeSource, saveSource, updateSource } from "./library";
+import { lookupPapers, parseLookupQuery } from "./lookup";
+import { wechatInbox } from "./wechat-intake";
+import { wechatConfigured } from "./wechat-config";
+import { startWechat } from "./wechat";
+import { evidenceBibTeX, evidenceRIS } from "./bibliography";
+import { catalogEntry, installPack, marketView, previewPacks, removePack, setPackEnabled } from "./market";
+import { evidence, evidenceMarkdown, sourcesFor } from "./evidence";
+import { evidenceReadingCopy } from "./reading-copy";
 import { selectHarness } from "./engine/policy";
-import { answerCard, assignRoute, cancel, editContract, grantTrust, intake, withdraw, type Actor } from "./engine/tasks";
-import { harnesses, loadHarnesses } from "./harness/registry";
+import { liveUsage } from "./engine/budget";
+import { logEvent } from "./log";
+import { markRoute, openApiDocument } from "./openapi";
+import { pwaRoutes } from "./pwa";
+import { answerCard, assignRoute, cancel, editContract, grantTrust, intake, reframe, resolveQuote, setSnapshot, withdraw, type Actor, type IntakeOptions } from "./engine/tasks";
+import { snapshotDetail, SnapshotError } from "./engine/snapshot";
+import { previewRestore, RestoreBusyError } from "./engine/restore";
+import { team } from "./engine/team";
+import { harnessHealth } from "./harness/health";
+import { harnesses, loadHarnesses, reloadHarnesses } from "./harness/registry";
 import { route as decide } from "./router";
 import { db } from "./store";
+import { trackStream } from "./streams";
+import { startTelegram } from "./telegram";
+import { telegramReady } from "./telegram-config";
 import { seedTemplates } from "./templates";
+import { usageView } from "./usage";
 import { EFFORTS, ROUTES, TRUSTS, type BusMessage, type Effort, type Route, type Scope, type Trust } from "./types";
 import { runKeeper } from "./wake/keeper";
-import { ensureMemory } from "./wake/memory";
+import { deferWake } from "./wake/kick";
+import { deferMemoryEffects, ensureMemory, instructionsBody, memorySearchView, memoryView, runPendingMemoryEffects, setInstructions } from "./wake/memory";
 import { startTimers } from "./wake/timers";
-import { settleOrphans, startWorker } from "./wake/worker";
+import { setDisabled } from "./harness/state";
+import { buildTelemetryReport, setTelemetry, shouldAskTelemetry, telemetryStatus } from "./telemetry";
+import { refreshHarnesses, startHarnessWatch, stopHarnessWatch } from "./harness/watch";
+import { createWatch, listWatches, pauseWatch, removeWatch, resumeWatch, setWatchDelivery, watchSourceMemory } from "./watch";
+import { busy, settleOrphans, startWorker } from "./wake/worker";
 
 class HttpError extends Error {
   constructor(
@@ -41,18 +80,23 @@ function guard(req: Request, server: Server<unknown>, open = false): Actor | Res
 }
 
 function api(fn: Handler, opts: { scope?: Scope; open?: boolean } = {}) {
-  return async (req: Request & { params: Record<string, string> }, server: Server<unknown>): Promise<Response> => {
+  const handler = async (req: Request & { params: Record<string, string> }, server: Server<unknown>): Promise<Response> => {
     const actor = guard(req, server, opts.open);
     if (actor instanceof Response) return actor;
     if (opts.scope === "full" && actor.scope !== "full") return Response.json({ error: "needs a full-scope device" }, { status: 403 });
     if (opts.scope === "standard" && actor.scope === "notify") return Response.json({ error: "needs a standard or full device" }, { status: 403 });
+    if (stopping() && req.method !== "GET") return Response.json({ error: "VicBot is shutting down" }, { status: 503 });
     try {
-      return Response.json(await fn(req, actor));
+      const result = await fn(req, actor);
+      // A handler may need its own content type (the Markdown evidence export); everything else is JSON.
+      return result instanceof Response ? result : Response.json(result);
     } catch (err) {
-      const status = err instanceof HttpError ? err.status : 400;
+      const status = err instanceof HttpError || err instanceof AttachmentError || err instanceof SearchError || err instanceof SystemLogError ? err.status : 400;
       return Response.json({ error: (err as Error).message }, { status });
     }
   };
+  // The OpenAPI document reads this metadata, so the contract cannot disagree with the served scope.
+  return markRoute(handler, opts.open ? "open" : opts.scope === "full" ? "full" : opts.scope === "standard" ? "standard" : "paired");
 }
 
 async function body(req: Request): Promise<Record<string, unknown>> {
@@ -67,20 +111,184 @@ function str(v: unknown, field: string): string {
   return v;
 }
 
+/** Option labels for a manual decision; ids are assigned by the engine. */
+function decisionOptions(v: unknown): string[] {
+  if (v === undefined || v === null) return [];
+  if (!Array.isArray(v)) throw new Error("options must be a list of labels");
+  return v.map((x) => {
+    if (typeof x !== "string") throw new Error("each option must be text");
+    return x;
+  });
+}
+
+/** Attachment ids only: files are uploaded separately, so the event stays small JSON. */
+function attachmentIdsOf(v: unknown): string[] | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v)) throw new Error("attachments must be a list of ids");
+  if (v.length > ATTACHMENTS.maxFilesPerMessage) throw new Error(`at most ${ATTACHMENTS.maxFilesPerMessage} files per message`);
+  const ids = v.map((x) => {
+    if (typeof x !== "string" || !/^a[0-9a-f]{10}$/.test(x)) throw new Error("unknown attachment id");
+    return x;
+  });
+  return ids.length ? ids : undefined;
+}
+
+function quoteOf(v: unknown): { rowId: number; text?: string } | undefined {
+  if (v === undefined || v === null) return undefined;
+  const q = v as Record<string, unknown>;
+  if (typeof q !== "object" || !Number.isInteger(q.rowId)) throw new Error("quote needs a rowId");
+  return { rowId: q.rowId as number, text: typeof q.text === "string" ? q.text.slice(0, 20_000) : undefined };
+}
+
 function opt<T extends string>(v: unknown, values: readonly T[], field: string): T | undefined {
   if (v === undefined || v === null || v === "") return undefined;
   if (!values.includes(v as T)) throw new Error(`unknown ${field} ${String(v)}`);
   return v as T;
 }
 
+/**
+ * Browser actions are not part of the normal scope guard: the harness holds a per-run grant instead
+ * of a device token. A paired device may also drive a task's browser by naming the task; its allowed
+ * mode still comes from that task's trust, never from the device scope.
+ */
+async function browserAction(req: Request & { params: Record<string, string> }, server: Server<unknown>): Promise<Response> {
+  const host = req.headers.get("host") ?? "";
+  if (!allowedHosts().includes(host)) return new Response("Bad host", { status: 403 });
+  const origin = req.headers.get("origin");
+  if (origin !== null && origin !== `http://${host}` && origin !== `https://${host}`) return new Response("Bad origin", { status: 403 });
+  if (stopping()) return Response.json({ error: "VicBot is shutting down" }, { status: 503 });
+  let input: Record<string, unknown>;
+  try {
+    input = await body(req);
+  } catch (err) {
+    return Response.json({ error: (err as Error).message }, { status: 400 });
+  }
+  const grant = grantFor(req.headers.get("x-vicbot-browser"));
+  let task;
+  let runId: string | null = null;
+  let act: boolean;
+  let originKind: "grant" | "device";
+  if (grant) {
+    task = db().task(grant.taskId);
+    if (!task) return Response.json({ error: "the task for this browser grant no longer exists" }, { status: 404 });
+    if (typeof input.taskId === "string" && input.taskId && input.taskId !== task.id) return Response.json({ error: "this browser token is bound to another task" }, { status: 403 });
+    runId = grant.runId;
+    act = grant.act;
+    originKind = "grant";
+  } else {
+    const actor = authenticate(req, server.requestIP(req)?.address ?? null);
+    if (!actor) return Response.json({ error: "pair this device first" }, { status: 401 });
+    if (actor.scope === "notify") return Response.json({ error: "needs a standard or full device" }, { status: 403 });
+    const id = typeof input.taskId === "string" && input.taskId ? input.taskId : "";
+    if (!id) return Response.json({ error: "name a taskId, or use this task's browser command" }, { status: 400 });
+    task = db().task(id);
+    if (!task) return Response.json({ error: "no such task" }, { status: 404 });
+    act = task.trust !== "read";
+    originKind = "device";
+  }
+  try {
+    return Response.json(await runBrowserAction({ action: req.params.action ?? "", input, task, runId, act, grant: grant ?? null, origin: originKind }));
+  } catch (err) {
+    return Response.json({ error: (err as Error).message }, { status: err instanceof BrowserError ? 400 : 500 });
+  }
+}
+
+function harnessView() {
+  return harnesses().map((h) => {
+    const health = harnessHealth(h);
+    return {
+      id: h.manifest.id,
+      name: h.manifest.name,
+      // Available means selectable now: a probe-available harness paused by the start-failure
+      // breaker is not. Probe state stays visible separately.
+      available: h.available && health.state !== "blocked",
+      probeAvailable: h.available,
+      version: h.version,
+      problem: h.problem,
+      health,
+      routes: h.manifest.routes,
+      roles: h.manifest.roles,
+      capabilities: h.manifest.capabilities,
+      serves: h.manifest.serves,
+    };
+  });
+}
+
+function setTelemetryBy(enabled: boolean, actor: Actor) {
+  setTelemetry(enabled);
+  db().ledger({ taskId: null, runId: null, action: enabled ? "telemetry.enable" : "telemetry.disable", initiator: "person", device: actor.device, detail: {} });
+  return telemetryStatus();
+}
+
+function askTelemetry(): void {
+  if (!shouldAskTelemetry()) return;
+  openCard({
+    taskId: null,
+    kind: "telemetry",
+    title: "Share anonymous usage statistics?",
+    body: "Once a day VicBot would send counts only: its version, OS and CPU type, how many devices are paired, which built-in agents and models ran, and how many runs and tasks passed or failed. No messages, prompts, titles, file paths, device names or keys. The server keeps the country and drops your IP address.\n\nRun `vic telemetry preview` to see the exact report. You can change your mind with `vic telemetry on|off`.",
+    options: [
+      { id: "share", label: "Share" },
+      { id: "no", label: "Don't share" },
+    ],
+    allowText: false,
+  });
+}
+
+async function toggleHarness(id: string, disabled: boolean, actor: Actor) {
+  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id)) throw new Error("invalid harness id");
+  const state = setDisabled(id, disabled);
+  db().ledger({ taskId: null, runId: null, action: disabled ? "harness.disable" : "harness.enable", initiator: "person", device: actor.device, detail: { id } });
+  const r = await refreshHarnesses("person", actor.device);
+  const view = harnessView();
+  return { id, disabled: state.disabled, added: r.added, removed: r.removed, pending: r.pending.map((p) => p.id), harness: view, harnesses: view, mapping: harnessMapping() };
+}
+
+function harnessMapping() {
+  return Object.fromEntries(ROUTES.flatMap((r) => EFFORTS.map((e) => [`${r}/${e}`, selectHarness({ route: r, effort: e, role: "worker" })?.manifest.id ?? null])));
+}
+
 function meta(actor: Actor) {
+  const view = harnessView();
   return {
+    version: VERSION,
     you: actor,
-    harnesses: harnesses().map((h) => ({ id: h.manifest.id, name: h.manifest.name, available: h.available, version: h.version, problem: h.problem, routes: h.manifest.routes, roles: h.manifest.roles, capabilities: h.manifest.capabilities, serves: h.manifest.serves })),
-    mapping: Object.fromEntries(ROUTES.flatMap((r) => EFFORTS.map((e) => [`${r}/${e}`, selectHarness({ route: r, effort: e, role: "worker" })?.manifest.id ?? null]))),
+    harness: view,
+    // Cached shells and older CLIs read this key; both carry the same array while the rename ages.
+    harnesses: view,
+    mapping: harnessMapping(),
     bounds: BOUNDS,
     limits: { handoffHops: LIMITS.handoffHops, renewals: LIMITS.renewals, planChildren: LIMITS.planChildren },
     threshold: ROUTE_THRESHOLD,
+    capabilities: {
+      attachments: {
+        enabled: true,
+        maxFiles: ATTACHMENTS.maxFilesPerMessage,
+        maxPerTask: ATTACHMENTS.maxFilesPerTask,
+        maxFileBytes: ATTACHMENTS.maxFileBytes,
+        accepted: [".pdf", ".md", ".markdown", ".txt", ".csv", ".json"],
+      },
+      usage: true,
+      decisions: true,
+      search: true,
+      snapshots: { enabled: SNAPSHOT.enabled },
+      library: true,
+      papers: true,
+      market: true,
+      watches: true,
+      sources: true,
+      citations: true,
+      browser: (() => {
+        const view = browserView();
+        return { enabled: view.enabled, maxSessions: view.maxSessions, sessions: view.sessions.length };
+      })(),
+    },
+    telegram: telegramReady(),
+    wechat: wechatConfigured(),
+    market: (() => {
+      const installs = db().marketInstalls();
+      return { installed: installs.length, enabled: installs.filter((i) => i.enabled).length };
+    })(),
   };
 }
 
@@ -88,9 +296,12 @@ function taskDetail(id: string) {
   const store = db();
   const task = store.task(id);
   if (!task) throw new HttpError(404, "no such task");
+  const runs = store.runs(id);
   return {
     task,
-    runs: store.runs(id),
+    runs,
+    /** Spend by runs still in flight; `task.used` and `task.cost` cover ended runs only. */
+    live: liveUsage(runs),
     events: store.events(id),
     checks: store.checks(id),
     notes: store.notes(id),
@@ -102,9 +313,14 @@ function taskDetail(id: string) {
   };
 }
 
-/** The one write endpoint. An idempotency id makes retries from flaky networks safe. */
-async function postEvent(req: Request, actor: Actor): Promise<unknown> {
-  const b = await body(req);
+/**
+ * Applies one event. For an ordinary `say`, the idempotency lookup, the message/note/task rows and
+ * the saved response are one SQLite transaction: a crash before commit leaves no message to
+ * duplicate on retry, and a crash after it replays the stored response. Bus notifications and
+ * worker wakeups raised by that write are released only after the commit. An interrupt is excluded
+ * because it can stop a live run, which a transaction cannot undo.
+ */
+export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
   const id = typeof b.id === "string" && b.id ? `${actor.device}:${b.id.slice(0, 80)}` : null;
   if (id) {
     const prior = db().idempotent(id);
@@ -115,21 +331,52 @@ async function postEvent(req: Request, actor: Actor): Promise<unknown> {
     if (!writes) throw new HttpError(403, "a notify device can only answer cards");
   };
   let result: unknown;
+  let recorded = false;
   switch (b.type) {
-    case "say":
+    case "say": {
       needWrite();
-      result = intake(
-        str(b.text, "text"),
-        {
-          taskId: typeof b.taskId === "string" && b.taskId ? b.taskId : undefined,
-          route: opt<Route>(b.route, ROUTES, "route"),
-          effort: opt<Effort>(b.effort, EFFORTS, "effort"),
-          cwd: typeof b.cwd === "string" && b.cwd.trim() ? b.cwd.trim() : undefined,
-          mode: b.mode === "unattended" ? "unattended" : "interactive",
-          interrupt: b.interrupt === true,
-        },
-        actor,
-      );
+      const text = str(b.text, "text");
+      const options: IntakeOptions = {
+        taskId: typeof b.taskId === "string" && b.taskId ? b.taskId : undefined,
+        context: typeof b.context === "string" && b.context ? b.context : undefined,
+        fresh: b.fresh === true,
+        quote: quoteOf(b.quote),
+        route: opt<Route>(b.route, ROUTES, "route"),
+        effort: opt<Effort>(b.effort, EFFORTS, "effort"),
+        cwd: typeof b.cwd === "string" && b.cwd.trim() ? b.cwd.trim() : undefined,
+        mode: b.mode === "unattended" ? "unattended" : "interactive",
+        interrupt: b.interrupt === true,
+        attachments: attachmentIdsOf(b.attachments),
+        browser: b.browser === true,
+        browserMode: b.browserMode === "headful" ? "headful" : b.browserMode === "headless" ? "headless" : undefined,
+        snapshot: typeof b.snapshot === "boolean" ? b.snapshot : undefined,
+      };
+      if (id && b.interrupt !== true) {
+        result = deferBus(() =>
+          deferWake(() =>
+            deferMemoryEffects(() =>
+              db().tx(() => {
+                const store = db();
+                // Re-read inside the write transaction: two requests with the same id can both pass
+                // the cheap lookup above before either reaches this point.
+                const prior = store.idempotent(id);
+                if (prior !== undefined) return prior;
+                const out = intake(text, options, actor);
+                store.remember(id, out);
+                return out;
+              }),
+            ),
+          ),
+        );
+        recorded = true;
+      } else {
+        result = intake(text, options, actor);
+      }
+      break;
+    }
+    case "reframe":
+      needWrite();
+      result = reframe(Number(b.rowId), str(b.to, "to"), actor);
       break;
     case "route":
       needWrite();
@@ -151,11 +398,75 @@ async function postEvent(req: Request, actor: Actor): Promise<unknown> {
       needWrite();
       result = grantTrust(str(b.taskId, "taskId"), opt<Trust>(b.trust, TRUSTS, "trust") ?? "read", actor);
       break;
+    case "snapshot": {
+      needWrite();
+      if (typeof b.enabled !== "boolean") throw new HttpError(400, "enabled must be true or false");
+      result = setSnapshot(str(b.taskId, "taskId"), b.enabled, actor);
+      break;
+    }
     case "answer":
       result = answerCard(str(b.cardId, "cardId"), typeof b.option === "string" && b.option ? b.option : null, typeof b.text === "string" ? b.text : null, actor);
       break;
-    case "preview":
-      result = decide(str(b.text, "text"));
+    case "decision-add":
+      needWrite();
+      result = addDecision({ title: str(b.title, "title"), detail: typeof b.detail === "string" ? b.detail : "", options: decisionOptions(b.options) }, actor);
+      break;
+    case "decision-important":
+      needWrite();
+      result = setDecisionImportant(str(b.key, "key"), b.important === true, actor);
+      break;
+    case "decision-move":
+      needWrite();
+      result = moveDecision(str(b.key, "key"), opt<"up" | "down">(b.dir, ["up", "down"], "direction") ?? (str(b.dir, "direction") as "up" | "down"), actor);
+      break;
+    case "decision-decide":
+      needWrite();
+      result = decideManual(str(b.key, "key"), str(b.decision, "decision"), actor);
+      break;
+    case "decision-dismiss":
+      needWrite();
+      result = dismissManual(str(b.key, "key"), actor);
+      break;
+    case "preview": {
+      const text = str(b.text, "text");
+      const q = quoteOf(b.quote);
+      const quote = q ? resolveQuote(q) : null;
+      const decided = decide(text);
+      const pinnedRoute = opt<Route>(b.route, ROUTES, "route");
+      const pinnedEffort = opt<Effort>(b.effort, EFFORTS, "effort");
+      const idea = !pinnedRoute && !pinnedEffort && isIdea(text);
+      const context = typeof b.context === "string" && b.context ? b.context : null;
+      // Match the task intake: pinned route/effort win, a low-confidence router answer asks instead
+      // of picking, and an unresolved quote inherits its conversation's route. A preview that named
+      // a different harness than the run would use was worse than no preview.
+      const quoted = quote?.taskId ? conversationOf(quote.taskId) : null;
+      const route = idea ? "explore" : pinnedRoute ?? (decided.confidence >= ROUTE_THRESHOLD ? decided.route : null) ?? quoted?.route ?? null;
+      const effort = idea ? "quick" : pinnedEffort ?? (quoted && !decided.route ? quoted.effort : decided.effort);
+      const research = decided.research && pinnedEffort !== "quick" && (!pinnedRoute || pinnedRoute === "explore");
+      const web = !idea && (decided.web || (!decided.route && !!quoted?.web));
+      const harness = route
+        ? selectHarness({ route, effort, role: decided.shape === "orchestrated" && !research ? "chair" : "worker", designated: decided.designated, web })?.manifest.id ?? null
+        : null;
+      // Match the text the task will actually be created with, including any quoted message and the
+      // idea wrapper, so the preview and the pins cannot disagree.
+      const goal = withQuote(idea ? ideaGoal(text.trim()) : decided.text.trim() || text, quote);
+      const attachments = attachmentIdsOf(b.attachments);
+      result = {
+        ...decided,
+        route,
+        effort,
+        web,
+        idea,
+        harness,
+        frame: decideFrame({ text, quoteTask: quote?.taskId ?? null, context, fresh: b.fresh === true, configured: !!(pinnedRoute || pinnedEffort) }),
+        packs: previewPacks(goal),
+        attachments: attachments ? previewAttachments(attachments, actor) : null,
+      };
+      break;
+    }
+    case "profile":
+      if (actor.scope !== "full") throw new HttpError(403, "needs a full-scope device");
+      result = { text: setInstructions(typeof b.text === "string" ? b.text : "") };
       break;
     case "keeper":
       if (actor.scope !== "full") throw new HttpError(403, "needs a full-scope device");
@@ -164,8 +475,13 @@ async function postEvent(req: Request, actor: Actor): Promise<unknown> {
     default:
       throw new Error(`unknown event type ${String(b.type)}`);
   }
-  if (id) db().remember(id, result);
+  if (id && !recorded) db().remember(id, result);
   return result;
+}
+
+/** The one write endpoint. An idempotency id makes retries from flaky networks safe. */
+async function postEvent(req: Request, actor: Actor): Promise<unknown> {
+  return applyEvent(await body(req), actor);
 }
 
 /** SSE. A cursor replays the thread rows the client missed, then the live bus follows. */
@@ -175,14 +491,27 @@ function stream(req: Request, server: Server<unknown>): Response {
   const cursor = Number(new URL(req.url).searchParams.get("cursor") ?? 0) || 0;
   const enc = new TextEncoder();
   let off = () => {};
+  let untrack = () => {};
   let ping: Timer | undefined;
+  let closed = false;
+  let close = () => {};
   const out = new ReadableStream<Uint8Array>({
     start(ctl) {
+      close = () => {
+        if (closed) return;
+        closed = true;
+        off();
+        clearInterval(ping);
+        untrack();
+        try {
+          ctl.close();
+        } catch {}
+      };
       const send = (m: BusMessage) => {
         try {
           ctl.enqueue(enc.encode(`data: ${JSON.stringify(m)}\n\n`));
         } catch {
-          off();
+          close();
         }
       };
       ctl.enqueue(enc.encode(": ready\n\n"));
@@ -192,28 +521,474 @@ function stream(req: Request, server: Server<unknown>): Response {
         try {
           ctl.enqueue(enc.encode(": ping\n\n"));
         } catch {
-          clearInterval(ping);
+          close();
         }
       }, 15000);
+      untrack = trackStream(actor.device, close);
     },
     cancel() {
-      off();
-      clearInterval(ping);
+      close();
     },
   });
   return new Response(out, { headers: { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" } });
 }
 
-export function routes() {
+function watchId(raw: string): number {
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id <= 0 || !db().watch(id)) throw new HttpError(404, "no such watch");
+  return id;
+}
+
+function savedSourceId(raw: string): string {
+  if (!db().savedSource(raw)) throw new HttpError(404, "no such saved source");
+  return raw;
+}
+
+function packId(raw: string): string {
+  if (!/^[a-z0-9][a-z0-9-]{1,47}$/.test(raw)) throw new HttpError(404, "no such pack");
+  return raw;
+}
+
+export function routes(): Record<string, unknown> {
   return {
+    ...pwaRoutes(),
     "/": index,
+    /** For service managers and phones checking whether the daemon is up; reveals nothing private. */
+    "/healthz": api(() => ({ ok: true, version: VERSION, pid: process.pid, uptimeSec: Math.round(process.uptime()), busy: busy() }), { open: true }),
     "/v1/meta": api((_req, actor) => meta(actor)),
-    "/v1/stream": stream,
+    /** The client contract. Open because it contains only route shapes, never conversation data. */
+    "/v1/openapi.json": api(() => openApiDocument(routes()), { open: true }),
+    "/v1/system": api(() => systemView()),
+    // The event log names task ids and failure reasons; only a full-scope device may read it.
+    "/v1/system/logs": api((req) => logTail(new URL(req.url).searchParams.get("limit")), { scope: "full" }),
+    /**
+     * Re-scan manifests and re-probe harness commands, then publish the replacement registry.
+     * The probes are third-party code with inherited credentials, so this needs full scope.
+     */
+    "/v1/harness/reload": {
+      POST: api(async (_req, actor) => {
+        const found = await reloadHarnesses();
+        db().ledger({ taskId: null, runId: null, action: "harness.reload", initiator: "person", device: actor.device, detail: { ids: found.map((h) => h.manifest.id) } });
+        const view = harnessView();
+        return { reloadedAt: Date.now(), harness: view, harnesses: view, mapping: harnessMapping() };
+      }, { scope: "full" }),
+    },
+    /**
+     * Stop or start loading one harness by id, built-ins included, and hot-reload. Enabling a user
+     * plugin whose current form was never allowed opens a card instead of loading it.
+     */
+    "/v1/harness/:id/disable": {
+      POST: api((req, actor) => toggleHarness(req.params.id!, true, actor), { scope: "full" }),
+    },
+    "/v1/harness/:id/enable": {
+      POST: api((req, actor) => toggleHarness(req.params.id!, false, actor), { scope: "full" }),
+    },
+    /** Usage statistics: the stored answer and the exact report that would be sent next. */
+    "/v1/telemetry": api(() => ({ ...telemetryStatus(), preview: buildTelemetryReport() }), { scope: "full" }),
+    "/v1/telemetry/enable": {
+      POST: api((_req, actor) => setTelemetryBy(true, actor), { scope: "full" }),
+    },
+    "/v1/telemetry/disable": {
+      POST: api((_req, actor) => setTelemetryBy(false, actor), { scope: "full" }),
+    },
+    "/v1/stream": markRoute(stream, "paired"),
     "/v1/thread": api((req) => db().thread(Number(new URL(req.url).searchParams.get("after") ?? 0) || 0, 300)),
+    /**
+     * Local search over conversations and messages, plus a bounded window around one message.
+     * Both are read-only and open to paired devices; nothing leaves the host.
+     */
+    "/v1/search": api((req) => {
+      const params = new URL(req.url).searchParams;
+      return searchView(params.get("q") ?? "", params.get("limit"));
+    }),
+    "/v1/thread/:id/context": api((req) => {
+      const params = new URL(req.url).searchParams;
+      return threadContext(req.params.id, params.get("before"), params.get("after"));
+    }),
     "/v1/tasks": api(() => db().tasks()),
+    /** Recorded spend across every conversation. Read-only and honest about missing usage. */
+    "/v1/usage": api(() => usageView()),
     "/v1/tasks/:id": api((req) => taskDetail(req.params.id!)),
+    /**
+     * The captured file list for one run. Contents and hashes stay on the daemon; a missing manifest
+     * is reported as missing rather than reconstructed from the run summary.
+     */
+    "/v1/tasks/:id/snapshots/:runId": api((req) => {
+      const taskId = req.params.id!;
+      if (!db().task(taskId)) throw new HttpError(404, "no such task");
+      const run = db().run(req.params.runId!);
+      if (!run || run.taskId !== taskId || !run.snapshot) throw new HttpError(404, "no snapshot for that run");
+      let detail;
+      try {
+        detail = snapshotDetail(taskId, run.id);
+      } catch (err) {
+        if (err instanceof SnapshotError) throw new HttpError(404, err.message);
+        throw err;
+      }
+      return { snapshot: run.snapshot, ...detail };
+    }),
+    /**
+     * A read-only preview of what restoring one capture would change. It never writes. A working
+     * task is refused because its folder is moving; an incomplete capture, a moved folder, a
+     * special file or an unusable blob is a blocker in the report rather than a partial plan.
+     */
+    "/v1/tasks/:id/snapshots/:runId/restore": api(async (req) => {
+      if (stopping()) throw new HttpError(503, "VicBot is shutting down");
+      const taskId = req.params.id!;
+      const task = db().task(taskId);
+      if (!task) throw new HttpError(404, "no such task");
+      const run = db().run(req.params.runId!);
+      if (!run || run.taskId !== taskId || !run.snapshot) throw new HttpError(404, "no snapshot for that run");
+      // Compare the physical folders, not just equal strings: two tasks can name the same
+      // directory with different relative or symlinked paths. Nested folders are still outside
+      // this check, which is why the preview is explicitly not a lock.
+      const real = (path: string): string => {
+        try {
+          return realpathSync(path);
+        } catch {
+          return resolve(path);
+        }
+      };
+      const target = real(task.cwd);
+      const busy = task.status === "working" || db().activeJobs().some((id) => {
+        const other = db().task(id);
+        return other ? real(other.cwd) === target : false;
+      });
+      if (busy) throw new HttpError(409, "a task is working in this folder; preview a restore after it stops");
+      try {
+        return await previewRestore(task, run.id, { signal: AbortSignal.any([req.signal, shutdownSignal()]) });
+      } catch (err) {
+        if (err instanceof RestoreBusyError) throw new HttpError(429, err.message);
+        if (err instanceof SnapshotError) {
+          // A stop is not a missing snapshot. A disconnected client will not read this, but a
+          // shutdown or an aborted request must not be reported as a 404 to a caller still listening.
+          if (stopping()) throw new HttpError(503, "VicBot is shutting down");
+          if (req.signal.aborted) throw new HttpError(503, "the restore preview was stopped");
+          throw new HttpError(404, err.message);
+        }
+        throw err;
+      }
+    }),
+    /** Recorded spend for one conversation, summed from its runs (including review runs). */
+    "/v1/tasks/:id/usage": api((req) => {
+      const task = db().task(req.params.id!);
+      if (!task) throw new HttpError(404, "no such task");
+      return usageView(task.rootId);
+    }),
+    "/v1/tasks/:id/team": api((req) => {
+      if (!db().task(req.params.id!)) throw new HttpError(404, "no such task");
+      return team(req.params.id!);
+    }),
+    /** Observed source URLs for the task's whole conversation. Read-only; a notify device may read it. */
+    "/v1/tasks/:id/sources": api((req) => {
+      if (!db().task(req.params.id!)) throw new HttpError(404, "no such task");
+      return sourcesFor(req.params.id!);
+    }),
+    /** Claim-level citation extraction from the conversation's final answer. Read-only; this view never fetches. */
+    "/v1/tasks/:id/citations": api((req) => {
+      if (!db().task(req.params.id!)) throw new HttpError(404, "no such task");
+      return citationsFor(req.params.id!);
+    }),
+    /**
+     * The reviewable evidence bundle. `?format=md|bibtex|ris` returns a real file response; the
+     * default is pretty-printed JSON. All formats are built from the record and never fetch or call
+     * a model. A bibliography excludes truncated URLs rather than exporting a link that cannot work.
+     */
+    "/v1/tasks/:id/evidence": api((req) => {
+      if (!db().task(req.params.id!)) throw new HttpError(404, "no such task");
+      const bundle = evidence(req.params.id!);
+      const format = new URL(req.url).searchParams.get("format") ?? "json";
+      if (format === "json") {
+        return new Response(JSON.stringify(bundle, null, 2), { headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
+      }
+      let file: { body: string; ext: string; type: string } | null = null;
+      if (format === "md") file = { body: evidenceMarkdown(bundle), ext: "md", type: "text/markdown; charset=utf-8" };
+      else if (format === "bibtex" || format === "bib") file = { body: evidenceBibTeX(bundle), ext: "bib", type: "application/x-bibtex; charset=utf-8" };
+      else if (format === "ris") file = { body: evidenceRIS(bundle), ext: "ris", type: "application/x-research-info-systems; charset=utf-8" };
+      else if (format === "html") file = { body: evidenceReadingCopy(bundle), ext: "html", type: "text/html; charset=utf-8" };
+      if (!file) throw new HttpError(400, "format must be json, md, html, bibtex or ris");
+      const name = bundle.conversation.id.replace(/[^A-Za-z0-9._-]+/g, "_").slice(0, 80) || "conversation";
+      return new Response(file.body, {
+        headers: {
+          "content-type": file.type,
+          "content-disposition": `attachment; filename="vicbot-evidence-${name}.${file.ext}"`,
+          "cache-control": "no-store",
+          ...(file.ext === "html"
+            ? {
+                "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+                "x-content-type-options": "nosniff",
+                "referrer-policy": "no-referrer",
+              }
+            : {}),
+        },
+      });
+    }),
     "/v1/cards": api((req) => db().cards({ open: new URL(req.url).searchParams.get("open") === "1" })),
+    /** The person's queue over every open card and waiting task. Readable, but only writes reorder it. */
+    "/v1/decisions": api(() => decisionsView()),
+    /**
+     * Saved sources: a durable library separate from the ledger. Reading is open to paired devices;
+     * saving, editing and removing need a standard device; checking a URL is network egress from the
+     * host and needs full scope. An export is built from the saved rows and never fetches.
+     */
+    "/v1/library": {
+      GET: api((req) => {
+        const params = new URL(req.url).searchParams;
+        return libraryView(params.get("q") ?? "", params.get("tag") ?? "");
+      }),
+      POST: api(
+        async (req, actor) => {
+          const b = await body(req);
+          return saveSource(
+            {
+              url: b.url,
+              title: b.title,
+              note: b.note,
+              tags: b.tags,
+              taskId: b.taskId,
+              origin: b.origin,
+              originDetail: b.originDetail,
+              authors: b.authors,
+              year: b.year,
+              venue: b.venue,
+              doi: b.doi,
+              metadataSource: b.metadataSource,
+            },
+            actor,
+          );
+        },
+        { scope: "standard" },
+      ),
+    },
+    /**
+     * One-box paper lookup. A URL resolves locally and can be saved by a standard device; a title,
+     * author, topic or DOI is network egress from the host and needs full scope. The handler parses
+     * first so a standard device cannot turn this route into a provider search.
+     */
+    "/v1/library/lookup": {
+      POST: api(
+        async (req, actor) => {
+          const b = await body(req);
+          const query = str(b.query, "query");
+          const parsed = parseLookupQuery(query);
+          if (parsed.kind !== "url" && actor.scope !== "full") {
+            throw new HttpError(403, "finding a paper by title, author, topic, DOI or arXiv link needs a full-scope device; paste an ordinary public URL to save it directly");
+          }
+          const result = await lookupPapers(query);
+          return { ...result, candidates: annotateSaved(result.candidates) };
+        },
+        { scope: "standard" },
+      ),
+    },
+    /**
+     * Paper inbox: one forwarded post becomes a durable library row plus a briefing task that gets
+     * exact recalled records. A DOI or arXiv catalog call is network egress and needs full scope;
+     * below full, the identifier URL is still saved and the lookup is reported as skipped.
+     */
+    "/v1/papers": {
+      POST: api(
+        async (req, actor) => {
+          const b = await body(req);
+          const text = str(b.text, "text");
+          const result = await wechatInbox(
+            text,
+            {
+              cwd: typeof b.cwd === "string" && b.cwd.trim() ? b.cwd.trim() : undefined,
+              effort: opt<Effort>(b.effort, EFFORTS, "effort"),
+              allowCatalog: actor.scope === "full",
+              brief: b.brief !== false,
+            },
+            actor,
+          );
+          const { blocks: _blocks, ...rest } = result;
+          return rest;
+        },
+        { scope: "standard" },
+      ),
+    },
+    "/v1/library/export": api((req) => {
+      const format = new URL(req.url).searchParams.get("format") ?? "bibtex";
+      const out = exportLibrary(format);
+      return new Response(out.body, {
+        headers: {
+          "content-type": out.contentType,
+          "content-disposition": `attachment; filename="${out.filename}"`,
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        },
+      });
+    }),
+    "/v1/library/:id/update": {
+      POST: api(
+        async (req, actor) => {
+          const id = savedSourceId(req.params.id!);
+          const b = await body(req);
+          return updateSource(id, { title: b.title, note: b.note, tags: b.tags, authors: b.authors, year: b.year, venue: b.venue, doi: b.doi }, actor);
+        },
+        { scope: "standard" },
+      ),
+    },
+    "/v1/library/:id/delete": {
+      POST: api(
+        (req, actor) => {
+          const id = savedSourceId(req.params.id!);
+          return { removed: removeSource(id, actor) };
+        },
+        { scope: "standard" },
+      ),
+    },
+    "/v1/library/:id/check": {
+      POST: api(
+        (req, actor) => checkSource(savedSourceId(req.params.id!), actor),
+        { scope: "full" },
+      ),
+    },
+    /**
+     * Local attachments. Bytes are stored under VICBOT_HOME and never leave the host. Reading,
+     * searching and downloading are open to paired devices; uploading and deleting need standard
+     * scope. A file is person-provided and untrusted: it is never a source, evidence or check.
+     */
+    "/v1/attachments": {
+      GET: api(() => unclaimedView()),
+      POST: api(async (req, actor) => ({ attachment: await uploadAttachment(req, actor) }), { scope: "standard" }),
+    },
+    "/v1/attachments/search": api((req) => searchAttachments(new URL(req.url).searchParams.get("q") ?? "")),
+    "/v1/attachments/:id": {
+      GET: api(async (req) => {
+        const a = db().storedAttachment(req.params.id!);
+        if (!a) throw new HttpError(404, "no such file");
+        const file = Bun.file(blobPath(a.sha256));
+        if (!(await file.exists())) throw new HttpError(404, "the stored file is missing");
+        const ascii = a.name.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+        return new Response(file, {
+          headers: {
+            "content-type": a.mime,
+            "content-disposition": `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(a.name)}`,
+            "cache-control": "private, no-store",
+            "x-content-type-options": "nosniff",
+          },
+        });
+      }),
+    },
+    "/v1/attachments/:id/delete": {
+      POST: api((req) => ({ removed: removeAttachment(req.params.id!) }), { scope: "standard" }),
+    },
+    "/v1/tasks/:id/attachments": api((req) => taskAttachments(req.params.id!)),
+    /**
+     * Domain packs: declarative bot personas, skills, reading and tool links. Reading is open to paired
+     * devices; installing, enabling and removing need a standard device. No pack executes code, fetches
+     * a URL or changes trust, budget or checks. Executable harness plugins stay on /v1/harness/reload.
+     */
+    "/v1/market": api((req) => {
+      const params = new URL(req.url).searchParams;
+      return marketView(params.get("q") ?? "", params.get("discipline") ?? "");
+    }),
+    "/v1/market/:id/install": {
+      POST: api(
+        (req, actor) => {
+          const id = packId(req.params.id!);
+          if (!catalogEntry(id)) throw new HttpError(404, "no such pack");
+          const install = installPack(id);
+          db().ledger({ taskId: null, runId: null, action: "market.install", initiator: "person", device: actor.device, detail: { pack: id, version: install.pack.version, origin: install.origin } });
+          return { install, market: marketView() };
+        },
+        { scope: "standard" },
+      ),
+    },
+    "/v1/market/:id/remove": {
+      POST: api(
+        (req, actor) => {
+          const id = packId(req.params.id!);
+          const prior = db().marketInstall(id);
+          if (!prior) throw new HttpError(404, "pack is not installed");
+          removePack(id);
+          db().ledger({ taskId: null, runId: null, action: "market.remove", initiator: "person", device: actor.device, detail: { pack: id, version: prior.pack.version } });
+          return { removed: true, market: marketView() };
+        },
+        { scope: "standard" },
+      ),
+    },
+    "/v1/market/:id/enable": {
+      POST: api(
+        async (req, actor) => {
+          const id = packId(req.params.id!);
+          const b = await body(req);
+          if (typeof b.enabled !== "boolean") throw new Error("enabled must be true or false");
+          if (!db().marketInstall(id)) throw new HttpError(404, "pack is not installed");
+          const install = setPackEnabled(id, b.enabled);
+          db().ledger({ taskId: null, runId: null, action: b.enabled ? "market.enable" : "market.disable", initiator: "person", device: actor.device, detail: { pack: id } });
+          return { install, market: marketView() };
+        },
+        { scope: "standard" },
+      ),
+    },
     "/v1/templates": api(() => db().templates()),
+    "/v1/profile": api(() => ({ text: instructionsBody() })),
+    /** Long-term memory is read-only through the API; accepted answers are the only writers. */
+    "/v1/memory": api(() => memoryView()),
+    "/v1/memory/search": api((req) => {
+      const q = new URL(req.url).searchParams.get("q") ?? "";
+      if (!q.trim()) throw new HttpError(400, "q is required");
+      return memorySearchView(q, 5);
+    }),
+    /** Standing research. Read-only is open to paired devices; changing a watch needs full scope. */
+    "/v1/watches": {
+      GET: api(() => listWatches()),
+      POST: api(
+        async (req, actor) => {
+          const b = await body(req);
+          return createWatch(
+            {
+              goal: str(b.goal, "goal"),
+              cadence: opt(b.cadence, ["daily", "weekly"] as const, "cadence") ?? "weekly",
+              at: str(b.at, "at"),
+              weekday: b.weekday,
+              delivery: opt(b.delivery, ["none", "telegram"] as const, "delivery"),
+            },
+            actor,
+          );
+        },
+        { scope: "full" },
+      ),
+    },
+    /** Cited-source memory across recent completed runs; read-only and never fetches a page. */
+    "/v1/watches/:id/sources": { GET: api((req) => watchSourceMemory(watchId(req.params.id!))) },
+    "/v1/watches/:id/pause": { POST: api((req, actor) => pauseWatch(watchId(req.params.id!), actor), { scope: "full" }) },
+    "/v1/watches/:id/resume": { POST: api((req, actor) => resumeWatch(watchId(req.params.id!), actor), { scope: "full" }) },
+    "/v1/watches/:id/delivery": {
+      POST: api(
+        async (req, actor) => {
+          const b = await body(req);
+          return setWatchDelivery(watchId(req.params.id!), str(b.delivery, "delivery"), actor);
+        },
+        { scope: "full" },
+      ),
+    },
+    "/v1/watches/:id/delete": {
+      POST: api((req, actor) => {
+        const id = watchId(req.params.id!);
+        return { removed: removeWatch(id, actor) };
+      }, { scope: "full" }),
+    },
+    /** Browser sessions held by the daemon. Read-only; the token-bearing action surface is below. */
+    "/v1/browser": api(() => browserView()),
+    "/v1/browser/:action": { POST: markRoute(browserAction, "paired") },
+    /** Enable or disable the browser for one task. This is the person's switch; trust still decides act vs read. */
+    "/v1/tasks/:id/browser": {
+      POST: api(
+        async (req, actor) => {
+          const task = db().task(req.params.id!);
+          if (!task) throw new HttpError(404, "no such task");
+          const b = await body(req);
+          if (typeof b.enabled !== "boolean") throw new Error("enabled must be true or false");
+          if (b.mode !== undefined && b.mode !== "headless" && b.mode !== "headful") throw new Error("mode must be headless or headful");
+          const next = setTaskBrowser(task.id, b.enabled, b.mode);
+          db().ledger({ taskId: task.id, runId: null, action: b.enabled ? "browser.enable" : "browser.disable", initiator: "person", device: actor.device, detail: { mode: b.mode ?? null } });
+          return { task: next, browser: browserView() };
+        },
+        { scope: "standard" },
+      ),
+    },
     "/v1/events": { POST: api(postEvent) },
     "/v1/devices": api(() => db().devices(), { scope: "full" }),
     "/v1/devices/code": { POST: api(async (req) => createPairCode(opt<Scope>((await body(req)).scope, ["full", "standard", "notify"], "scope") ?? "standard"), { scope: "full" }) },
@@ -230,24 +1005,83 @@ export function routes() {
   };
 }
 
+function addrInUse(err: unknown): boolean {
+  const code = (err as { code?: string }).code;
+  return code === "EADDRINUSE" || /EADDRINUSE|address already in use/i.test((err as Error).message ?? "");
+}
+
 export async function serve() {
-  ensureMemory();
-  for (const w of seedTemplates()) console.warn(`template: ${w}`);
-  const found = await loadHarnesses();
-  const orphans = settleOrphans();
-  const server = Bun.serve({
-    hostname: HOST,
-    port: PORT,
-    idleTimeout: 0,
-    routes: routes() as never,
-    fetch: () => new Response("Not found", { status: 404 }),
-    development: process.env.VICBOT_DEV === "1" && { hmr: true },
-  });
-  startWorker();
-  startTimers();
-  console.log(`VicBot on ${server.url}`);
-  for (const h of found) console.log(`  ${h.available ? "✓" : "✗"} ${h.manifest.id}${h.version ? ` (${h.version})` : ""}${h.problem ? ` — ${h.problem}` : ""}`);
-  if (orphans) console.log(`Recovering ${orphans} task(s) that were running when VicBot stopped.`);
-  if (HOST !== "127.0.0.1" && HOST !== "localhost") console.log("Listening beyond loopback: remote clients need a paired device token (vic pair).");
-  return server;
+  // Refuse a bad guard value instead of starting without the limit the operator asked for.
+  const cap = dailyCapUsd();
+  if (cap.problem) throw new Error(cap.problem);
+  // Ownership first: a second daemon must not recover, mutate, or claim anything.
+  const lock = acquireLock();
+  logEvent("info", "daemon.starting", { version: VERSION, port: PORT });
+  type Served = { stop(force?: boolean): void; url: URL };
+  let server: Served | null = null;
+  let telegram: { stop(): void } | null = null;
+  let wechat: { stop(): void } | null = null;
+  // Handlers go in before the first await: harness probes are third-party commands and can hang, and a
+  // stop during startup must still release the lock and exit 0.
+  installLifecycle({ server: { stop: (force) => server?.stop(force) }, lock, services: [() => stopHarnessWatch(), () => telegram?.stop(), () => wechat?.stop(), () => closeBrowsers()] });
+  try {
+    ensureMemory();
+    // Repair memory writes that committed with an accepted message but were never materialized.
+    // This runs before the worker starts, so no task can race the files it is about to read. A
+    // journal read failure is reported and retried by the keeper instead of blocking startup.
+    try {
+      const effects = runPendingMemoryEffects();
+      if (effects.applied || effects.pending || effects.skipped || effects.remaining === null) {
+        const more = effects.remaining === null
+          ? ", backlog unknown"
+          : effects.remaining > effects.pending
+            ? `, ${effects.remaining - effects.pending} more waiting for the next replay`
+            : "";
+        console.log(`Memory effects: ${effects.applied} applied, ${effects.pending} still pending, ${effects.skipped} skipped${more}.`);
+      }
+    } catch (err) {
+      console.error("VicBot: memory effect replay failed; memory files may lag accepted messages:", err instanceof Error ? err.message : err);
+    }
+    for (const w of seedTemplates()) console.warn(`template: ${w}`);
+    const attachments = startupAttachments();
+    if (attachments.failed || attachments.removed || attachments.temp || attachments.orphans) {
+      console.log(
+        `Attachments: ${attachments.removed} interrupted upload(s) discarded, ${attachments.failed} marked failed, ${attachments.temp} temporary file(s) and ${attachments.orphans} unreferenced blob(s) removed.`,
+      );
+    }
+    const found = await loadHarnesses();
+    const orphans = settleOrphans();
+    server = Bun.serve({
+      hostname: HOST,
+      port: PORT,
+      idleTimeout: 0,
+      maxRequestBodySize: ATTACHMENTS.maxRequestBytes + 1024,
+      routes: routes() as never,
+      fetch: () => new Response("Not found", { status: 404 }),
+      // Explicit: Bun defaults `development` to true when NODE_ENV is unset, which turns on the dev
+      // server and its error pages. Production is the default here; VICBOT_DEV=1 opts in.
+      development: process.env.VICBOT_DEV === "1" ? { hmr: true } : false,
+    });
+    startWorker();
+    startTimers();
+    startHarnessWatch();
+    askTelemetry();
+    telegram = startTelegram();
+    wechat = startWechat();
+    console.log(`VicBot ${VERSION} on ${server.url}`);
+    for (const h of found) console.log(`  ${h.available ? "✓" : "✗"} ${h.manifest.id}${h.version ? ` (${h.version})` : ""}${h.problem ? ` — ${h.problem}` : ""}`);
+    if (orphans) console.log(`Recovering ${orphans} task(s) that were running when VicBot stopped.`);
+    if (HOST !== "127.0.0.1" && HOST !== "localhost") console.log("Listening beyond loopback: remote clients need a paired device token (vic pair).");
+    logEvent("info", "daemon.started", { version: VERSION, count: found.filter((h) => h.available).length, recovered: orphans });
+    return server;
+  } catch (err) {
+    logEvent("error", "daemon.start_failed", { error: err instanceof Error ? err.message : String(err) });
+    lock.release();
+    if (addrInUse(err)) {
+      const e = new Error(`port ${PORT} is already in use`) as Error & { exitCode: number };
+      e.exitCode = 2;
+      throw e;
+    }
+    throw err;
+  }
 }

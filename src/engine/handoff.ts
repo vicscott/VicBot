@@ -3,6 +3,7 @@ import { db } from "../store";
 import type { Brief, Task, Verdict } from "../types";
 import { kick } from "../wake/kick";
 import { createTask } from "./create";
+import { openCard } from "./host";
 import { defaultTrust, lowerTrust } from "./policy";
 import { settle } from "./settle";
 
@@ -29,6 +30,14 @@ export function handoff(task: Task, v: Verdict): void {
   if (refused) {
     store.event(task.id, null, { kind: "handoff", phase: "failed", route: v.route, reason: refused });
     settle(task.id, "blocked", `handoff refused: ${refused}`);
+    openCard({
+      taskId: task.id,
+      kind: "blocked",
+      title: `#${task.id} could not hand off`,
+      body: `The handoff was refused: ${refused}`,
+      options: [{ id: "retry", label: "Try again" }, { id: "close", label: "Close it" }],
+      allowText: true,
+    });
     return;
   }
   const route = v.route!;

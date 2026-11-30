@@ -1,50 +1,405 @@
 #!/usr/bin/env bun
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { PORT } from "./config";
-import type { Card, Task, TemplateRow } from "./types";
+import { ATTACHMENTS } from "./attachments";
+import { base, daemonIsLocal } from "./cli-url";
+import { dailyCapLines } from "./usage-format";
+import { VERSION } from "./config";
+import type { Card, CitationView, LibraryView, MarketEntry, MarketPack, MarketView, MemorySearchView, MemoryView, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, SearchSnippetPart, SearchView, SnapshotRef, SourcesView, SystemView, Task, TemplateRow, UsageView, Watch, WatchSourceMemory, WatchView } from "./types";
+import type { RestorePreview } from "./engine/restore";
 
-const BASE = process.env.VICBOT_URL ?? `http://127.0.0.1:${PORT}`;
 const TOKEN = process.env.VICBOT_TOKEN;
+
+/** File installs happen on this machine; a remote VICBOT_URL means the daemon is elsewhere. */
+function localOnly(command: string): void {
+  // Fail closed: base() rejects a malformed URL, and only a loopback daemon is this machine.
+  const url = base();
+  if (daemonIsLocal(url)) return;
+  throw new Error(`vic harness ${command} changes files on this machine, but VICBOT_URL points at ${new URL(url).hostname}; run it on the daemon host`);
+}
+
+function bytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+}
 
 const HELP = `vic — VicBot
 
   vic serve                          start the server and the web UI
-  vic run <text> [--route r] [--effort e] [--cwd dir] [--wait]
-  vic say <text> [--task id] [--interrupt]   talk to the host, or to a task
+  vic doctor [--json] [--out file]   read-only preflight: daemon, auth, harness, data, lock, logs, service
+  vic run <text> [--route r] [--effort e] [--cwd dir] [--snapshot|--no-snapshot] [--attach file] [--wait]
+  vic say <text> [--task id] [--new] [--interrupt] [--snapshot|--no-snapshot] [--attach file]
+                                     talk to the host (framed into a conversation), to a task, or start a new one
+  --attach <file>                    upload a local PDF, Markdown, text, CSV or JSON file with the
+                                     message; repeat up to 10. The bytes go to the daemon's file store.
+  vic reframe <message id> new|<task>         move a message to a new or another conversation
   vic ls                             list tasks
   vic show <id>                      a task with its runs, checks and notes
+  vic snapshots <id> [--run id] [--json]
+                                     workspace captures and what changed after each run
+  vic restore <id> --run <run id> --preview [--json]
+                                     read-only plan for restoring a capture; writes nothing
+  vic snapshot <id> on|off           capture this task's folder before future worker runs
+  vic status [--json]                daemon health, storage, queue counts and harness state
+  vic usage [--json]                 recorded spend, with missing or rejected usage called out
+  vic sources <id>                   source URLs in the conversation, including harness-reported fetches
+  vic citations <id>                 claim sentences and whether each carries a citation
+  vic watch ls                       standing research checks and their next run
+  vic watch add <question> --daily|--weekly [--at 09:00] [--weekday mon] [--telegram]
+  vic watch sources <id>             cited-source memory across recent completed runs
+  vic watch pause|resume|telegram|rm <id>
+  vic library ls [query] [--tag tag]   saved sources, with provenance and retrieval status
+  vic library find <DOI|title|author|topic|URL> [--add N]
+                                     parse one box; show exact match or up to 3 candidates
+  vic library add <url> [--title t] [--note n] [--tag tag] [--task id]
+                                     [--authors "A; B"] [--year y] [--venue v] [--doi d]
+  vic library rm <id>
+  vic library check <id>             fetch once with the guarded fetcher; stores status, not the page
+  vic library export [--format bibtex|ris] [--out file]
+  vic paper <post> [--cwd dir] [--effort e] [--save-only]
+                                     forward a post with a paper link: save it, recall related
+                                     records and notes, and start a briefing (--save-only: no task)
+  vic market ls [query] [--discipline d]  domain packs: bots, skills, reading and tool links
+  vic market show <id> | install <id> | rm <id> | enable|disable <id>
+  vic market check <dir|pack.json>   validate a local pack without installing it
+  vic market dirs                    where packs are read from
+  vic export <id> [--out file] [--format md|json|html|bibtex|ris]
+                                     the evidence bundle or its bibliography; writes the server's canonical form
   vic cancel <id>                    stop a task
   vic route <text>                   preview the router's decision
   vic answer <card> [option] [--text t]
   vic cards                          open cards
+  vic search <query> [--limit n]     search conversations and messages on this host
   vic pair [--scope full|standard|notify]    make a one-time pairing code
   vic harness list                   installed harnesses and the route mapping
+  vic harness dirs                   where harness manifests are read from
+  vic harness init <dir> [--id id] [--name name] [--lang bun|python]
+                                     create a starter stdio plugin; never overwrites
+  vic harness add <dir|manifest.json> [--yes] [--force]
+                                     install a stdio plugin locally; validates, then copies
+  vic harness remove <id> [--yes]    archive an installed plugin (built-ins cannot be removed)
+  vic harness check <dir|id> [--no-run] [--timeout ms] [--json]
+                                     conformance-check a stdio plugin; runs its code
+  vic harness reload                 re-scan manifests and re-probe; full scope; runs plugin code
+  vic harness disable|enable <id>    stop or resume loading a harness (built-ins too); full scope
+  vic telemetry [status|on|off|preview] [--json]
+                                     anonymous daily usage statistics; off until you agree
+  vic browser                        daemon-held browser sessions
+  vic browser <task> on|off|headful|headless
+                                     enable the browser for a task (trust decides act vs read)
+  vic browser <task> <command> ...   drive that task's browser: open/snapshot/click/fill/press/
+                                     select/wait/back/reload/screenshot/switch/status/close
+  vic service print [--platform linux|macos|windows] [--out file]
+                                     print a service unit/plist/task; registers nothing
+  vic service install [--platform p] [--out file] [--yes] [--force-platform]
+                                     write the definition and register it with this host's manager
+  vic service status [--platform p] [--out file] [--force-platform]
+                                     report installed, running, stopped or unknown; changes nothing
+  vic service uninstall [--platform p] [--out file] [--yes] [--force-platform]
+                                     unregister and remove only the generated definition
+  vic version                        version and runtime
   vic templates                      template versions, hashes and pass rates
   vic templates reseed <role>        freeze templates/<role>.md as a new generation
+  vic profile [text]                 show or set what every task knows about you
+  vic memory [query]                 long-term memory index, or the exact recall for a query
   vic keeper                         run the keeper now
 
   VICBOT_URL and VICBOT_TOKEN point the CLI at a remote server.`;
+
+/** Turn `vic browser <task> <command> ...` into the daemon's action body. */
+function browserBody(action: string, args: string[]): Record<string, unknown> {
+  switch (action) {
+    case "open":
+      return { url: args[0] ?? "" };
+    case "click":
+      return { ref: args[0] ?? "" };
+    case "fill":
+      return { ref: args[0] ?? "", text: args.slice(1).join(" ") };
+    case "select":
+      return { ref: args[0] ?? "", value: args.slice(1).join(" ") };
+    case "press":
+      return args[1] ? { key: args[0], ref: args[1] } : { key: args[0] ?? "" };
+    case "wait":
+      return args[1] ? { ms: Number(args[0]), text: args.slice(1).join(" ") } : { ms: Number(args[0]) };
+    case "screenshot":
+      return { name: args.find((a) => a !== "--full"), fullPage: args.includes("--full") };
+    case "switch":
+      return { index: Number(args[0]) };
+    default:
+      return {};
+  }
+}
 
 async function call<T>(path: string, payload?: unknown): Promise<T> {
   const headers: Record<string, string> = {};
   if (TOKEN) headers.authorization = `Bearer ${TOKEN}`;
   if (payload !== undefined) headers["content-type"] = "application/json";
+  const url = base();
   let res: Response;
   try {
-    res = await fetch(BASE + path, { method: payload === undefined ? "GET" : "POST", headers, body: payload === undefined ? undefined : JSON.stringify(payload) });
+    res = await fetch(url + path, { method: payload === undefined ? "GET" : "POST", headers, body: payload === undefined ? undefined : JSON.stringify(payload) });
   } catch {
-    throw new Error(`cannot reach VicBot at ${BASE}. Start it with: vic serve`);
+    throw new Error(`cannot reach VicBot at ${url}. Start it with: vic serve`);
   }
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const text = await res.text();
+  let data = {} as T & { error?: string };
+  if (text) {
+    try {
+      data = JSON.parse(text) as T & { error?: string };
+    } catch {
+      if (!res.ok) throw new Error(text.trim().slice(0, 200) || res.statusText);
+      throw new Error(`VicBot returned a non-JSON response from ${path}`);
+    }
+  }
   if (!res.ok) throw new Error(data.error ?? res.statusText);
   return data;
 }
 
+/** For endpoints that return text rather than JSON, such as the Markdown evidence export. */
+async function raw(path: string): Promise<string> {
+  const headers: Record<string, string> = {};
+  if (TOKEN) headers.authorization = `Bearer ${TOKEN}`;
+  const url = base();
+  let res: Response;
+  try {
+    res = await fetch(url + path, { headers });
+  } catch {
+    throw new Error(`cannot reach VicBot at ${url}. Start it with: vic serve`);
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    let message = text.trim().slice(0, 200) || res.statusText;
+    try {
+      message = (JSON.parse(text) as { error?: string }).error ?? message;
+    } catch {}
+    throw new Error(message);
+  }
+  return text;
+}
+
 const event = <T>(payload: Record<string, unknown>) => call<T>("/v1/events", { id: crypto.randomUUID(), ...payload });
+
+const TEXT_ATTACHMENT = new Set([".md", ".markdown", ".txt", ".csv", ".json"]);
+
+/** A file that passed preflight. The identity lets the later read prove it opened the same file. */
+interface Preflighted {
+  path: string;
+  name: string;
+  size: number;
+  dev: number;
+  ino: number;
+}
+
+/** Check every file before uploading any: type, regular file, size and (for a PDF) its header. */
+function preflightAttachment(file: string): Preflighted {
+  const path = resolve(file);
+  let info;
+  try {
+    info = statSync(path);
+  } catch (err) {
+    throw new Error(`cannot read ${file}: ${(err as Error).message}`);
+  }
+  if (!info.isFile()) throw new Error(`${file} is not a regular file`);
+  if (info.size === 0) throw new Error(`${file} is empty`);
+  const ext = extname(path).toLowerCase();
+  const text = TEXT_ATTACHMENT.has(ext);
+  if (!text && ext !== ".pdf") {
+    throw new Error(`${file}: unsupported file type${ext ? ` ${ext}` : ""}; use PDF, Markdown, text, CSV or JSON`);
+  }
+  const limit = text ? ATTACHMENTS.maxTextBytes : ATTACHMENTS.maxFileBytes;
+  if (info.size > limit) throw new Error(`${file} is larger than ${Math.floor(limit / 1024 / 1024)} MiB`);
+  if (!text) {
+    // The header open is the same race: a path swapped for a FIFO between stat and open must not
+    // block, and the descriptor must still be the regular file that was measured.
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.size !== info.size) {
+        throw new Error(`${file} changed while it was being checked; nothing was uploaded`);
+      }
+      const head = Buffer.alloc(5);
+      const read = readSync(fd, head, 0, 5, 0);
+      if (read < 5 || head.toString("latin1") !== "%PDF-") throw new Error(`${file} does not start with %PDF-`);
+    } finally {
+      closeSync(fd);
+    }
+  }
+  return { path, name: basename(path), size: info.size, dev: info.dev, ino: info.ino };
+}
+
+/**
+ * Open the file that passed preflight without blocking on a replaced special file, then prove the
+ * descriptor is the same regular file with the same size before reading exactly those bytes. A FIFO,
+ * device, replacement inode or resized file is refused instead of being read whole or in part.
+ */
+function readPreflighted(file: Preflighted): Uint8Array<ArrayBuffer> {
+  const fd = openSync(file.path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error(`${file.path} is no longer a regular file`);
+    if (info.dev !== file.dev || info.ino !== file.ino || info.size !== file.size) {
+      throw new Error(`${file.path} changed after it was checked; nothing was uploaded from it`);
+    }
+    const out = new Uint8Array(file.size);
+    let at = 0;
+    while (at < file.size) {
+      const n = readSync(fd, out, at, file.size - at, at);
+      if (n <= 0) break;
+      at += n;
+    }
+    if (at !== file.size) throw new Error(`${file.path} became shorter while it was being read; nothing was uploaded from it`);
+    return out;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** A message that carried files has two failure modes the plain commands do not have. */
+function attachSendError(err: unknown, ids: string[]): Error {
+  const message = (err as Error).message;
+  const list = ids.join(", ");
+  // A lost connection and a 2xx whose body cannot be parsed both leave delivery unknown: the
+  // daemon may have committed the message before the client failed to read the answer.
+  const uncertain = message.startsWith("cannot reach") || message.includes("non-JSON response");
+  if (uncertain) {
+    return new Error(`${message}\nThe files were uploaded (${list}), but the message may or may not have reached the daemon. Check the conversation before sending again; nothing is retried automatically.`);
+  }
+  return new Error(`${message}\nThe files were uploaded (${list}) but the message was rejected; they remain in the daemon's file store.`);
+}
+
+/** Upload one file to the daemon; redirects are refused so credentials and bytes stay on this host. */
+async function uploadAttachment(file: Preflighted): Promise<string> {
+  const headers: Record<string, string> = {
+    "content-type": "application/octet-stream",
+    "x-vicbot-name": file.name,
+  };
+  if (TOKEN) headers.authorization = `Bearer ${TOKEN}`;
+  const url = base();
+  let res: Response;
+  try {
+    res = await fetch(`${url}/v1/attachments`, { method: "POST", headers, body: new Blob([readPreflighted(file)]), redirect: "error" });
+  } catch (err) {
+    throw new Error(`cannot upload to VicBot at ${url}: ${(err as Error).message}`);
+  }
+  const text = await res.text();
+  let data: { attachment?: { id?: string }; error?: string } = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as typeof data;
+    } catch {
+      if (!res.ok) throw new Error(text.trim().slice(0, 200) || res.statusText);
+      throw new Error("VicBot returned a non-JSON response from /v1/attachments");
+    }
+  }
+  if (!res.ok) throw new Error(data.error ?? res.statusText);
+  if (!data.attachment?.id) throw new Error("VicBot did not return an attachment id");
+  return data.attachment.id;
+}
+
+/**
+ * Preflight every file, then upload in order. A failure sends no message and leaves the files that
+ * already uploaded in the store; uploads are not idempotent, so nothing is retried or deleted
+ * automatically. Their ids are printed so they can be removed deliberately from Files.
+ */
+async function uploadAttachments(files: string[]): Promise<string[]> {
+  if (!files.length) return [];
+  if (files.length > ATTACHMENTS.maxFilesPerMessage) throw new Error(`at most ${ATTACHMENTS.maxFilesPerMessage} files per message`);
+  const ready = files.map(preflightAttachment);
+  const ids: string[] = [];
+  for (const file of ready) {
+    try {
+      ids.push(await uploadAttachment(file));
+    } catch (err) {
+      const kept = ids.length ? ` Uploaded before the failure: ${ids.join(", ")}; no message was sent, and these stay in the daemon's file store until removed from Files.` : " No message was sent.";
+      throw new Error(`${(err as Error).message}${kept}`);
+    }
+  }
+  return ids;
+}
+
+
+interface HarnessInfo {
+  id: string;
+  name: string;
+  available: boolean;
+  probeAvailable?: boolean;
+  version: string | null;
+  problem: string | null;
+  health?: { state: string; failures: number; problem: string | null; retryAt: number | null; retryInMs: number };
+  routes: string[];
+  roles: string[];
+}
+
+interface HarnessMeta {
+  harness?: HarnessInfo[];
+  harnesses?: HarnessInfo[];
+  mapping: Record<string, string | null>;
+}
+
+function printHarnessMeta(m: HarnessMeta): void {
+  const list = m.harness ?? m.harnesses ?? [];
+  for (const h of list) {
+    const health = h.health && h.health.state !== "ok" ? h.health : null;
+    const mark = !h.available ? "✗" : health ? "!" : "✓";
+    const note = h.problem ? ` — ${h.problem}` : "";
+    const label = health?.state === "blocked" ? "paused" : health?.state === "trial" ? "ready to retry" : health?.state;
+    const healthNote = health
+      ? ` — ${label} after ${health.failures} start failure${health.failures === 1 ? "" : "s"}: ${health.problem ?? "unknown"}${health.state === "blocked" ? ` (retry in ${Math.max(1, Math.ceil(health.retryInMs / 1000))}s or reload)` : ""}`
+      : "";
+    console.log(`${mark} ${h.id.padEnd(6)} ${h.version ?? ""}${note}${healthNote}`);
+  }
+  console.log("\nroute/effort → harness");
+  for (const [k, v] of Object.entries(m.mapping)) console.log(`  ${k.padEnd(18)} ${v ?? "(none)"}`);
+}
+
+function printMarketEntry(e: MarketEntry): void {
+  const state = e.installed ? (e.installed.enabled ? "installed · enabled" : "installed · disabled") : "not installed";
+  const update = e.updateAvailable ? ` · update: catalog has v${e.pack.version}` : "";
+  const gone = e.availableInCatalog ? "" : " · no longer in the catalog";
+  console.log(`${e.installed ? "●" : "○"} ${e.pack.name}  ${e.pack.id} v${e.installed?.pack.version ?? e.pack.version}  [${state}]${update}${gone}`);
+  console.log(`  ${e.pack.discipline} · ${e.pack.skills.length} skills · ${e.origin}`);
+  console.log(`  ${e.pack.summary}`);
+}
+
+function printMarketPack(pack: MarketPack): void {
+  console.log(`${pack.name}  ${pack.id} v${pack.version}`);
+  console.log(`${pack.discipline} · tags: ${pack.tags.join(", ")}`);
+  console.log(`\n${pack.summary}`);
+  console.log(`\nWorking as a ${pack.persona.title}:`);
+  for (const g of pack.persona.guidance) console.log(`  - ${g}`);
+  for (const skill of pack.skills) {
+    console.log(`\nSkill: ${skill.name} (${skill.id})`);
+    console.log(`  When: ${skill.when}`);
+    skill.steps.forEach((step, i) => console.log(`  ${i + 1}. ${step}`));
+    if (skill.guardrails.length) console.log(`  Guardrails: ${skill.guardrails.join(" ")}`);
+  }
+  if (pack.sources.length) {
+    console.log("\nReading (not evidence):");
+    for (const src of pack.sources) console.log(`  - ${src.title} — ${src.url}\n    ${src.why}`);
+  }
+  if (pack.tools.length) {
+    console.log("\nTooling:");
+    for (const t of pack.tools) console.log(`  - ${t.name} (${t.kind})${t.url ? ` — ${t.url}` : ""}\n    ${t.note}`);
+  }
+  if (pack.cautions.length) {
+    console.log("\nCautions:");
+    for (const c of pack.cautions) console.log(`  - ${c}`);
+  }
+}
 
 function line(t: Task): string {
   const tokens = t.inputTokens ? ` · ${Math.round((t.cacheRead / t.inputTokens) * 100)}% cached` : "";
   return `${t.id}  ${t.status.padEnd(16)} ${(t.route ?? "-").padEnd(8)} ${t.effort.padEnd(9)} ${(t.harness ?? "-").padEnd(6)} ${t.title}${tokens}`;
+}
+
+function printChanges(changes: SnapshotRef["changes"]): void {
+  if (!changes) return console.log("  changes: not recorded for this run");
+  const flags = [changes.complete ? null : `incomplete: ${changes.reason ?? "the folder could not be fully scanned"}`, changes.truncated ? "path list truncated" : null].filter(Boolean);
+  console.log(`  changes since capture: +${changes.added} ~${changes.modified} -${changes.deleted}${flags.length ? ` (${flags.join("; ")})` : ""}`);
+  for (const c of changes.paths.slice(0, 20)) console.log(`    ${c.kind === "added" ? "+" : c.kind === "deleted" ? "-" : "~"} ${c.path}${c.detail ? ` · ${c.detail}` : ""}`);
+  if (changes.paths.length > 20) console.log(`    … ${changes.paths.length - 20} more (path list capped)`);
 }
 
 async function wait(id: string): Promise<Task> {
@@ -56,7 +411,95 @@ async function wait(id: string): Promise<Task> {
   }
 }
 
+const WEEK = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const atText = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+const cadenceText = (w: Watch) => (w.cadence === "weekly" ? `weekly ${WEEK[w.weekday ?? 0]} ${atText(w.atMinute)}` : `daily ${atText(w.atMinute)}`);
+
+function printWatch(w: Watch & Partial<Pick<WatchView, "change">>): void {
+  const next = w.status === "paused" ? "paused" : `next ${new Date(w.nextAt).toLocaleString()}`;
+  const last = w.lastTaskId ? ` · last #${w.lastTaskId}` : "";
+  const delivery = w.delivery === "telegram" ? " · telegram" : "";
+  const change = w.change ? `\n    diff: ${w.change.summary}` : "";
+  const note = w.lastNote ? `\n    ${w.lastNote}` : "";
+  console.log(`${w.id}  ${w.status.padEnd(6)} ${cadenceText(w).padEnd(18)} ${next}${last}${delivery}\n    ${w.goal}${change}${note}`);
+}
+
+function printSavedSource(item: SavedSource): void {
+  const status = item.status === "unchecked" ? "not checked" : `${item.status}${item.httpStatus !== null ? ` ${item.httpStatus}` : ""}`;
+  console.log(`${item.id}  ${status.padEnd(14)} ${item.title ?? item.url}`);
+  console.log(`  ${item.url}`);
+  const citation = [
+    item.authors?.length ? `${item.authors.slice(0, 3).join(", ")}${item.authors.length > 3 ? " et al." : ""}` : null,
+    item.year ? String(item.year) : null,
+    item.venue,
+    item.doi ? `doi:${item.doi}` : null,
+  ].filter(Boolean);
+  if (citation.length) console.log(`  ${citation.join(" · ")}`);
+  const bits = [
+    ...item.tags.map((t) => `#${t}`),
+    item.origin,
+    item.rootId ? `from #${item.rootId}` : null,
+    `updated ${new Date(item.updatedAt).toLocaleDateString()}`,
+  ].filter(Boolean);
+  console.log(`  ${bits.join(" · ")}`);
+  if (item.note) console.log(`  ${item.note.slice(0, 300)}`);
+  if (item.checkError) console.log(`  ${item.checkError}`);
+}
+
+function lookupDescription(parsed: PaperLookupParsed): string {
+  switch (parsed.kind) {
+    case "doi":
+      return `DOI ${parsed.doi}`;
+    case "url":
+      return "public URL";
+    case "title":
+      return parsed.author ? `title search “${parsed.title}” by ${parsed.author}` : `title search “${parsed.title}”`;
+    case "author":
+      return `works by ${parsed.author}${parsed.year ? ` in ${parsed.year}` : ""}`;
+    default:
+      return `topic search “${parsed.topic ?? ""}”${parsed.year ? ` (${parsed.year})` : ""}`;
+  }
+}
+
+function printLookup(result: PaperLookupResult): void {
+  console.log(`${lookupDescription(result.parsed)} · ${result.exact ? "exact identifier" : "confirm before saving"}`);
+  if (!result.candidates.length) {
+    console.log(result.note ?? "No matching paper.");
+    return;
+  }
+  result.candidates.forEach((candidate, i) => {
+    const citation = [
+      candidate.authors.length ? `${candidate.authors.slice(0, 3).join(", ")}${candidate.authors.length > 3 ? " et al." : ""}` : null,
+      candidate.year ? String(candidate.year) : null,
+      candidate.venue,
+    ].filter(Boolean);
+    console.log(`\n${i + 1}. ${candidate.title}`);
+    if (citation.length) console.log(`   ${citation.join(" · ")}`);
+    if (candidate.doi) console.log(`   doi:${candidate.doi}`);
+    const provider = candidate.provider === "openalex" ? "OpenAlex" : candidate.provider === "crossref" ? "Crossref" : "direct URL";
+    console.log(`   ${candidate.url}  [${provider}]${candidate.savedId ? ` · saved as ${candidate.savedId}` : ""}`);
+  });
+  if (result.note) console.log(`\n${result.note}`);
+  console.log("\nA lookup is not evidence. Saving does not fetch the page.");
+}
+
 async function main(argv: string[]): Promise<void> {
+  // Internal child entrypoints used by a compiled binary, which has no checkout scripts to run.
+  if (argv[0] === "__extract-pdf") {
+    const { runPdfChild } = await import("./attachments-pdf");
+    await runPdfChild(argv.slice(1));
+    return;
+  }
+  if (argv[0] === "__browser-cli") {
+    const { runBrowserCli } = await import("./browser-cli");
+    await runBrowserCli(argv.slice(1));
+    return;
+  }
+  if (argv[0] === "__snapshot-worker") {
+    const { runSnapshotChild } = await import("./engine/snapshot-child");
+    runSnapshotChild();
+    return;
+  }
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
@@ -64,15 +507,54 @@ async function main(argv: string[]): Promise<void> {
       route: { type: "string" },
       effort: { type: "string" },
       cwd: { type: "string" },
+      attach: { type: "string", multiple: true },
       task: { type: "string" },
       text: { type: "string" },
       scope: { type: "string" },
+      platform: { type: "string" },
+      out: { type: "string" },
+      format: { type: "string" },
       wait: { type: "boolean" },
       interrupt: { type: "boolean" },
+      new: { type: "boolean" },
+      daily: { type: "boolean" },
+      weekly: { type: "boolean" },
+      telegram: { type: "boolean" },
+      at: { type: "string" },
+      weekday: { type: "string" },
+      title: { type: "string" },
+      note: { type: "string" },
+      tag: { type: "string", multiple: true },
+      authors: { type: "string" },
+      year: { type: "string" },
+      venue: { type: "string" },
+      doi: { type: "string" },
+      add: { type: "string" },
+      id: { type: "string" },
+      name: { type: "string" },
+      lang: { type: "string" },
+      discipline: { type: "string" },
+      "no-run": { type: "boolean" },
+      "save-only": { type: "boolean" },
+      yes: { type: "boolean" },
+      force: { type: "boolean" },
+      "force-platform": { type: "boolean" },
+      timeout: { type: "string" },
+      json: { type: "boolean" },
+      browser: { type: "boolean" },
+      headful: { type: "boolean" },
+      snapshot: { type: "boolean" },
+      "no-snapshot": { type: "boolean" },
+      run: { type: "string" },
+      preview: { type: "boolean" },
+      limit: { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
   const [cmd, ...rest] = positionals;
+  if ((values.id !== undefined || values.name !== undefined || values.lang !== undefined) && !(cmd === "harness" && rest[0] === "init")) {
+    throw new Error("--id, --name and --lang are only valid with `vic harness init`");
+  }
   const text = rest.join(" ");
   switch (cmd) {
     case "serve":
@@ -80,7 +562,17 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "run": {
       if (!text) throw new Error("usage: vic run <text>");
-      const r = await event<{ task?: Task }>({ type: "say", text, route: values.route, effort: values.effort, cwd: values.cwd ?? process.cwd() });
+      const snapshot = values.snapshot === true ? true : values["no-snapshot"] === true ? false : undefined;
+      const attachments = await uploadAttachments(values.attach ?? []);
+      // A remote daemon cannot see this machine's folders. Only send a cwd the person named;
+      // otherwise let the daemon use its own configured work directory.
+      const cwd = values.cwd ?? (daemonIsLocal(base()) ? process.cwd() : undefined);
+      let r: { task?: Task };
+      try {
+        r = await event<{ task?: Task }>({ type: "say", text, fresh: true, route: values.route, effort: values.effort, cwd, snapshot, attachments: attachments.length ? attachments : undefined, browser: values.browser === true || values.headful === true, browserMode: values.headful ? "headful" : undefined });
+      } catch (err) {
+        throw attachments.length ? attachSendError(err, attachments) : err;
+      }
       if (!r.task) return console.log("(answered by the host; see the thread)");
       console.log(line(r.task));
       if (values.wait) {
@@ -91,27 +583,512 @@ async function main(argv: string[]): Promise<void> {
     }
     case "say": {
       if (!text) throw new Error("usage: vic say <text>");
-      const r = await event<{ task?: Task; note?: { id: string } }>({ type: "say", text, taskId: values.task, interrupt: values.interrupt });
-      if (r.note) console.log(`queued note ${r.note.id} for #${values.task}`);
+      if (values.browser || values.headful) {
+        if (values.task) await call(`/v1/tasks/${values.task}/browser`, { enabled: true, ...(values.headful ? { mode: "headful" } : {}) });
+      }
+      const snapshot = values.snapshot === true ? true : values["no-snapshot"] === true ? false : undefined;
+      const attachments = await uploadAttachments(values.attach ?? []);
+      type SayResult = { task?: Task; note?: { id: string; taskId: string }; row?: { id: number; frame?: { decision: string; taskId: string; reason: string; alt: string | null } | null } };
+      let r: SayResult;
+      try {
+        r = await event<SayResult>({ type: "say", text, taskId: values.task, fresh: values.new, interrupt: values.interrupt, snapshot, attachments: attachments.length ? attachments : undefined, browser: values.browser === true || values.headful === true, browserMode: values.headful ? "headful" : undefined });
+      } catch (err) {
+        throw attachments.length ? attachSendError(err, attachments) : err;
+      }
+      if ((values.browser || values.headful) && !values.task) {
+        const target = r.note?.taskId ?? r.task?.id;
+        if (target) await call(`/v1/tasks/${target}/browser`, { enabled: true, ...(values.headful ? { mode: "headful" } : {}) });
+      }
+      const f = r.row?.frame;
+      if (f && !values.task) console.log(`framed: ${f.decision} #${f.taskId} (${f.reason})${f.alt ? ` · close call: #${f.alt}` : ""} · move it with: vic reframe ${r.row!.id} new|<task>`);
+      if (r.note) console.log(`queued note ${r.note.id} for #${r.note.taskId}`);
       else if (r.task) console.log(line(r.task));
+      else if (f?.decision === "ack") console.log(`noted in #${f.taskId}`);
       else {
         const rows = await call<{ author: string; text: string }[]>("/v1/thread");
         console.log(rows.filter((x) => x.author === "host").at(-1)?.text ?? "");
       }
       return;
     }
+    case "reframe": {
+      if (!rest[0] || !rest[1]) throw new Error("usage: vic reframe <message id> new|<task>");
+      const r = await event<{ task?: Task; note?: { taskId: string } }>({ type: "reframe", rowId: Number(rest[0]), to: rest[1] });
+      console.log(r.task ? `split into ${line(r.task)}` : `moved to #${r.note?.taskId}`);
+      return;
+    }
     case "ls":
       for (const t of await call<Task[]>("/v1/tasks")) console.log(line(t));
       return;
     case "show": {
-      const d = await call<{ task: Task; runs: { id: string; harness: string; purpose: string; outcome: string | null; templateHash: string; usage: { input: number; cacheRead: number } }[]; checks: { checkId: string; ok: boolean; detail: string }[]; notes: { id: string; status: string; text: string }[] }>(`/v1/tasks/${rest[0]}`);
+      const d = await call<{ task: Task; runs: { id: string; harness: string; purpose: string; outcome: string | null; templateHash: string; usage: { input: number; cacheRead: number }; snapshot?: SnapshotRef | null; snapshotError?: string | null }[]; checks: { checkId: string; ok: boolean; detail: string }[]; notes: { id: string; status: string; text: string }[] }>(`/v1/tasks/${rest[0]}`);
       console.log(line(d.task));
       console.log(`cwd ${d.task.cwd} · trust ${d.task.trust} · shape ${d.task.shape} · used ${d.task.used.toolCalls}/${d.task.budget.toolCalls} calls`);
       if (d.task.statusReason) console.log(`reason: ${d.task.statusReason}`);
-      for (const r of d.runs) console.log(`  run ${r.id} ${r.harness} ${r.purpose} → ${r.outcome ?? "running"} · template ${r.templateHash} · ${r.usage.input ? Math.round((r.usage.cacheRead / r.usage.input) * 100) : 0}% cached`);
+      for (const r of d.runs) {
+        const snap = r.snapshot
+          ? ` · snapshot ${r.snapshot.changes ? `+${r.snapshot.changes.added} ~${r.snapshot.changes.modified} -${r.snapshot.changes.deleted}` : "taken; changes not recorded"}`
+          : r.snapshotError
+            ? " · snapshot failed"
+            : "";
+        console.log(`  run ${r.id} ${r.harness} ${r.purpose} → ${r.outcome ?? "running"} · template ${r.templateHash} · ${r.usage.input ? Math.round((r.usage.cacheRead / r.usage.input) * 100) : 0}% cached${snap}`);
+      }
       for (const c of d.checks) console.log(`  check ${c.checkId} ${c.ok ? "ok" : "FAILED"}: ${c.detail.split("\n")[0]}`);
       for (const n of d.notes) console.log(`  note ${n.id} ${n.status}: ${n.text.slice(0, 80)}`);
       if (d.task.result) console.log(`\n${d.task.result}`);
+      return;
+    }
+    case "snapshots": {
+      const id = rest[0];
+      if (!id) throw new Error("usage: vic snapshots <task id> [--run id] [--json]");
+      if (values.run) {
+        const detail = await call<{
+          snapshot: SnapshotRef;
+          id: string;
+          cwd: string;
+          createdAt: number;
+          complete: boolean;
+          bytes: number;
+          files: { path: string; kind: "file" | "symlink"; size: number; mode: number; target?: string }[];
+          filesTruncated: boolean;
+          dirs: string[];
+          dirsTruncated: boolean;
+          skipped: { path: string; reason: string }[];
+          excluded: string[];
+          pathsTruncated: boolean;
+        }>(`/v1/tasks/${id}/snapshots/${values.run}`);
+        if (values.json) return console.log(JSON.stringify(detail, null, 2));
+        const snap = detail.snapshot;
+        console.log(`snapshot ${snap.runId} · ${new Date(snap.createdAt).toLocaleString()} · ${snap.files} file(s), ${snap.dirs} dir(s), ${bytes(snap.bytes)}`);
+        console.log(`cwd ${detail.cwd}`);
+        printChanges(snap.changes);
+        const changes = new Map((snap.changes?.paths ?? []).map((p) => [p.path, p]));
+        if (detail.files.length) {
+          console.log(`\nCaptured files${detail.filesTruncated ? ` (first ${detail.files.length} of ${snap.files})` : ""}`);
+          for (const f of detail.files) {
+            const change = changes.get(f.path);
+            const mark = change ? (change.kind === "added" ? "+" : change.kind === "deleted" ? "-" : "~") : " ";
+            const detailText = change?.detail ? ` · ${change.detail}` : "";
+            const kind = f.kind === "symlink" ? ` -> ${f.target ?? ""}` : "";
+            console.log(`  ${mark} ${f.path}${kind}${detailText}`);
+          }
+        }
+        if (detail.dirs.length) console.log(`\n${detail.dirs.length} director${detail.dirs.length === 1 ? "y" : "ies"} captured${detail.dirsTruncated ? " (list truncated)" : ""}`);
+        if (detail.excluded.length) console.log(`Excluded by name: ${detail.excluded.slice(0, 20).join(", ")}${detail.excluded.length > 20 || detail.pathsTruncated ? " …" : ""}`);
+        if (detail.skipped.length) console.log(`Not compared: ${detail.skipped.map((s) => `${s.path} (${s.reason})`).slice(0, 10).join(", ")}`);
+        console.log("\nContents and hashes stay on the daemon. See how the folder now differs from this capture with:");
+        console.log(`  vic restore ${id} --run ${values.run} --preview`);
+        return;
+      }
+      const d = await call<{ task: Task; runs: { id: string; purpose: string; status: string; outcome: string | null; snapshot?: SnapshotRef | null; snapshotError?: string | null }[] }>(`/v1/tasks/${id}`);
+      if (values.json) return console.log(JSON.stringify({ task: d.task.id, enabled: d.task.snapshot === true, runs: d.runs.filter((r) => r.snapshot || r.snapshotError) }, null, 2));
+      console.log(`#${d.task.id} workspace captures: ${d.task.snapshot === true ? "on" : "off"} · ${d.task.cwd}`);
+      const runs = d.runs.filter((r) => r.snapshot || r.snapshotError);
+      if (!runs.length) {
+        console.log(d.task.snapshot === true ? "No capture yet. The next worker run will take one." : "No captures. Turn them on with: vic snapshot <id> on");
+        return;
+      }
+      for (const r of runs) {
+        if (r.snapshotError) {
+          console.log(`  ${r.id} ${r.purpose}: capture failed — ${r.snapshotError}`);
+          continue;
+        }
+        const s = r.snapshot!;
+        console.log(`  ${r.id} ${r.purpose} · ${new Date(s.createdAt).toLocaleString()} · ${s.files} file(s), ${s.dirs} dir(s), ${bytes(s.bytes)} · ${s.excluded} excluded · ${r.outcome ?? r.status}`);
+        printChanges(s.changes);
+      }
+      return;
+    }
+    case "restore": {
+      const id = rest[0];
+      if (!id) throw new Error("usage: vic restore <task id> --run <run id> --preview [--json]");
+      if (rest[1]) throw new Error(`unexpected argument "${rest[1]}"`);
+      if (!values.run) throw new Error("name the run to preview: vic snapshots <task id> lists captures");
+      if (!values.preview) throw new Error("applying a restore is not implemented yet; pass --preview for the read-only plan");
+      const plan = await call<RestorePreview>(`/v1/tasks/${id}/snapshots/${values.run}/restore`);
+      if (values.json) {
+        console.log(JSON.stringify(plan, null, 2));
+        if (!plan.complete) process.exitCode = 1;
+        return;
+      }
+      console.log(`Restore preview · #${plan.taskId} · capture ${plan.runId} · taken ${new Date(plan.capture.createdAt).toLocaleString()}`);
+      console.log(`cwd ${plan.capture.cwd}`);
+      const a = plan.actions;
+      console.log(`Plan: ${a.write} write(s) · ${a.delete} delete(s) · ${a.mkdir} new director${a.mkdir === 1 ? "y" : "ies"} · ${a.rmdir} removed director${a.rmdir === 1 ? "y" : "ies"} · ${a.keep} kept · ${a.unchanged} unchanged`);
+      if (plan.blobs.checked) console.log(`Content blobs: ${plan.blobs.checked} checked · ${plan.blobs.ok} ok · ${bytes(plan.blobs.bytes)} verified`);
+      for (const path of plan.paths) {
+        const mark = path.action === "write" ? "~" : path.action === "delete" ? "-" : path.action === "mkdir" ? "+" : path.action === "rmdir" ? "-" : "=";
+        console.log(`  ${mark} ${path.path}${path.kind === "dir" ? "/" : ""} · ${path.action}`);
+      }
+      if (plan.truncated) console.log(`  … only the first ${plan.paths.length} paths are listed; the counts cover the whole plan.`);
+      if (plan.blockers.length) {
+        console.log("\nBlocked:");
+        for (const blocker of plan.blockers) console.log(`  ! [${blocker.kind}] ${blocker.message}`);
+        console.log("\nNothing was changed. Applying a restore is not implemented yet.");
+        process.exitCode = 1;
+        return;
+      }
+      console.log("\nNo blockers. Nothing was changed. Applying a restore is not implemented yet.");
+      return;
+    }
+    case "snapshot": {
+      const id = rest[0];
+      if (!id) throw new Error("usage: vic snapshot <task id> on|off");
+      const action = rest[1];
+      if (action !== "on" && action !== "off") {
+        const d = await call<{ task: Task }>(`/v1/tasks/${id}`);
+        console.log(`#${d.task.id} workspace snapshots: ${d.task.snapshot === true ? "on" : "off"} · ${d.task.cwd}`);
+        console.log("change it with: vic snapshot <id> on|off");
+        return;
+      }
+      const t = await event<Task>({ type: "snapshot", taskId: id, enabled: action === "on" });
+      console.log(`#${t.id} workspace snapshots ${t.snapshot === true ? "on" : "off"} from the next worker run.`);
+      return;
+    }
+    case "status": {
+      const view = await call<SystemView>("/v1/system");
+      if (values.json) {
+        console.log(JSON.stringify(view, null, 2));
+        return;
+      }
+      const money = (n: number) => (n === 0 ? "$0" : n >= 1 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`);
+      const size = (n: number | null) => (n === null ? "unknown" : n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} kB` : `${(n / (1024 * 1024)).toFixed(1)} MB`);
+      const up = view.uptimeSec < 60 ? `${view.uptimeSec}s` : view.uptimeSec < 3600 ? `${Math.floor(view.uptimeSec / 60)}m` : `${Math.floor(view.uptimeSec / 3600)}h ${Math.floor((view.uptimeSec % 3600) / 60)}m`;
+      console.log(`VicBot ${view.version} · ${view.mode} · ${view.platform}/${view.arch} · pid ${view.pid} · up ${up}`);
+      console.log(`  Bun ${view.bun} · RSS ${size(view.memory.rss)} · JS heap used ${size(view.memory.heapUsed)}`);
+      const c = view.counts;
+      console.log(`Store`);
+      console.log(`  database ${size(view.storage.databaseBytes)} · WAL ${size(view.storage.walBytes)} · log ${size(view.storage.logBytes)} (${view.storage.logFiles} file(s))`);
+      console.log(`  ${c.tasks} task(s) (${c.openTasks} open) · ${c.conversations} conversation(s) · ${c.runs} run(s) (${c.runningRuns} running)`);
+      console.log(`  ${c.messages} message(s) · ${c.openCards} open card(s) · ${c.watchesArmed} armed watch(es) (${c.watchesDue} due) · ${c.watchDeliveriesPending} pending deliver(ies)`);
+      console.log(`  ${c.attachments} attachment(s) (${size(c.attachmentBytes)}) · ${c.library} saved source(s)`);
+      console.log(`Harness`);
+      for (const h of view.harness) {
+        const state = h.available ? h.state : `${h.state}, unavailable`;
+        const retry = h.retryAt ? ` · retry ${new Date(h.retryAt).toLocaleTimeString()}` : "";
+        console.log(`  ${h.id} — ${state}${retry}${h.problem ? ` · ${h.problem}` : ""}`);
+      }
+      if (!view.harness.length) console.log(`  none available`);
+      console.log(`Spend today`);
+      for (const line of dailyCapLines(view.dailyCap, money)) console.log(line);
+      return;
+    }
+    case "usage": {
+      const view = await call<UsageView>("/v1/usage");
+      if (values.json) {
+        console.log(JSON.stringify(view, null, 2));
+        return;
+      }
+      const money = (n: number) => (n === 0 ? "$0" : n >= 1 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`);
+      const tokens = (u: { input: number; output: number; cacheRead: number }) => `${u.input.toLocaleString()} in · ${u.output.toLocaleString()} out · ${u.cacheRead.toLocaleString()} cached`;
+      console.log(`Today since ${new Date(view.daySince).toLocaleString()} (${view.timeZone})`);
+      console.log(`  ${money(view.today.cost)} · ${tokens(view.today)} · ${view.today.runs} completed run(s)`);
+      // An older daemon does not send the daily guard; say so rather than failing the whole view.
+      for (const line of dailyCapLines(view.cap, money)) console.log(line);
+      console.log(`All recorded`);
+      console.log(`  ${money(view.allTime.cost)} · ${tokens(view.allTime)} · ${view.allTime.runs} completed run(s)`);
+      console.log(`  ${view.allTime.reportedRuns} reported · ${view.allTime.unreportedRuns} unreported · ${view.allTime.unknownRuns} legacy unknown · ${view.allTime.costUnknownRuns} cost unknown · ${view.allTime.partialRuns} partly rejected`);
+      if (view.running) console.log(`  ${view.running} run(s) in flight are not included until they end`);
+      if (view.byRoot.length) {
+        console.log(`\nBy conversation${view.rootsTruncated ? ` (top ${view.byRoot.length} of ${view.roots})` : ""}`);
+        for (const r of view.byRoot) {
+          const flags = [r.unreportedRuns ? `${r.unreportedRuns} unreported` : null, r.unknownRuns ? `${r.unknownRuns} legacy unknown` : null, r.costUnknownRuns ? `${r.costUnknownRuns} cost unknown` : null, r.partialRuns ? `${r.partialRuns} partly rejected` : null].filter(Boolean).join(" · ");
+          console.log(`  #${r.rootId} ${r.title.slice(0, 60)} — ${money(r.cost)} · ${r.runs} run(s)${flags ? ` · ${flags}` : ""}`);
+        }
+      }
+      if (view.recent.length) {
+        console.log(`\nRecent runs`);
+        for (const r of view.recent) {
+          const cost = r.reported === "none" ? "usage not reported" : r.costReported === "none" ? "cost not reported" : r.costReported === "unknown" ? "legacy cost, status unknown" : money(r.usage.cost);
+          console.log(`  ${new Date(r.endedAt).toLocaleString()} #${r.taskId} ${r.purpose} ${r.harness} — ${cost}${r.partial ? " · partly rejected" : ""}`);
+        }
+      }
+      if (view.truncated) console.log(`\nOnly the newest ${view.runLimit.toLocaleString()} run rows were scanned; older spend is not included.`);
+      return;
+    }
+    case "sources": {
+      if (!rest[0]) throw new Error("usage: vic sources <task id>");
+      const view = await call<SourcesView>(`/v1/tasks/${rest[0]}/sources`);
+      if (!view.sources.length) return console.log(`No source URLs were recorded in conversation #${view.rootId}. The tool log is summarized, so absence is not proof that nothing was read.`);
+      for (const s of view.sources) {
+        const flags = [
+          s.reported ? `reported fetched${s.reportedBy.length ? ` by ${s.reportedBy.join(", ")}` : ""} (unverified)` : null,
+          s.cited ? "cited" : "seen",
+          s.consulted ? `tool input via ${s.tools.join(", ") || "a tool"}` : null,
+          s.partial ? "truncated in the record" : null,
+        ].filter(Boolean).join(" · ");
+        console.log(`${s.cited ? "●" : s.reported ? "◐" : "○"} ${s.title ? `${s.title} — ` : ""}${s.host}`);
+        console.log(`  ${s.url}`);
+        console.log(`  ${flags}`);
+        for (const r of s.reports) {
+          const meta = [
+            r.accessedAt ? `access ${new Date(r.accessedAt).toISOString()}` : "no access time",
+            r.tool ? `via ${r.tool}` : null,
+            r.harness ? `run by ${r.harness}` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          console.log(`  report: ${meta}`);
+          if (r.span) console.log(`  span: ${r.span.slice(0, 300)}`);
+        }
+      }
+      if (view.truncated) console.log(`\n(the source list is capped at 500)`);
+      if (view.tasksTruncated) console.log(`\n(the conversation has more than 60 tasks; some were not scanned)`);
+      return;
+    }
+    case "library": {
+      const sub = rest[0] ?? "ls";
+      const tags = values.tag ?? [];
+      if (sub === "ls") {
+        const params = new URLSearchParams();
+        const q = rest.slice(1).join(" ");
+        if (q) params.set("q", q);
+        if (tags[0]) params.set("tag", tags[0]);
+        const view = await call<LibraryView>(`/v1/library?${params.toString()}`);
+        if (!view.items.length) {
+          console.log(view.total ? `No saved sources match. ${view.total} saved.` : "No saved sources yet. Add one with: vic library add <url>");
+          return;
+        }
+        for (const item of view.items) printSavedSource(item);
+        if (view.matched !== view.total) console.log(`\n${view.matched} of ${view.total} saved sources.`);
+        return;
+      }
+      if (sub === "find") {
+        const query = rest.slice(1).join(" ").trim();
+        if (!query) throw new Error("usage: vic library find <DOI|title|author|topic|URL> [--add N]");
+        const result = await call<PaperLookupResult>("/v1/library/lookup", { query });
+        printLookup(result);
+        if (values.add) {
+          const pick = Number(values.add);
+          if (!Number.isInteger(pick) || pick < 1 || pick > result.candidates.length) throw new Error("--add must pick a candidate number shown above");
+          const candidate = result.candidates[pick - 1]!;
+          const provider = candidate.provider === "openalex" ? "OpenAlex" : candidate.provider === "crossref" ? "Crossref" : null;
+          const r = await call<{ item: SavedSource; created: boolean; mergedBy?: string }>("/v1/library", {
+            url: candidate.url,
+            ...(candidate.provider === "url" ? {} : { title: candidate.title, metadataSource: candidate.provider }),
+            authors: candidate.authors,
+            year: candidate.year,
+            venue: candidate.venue,
+            doi: candidate.doi,
+            origin: "manual",
+            originDetail: provider ? `Found via ${provider} lookup` : "Saved from a pasted URL",
+          });
+          console.log(`\n${r.created ? "saved" : r.mergedBy === "doi" ? "already saved by DOI; merged" : "already saved; merged"} ${r.item.id}  ${r.item.title ?? r.item.url}`);
+        }
+        return;
+      }
+      if (sub === "add") {
+        const url = rest[1];
+        if (!url) throw new Error("usage: vic library add <url> [--title t] [--note n] [--tag tag] [--task id] [--authors \"A; B\"] [--year y] [--venue v] [--doi d]");
+        const r = await call<{ item: SavedSource; created: boolean }>("/v1/library", {
+          url,
+          title: values.title,
+          note: values.note,
+          tags,
+          taskId: values.task,
+          origin: "manual",
+          ...(values.authors ? { authors: values.authors.split(";").map((a) => a.trim()).filter(Boolean) } : {}),
+          year: values.year,
+          venue: values.venue,
+          doi: values.doi,
+        });
+        console.log(`${r.created ? "saved" : "already saved; existing note kept"} ${r.item.id}  ${r.item.title ?? r.item.url}`);
+        console.log(r.item.url);
+        return;
+      }
+      if (sub === "rm" || sub === "remove") {
+        if (!rest[1]) throw new Error("usage: vic library rm <id>");
+        const r = await call<{ removed: boolean }>(`/v1/library/${encodeURIComponent(rest[1])}/delete`, {});
+        console.log(r.removed ? "removed" : "not saved");
+        return;
+      }
+      if (sub === "check") {
+        if (!rest[1]) throw new Error("usage: vic library check <id>");
+        const item = await call<SavedSource>(`/v1/library/${encodeURIComponent(rest[1])}/check`, {});
+        console.log(`${item.id}  ${item.status}${item.httpStatus !== null ? ` (HTTP ${item.httpStatus})` : ""}${item.contentType ? ` · ${item.contentType}` : ""}${item.checkError ? ` · ${item.checkError}` : ""}`);
+        console.log("Reachability only; this does not say the page supports a claim.");
+        return;
+      }
+      if (sub === "export") {
+        const format = values.format ?? "bibtex";
+        if (!["bibtex", "bib", "ris"].includes(format)) throw new Error("format must be bibtex or ris");
+        const body = await raw(`/v1/library/export?format=${encodeURIComponent(format)}`);
+        if (values.out) {
+          const target = resolve(values.out);
+          mkdirSync(dirname(target), { recursive: true });
+          writeFileSync(target, body);
+          console.log(`wrote ${target}`);
+        } else console.log(body);
+        return;
+      }
+      throw new Error("usage: vic library ls|find|add|rm|check|export ...");
+    }
+    case "paper": {
+      if (!text.trim()) throw new Error("usage: vic paper \"<forwarded post with an arXiv, DOI or publisher link>\" [--cwd dir] [--effort e] [--save-only]");
+      const r = await call<{
+        item: SavedSource;
+        created: boolean;
+        alreadySaved: boolean;
+        lookupNote: string | null;
+        matches: { item: SavedSource; why: string[]; excerpt: string }[];
+        notes: { note: { key: string; subject: string; text: string }; why: string[]; excerpt: string; ord: number; chunks: number }[];
+        task: Task | null;
+        article?: { url: string; title: string | null; excerpt: string; paperUrl: string | null; fetched: boolean; note: string | null } | null;
+        paperFound?: boolean;
+      }>("/v1/papers", { text, cwd: values.cwd, effort: values.effort, brief: values["save-only"] !== true });
+      console.log(`${r.created ? "saved" : "already saved; existing note kept"} ${r.item.id}  ${r.item.title ?? r.item.url}`);
+      console.log(r.item.url);
+      if (r.article) {
+        console.log(`wechat article: ${r.article.url}`);
+        if (!r.article.fetched) console.log(`article read: ${r.article.note ?? "could not read the article"}`);
+        if (r.paperFound === false) console.log("no paper link found in the article; saved the article without a briefing");
+      }
+      if (r.lookupNote) console.log(`note: ${r.lookupNote}`);
+      if (r.matches.length) {
+        console.log(`\n${r.matches.length} related record${r.matches.length === 1 ? "" : "s"} recalled:`);
+        for (const m of r.matches) {
+          console.log(`  ${m.item.id}  ${m.item.title ?? m.item.url}`);
+          console.log(`    why: ${m.why.join("; ")}`);
+          if (m.excerpt) console.log(`    note: ${m.excerpt}`);
+        }
+      } else {
+        console.log("\nNo saved record overlaps this paper (the library only holds what you saved).");
+      }
+      if (r.notes.length) {
+        console.log(`\n${r.notes.length} memory note${r.notes.length === 1 ? "" : "s"} recalled:`);
+        for (const n of r.notes) {
+          const position = n.chunks > 0 ? ` · chunk ${n.ord + 1}/${n.chunks}` : "";
+          console.log(`  ${n.note.key} [${n.note.subject}]${position}`);
+          console.log(`    why: ${n.why.join("; ")}`);
+          console.log(`    ${n.excerpt}`);
+        }
+      }
+      if (r.task) console.log(`\nbriefing ${r.task.id} (${r.task.status}). Follow it with: vic show ${r.task.id}`);
+      else console.log("\nsaved only; no briefing task.");
+      return;
+    }
+    case "market": {
+      const sub = rest[0] ?? "ls";
+      if (sub === "dirs") {
+        const { packDirs } = await import("./market");
+        for (const d of packDirs()) console.log(`${d.origin.padEnd(8)} ${d.dir}`);
+        return;
+      }
+      if (sub === "check") {
+        const target = rest[1];
+        if (!target) throw new Error("usage: vic market check <dir|pack.json>");
+        const { digestPack, MAX_PACK_BYTES, parsePack } = await import("./market");
+        const path = resolve(target);
+        if (!existsSync(path)) throw new Error(`no such path: ${path}`);
+        if (lstatSync(path).isSymbolicLink()) throw new Error(`${path}: symlinks are not followed; use the real path`);
+        const file = lstatSync(path).isDirectory() ? join(path, "pack.json") : path;
+        if (!existsSync(file)) throw new Error(`no pack.json in ${path}`);
+        const stat = lstatSync(file);
+        if (!stat.isFile()) throw new Error(`${file}: pack must be a regular file, not a symlink or special file`);
+        if (stat.size > MAX_PACK_BYTES) throw new Error(`${file}: pack is larger than ${MAX_PACK_BYTES} bytes`);
+        let data: unknown;
+        try {
+          data = JSON.parse(readFileSync(file, "utf8"));
+        } catch {
+          throw new Error(`${file}: pack is not valid JSON`);
+        }
+        let pack: MarketPack;
+        try {
+          pack = parsePack(data);
+        } catch (err) {
+          throw new Error(`${file}: ${(err as Error).message}`);
+        }
+        console.log(`valid  ${pack.id} v${pack.version}  sha256:${digestPack(pack)}`);
+        console.log(`${pack.name} · ${pack.discipline} · ${pack.skills.length} skills · ${pack.sources.length} sources · ${pack.tools.length} tools`);
+        console.log("Declarative only: installing this pack runs no code.");
+        return;
+      }
+      if (sub === "show") {
+        const id = rest[1];
+        if (!id) throw new Error("usage: vic market show <id>");
+        const view = await call<MarketView>("/v1/market");
+        const e = view.packs.find((x) => x.pack.id === id);
+        if (!e) throw new Error(`no pack "${id}"`);
+        printMarketPack(e.pack);
+        console.log(`\nSource: ${e.source}  sha256:${e.digest}  ${e.origin}`);
+        console.log(e.installed ? `Installed ${e.installed.enabled ? "and enabled" : "but disabled"}${e.updateAvailable ? `; catalog has v${e.pack.version}, run: vic market install ${id}` : ""}.` : `Not installed. Install with: vic market install ${id}`);
+        return;
+      }
+      if (sub === "install" || sub === "update") {
+        const id = rest[1];
+        if (!id) throw new Error(`usage: vic market ${sub} <id>`);
+        const r = await call<{ install: { pack: MarketPack; enabled: boolean }; market: MarketView }>(`/v1/market/${encodeURIComponent(id)}/install`, {});
+        console.log(`installed ${r.install.pack.id} v${r.install.pack.version}${r.install.enabled ? "" : " (disabled)"}`);
+        console.log(
+          r.install.enabled
+            ? "New conversations that match this pack will use its persona and skills. Existing conversations keep the packs pinned when they started."
+            : `This pack is disabled, so no conversation will use it. Enable it with: vic market enable ${id}`,
+        );
+        const e = r.market.packs.find((x) => x.pack.id === id);
+        if (e) printMarketEntry(e);
+        return;
+      }
+      if (sub === "rm" || sub === "remove") {
+        const id = rest[1];
+        if (!id) throw new Error("usage: vic market rm <id>");
+        await call(`/v1/market/${encodeURIComponent(id)}/remove`, {});
+        console.log(`removed ${id}. Existing conversations that pinned it will no longer receive its guidance.`);
+        return;
+      }
+      if (sub === "enable" || sub === "disable") {
+        const id = rest[1];
+        if (!id) throw new Error(`usage: vic market ${sub} <id>`);
+        const r = await call<{ market: MarketView }>(`/v1/market/${encodeURIComponent(id)}/enable`, { enabled: sub === "enable" });
+        const e = r.market.packs.find((x) => x.pack.id === id);
+        console.log(`${id} is now ${sub === "enable" ? "enabled" : "disabled"}.${e?.installed ? "" : " (installed, but no longer in the catalog)"}`);
+        return;
+      }
+      if (sub !== "ls" && sub !== "list") throw new Error("usage: vic market ls|show|install|rm|enable|disable|check|dirs");
+      const params = new URLSearchParams();
+      const q = rest.slice(1).join(" ");
+      if (q) params.set("q", q);
+      if (values.discipline) params.set("discipline", values.discipline);
+      const view = await call<MarketView>(`/v1/market?${params.toString()}`);
+      if (!view.packs.length) {
+        console.log(view.problems.length ? "No packs match. Some local packs did not parse; see below." : "No packs match.");
+      } else {
+        for (const e of view.packs) {
+          printMarketEntry(e);
+          console.log("");
+        }
+      }
+      console.log(`${view.installed} installed · ${view.enabled} enabled · ${view.packs.length} matching pack${view.packs.length === 1 ? "" : "s"}`);
+      if (view.problems.length) {
+        console.log("\nPack problems:");
+        for (const p of view.problems) console.log(`  ${p.source}: ${p.problem}`);
+      }
+      return;
+    }
+    case "citations": {
+      if (!rest[0]) throw new Error("usage: vic citations <task id>");
+      const v = await call<CitationView>(`/v1/tasks/${rest[0]}/citations`);
+      if (!v.answerPresent) return console.log(v.note);
+      console.log(`Coverage: ${v.cited}/${v.total} claims carry a citation${v.total ? ` (${Math.round(v.coverage * 100)}%)` : ""}${v.exempt ? `; ${v.exempt} no-change statement(s) not counted` : ""}`);
+      console.log(v.note);
+      for (const c of v.claims) {
+        console.log(`${c.noChange ? "–" : c.cited ? "●" : "○"} ${c.text}`);
+        if (c.sources.length) console.log(`  ${c.sources.join(" ")}`);
+        else console.log(`  ${c.noChange ? "no-change statement; not counted by this task's citation check" : c.reason}`);
+      }
+      if (v.truncated) console.log(`(only the first ${v.claims.length} claims were checked)`);
+      return;
+    }
+    case "export": {
+      if (!rest[0]) throw new Error("usage: vic export <task id> [--out file] [--format md|json|html|bibtex|ris]");
+      const format = values.format ?? "md";
+      if (!["md", "json", "html", "bibtex", "ris"].includes(format)) throw new Error("format must be md, json, html, bibtex or ris");
+      const body = await raw(`/v1/tasks/${rest[0]}/evidence?format=${format}`);
+      if (values.out) {
+        const target = resolve(values.out);
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, body);
+        console.log(`wrote ${target}`);
+      } else if (format === "json") console.log(JSON.stringify(JSON.parse(body), null, 2));
+      else console.log(body);
       return;
     }
     case "cancel":
@@ -127,18 +1104,312 @@ async function main(argv: string[]): Promise<void> {
     case "cards":
       for (const c of await call<Card[]>("/v1/cards?open=1")) console.log(`${c.id}  ${c.kind.padEnd(13)} ${c.title}  [${c.options.map((o) => o.id).join(" | ")}${c.allowText ? " | --text" : ""}]`);
       return;
+    case "search": {
+      const q = rest.join(" ").trim();
+      if (!q) throw new Error("usage: vic search <query> [--limit n]");
+      const params = new URLSearchParams({ q });
+      if (values.limit) params.set("limit", values.limit);
+      const view = await call<SearchView>(`/v1/search?${params.toString()}`);
+      const text = (parts: SearchSnippetPart[]) => parts.map((p) => p.text).join("").replace(/\s+/g, " ").trim();
+      if (view.conversations.length) {
+        console.log("Conversations");
+        for (const c of view.conversations) {
+          console.log(`  #${c.id}  ${c.title}  [${c.status.replace(/_/g, " ")}]  ${new Date(c.updatedAt).toLocaleString()}`);
+          const snip = text(c.snippet);
+          if (snip) console.log(`    ${snip}`);
+        }
+      }
+      if (view.messages.length) {
+        if (view.conversations.length) console.log("");
+        console.log("Messages");
+        for (const m of view.messages) {
+          const conv = m.conversationId ? `#${m.conversationId}${m.conversationTitle ? ` ${m.conversationTitle}` : ""}` : "Home";
+          console.log(`  ${conv} · ${m.author === "person" ? "you" : "VicBot"} · ${new Date(m.ts).toLocaleString()} · message ${m.rowId}`);
+          const snip = text(m.snippet);
+          if (snip) console.log(`    ${snip}`);
+        }
+      }
+      if (!view.conversations.length && !view.messages.length) console.log("No matches.");
+      else {
+        const total = view.conversations.length + view.messages.length;
+        console.log(`\n${view.conversations.length} conversation(s) · ${view.messages.length} message(s)${view.truncated ? ` · more match (showing up to ${view.limit} per group)` : ""}`);
+      }
+      if (view.note) console.log(view.note);
+      return;
+    }
     case "pair": {
       const r = await call<{ code: string; expiresAt: number }>("/v1/devices/code", { scope: values.scope ?? "standard" });
       console.log(`Pairing code: ${r.code}\nValid until ${new Date(r.expiresAt).toLocaleTimeString()}, once. Enter it on the device's VicBot page.`);
       return;
     }
     case "harness": {
-      const m = await call<{ harnesses: { id: string; available: boolean; version: string | null; problem: string | null; routes: string[] }[]; mapping: Record<string, string | null> }>("/v1/meta");
-      for (const h of m.harnesses) console.log(`${h.available ? "✓" : "✗"} ${h.id.padEnd(6)} ${h.version ?? ""}${h.problem ? ` — ${h.problem}` : ""}`);
-      console.log("\nroute/effort → harness");
-      for (const [k, v] of Object.entries(m.mapping)) console.log(`  ${k.padEnd(18)} ${v ?? "(none)"}`);
+      if (rest[0] === "init") {
+        localOnly("init");
+        const target = rest[1];
+        if (!target) throw new Error("usage: vic harness init <dir> [--id id] [--name name] [--lang bun|python]");
+        if (rest.length > 2) throw new Error(`unexpected argument "${rest[2]}"; usage: vic harness init <dir> [--id id] [--name name] [--lang bun|python]`);
+        const lang = values.lang === "bun" || values.lang === "python" ? values.lang : undefined;
+        if (values.lang !== undefined && lang === undefined) throw new Error("--lang must be bun or python");
+        const { scaffoldHarness } = await import("./harness/scaffold");
+        const r = scaffoldHarness(target, { id: values.id, name: values.name, lang });
+        console.log(`Created ${r.id} at ${r.destination}`);
+        for (const file of r.files) console.log(`  ${file}`);
+        console.log("\nNext:");
+        console.log(`  vic harness check ${r.destination}`);
+        console.log(`  vic harness add ${r.destination} --yes && vic harness reload`);
+        console.log("\nThe starter files no verdict, so a task using it fails closed until you implement real work.");
+        return;
+      }
+      if (rest[0] === "add") {
+        localOnly("add");
+        const source = rest[1];
+        if (!source) throw new Error("usage: vic harness add <dir|manifest.json> [--yes] [--force]");
+        if (rest.length > 2) throw new Error(`unexpected argument "${rest[2]}"; usage: vic harness add <dir|manifest.json> [--yes] [--force]`);
+        const { installHarness, planHarnessInstall } = await import("./harness/install");
+        const plan = planHarnessInstall(source);
+        if (plan.problems.length) {
+          for (const problem of plan.problems) console.error(`✗ ${problem}`);
+          process.exitCode = 1;
+          return;
+        }
+        console.log(`${plan.id}${plan.name && plan.name !== plan.id ? ` — ${plan.name}` : ""}`);
+        console.log(`source:      ${plan.source}`);
+        console.log(`destination: ${plan.destination}${plan.existing ? " (an installed copy will be replaced)" : ""}`);
+        console.log(`files:       ${plan.files} file(s), ${bytes(plan.bytes)}`);
+        for (const warning of plan.warnings) console.log(`note:        ${warning}`);
+        console.log("A plugin is a program this host runs when a task uses it; VicBot does not sandbox it.");
+        if (plan.existing && values.force !== true) {
+          console.log("\nAn installed copy exists. Nothing was installed; re-run with --force to replace it.");
+          process.exitCode = 1;
+          return;
+        }
+        if (!values.yes) {
+          console.log("\nNothing was installed. Re-run with --yes to install.");
+          process.exitCode = 1;
+          return;
+        }
+        const r = installHarness(source, { force: values.force === true });
+        const { approveManifest } = await import("./harness/registry");
+        const { join } = await import("node:path");
+        approveManifest(r.destination.endsWith(".json") ? r.destination : join(r.destination, "harness.json"));
+        console.log(`\nInstalled ${r.id} at ${r.destination}. A running daemon loads it within a few seconds; otherwise it loads at the next start.`);
+        return;
+      }
+      if (rest[0] === "remove") {
+        localOnly("remove");
+        const id = rest[1];
+        if (!id) throw new Error("usage: vic harness remove <id> [--yes]");
+        if (rest.length > 2) throw new Error(`unexpected argument "${rest[2]}"; usage: vic harness remove <id> [--yes]`);
+        const { planHarnessRemove, removeHarness } = await import("./harness/install");
+        const plan = planHarnessRemove(id);
+        console.log(`Will archive ${plan.targets.join(", ")} under ${plan.archiveRoot}. Removal never deletes.`);
+        if (plan.left.length) console.log(`Leaving ${plan.left.join(", ")} in place.`);
+        if (!values.yes) {
+          console.log("\nNothing was removed. Re-run with --yes to remove.");
+          process.exitCode = 1;
+          return;
+        }
+        const r = removeHarness(id);
+        console.log(`Archived ${r.id} to ${r.archiveTo}. A running daemon unloads it within a few seconds; running tasks finish on it.`);
+        return;
+      }
+      if (rest[0] === "enable" || rest[0] === "disable") {
+        const id = rest[1];
+        if (!id || rest.length > 2) throw new Error(`usage: vic harness ${rest[0]} <id>`);
+        const r = await call<HarnessMeta & { disabled: string[]; added: string[]; removed: string[]; pending: string[] }>(`/v1/harness/${encodeURIComponent(id)}/${rest[0]}`, {});
+        printHarnessMeta(r);
+        if (r.removed.length) console.log(`\nUnloaded ${r.removed.join(", ")}.`);
+        if (r.added.length) console.log(`\nLoaded ${r.added.join(", ")}.`);
+        if (r.pending.includes(id)) console.log(`\n${id} was changed or never allowed; answer its plugin card to load it.`);
+        if (r.disabled.length) console.log(`Disabled: ${r.disabled.join(", ")}`);
+        return;
+      }
+      if (rest[0] === "reload") {
+        if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"; usage: vic harness reload`);
+        const m = await call<HarnessMeta & { reloadedAt: number }>("/v1/harness/reload", {});
+        printHarnessMeta(m);
+        console.log(`\nReloaded ${(m.harness ?? m.harnesses ?? []).length} harness(es).`);
+        return;
+      }
+      if (rest[0] === "dirs") {
+        if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"; usage: vic harness dirs`);
+        const { harnessDirs } = await import("./harness/registry");
+        for (const d of harnessDirs()) console.log(d);
+        return;
+      }
+      if (rest[0] === "list") {
+        if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"; usage: vic harness list`);
+        const view = await call<HarnessMeta>("/v1/meta");
+        printHarnessMeta(view);
+        return;
+      }
+      if (rest[0] === "check") {
+        const target = rest[1];
+        if (!target) throw new Error("usage: vic harness check <dir|manifest.json|id> [--no-run] [--timeout ms] [--json]");
+        if (rest.length > 2) throw new Error(`unexpected argument "${rest[2]}"; usage: vic harness check <dir|manifest.json|id> [--no-run] [--timeout ms] [--json]`);
+        const { checkHarness } = await import("./harness/check");
+        const timeoutMs = values.timeout === undefined ? undefined : Number(values.timeout);
+        if (timeoutMs !== undefined && !Number.isFinite(timeoutMs)) throw new Error(`--timeout must be a number of milliseconds, got "${values.timeout}"`);
+        const r = await checkHarness(target, { run: !values["no-run"], timeoutMs });
+        if (values.json) {
+          console.log(JSON.stringify(r, null, 2));
+          process.exitCode = r.ok ? 0 : 1;
+          return;
+        }
+        if (r.manifestPath) console.log(`${r.id ?? target}${r.name ? ` — ${r.name}` : ""}\n${r.manifestPath}`);
+        for (const step of r.steps) console.log(`${step.ok ? "✓" : "✗"} ${step.name.padEnd(8)} ${step.detail}`);
+        console.log(r.ok ? "\nConformance check passed." : "\nConformance check failed.");
+        process.exitCode = r.ok ? 0 : 1;
+        return;
+      }
+      if (rest[0]) throw new Error(`unknown harness command "${rest[0]}"; try list, dirs, init, add, remove, check or reload`);
+      const m = await call<HarnessMeta>("/v1/meta");
+      printHarnessMeta(m);
       return;
     }
+    case "browser": {
+      const id = rest[0];
+      if (!id) {
+        const view = await call<{ enabled: boolean; maxSessions: number; sessions: { taskId: string; headful: boolean; url: string | null; lastUsed: number }[] }>("/v1/browser");
+        console.log(view.enabled ? `browser capability on · ${view.sessions.length}/${view.maxSessions} session(s)` : "browser capability is off (VICBOT_BROWSER=0)");
+        for (const s of view.sessions) console.log(`  #${s.taskId} · ${s.headful ? "headful" : "headless"} · ${s.url ?? "no page yet"} · idle ${Math.round((Date.now() - s.lastUsed) / 1000)}s`);
+        return;
+      }
+      const setting = rest[1];
+      if (setting === "on" || setting === "off" || setting === "headful" || setting === "headless") {
+        const enabled = setting === "on" || setting === "headful";
+        const mode = setting === "headful" ? "headful" : setting === "headless" ? "headless" : undefined;
+        const r = await call<{ task: Task }>(`/v1/tasks/${id}/browser`, { enabled, ...(mode ? { mode } : {}) });
+        console.log(`browser ${enabled ? "enabled" : "disabled"} for #${r.task.id}${mode ? ` (${mode})` : ""}`);
+        return;
+      }
+      if (!setting) throw new Error("usage: vic browser <task> on|off|headful|headless | <command> [args]");
+      const r = await call<{ text?: string }>(`/v1/browser/${setting}`, { ...browserBody(setting, rest.slice(2)), taskId: id });
+      console.log(r.text ?? "(done)");
+      return;
+    }
+    case "service": {
+      const sub = rest[0] ?? "print";
+      if (!["print", "install", "status", "uninstall"].includes(sub)) {
+        throw new Error("usage: vic service print|install|status|uninstall [--platform linux|macos|windows] [--out file] [--yes] [--force-platform]");
+      }
+      const { parsePlatform, serviceConfig, serviceCommands, installService, statusService, uninstallService, platformMismatch, currentPlatform, redactSecrets } = await import("./service");
+      const platform = parsePlatform(values.platform);
+      const out = values.out ? resolve(values.out) : undefined;
+      const cfg = serviceConfig(platform, { outPath: out });
+      if (sub !== "print") {
+        const mismatch = platformMismatch(platform, values["force-platform"] === true);
+        if (mismatch) throw new Error(mismatch);
+        const action = sub as "install" | "status" | "uninstall";
+        const commands = serviceCommands(platform, cfg, action);
+        console.log(`${action} plan`);
+        console.log(`  platform: ${platform} (host ${currentPlatform()})`);
+        console.log(`  definition: ${cfg.path}`);
+        console.log(`  data: ${cfg.home} (preserved)`);
+        for (const command of commands) {
+          console.log(`  ${command.optional ? "optional " : ""}${command.argv.join(" ")}`);
+        }
+        if (action !== "status" && !values.yes) {
+          console.log(`\nNothing was ${action === "install" ? "installed" : "removed"}. Re-run with --yes to ${action === "install" ? "install" : "uninstall"}.`);
+          process.exitCode = 1;
+          return;
+        }
+        if (action === "status") {
+          const result = await statusService(platform, { outPath: out });
+          console.log(`\nstate: ${result.state}${result.managerMissing ? " (service manager unavailable)" : ""}`);
+          return;
+        }
+        if (action === "install") {
+          const result = await installService(platform, { outPath: out });
+          for (const step of result.results) {
+            const mark = step.code === 0 ? "ok" : step.command.optional ? "warning" : "failed";
+            console.log(`\n${mark}: ${step.command.description}`);
+            if (step.code !== 0) {
+              const detail = redactSecrets(step.stderr).trim();
+              if (detail) console.log(`  ${detail.slice(0, 500)}`);
+            }
+          }
+          console.log(`\n${result.ok ? "installed" : "definition written, but registration did not finish"}: ${cfg.path}`);
+          if (!result.ok) process.exitCode = 1;
+          return;
+        }
+        const result = await uninstallService(platform, { outPath: out });
+        for (const step of result.results) {
+          const mark = step.code === 0 ? "ok" : result.retained ? "failed" : "warning";
+          console.log(`\n${mark}: ${step.command.description}`);
+          if (step.code !== 0) {
+            const detail = redactSecrets(step.stderr).trim();
+            if (detail) console.log(`  ${detail.slice(0, 500)}`);
+          }
+        }
+        if (result.retained) {
+          console.log(`\ndefinition retained: ${cfg.path}`);
+          console.log("the service manager did not confirm that the service stopped or was absent; retry uninstall after fixing it");
+          process.exitCode = 1;
+        } else {
+          console.log(`\n${result.removed ? "removed" : "not present"}: ${cfg.path}`);
+          if (!result.ok) process.exitCode = 1;
+        }
+        console.log(`preserved: ${cfg.home}`);
+        return;
+      }
+      if (out) {
+        mkdirSync(dirname(out), { recursive: true });
+        writeFileSync(out, cfg.content);
+        // The generated file may carry bridge credentials; do not leave it world-readable.
+        if (process.env.VICBOT_TELEGRAM_TOKEN || process.env.VICBOT_WECHAT_TOKEN || process.env.VICBOT_WECHAT_AES_KEY || process.env.VICBOT_WECHAT_APP_SECRET) {
+          chmodSync(out, 0o600);
+        }
+        console.log(`wrote ${out}`);
+      } else {
+        process.stdout.write(cfg.content);
+      }
+      console.error(`\ninstall:   ${cfg.install}\nuninstall: ${cfg.uninstall}\n${cfg.notes.map((n) => `note: ${n}`).join("\n")}`);
+      return;
+    }
+    case "telemetry": {
+      const sub = rest[0] ?? "status";
+      if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"; usage: vic telemetry [status|on|off|preview]`);
+      type Status = { enabled: boolean | null; active: boolean; blocked: boolean; configured: boolean; installId: string; lastSentAt: number | null };
+      if (sub === "on" || sub === "off") {
+        const s = await call<Status>(`/v1/telemetry/${sub === "on" ? "enable" : "disable"}`, {});
+        console.log(sub === "on" ? "Usage statistics: on." : "Usage statistics: off. Nothing more will be sent.");
+        if (sub === "on" && s.blocked) console.log("DO_NOT_TRACK=1 or VICBOT_TELEMETRY=0 is set in the daemon's environment, so nothing is sent anyway.");
+        if (sub === "on" && !s.configured) console.log("No telemetry endpoint is configured (VICBOT_TELEMETRY_URL), so nothing is sent yet.");
+        return;
+      }
+      const view = await call<Status & { preview: unknown }>("/v1/telemetry");
+      if (sub === "preview") {
+        console.log(JSON.stringify(view.preview, null, 2));
+        return;
+      }
+      if (sub !== "status") throw new Error("usage: vic telemetry [status|on|off|preview]");
+      if (values.json) {
+        console.log(JSON.stringify(view, null, 2));
+        return;
+      }
+      const answer = view.enabled === null ? "not asked yet" : view.enabled ? "on" : "off";
+      console.log(`usage statistics: ${answer}${view.blocked ? " (blocked by DO_NOT_TRACK / VICBOT_TELEMETRY=0)" : ""}${view.configured ? "" : " (no endpoint configured)"}`);
+      console.log(`install id:       ${view.installId}`);
+      console.log(`last sent:        ${view.lastSentAt ? new Date(view.lastSentAt).toLocaleString() : "never"}`);
+      console.log("`vic telemetry preview` prints the exact next report.");
+      return;
+    }
+    case "doctor": {
+      if (rest[0]) throw new Error(`unexpected argument "${rest[0]}"`);
+      if (values.platform || values["force-platform"]) {
+        throw new Error("vic doctor checks this host; use --out to name a custom service definition");
+      }
+      const { doctor, formatDoctor } = await import("./doctor");
+      const servicePath = values.out ? resolve(values.out) : undefined;
+      const report = await doctor({ url: base(), token: TOKEN, servicePath });
+      console.log(values.json ? JSON.stringify(report, null, 2) : formatDoctor(report));
+      if (!report.summary.healthy) process.exitCode = 1;
+      return;
+    }
+    case "version":
+      console.log(`VicBot ${VERSION} · bun ${Bun.version} · ${process.platform}/${process.arch}`);
+      return;
     case "templates": {
       if (rest[0] === "reseed") {
         const { reseed } = await import("./templates");
@@ -149,6 +1420,88 @@ async function main(argv: string[]): Promise<void> {
       for (const t of await call<TemplateRow[]>("/v1/templates")) console.log(`${t.role.padEnd(8)} v${t.version} ${t.hash} ${t.status.padEnd(9)} ${t.passes}/${t.runs} passed${t.note ? ` · ${t.note}` : ""}`);
       return;
     }
+    case "watch": {
+      const sub = rest[0] ?? "ls";
+      if (sub === "ls" || sub === "list") {
+        const { watches, timeZone } = await call<{ watches: WatchView[]; timeZone: string }>("/v1/watches");
+        if (!watches.length) return console.log("No watches. Add one with: vic watch add \"<question>\" --weekly --at 09:00");
+        for (const w of watches) printWatch(w);
+        console.log(`\nTimes use the host clock (${timeZone}).`);
+        return;
+      }
+      if (sub === "add") {
+        const goal = rest.slice(1).join(" ").trim();
+        if (!goal) throw new Error("usage: vic watch add <question> --daily|--weekly [--at 09:00] [--weekday mon] [--telegram]");
+        if (values.daily === values.weekly) throw new Error("choose exactly one of --daily or --weekly");
+        const w = await call<Watch>("/v1/watches", {
+          goal,
+          cadence: values.daily ? "daily" : "weekly",
+          at: values.at ?? "09:00",
+          weekday: values.weekday ?? "mon",
+          delivery: values.telegram ? "telegram" : "none",
+        });
+        console.log("Added.");
+        printWatch(w);
+        return;
+      }
+      if (sub === "sources" || sub === "memory") {
+        const id = rest[1];
+        if (!id) throw new Error("usage: vic watch sources <id>");
+        const m = await call<WatchSourceMemory>(`/v1/watches/${id}/sources`);
+        console.log(m.summary);
+        for (const s of m.sources) {
+          const state = s.current ? (s.newThisRun ? "new" : s.returned ? "returned" : "cited") : `absent ${s.missed}`;
+          const firstLast = s.firstTaskId === s.lastTaskId ? `#${s.firstTaskId}` : `#${s.firstTaskId}→#${s.lastTaskId}`;
+          console.log(`${state.padEnd(10)} ${`${s.seen}/${m.runs}`.padStart(5)}  ${firstLast.padEnd(18)}  ${s.url}`);
+        }
+        if (m.truncated) console.log(`Showing ${m.sources.length} of ${m.distinct}; the counts above cover all.`);
+        return;
+      }
+      if (sub === "telegram") {
+        const id = rest[1];
+        const on = rest[2];
+        if (!id || (on !== "on" && on !== "off")) throw new Error("usage: vic watch telegram <id> on|off");
+        printWatch(await call<Watch>(`/v1/watches/${id}/delivery`, { delivery: on === "on" ? "telegram" : "none" }));
+        return;
+      }
+      if (sub === "pause" || sub === "resume" || sub === "rm" || sub === "delete") {
+        if (!rest[1]) throw new Error(`usage: vic watch ${sub} <id>`);
+        if (sub === "rm" || sub === "delete") {
+          const r = await call<{ removed: boolean }>(`/v1/watches/${rest[1]}/delete`, {});
+          console.log(r.removed ? "Removed. A run already in flight is not cancelled." : "No such watch.");
+          return;
+        }
+        printWatch(await call<Watch>(`/v1/watches/${rest[1]}/${sub}`, {}));
+        return;
+      }
+      throw new Error("usage: vic watch ls|add|sources|pause|resume|telegram|rm");
+    }
+    case "memory": {
+      if (text.trim()) {
+        const r = await call<MemorySearchView>(`/v1/memory/search?q=${encodeURIComponent(text)}`);
+        console.log(`Index ${r.index.status} · ${r.index.notes} note(s) · ${r.index.chunks} chunk(s)`);
+        if (!r.hits.length) {
+          console.log("No long-term note matched.");
+          return;
+        }
+        for (const h of r.hits) {
+          const from = h.source ? ` · from #${h.source}` : "";
+          const when = h.updated ? ` · ${h.updated.slice(0, 10)}` : "";
+          const part = h.whole ? "whole note" : `chunk ${h.ord + 1}/${h.chunks}`;
+          console.log(`\n${h.key} [${h.subject}]${from}${when}\n${part} · ${h.why}\n${h.excerpt}`);
+        }
+        return;
+      }
+      const r = await call<MemoryView>("/v1/memory");
+      console.log(`Index ${r.index.status} · ${r.index.notes} note(s) · ${r.index.chunks} chunk(s) · ${r.index.backend}`);
+      console.log(r.catalog);
+      return;
+    }
+    case "profile": {
+      const r = text.trim() ? await event<{ text: string }>({ type: "profile", text }) : await call<{ text: string }>("/v1/profile");
+      console.log(r.text || "(empty) Set it with: vic profile \"I work at a university in Hong Kong…\"");
+      return;
+    }
     case "keeper":
       console.log(JSON.stringify(await event({ type: "keeper" }), null, 2));
       return;
@@ -157,7 +1510,7 @@ async function main(argv: string[]): Promise<void> {
   }
 }
 
-main(process.argv.slice(2)).catch((err: Error) => {
+main(process.argv.slice(2)).catch((err: Error & { exitCode?: number }) => {
   console.error(err.message);
-  process.exit(1);
+  process.exit(err.exitCode ?? 1);
 });

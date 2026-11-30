@@ -1,3 +1,4 @@
+import { spawnTree, terminateTree } from "../daemon/children";
 import type { VEvent } from "../types";
 
 export interface Proc {
@@ -8,14 +9,26 @@ export interface Proc {
   kill(): void;
 }
 
+/**
+ * Harness workers receive the environment but not bridge credentials. A worker can run arbitrary
+ * repository code; a bot token or WeChat AES key must not be one `env` read away.
+ */
+export function harnessEnv(extra?: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !/^VICBOT_(?:WECHAT|TELEGRAM)_/.test(key)) env[key] = value;
+  }
+  return extra ? { ...env, ...extra } : env;
+}
+
 /** Spawns a JSON-lines process. Non-JSON stdout lines are skipped; stderr keeps a short tail. */
 export function spawnJsonl(cmd: string[], opts: { cwd: string; stdin?: string; keepStdin?: boolean; env?: Record<string, string> }): Proc {
-  const child = Bun.spawn(cmd, {
+  const child = spawnTree(cmd, {
     cwd: opts.cwd,
     stdin: opts.stdin !== undefined || opts.keepStdin ? "pipe" : "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    env: { ...process.env, ...opts.env },
+    env: harnessEnv(opts.env),
   });
   if (opts.stdin !== undefined && child.stdin) {
     child.stdin.write(opts.stdin);
@@ -60,8 +73,10 @@ export function spawnJsonl(cmd: string[], opts: { cwd: string; stdin?: string; k
     kill() {
       if (killed) return;
       killed = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.exitCode === null && child.kill("SIGKILL"), 3000).unref();
+      // The harness may have started tools or MCP servers of its own. Signal the whole group so a
+      // descendant cannot keep editing the task's folder after the run has been stopped. Escalation
+      // is bounded to the direct child's lifetime: after it exits, the group id may be reused.
+      terminateTree(child);
     },
   };
 }

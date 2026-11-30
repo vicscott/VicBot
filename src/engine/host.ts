@@ -1,6 +1,12 @@
+import { lstatSync } from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
 import { db, newId } from "../store";
-import { FINAL, type Card, type Task, type ThreadRow } from "../types";
+import { telegramChats } from "../telegram-config";
+import { watchSourceMemory } from "../watch";
+import { FINAL, type AttachmentRef, type Card, type Frame, type Quote, type Task, type ThreadRow } from "../types";
+import { stepOf } from "../progress";
 import { told } from "../wake/memory";
+import { parseProposal, proposalData, proposalText } from "./proposal";
 import { stripVerdict } from "./verdict";
 
 /**
@@ -11,8 +17,31 @@ function write(row: Omit<ThreadRow, "id" | "ts">): ThreadRow {
   return db().addThread(row);
 }
 
-export function personSaid(text: string, taskId: string | null): ThreadRow {
-  return write({ author: "person", kind: "say", text, taskId, cardId: null, pointer: taskId ? `task:${taskId}` : null, delivery: "sent" });
+export function personSaid(text: string, taskId: string | null, quote: Quote | null = null, frame: Frame | null = null, attachments: AttachmentRef[] | null = null): ThreadRow {
+  return write({ author: "person", kind: "say", text, taskId, cardId: null, pointer: taskId ? `task:${taskId}` : null, delivery: "sent", quote, frame, attachments });
+}
+
+/** The text a worker sees for a message that quotes another one. */
+export function withQuote(text: string, quote: Quote | null): string {
+  if (!quote) return text;
+  const who = quote.author === "person" ? "the person's earlier message" : "VicBot's earlier reply";
+  return `> Quoting ${who}${quote.taskId ? ` in #${quote.taskId}` : ""}:\n${quote.text.split("\n").map((l) => `> ${l}`).join("\n")}\n\n${text}`;
+}
+
+export function started(task: Task, harness: string): ThreadRow | null {
+  if (!task.route) return null;
+  return hostSay(`Started #${task.id}: ${task.route} · ${task.effort}${task.shape !== "single" ? ` · ${task.shape}` : ""} → ${harness}. I'll report when it's done.`, task.id, "status");
+}
+
+/** One task's state, for a status question asked inside its conversation. */
+export function taskStatus(task: Task): string {
+  const kids = db().children(task.id);
+  const last = lastStep(task.id);
+  const lines = [`#${task.id} is ${task.status.replace(/_/g, " ")}${task.harness ? ` on ${task.harness}` : ""}${task.statusReason ? ` (${task.statusReason})` : ""}.`];
+  if (last) lines.push(`Last step: ${last}`);
+  lines.push(`Used ${task.used.toolCalls}/${task.budget.toolCalls} tool calls, ${task.used.minutes.toFixed(1)}/${task.budget.minutes} min.`);
+  if (kids.length) lines.push(`Parts: ${kids.map((k) => `#${k.id} ${k.status.replace(/_/g, " ")}`).join(", ")}`);
+  return lines.join("\n");
 }
 
 export function hostSay(text: string, taskId: string | null = null, kind: ThreadRow["kind"] = "say"): ThreadRow {
@@ -25,16 +54,113 @@ export function hostQuiet(text: string, taskId: string): ThreadRow {
   return write({ author: "host", kind: "status", text, taskId, cardId: null, pointer: `task:${taskId}`, delivery: "suppressed" });
 }
 
-export function openCard(c: Pick<Card, "taskId" | "kind" | "title" | "body" | "options" | "allowText">): Card {
+export function openCard(c: Pick<Card, "taskId" | "kind" | "title" | "body" | "options" | "allowText"> & { data?: Record<string, string> }): Card {
   const store = db();
   const card = store.putCard({ ...c, id: newId("c_"), status: "open", answer: null, createdAt: Date.now(), answeredAt: null });
   write({ author: "host", kind: "card", text: c.title, taskId: c.taskId, cardId: card.id, pointer: c.taskId ? `task:${c.taskId}` : null, delivery: "sent" });
   return card;
 }
 
-function short(text: string | null, n = 420): string {
+/** Cuts at a paragraph or line break when one is close, so markdown is not split mid-block. */
+function short(text: string | null, n = 700): string {
   const t = stripVerdict(text ?? "").replace(/\n{3,}/g, "\n\n").trim();
-  return t.length > n ? t.slice(0, n - 1) + "…" : t;
+  if (t.length <= n) return t;
+  const cut = Math.max(t.lastIndexOf("\n\n", n), t.lastIndexOf("\n", n));
+  return (cut > n * 0.5 ? t.slice(0, cut) : t.slice(0, n - 1)).trimEnd() + "…";
+}
+
+/** A watch report is queued for each allowlisted chat; the worker owns retries and delivery state. */
+function queueWatchReport(task: Task, row: ThreadRow): void {
+  if (!task.meta.watch) return;
+  const watch = db().watch(Number(task.meta.watch));
+  if (!watch || watch.delivery !== "telegram") return;
+  const chats = telegramChats();
+  if (!chats.length) return;
+  const memory = watchSourceMemory(watch.id);
+  const footer = memory.runs >= 2 && memory.distinct > 0 ? `\n\n${memory.summary}` : "";
+  const text = `Watch #${watch.id}: ${watch.goal}\n\n${row.text}${footer}`;
+  for (const chatId of chats) db().queueWatchDelivery({ watchId: watch.id, taskId: task.id, chatId, text });
+}
+
+/** The newest result for each check, in the order the checks first ran. */
+function checkSummary(taskId: string): string {
+  const latest = new Map<string, { ok: boolean }>();
+  for (const c of db().checks(taskId)) latest.set(c.checkId, c);
+  if (!latest.size) return "Checks: none recorded.";
+  return `Checks: ${[...latest.entries()].map(([id, c]) => `${id} ${c.ok ? "pass" : "fail"}`).join(" · ")}.`;
+}
+
+type ArtifactState = "file" | "directory" | "missing" | "outside" | "symlink" | "special" | "unreadable";
+
+/**
+ * One declared artifact path, inspected without reading it. Each component below the working
+ * folder is checked, so a symlinked parent cannot make a file outside the folder look present.
+ * Only a missing component is "missing"; a permission or I/O error is "unreadable" and is never
+ * reported as absence.
+ */
+function inspectArtifact(root: string, rel: string): { state: ArtifactState; detail?: string } {
+  const path = resolve(root, rel);
+  if (path === root || !path.startsWith(root + sep)) return { state: "outside" };
+  const parts = relative(root, path).split(sep);
+  let current = root;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    current = join(current, part);
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" };
+      return { state: "unreadable", detail: (err as Error).message };
+    }
+    if (info.isSymbolicLink()) return { state: "symlink", detail: part };
+    const last = i === parts.length - 1;
+    if (last) return { state: info.isFile() ? "file" : info.isDirectory() ? "directory" : "special" };
+    if (!info.isDirectory()) return { state: "missing" };
+  }
+  return { state: "missing" };
+}
+
+/**
+ * The handoff a self-improvement follow-up leaves. Declared artifact paths come from its contract;
+ * this reports what each resolved to at report time. Contents are never read, so a file here is not
+ * a review, and a passing judge check is not proof that every declared file exists or is useful.
+ */
+function improvementHandoff(task: Task): string {
+  const lines = [
+    `Self-improvement from review #${task.meta.proposalFrom ?? "not recorded"}.`,
+    task.meta.doneWhen ? `Approved done when: ${task.meta.doneWhen}` : null,
+    `Working folder: ${task.cwd}`,
+    checkSummary(task.id),
+  ].filter((line): line is string => line !== null);
+  const declared = task.contract.artifacts;
+  if (!declared.length) {
+    lines.push("Declared artifacts: none in this task's contract.");
+  } else {
+    const files: string[] = [];
+    const directories: string[] = [];
+    const missing: string[] = [];
+    const unchecked: string[] = [];
+    for (const rel of declared.slice(0, 20)) {
+      const found = inspectArtifact(task.cwd, rel);
+      if (found.state === "file") files.push(rel);
+      else if (found.state === "directory") directories.push(rel);
+      else if (found.state === "missing") missing.push(rel);
+      else if (found.state === "symlink") unchecked.push(`${rel} (symbolic link component "${found.detail}", not followed)`);
+      else if (found.state === "outside") unchecked.push(`${rel} (outside the working folder)`);
+      else if (found.state === "special") unchecked.push(`${rel} (special file, not inspected)`);
+      else unchecked.push(`${rel} (could not inspect: ${found.detail})`);
+    }
+    const parts = [
+      files.length ? `files: ${files.join(", ")}` : null,
+      directories.length ? `directories: ${directories.join(", ")}` : null,
+      missing.length ? `not found: ${missing.join(", ")}` : null,
+      unchecked.length ? `not inspected: ${unchecked.join(", ")}` : null,
+    ].filter((part): part is string => part !== null);
+    lines.push(`Declared artifacts (existence checked at report time, contents not read): ${parts.join("; ") || "none"}.`);
+  }
+  lines.push("Applying these files to the VicBot install is not implemented; review the folder before using them.");
+  return lines.join("\n");
 }
 
 /** Start quiet: only a root task's done, blocked or failed reaches the person; children stay in the record. */
@@ -42,12 +168,58 @@ export function report(task: Task): void {
   if (!FINAL.includes(task.status) || task.status === "cancelled") return;
   const line = `#${task.id} ${task.title}`;
   if (task.parentId) return void hostQuiet(`${line}: ${task.status}`, task.id);
-  if (task.status === "done") hostSay(`Done: ${line}\n${short(task.result) || "(no text answer; see the task for files and checks)"}`, task.id, "report");
-  else if (task.status === "blocked") hostSay(`Blocked: ${line}\n${task.statusReason ?? ""}`, task.id, "report");
-  else hostSay(`Failed: ${line}\n${task.statusReason ?? ""}`, task.id, "report");
+  if (task.status === "done" && task.meta.kind === "self-review") {
+    const proposal = parseProposal(task.result);
+    // The review's own link is authoritative; the uncapped lookup covers a legacy review that had
+    // no link recorded, so its card never offers a Create the answer path would refuse.
+    const started = task.meta.proposalTask ?? db().improvementFor(task.id)?.id ?? null;
+    const canCreate = !!proposal && !started;
+    hostSay(`Self-review: ${line}\n${short(task.result, 1200) || "(no reply)"}`, task.id, "report");
+    // Retiring the old card and writing its replacement commit together: a re-run never leaves two
+    // approvals open for one review, and a crash cannot leave a done review with no card at all.
+    db().tx(() => {
+      // A completed review owns its evidence from now on. Recording the claim durably means a later
+      // cancel or re-run cannot make the same failure set look unreviewed and start a second review.
+      db().patchTask(task.id, { meta: { ...task.meta, evidenceReviewed: "1" } });
+      db().expireCards(task.id, "proposal");
+      openCard({
+        taskId: task.id,
+        kind: "proposal",
+        title: canCreate ? "Create this improvement task?" : started ? "This review already started a task" : "This self-review named no checkable proposal",
+        body: proposal
+          ? `${proposalText(proposal)}\n\n${
+              started
+                ? `#${started} was already created from this review; a later answer can be kept but cannot start a second task.`
+                : `Creating it starts a separate root task in its own working folder, with a fresh ${proposal.effort} budget and the done-when as a judge check. Nothing in this install changes without you.`
+            }`
+          : `The answer did not include a TITLE, GOAL and DONE WHEN.${started ? ` #${started} was already created from this review.` : ""} You can keep the review or dismiss it.\n\n${short(task.result) || "(no reply)"}`,
+        options: canCreate
+          ? [{ id: "create", label: "Create this task" }, { id: "keep", label: "Keep as an idea" }, { id: "dismiss", label: "Dismiss" }]
+          : [{ id: "keep", label: "Keep the review" }, { id: "dismiss", label: "Dismiss" }],
+        allowText: false,
+        data: proposal ? { proposal: proposalData(proposal) } : undefined,
+      });
+    });
+    return;
+  }
+  if (task.status === "done" && task.meta.kind === "idea") {
+    hostSay(`Idea: ${line}\n${short(task.result) || "(no reply)"}`, task.id, "report");
+    openCard({ taskId: task.id, kind: "idea", title: "Take this idea further?", body: "Nothing heavy runs unless you pick one. The idea is kept in memory either way.", options: [{ id: "explore", label: "Explore it" }, { id: "build", label: "Build it" }, { id: "keep", label: "Just keep it" }], allowText: false });
+    return;
+  }
+  if (task.status === "done" && task.meta.kind === "self-improvement") {
+    hostSay(`Done: ${line}\n${short(task.result) || "(no text answer; see the task for files and checks)"}\n\n${improvementHandoff(task)}`, task.id, "report");
+    return;
+  }
+  const row = task.status === "done"
+    ? hostSay(`Done: ${line}\n${short(task.result) || "(no text answer; see the task for files and checks)"}`, task.id, "report")
+    : task.status === "blocked"
+      ? hostSay(`Blocked: ${line}\n${task.statusReason ?? ""}`, task.id, "report")
+      : hostSay(`Failed: ${line}\n${task.statusReason ?? ""}`, task.id, "report");
+  queueWatchReport(task, row);
 }
 
-const STATUS_Q = /^\s*(status|what'?s (running|going on|happening)|progress|any updates?|进度|状态|怎么样了)\s*\??\s*$/i;
+const STATUS_Q = /^\s*(?:status|progress|any updates?|what'?s (?:running|going on|happening)(?: now)?|(?:is )?anything (?:still )?running|what(?: is|'s)? still running|(?:现在|目前)?(?:的)?(?:进展|进度|状态)(?:怎么样|如何)?了?(?:吗|呢)?|怎么样了|(?:现在|目前)?还有(?:什么|哪些)(?:任务)?在(?:跑|运行|做)(?:吗|呢)?|(?:现在|目前)?(?:有)?(?:什么|哪些)(?:任务)?在(?:跑|运行)(?:吗|呢)?)[\s?？!！.。]*$/i;
 
 export function isStatusQuestion(text: string): boolean {
   return STATUS_Q.test(text);
@@ -59,6 +231,18 @@ export function statusSummary(): string {
   const active = tasks.filter((t) => !FINAL.includes(t.status));
   const open = db().cards({ open: true }).length;
   if (!active.length) return `Nothing is running.${open ? ` ${open} card(s) wait for you.` : ""}`;
-  const lines = active.slice(0, 8).map((t) => `- #${t.id} ${t.title} — ${t.status.replace(/_/g, " ")}${t.statusReason ? ` (${t.statusReason})` : ""}`);
+  const lines = active.slice(0, 8).map((t) => {
+    const last = lastStep(t.id);
+    return `- #${t.id} ${t.title} — ${t.status.replace(/_/g, " ")}${t.harness ? ` on ${t.harness}` : ""}${t.statusReason ? ` (${t.statusReason})` : ""}${last ? `\n  last: ${last}` : ""}`;
+  });
   return `${active.length} task(s) active:\n${lines.join("\n")}${open ? `\n${open} card(s) wait for you.` : ""}`;
+}
+
+function lastStep(taskId: string): string | null {
+  const events = db().events(taskId);
+  for (let i = events.length - 1; i >= 0 && i >= events.length - 40; i--) {
+    const step = stepOf(events[i]!.event, events[i]!.runId);
+    if (step) return step.text;
+  }
+  return null;
 }

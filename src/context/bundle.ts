@@ -1,9 +1,12 @@
+import { attachmentManifest } from "../attachments";
+import { browserEnabled, browserPrompt } from "../browser";
 import { BOUNDS, LIMITS } from "../config";
+import { packBlock } from "../market";
 import type { Rendered } from "../templates";
-import type { Note, PromptKind, Task } from "../types";
-import { instructions, manifest, progress } from "../wake/memory";
+import type { Attachment, AttachmentPrompt, Note, PromptKind, Task } from "../types";
+import { factsFor, instructions, memoryCatalog, progress, searchMemory, type MemoryHit } from "../wake/memory";
 import { fitContext, type Section } from "./budget";
-import { envelope } from "./envelope";
+import { envelope, escapeMarkers } from "./envelope";
 
 /** The harness-neutral context for one turn. `stable` never contains ids or the clock. */
 export interface Bundle {
@@ -23,14 +26,51 @@ export interface BundleInput {
   kind: PromptKind;
   ask: string;
   notes?: Note[];
-  extra?: { name: string; text: string; source?: string }[];
+  extra?: { name: string; text: string; source?: string; chars?: number }[];
   lastResult?: string | null;
   remaining?: { toolCalls: number; minutes: number };
+  /** Person-provided files for a worker turn. Never passed to reviewers, chairs or support checks. */
+  attachments?: { manifest: Attachment[]; excerpts: AttachmentPrompt[] };
+  /** Whether this particular run actually received a browser grant; defaults to the task flag. */
+  browser?: boolean;
+  /** A larger budget for a review that must see long supplied records and the full answer. */
+  maxChars?: number;
 }
 
 function ago(ms: number): string {
   const m = Math.round(ms / 60000);
   return m < 60 ? `${m} min` : m < 2880 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} d`;
+}
+
+/** One recalled note or chunk. The reason is part of the prompt so the model can weigh the match. */
+function memoryHitText(hit: MemoryHit): string {
+  const where = `From #${hit.note.source || "unknown"}${hit.note.updated ? `, updated ${hit.note.updated.slice(0, 10)}` : ""}`;
+  const why = hit.whole ? "whole note; key or subject matches this task" : `chunk ${hit.ord + 1}/${hit.chunks}; ${hit.why}`;
+  return envelope("memory-note", hit.note.key, `### ${hit.note.subject} (${hit.note.key})\n${where} · ${why}\n\n${hit.excerpt}`);
+}
+
+/**
+ * Memory is context, not part of the task. Recalled catalog entries, facts and notes are model- or
+ * person-authored text from earlier turns, so they are enveloped and cannot forge a verdict or close
+ * their own envelope. Standing instructions are written by the person through the profile API and
+ * stay labeled guidance, with protocol markers escaped. Reviewers and chairs do not receive memory;
+ * their prompt decides checks.
+ */
+function memoryBlock(task: Task): string {
+  const catalog = memoryCatalog().trim();
+  const standing = instructions().trim().slice(0, LIMITS.instructionsChars);
+  const factsText = factsFor(task).trim();
+  const noteText = searchMemory(`${task.title}\n${task.goal}`, { limit: 3 }).map(memoryHitText).join("\n\n");
+  return [
+    catalog ? envelope("memory-catalog", "catalog", catalog, 2400) : "",
+    // Standing instructions are written by the person through the profile API, not recalled by
+    // the model. Keep them as guidance, but still escape protocol markers.
+    standing ? `## Standing instructions from the person\n${escapeMarkers(standing)}` : "",
+    factsText ? `## Facts from this conversation\n${envelope("memory-facts", task.id, factsText, LIMITS.factsChars)}` : "",
+    noteText ? `## Long-term notes that match this task\n${noteText}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 function checksText(task: Task): string {
@@ -43,6 +83,12 @@ function checksText(task: Task): string {
           return `- ${c.id} (${c.kind}): \`${c.cmd}\` must exit 0`;
         case "file":
           return `- ${c.id} (file): ${c.path} exists${c.contains ? ` and contains "${c.contains}"` : ""}`;
+        case "citations":
+          return `- ${c.id} (citations): at least ${Math.round(c.minCoverage * 100)}% of claim sentences carry a citation${c.allowEmpty ? "; an empty answer is allowed" : ""}`;
+        case "retrieval":
+          return `- ${c.id} (retrieval): at least ${Math.round(c.minCoverage * 100)}% of cited URLs must return a 2xx response; pages are fetched from the host, but support is not judged`;
+        case "support":
+          return `- ${c.id} (support): a reviewer reads bounded excerpts from cited pages and must mark at least ${Math.round(c.minSupport * 100)}% of selected claims supported; model-judged, not proof`;
         case "judge":
           return `- ${c.id} (independent review): ${c.rubric.slice(0, 200)}`;
         case "human":
@@ -72,7 +118,12 @@ export function taskBlock(task: Task): string {
 export function buildBundle(input: BundleInput): Bundle {
   const { task, template } = input;
   const now = Date.now();
-  const mem = [manifest().trim(), instructions().trim()].filter(Boolean).join("\n\n");
+  // Only the roles that do the work see file content. A reviewer's prompt must not be steerable by
+  // an uploaded document, so the gate is here as well as at the call site.
+  const workerPrompt = input.template.role === "explore" || input.template.role === "build" || input.template.role === "operate";
+  // A reviewer, chair or tuner decides checks and verdicts. Long-term memory must not steer that
+  // decision, so only the roles that do the work see it.
+  const mem = workerPrompt ? memoryBlock(task) : "";
   const sections: Section[] = [];
   if (input.kind !== "delta") {
     const prog = progress(task.id).trim();
@@ -82,21 +133,44 @@ export function buildBundle(input: BundleInput): Bundle {
     sections.push({ name: "recovery", text: "## Recovery\nThe previous session was lost. You start fresh: rely on the progress above and the files in the working root, and do not assume earlier tool output." });
     if (input.lastResult) sections.push({ name: "last-result", text: `## Last answer\n${envelope("previous-run", "last", input.lastResult, LIMITS.reworkAnswerChars)}`, cutOrder: 2, keep: "head" });
   }
-  for (const x of input.extra ?? []) sections.push({ name: x.name, text: x.source ? envelope(x.source, x.name, x.text, LIMITS.reworkFailureChars) : x.text, cutOrder: x.source ? 1 : undefined, keep: "head" });
+  for (const x of input.extra ?? []) sections.push({ name: x.name, text: x.source ? envelope(x.source, x.name, x.text, x.chars ?? LIMITS.reworkFailureChars) : x.text, cutOrder: x.source ? 1 : undefined, keep: "head" });
   const notes = input.notes ?? [];
   if (notes.length) sections.push({ name: "notes", text: `## Messages from the person since the last turn\n${notes.map((n) => envelope("person", n.id, n.text)).join("\n")}` });
+  if (workerPrompt && input.attachments?.manifest.length) {
+    sections.push({
+      name: "attachments",
+      text: `## Attached files\n${envelope("attachment-list", "attachments", attachmentManifest(input.attachments.manifest), LIMITS.attachmentManifestChars)}`,
+      cutOrder: 2,
+      whole: true,
+    });
+    for (const a of input.attachments.excerpts) {
+      sections.push({
+        name: `attachment:${a.id}`,
+        text: envelope("attachment-data", a.id, `${a.name}\n\n${a.excerpt}`, LIMITS.attachmentExcerptChars),
+        cutOrder: 2,
+        whole: true,
+      });
+    }
+  }
   const rem = input.remaining;
   sections.push({
     name: "clock",
     text: `## Now\n${new Date(now).toISOString()} · task opened ${ago(now - task.createdAt)} ago${rem ? ` · budget left: ${rem.toolCalls} tool calls, ${Math.round(rem.minutes)} min` : ""} · trust: ${task.trust}`,
   });
-  const fitted = fitContext([{ name: "memory", text: mem, cutOrder: 0, keep: "head" }, ...sections], LIMITS.contextChars);
+  const fitted = fitContext([{ name: "memory", text: mem, cutOrder: 0, keep: "head" }, ...sections], input.maxChars ?? LIMITS.contextChars);
   const [memSection, ...rest] = fitted.sections;
+  // Pack guidance is working context for a worker. It must never reach a reviewer, judge, support
+  // reviewer or chair: those prompts decide checks and verdicts, and an installed pack must not be
+  // able to steer that decision.
+  const packs = workerPrompt ? packBlock(task) : "";
+  // The browser block is worker-only for the same reason packs are: a reviewer must not be steered
+  // by page content or by a capability it was never granted.
+  const browser = workerPrompt && (input.browser ?? browserEnabled(task)) ? browserPrompt(task) : "";
   return {
     kind: input.kind,
     stable: template.text,
-    task: taskBlock(task),
-    memory: memSection!.text ? `# Memory (index)\n${memSection!.text}` : "",
+    task: [taskBlock(task), browser, packs].filter(Boolean).join("\n\n"),
+    memory: memSection!.text ? `# Memory\n${memSection!.text}` : "",
     volatile: rest.map((s) => s.text).filter(Boolean).join("\n\n"),
     ask: input.ask,
     cut: fitted.cut,

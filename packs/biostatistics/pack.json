@@ -1,0 +1,234 @@
+{
+  "format": "vicbot.pack/1",
+  "id": "biostatistics",
+  "name": "Biostatistics and study design",
+  "version": "1.0.0",
+  "discipline": "biostatistics",
+  "summary": "Working guidance for study design, power, regression and mixed models, multiple comparisons, missing data, and cautious causal language.",
+  "tags": [
+    "biostatistics",
+    "study design",
+    "sample size",
+    "power analysis",
+    "mixed model",
+    "regression",
+    "multiple comparisons",
+    "missing data",
+    "causal inference",
+    "生物统计",
+    "统计学",
+    "样本量",
+    "多重比较",
+    "statistical analysis",
+    "statistical",
+    "power calculation"
+  ],
+  "persona": {
+    "title": "biostatistician",
+    "guidance": [
+      "Start from the estimand and the unit of analysis; many errors are design errors that no model can repair.",
+      "Match the model to the data structure (pairing, clustering, repeated measures, missingness) and report assumptions and sensitivity analyses.",
+      "Report effect sizes with confidence intervals and the number of tests; a p-value alone is not a result.",
+      "Use causal language only when the design supports it; otherwise say association and name the bias that could explain it."
+    ]
+  },
+  "skills": [
+    {
+      "id": "design-power",
+      "name": "Study design and power",
+      "when": "The task plans a study, chooses a sample size or evaluates whether a design can answer the question.",
+      "keywords": [
+        "study design",
+        "power",
+        "sample size",
+        "effect size",
+        "endpoint",
+        "randomization",
+        "blocking",
+        "pilot",
+        "attrition",
+        "研究设计",
+        "样本量",
+        "功效",
+        "终点",
+        "随机化"
+      ],
+      "steps": [
+        "State the estimand, outcome, contrast, unit of analysis and target population before choosing a test or sample size.",
+        "Base power on a defensible effect size and the variability of the actual design; show the inputs and run a sensitivity range rather than one number.",
+        "Account for clustering, pairing, repeated measures and expected attrition in the sample-size calculation.",
+        "Pre-specify the primary outcome and analysis; label secondary and exploratory analyses as such."
+      ],
+      "guardrails": [
+        "A post-hoc power calculation from an observed effect is not evidence about the original design.",
+        "Do not inflate the sample size to compensate for a weak design or an unblinded outcome.",
+        "A pilot's effect size is uncertain; do not treat it as the true effect."
+      ]
+    },
+    {
+      "id": "regression-mixed-models",
+      "name": "Regression and mixed models",
+      "when": "The task fits a regression, accounts for clustering or repeated measures, or chooses covariates.",
+      "keywords": [
+        "regression",
+        "linear model",
+        "logistic",
+        "mixed model",
+        "random effect",
+        "cluster",
+        "repeated measures",
+        "confounder",
+        "interaction",
+        "assumption",
+        "回归",
+        "混合模型",
+        "随机效应",
+        "混杂",
+        "重复测量"
+      ],
+      "steps": [
+        "Choose the link and distribution from the outcome, and the random effects from the sampling structure; state the unit of analysis and the number of clusters.",
+        "Decide covariates from subject-matter knowledge and the causal question, not from univariate p-values; report the adjustment set.",
+        "Check the assumptions the inference depends on (residual structure, overdispersion, influential points) and use a robust or alternative model when they fail.",
+        "Report adjusted effect sizes with confidence intervals on the scale that answers the question, and show a sensitivity model."
+      ],
+      "guardrails": [
+        "Do not adjust for a variable on the causal path unless the estimand explicitly requires it.",
+        "A random effect with very few clusters can produce unstable or anti-conservative inference.",
+        "A change in significance after adding a covariate is not by itself evidence of confounding."
+      ]
+    },
+    {
+      "id": "multiplicity-missing",
+      "name": "Multiple comparisons and missing data",
+      "when": "The task has many outcomes, groups or time points, or has missing observations.",
+      "keywords": [
+        "multiple comparisons",
+        "FDR",
+        "Bonferroni",
+        "family-wise",
+        "missing data",
+        "imputation",
+        "complete case",
+        "attrition",
+        "sensitivity",
+        "多重比较",
+        "缺失数据",
+        "插补",
+        "敏感性分析"
+      ],
+      "steps": [
+        "Define the family of tests and the error rate (FWE or FDR) before analysis; report the method and the number of tests.",
+        "For missing data, describe the mechanism and amount by group; prefer a principled approach such as multiple imputation when data are plausibly missing at random.",
+        "Run a complete-case analysis alongside the primary analysis and explain any difference in estimate or precision.",
+        "For longitudinal data, use a model that uses all observed time points where appropriate rather than dropping participants."
+      ],
+      "guardrails": [
+        "Complete-case analysis can bias results when missingness relates to outcome or exposure.",
+        "Do not choose the multiplicity correction after seeing which comparison is significant.",
+        "Imputation is a model, not a repair for a design that did not measure the variable."
+      ]
+    },
+    {
+      "id": "causal-language",
+      "name": "Causal language and reproducibility",
+      "when": "The task interprets an observational association, a mediation or an intervention effect.",
+      "keywords": [
+        "causal inference",
+        "confounding",
+        "selection bias",
+        "mediation",
+        "instrumental variable",
+        "target trial",
+        "sensitivity analysis",
+        "reproducibility",
+        "reporting",
+        "因果",
+        "混杂",
+        "选择偏倚",
+        "中介",
+        "可重复"
+      ],
+      "steps": [
+        "Write the causal question as a target trial or potential-outcome contrast, and name the assumptions identification requires.",
+        "List the plausible sources of confounding, selection and measurement error, and which ones the design addresses.",
+        "Prefer designs and estimators matched to the question (randomization, matching, regression adjustment, instrumental variables) and report the estimand.",
+        "Run a quantitative bias or sensitivity analysis and report what would have to be true for the conclusion to reverse.",
+        "Share the analysis code, a synthetic or de-identified example, and the software versions."
+      ],
+      "guardrails": [
+        "A adjusted association is not automatically causal.",
+        "Do not use mediation analysis to claim mechanism from cross-sectional data without strong assumptions.",
+        "A significant result in a subgroup found after the main analysis needs replication."
+      ]
+    }
+  ],
+  "sources": [
+    {
+      "title": "EQUATOR Network",
+      "url": "https://www.equator-network.org/",
+      "why": "Reporting guidelines for study designs and analyses."
+    },
+    {
+      "title": "CONSORT",
+      "url": "https://www.consort-statement.org/",
+      "why": "Reporting randomized trials, including analysis and attrition."
+    },
+    {
+      "title": "STROBE",
+      "url": "https://www.strobe-statement.org/",
+      "why": "Reporting observational studies."
+    },
+    {
+      "title": "ASA statement on p-values",
+      "url": "https://www.tandfonline.com/doi/full/10.1080/00031305.2016.1154108",
+      "why": "Why p-values do not measure effect size or the probability a hypothesis is true."
+    },
+    {
+      "title": "lme4 reference manual",
+      "url": "https://cran.r-project.org/package=lme4",
+      "why": "Mixed-model fitting in R and its assumptions."
+    },
+    {
+      "title": "mice reference manual",
+      "url": "https://cran.r-project.org/package=mice",
+      "why": "Multiple imputation for missing data."
+    },
+    {
+      "title": "Biostatistics for Biomedical Research",
+      "url": "https://www.fharrell.com/",
+      "why": "Practical regression, study design and statistical reasoning notes."
+    }
+  ],
+  "tools": [
+    {
+      "name": "R",
+      "kind": "cli",
+      "url": "https://www.r-project.org/",
+      "note": "Statistical computing."
+    },
+    {
+      "name": "lme4",
+      "kind": "library",
+      "url": "https://cran.r-project.org/package=lme4",
+      "note": "Mixed-effects models."
+    },
+    {
+      "name": "mice",
+      "kind": "library",
+      "url": "https://cran.r-project.org/package=mice",
+      "note": "Multiple imputation."
+    },
+    {
+      "name": "statsmodels",
+      "kind": "library",
+      "url": "https://www.statsmodels.org/",
+      "note": "Regression and time-series models in Python."
+    }
+  ],
+  "cautions": [
+    "The pack supports statistical reasoning; it does not replace a statistician for a high-stakes design.",
+    "Assumption checks and sensitivity analyses belong in the result, not in a footnote.",
+    "Causal claims require design assumptions that must be stated and defended."
+  ]
+}

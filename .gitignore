@@ -5,3 +5,9 @@ reference/
 docs/vicbot-design.orig.html
 docs/reference-analysis.md
 docs/loop-comms-session.md
+
+# bun compile artifacts
+*.bun-build
+
+# compiled binary output
+dist/

@@ -14,6 +14,17 @@ export function settle(taskId: string, to: Status, reason?: string, patch: Parti
   if (!task) return null;
   appendProgress(task.id, `${to}${reason ? `: ${reason}` : ""}`);
   if (FINAL.includes(to)) {
+    // A proposal card is actionable only while its review is done. Leaving done by any other final
+    // status retires the card first, so a stale approval cannot start work from a failed re-run.
+    if (to !== "done") store.expireCards(task.id, "proposal");
+    // A final status is not a blocked state. Callers that block open a fresh card after this call,
+    // so any card still asking about a block belongs to a state the task has left.
+    store.expireCards(task.id, "blocked");
+    store.expireCards(task.id, "budget");
+    // Likewise, a task that reaches any resting status is no longer waiting for an approval or an
+    // answer. Retiring these here also covers resumes refused before a run could start.
+    store.expireCards(task.id, "approval");
+    store.expireCards(task.id, "question");
     report(task);
     if (task.parentId) store.enqueue(task.parentId, "child", { childId: task.id, status: to });
     if (to !== "cancelled" && store.notes(task.id, "queued").length) store.enqueue(task.id, "note", { reason: "notes arrived while finishing" });

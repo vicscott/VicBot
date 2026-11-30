@@ -1,0 +1,2420 @@
+import { PORT, VERSION } from "./config";
+
+/**
+ * The HTTP contract is generated from the daemon's real route table. Handlers carry only their
+ * scope; the operation prose and schemas live here. `tests/api-contract.test.ts` fails when a route
+ * is added without an operation, when the scope differs, or when a documented path no longer exists.
+ *
+ * This is deliberately not a second server definition: routes() stays the source of truth for what
+ * is served, and this module describes those same handlers.
+ */
+
+export type RouteScope = "open" | "paired" | "standard" | "full";
+
+const ROUTE_META = new WeakMap<object, RouteScope>();
+
+/** Attach the minimum device scope to a route handler without changing how Bun dispatches it. */
+export function markRoute<T extends object>(handler: T, scope: RouteScope): T {
+  ROUTE_META.set(handler, scope);
+  return handler;
+}
+
+export interface RouteDescriptor {
+  method: string;
+  path: string;
+  scope: RouteScope;
+}
+
+const METHODS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
+
+/**
+ * Enumerate the daemon's API routes, including /healthz. PWA/static routes are not part of the
+ * contract. A bare function handler is documented as GET; that is how clients use /v1/stream.
+ */
+export function describeRoutes(routeMap: Record<string, unknown>): RouteDescriptor[] {
+  const out: RouteDescriptor[] = [];
+  for (const [path, entry] of Object.entries(routeMap)) {
+    if (path !== "/healthz" && !path.startsWith("/v1/")) continue;
+    if (typeof entry === "function") {
+      out.push({ method: "GET", path, scope: ROUTE_META.get(entry) ?? "paired" });
+      continue;
+    }
+    if (!entry || typeof entry !== "object") continue;
+    for (const [method, handler] of Object.entries(entry as Record<string, unknown>)) {
+      if (!METHODS.has(method.toLowerCase()) || typeof handler !== "function") continue;
+      out.push({ method: method.toUpperCase(), path, scope: ROUTE_META.get(handler) ?? "paired" });
+    }
+  }
+  return out.sort((a, b) => (a.path === b.path ? a.method.localeCompare(b.method) : a.path.localeCompare(b.path)));
+}
+
+const openApiPath = (path: string) => path.replace(/:([A-Za-z0-9_]+)/g, "{$1}");
+
+function operationId(method: string, path: string): string {
+  const parts = path.replace(/[{}]/g, "").split("/").filter(Boolean);
+  return (
+    method.toLowerCase() +
+    parts
+      .map((part, index) => (index === 0 ? part : part.charAt(0).toUpperCase() + part.slice(1)))
+      .join("")
+      .replace(/[^A-Za-z0-9]/g, "")
+  );
+}
+
+const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
+const arr = (items: unknown) => ({ type: "array", items });
+const string = (description?: string) => ({ type: "string", ...(description ? { description } : {}) });
+const integer = (description?: string) => ({ type: "integer", ...(description ? { description } : {}) });
+const number = (description?: string) => ({ type: "number", ...(description ? { description } : {}) });
+const boolean = (description?: string) => ({ type: "boolean", ...(description ? { description } : {}) });
+const nullable = (schema: Record<string, unknown>) => {
+  if (typeof schema.type === "string") {
+    return { type: [schema.type, "null"], ...Object.fromEntries(Object.entries(schema).filter(([key]) => key !== "type")) };
+  }
+  return { oneOf: [schema, { type: "null" }] };
+};
+const object = (properties: Record<string, unknown>, required: string[] = [], description?: string) => ({
+  type: "object",
+  ...(description ? { description } : {}),
+  properties,
+  ...(required.length ? { required } : {}),
+  additionalProperties: true,
+});
+const closedObject = (properties: Record<string, unknown>, required: string[] = [], description?: string) => ({
+  ...object(properties, required, description),
+  additionalProperties: false,
+});
+
+const enums = {
+  Route: { type: "string", enum: ["explore", "build", "operate"] },
+  Effort: { type: "string", enum: ["quick", "standard", "deep"] },
+  Shape: { type: "string", enum: ["single", "orchestrated", "designated"] },
+  Trust: { type: "string", enum: ["read", "workspace", "full"] },
+  Mode: { type: "string", enum: ["interactive", "unattended"] },
+  Role: { type: "string", enum: ["explore", "build", "operate", "verify", "chair", "tune"] },
+  Status: {
+    type: "string",
+    enum: ["needs_route", "queued", "working", "waiting_approval", "waiting_input", "waiting_child", "waiting_timer", "verifying", "done", "blocked", "failed", "cancelled"],
+  },
+  RunPurpose: { type: "string", enum: ["work", "continue", "rework", "verdict", "verify", "chair", "tune"] },
+  PromptKind: { type: "string", enum: ["bundle", "delta", "recovery"] },
+  Decision: { type: "string", enum: ["pass", "rework", "fail", "human", "overflow", "handoff"] },
+  VerdictSource: { type: "string", enum: ["file", "tag", "missing"] },
+  SavedSourceStatus: { type: "string", enum: ["unchecked", "reachable", "unreadable", "blocked", "failed"] },
+  SavedSourceOrigin: { type: "string", enum: ["manual", "observed", "reported", "cited"] },
+  PaperProvider: { type: "string", enum: ["openalex", "crossref"] },
+  PaperLookupKind: { type: "string", enum: ["doi", "url", "title", "author", "topic"] },
+  AttachmentStatus: { type: "string", enum: ["pending", "ready", "empty", "failed"] },
+  MarketOrigin: { type: "string", enum: ["bundled", "local"] },
+  MarketToolKind: { type: "string", enum: ["library", "cli", "service", "dataset", "other"] },
+  WatchCadence: { type: "string", enum: ["daily", "weekly"] },
+  WatchDelivery: { type: "string", enum: ["none", "telegram"] },
+  TemplateStatus: { type: "string", enum: ["active", "candidate", "retired"] },
+  CardKind: { type: "string", enum: ["route", "question", "budget", "blocked", "contradiction", "approval", "result", "idea", "proposal", "plugin", "telemetry"] },
+  DecisionKind: { type: "string", enum: ["card", "task", "manual"] },
+  FrameReason: {
+    type: "string",
+    enum: ["explicit", "context", "quote", "mention", "followup", "similar", "ack", "new", "asked-new", "chosen", "stopped", "split", "merged"],
+  },
+};
+
+const schemas: Record<string, unknown> = {
+  ...enums,
+  Error: closedObject({ error: string() }, ["error"], "The JSON error envelope returned by api handlers. A bad Host or Origin is rejected as plain text before an api handler runs."),
+  Scope: { type: "string", enum: ["full", "standard", "notify"], description: "Device authority. full includes standard; standard includes notify. The loopback machine actor is always full unless VICBOT_LOCAL_TRUST=0." },
+  Health: closedObject(
+    {
+      ok: boolean(),
+      version: string(),
+      pid: integer(),
+      uptimeSec: integer(),
+      busy: integer("Worker slots currently running."),
+    },
+    ["ok", "version", "pid", "uptimeSec", "busy"],
+    "Liveness response. Reveals no private data.",
+  ),
+  Budget: closedObject({ toolCalls: integer(), minutes: integer(), cost: number() }, ["toolCalls", "minutes", "cost"]),
+  HarnessHealth: object(
+    {
+      state: { type: "string", enum: ["ok", "degraded", "blocked", "trial"], description: "ok, degraded after one or two start failures, blocked during a cooldown, or trial after the cooldown elapsed." },
+      failures: integer("Consecutive start failures since the last successful start."),
+      problem: nullable({ type: "string", description: "The last start problem, clipped for display." }),
+      retryAt: nullable({ type: "integer", description: "Epoch milliseconds when a blocked harness becomes trial-eligible; null unless blocked." }),
+      retryInMs: integer("Milliseconds until retryAt; zero unless blocked."),
+      lastFailureAt: nullable({ type: "integer" }),
+    },
+    ["state", "failures", "problem", "retryAt", "retryInMs", "lastFailureAt"],
+    "In-memory start-failure health. Cleared by a meaningful event, a successful reload or a restart.",
+  ),
+  Harness: object(
+    {
+      id: string(),
+      name: string(),
+      available: boolean("Selectable now: probe-available and not paused by the start-failure breaker."),
+      probeAvailable: boolean("The harness command answered its probe."),
+      version: nullable({ type: "string" }),
+      problem: nullable({ type: "string" }),
+      health: ref("HarnessHealth"),
+      routes: arr(ref("Route")),
+      roles: arr(ref("Role")),
+      capabilities: { type: "object", additionalProperties: true, description: "Declared by the harness manifest; for example whether it serves the web." },
+      serves: arr({ type: "object", additionalProperties: true }),
+    },
+    ["id", "name", "available", "probeAvailable", "version", "problem", "health", "routes", "roles", "capabilities", "serves"],
+  ),
+  Meta: object(
+    {
+      version: string(),
+      you: closedObject({ device: string(), scope: ref("Scope") }, ["device", "scope"], "The authenticated actor. A loopback request is device \"local\"."),
+      harness: arr(ref("Harness")),
+      harnesses: { ...arr(ref("Harness")), deprecated: true, description: "Pre-rename alias of `harness`; the same array. New clients read `harness`." },
+      mapping: { type: "object", description: "Route/effort key to selected harness id, or null.", additionalProperties: { type: ["string", "null"] } },
+      bounds: closedObject({ quick: ref("Budget"), standard: ref("Budget"), deep: ref("Budget") }, ["quick", "standard", "deep"]),
+      limits: closedObject({ handoffHops: integer(), renewals: integer(), planChildren: integer() }, ["handoffHops", "renewals", "planChildren"]),
+      threshold: number(),
+      capabilities: object(
+        {
+          attachments: closedObject(
+            { enabled: boolean(), maxFiles: integer(), maxPerTask: integer(), maxFileBytes: integer(), accepted: arr(string()) },
+            ["enabled", "maxFiles", "maxPerTask", "maxFileBytes", "accepted"],
+          ),
+          usage: boolean(),
+          decisions: boolean(),
+          snapshots: closedObject({ enabled: boolean("The daemon-wide default for newly created tasks; a task can still opt in or out.") }, ["enabled"]),
+        },
+        ["attachments", "usage", "decisions"],
+      ),
+      telegram: boolean(),
+      wechat: boolean(),
+      market: closedObject({ installed: integer(), enabled: integer() }, ["installed", "enabled"]),
+    },
+    ["version", "you", "harness", "mapping", "bounds", "limits", "threshold", "capabilities", "telegram", "wechat", "market"],
+  ),
+  BrowserSession: closedObject(
+    { taskId: string(), headful: boolean(), url: nullable({ type: "string" }), openedAt: integer(), lastUsed: integer() },
+    ["taskId", "headful", "url", "openedAt", "lastUsed"],
+    "One open browser, held by the daemon. Tokens and profile paths are not exposed.",
+  ),
+  BrowserView: closedObject(
+    { enabled: boolean(), maxSessions: integer(), sessions: arr(ref("BrowserSession")) },
+    ["enabled", "maxSessions", "sessions"],
+    "Whether the browser capability is on, and which task sessions are open.",
+  ),
+  BrowserResult: closedObject(
+    {
+      ok: { type: "boolean", const: true },
+      action: string(),
+      text: string("The page view, status text or result, written for a model and a person to read."),
+      url: nullable({ type: "string" }),
+      title: nullable({ type: "string" }),
+      refs: integer("Refs in the returned snapshot, e.g. e1…eN. They expire on the next snapshot or navigation."),
+      truncated: boolean(),
+    },
+    ["ok", "action", "text", "url", "title", "refs", "truncated"],
+  ),
+  BrowserActionInput: object(
+    {
+      taskId: string("Required for a paired device, ignored for a per-run browser grant."),
+      url: string("For open: an absolute URL, or a path relative to the current page."),
+      ref: string("For click, fill, select and press: a ref from the latest snapshot."),
+      text: string("For fill, or the text to wait for."),
+      value: string("For select."),
+      key: string("For press, such as Enter."),
+      ms: integer("For wait: 100–15000."),
+      name: string("For screenshot: a short file name."),
+      fullPage: boolean(),
+      index: integer("For switch: a page index from status."),
+    },
+    [],
+    "One browser action. Only the fields the named action needs are read.",
+  ),
+  BrowserSetting: closedObject({ enabled: boolean(), mode: { type: "string", enum: ["headless", "headful"] } }, ["enabled"], "The person's switch for one task."),
+  BrowserSettingResult: object({ task: ref("Task"), browser: ref("BrowserView") }, ["task", "browser"], "The updated task and the daemon's open sessions."),
+  Task: object(
+    {
+      id: string(),
+      title: string(),
+      goal: string(),
+      contract: ref("Contract"),
+      contractTier: { type: "string", enum: ["auto", "edited"] },
+      shape: ref("Shape"),
+      route: nullable(ref("Route")),
+      effort: ref("Effort"),
+      trust: ref("Trust"),
+      ceiling: ref("Trust"),
+      mode: ref("Mode"),
+      role: ref("Role"),
+      status: ref("Status"),
+      statusReason: nullable({ type: "string" }),
+      rootId: string(),
+      parentId: nullable({ type: "string" }),
+      depth: integer(),
+      planKey: nullable({ type: "string" }),
+      dependsOn: arr(string()),
+      cwd: string(),
+      harness: nullable({ type: "string" }),
+      designated: nullable({ type: "string" }),
+      web: boolean("Present when the task needs current facts from the web."),
+      snapshot: boolean("The task's explicit workspace-snapshot choice. False is an explicit opt-out; absent means the daemon default applies at creation. Children inherit it."),
+      visited: arr(ref("Route")),
+      escalated: boolean(),
+      renewals: integer(),
+      reworks: integer(),
+      loopTrips: integer(),
+      meta: { type: "object", additionalProperties: { type: "string" } },
+      budget: ref("Budget"),
+      used: ref("Budget"),
+      result: nullable({ type: "string" }),
+      tokens: number(),
+      cacheRead: number(),
+      inputTokens: number(),
+      cost: number(),
+      createdAt: integer(),
+      updatedAt: integer(),
+    },
+    [
+      "id",
+      "title",
+      "goal",
+      "contract",
+      "contractTier",
+      "shape",
+      "route",
+      "effort",
+      "trust",
+      "ceiling",
+      "mode",
+      "role",
+      "status",
+      "statusReason",
+      "rootId",
+      "parentId",
+      "depth",
+      "planKey",
+      "dependsOn",
+      "cwd",
+      "harness",
+      "designated",
+      "visited",
+      "escalated",
+      "renewals",
+      "reworks",
+      "loopTrips",
+      "meta",
+      "budget",
+      "used",
+      "result",
+      "tokens",
+      "cacheRead",
+      "inputTokens",
+      "cost",
+      "createdAt",
+      "updatedAt",
+    ],
+  ),
+  SnapshotChange: closedObject({ path: string(), kind: { type: "string", enum: ["added", "modified", "deleted"] }, detail: { type: "string", enum: ["content", "mode", "type", "target"] } }, ["path", "kind"]),
+  SnapshotChanges: closedObject(
+    {
+      observedAt: integer(),
+      complete: boolean("False when the folder could not be fully scanned; the counts and paths then cover only what was observed."),
+      reason: nullable({ type: "string" }),
+      added: integer("Paths present after the run but not at capture, including directories."),
+      modified: integer("Paths present in both whose content, mode, symlink target or entry type changed."),
+      deleted: integer("Paths present at capture but not after the run, including directories."),
+      paths: arr(ref("SnapshotChange")),
+      truncated: boolean("True when the path list was capped; the counts still cover the whole scan."),
+    },
+    ["observedAt", "complete", "reason", "added", "modified", "deleted", "paths", "truncated"],
+  ),
+  SnapshotRef: closedObject(
+    {
+      id: string(),
+      taskId: string(),
+      runId: string(),
+      cwd: string(),
+      createdAt: integer(),
+      complete: boolean(),
+      files: integer(),
+      dirs: integer(),
+      bytes: integer(),
+      excluded: integer("Directories pruned by name, such as .git or node_modules."),
+      skipped: integer("Paths that were not regular files or symlinks and were not compared."),
+      changes: { oneOf: [ref("SnapshotChanges"), { type: "null" }] },
+    },
+    ["id", "taskId", "runId", "cwd", "createdAt", "complete", "files", "dirs", "bytes", "excluded", "skipped", "changes"],
+  ),
+  SnapshotFile: closedObject({ path: string(), kind: { type: "string", enum: ["file", "symlink"] }, size: integer(), mode: integer(), target: string("Link target for a symlink.") }, ["path", "kind", "size", "mode"]),
+  SnapshotSkipped: closedObject({ path: string(), reason: string() }, ["path", "reason"]),
+  SnapshotDetail: closedObject(
+    {
+      snapshot: ref("SnapshotRef"),
+      id: string(),
+      taskId: string(),
+      runId: string(),
+      cwd: string(),
+      createdAt: integer(),
+      complete: boolean(),
+      bytes: integer(),
+      files: arr(ref("SnapshotFile")),
+      filesTruncated: boolean(),
+      dirs: arr(string()),
+      dirsTruncated: boolean(),
+      skipped: arr(ref("SnapshotSkipped")),
+      excluded: arr(string()),
+      pathsTruncated: boolean(),
+    },
+    ["snapshot", "id", "taskId", "runId", "cwd", "createdAt", "complete", "bytes", "files", "filesTruncated", "dirs", "dirsTruncated", "skipped", "excluded", "pathsTruncated"],
+  ),
+  RestoreActionPath: closedObject(
+    {
+      path: string(),
+      action: { type: "string", enum: ["write", "delete", "mkdir", "rmdir", "keep"] },
+      kind: { type: "string", enum: ["file", "symlink", "dir"] },
+    },
+    ["path", "action", "kind"],
+  ),
+  RestoreBlocker: closedObject(
+    {
+      kind: { type: "string", enum: ["capture", "cwd", "scan", "special", "conflict", "blob"] },
+      message: string(),
+    },
+    ["kind", "message"],
+  ),
+  RestoreBlobIssue: closedObject(
+    { path: string(), reason: { type: "string", enum: ["missing", "unreadable", "unsafe", "corrupt", "too-large"] } },
+    ["path", "reason"],
+  ),
+  RestorePreview: closedObject(
+    {
+      taskId: string(),
+      runId: string(),
+      capture: closedObject({ cwd: string(), createdAt: integer(), files: integer(), dirs: integer(), bytes: integer() }, ["cwd", "createdAt", "files", "dirs", "bytes"]),
+      observedAt: integer(),
+      complete: boolean(),
+      blockers: arr(ref("RestoreBlocker")),
+      actions: closedObject({ write: integer(), delete: integer(), mkdir: integer(), rmdir: integer(), keep: integer(), unchanged: integer() }, ["write", "delete", "mkdir", "rmdir", "keep", "unchanged"]),
+      paths: arr(ref("RestoreActionPath")),
+      truncated: boolean(),
+      blobs: closedObject({ checked: integer(), ok: integer(), bytes: integer(), issues: arr(ref("RestoreBlobIssue")), issueCount: integer() }, ["checked", "ok", "bytes", "issues", "issueCount"]),
+      note: string(),
+    },
+    ["taskId", "runId", "capture", "observedAt", "complete", "blockers", "actions", "paths", "truncated", "blobs", "note"],
+    "A read-only restore plan. Nothing has been changed. complete is true when no blocker was found. The path list is bounded; the counts cover the whole plan.",
+  ),
+  Contract: closedObject({ acceptance: arr(ref("Check")), constraints: arr(string()), artifacts: arr(string()) }, ["acceptance", "constraints", "artifacts"]),
+  Check: {
+    description: "One acceptance check. cmd, test and human checks are host actions; citations, retrieval and support inspect the answer or fetch cited pages.",
+    oneOf: [
+      closedObject({ id: string(), kind: { const: "cmd" }, cmd: string(), timeoutSec: integer() }, ["id", "kind", "cmd"]),
+      closedObject({ id: string(), kind: { const: "test" }, cmd: string(), timeoutSec: integer() }, ["id", "kind", "cmd"]),
+      closedObject({ id: string(), kind: { const: "file" }, path: string(), contains: string() }, ["id", "kind", "path"]),
+      closedObject({ id: string(), kind: { const: "citations" }, minCoverage: number(), allowEmpty: boolean() }, ["id", "kind", "minCoverage"]),
+      closedObject({ id: string(), kind: { const: "retrieval" }, minCoverage: number(), maxPages: integer() }, ["id", "kind", "minCoverage"]),
+      closedObject({ id: string(), kind: { const: "support" }, minSupport: number(), maxClaims: integer(), maxPages: integer(), allowEmpty: boolean() }, ["id", "kind", "minSupport"]),
+      closedObject({ id: string(), kind: { const: "judge" }, rubric: string() }, ["id", "kind", "rubric"]),
+      closedObject({ id: string(), kind: { const: "human" }, ask: string() }, ["id", "kind", "ask"]),
+    ],
+  },
+  Usage: closedObject({ input: number(), output: number(), cacheRead: number(), cost: number() }, ["input", "output", "cacheRead", "cost"]),
+  Verdict: object(
+    {
+      decision: ref("Decision"),
+      reason: string(),
+      ask: string(),
+      route: ref("Route"),
+      findings: arr(closedObject({ title: string(), severity: string(), evidence: string() }, ["title", "severity", "evidence"])),
+      plan: arr(object({ key: string(), goal: string(), route: ref("Route"), effort: ref("Effort") }, ["key", "goal", "route", "effort"])),
+      policy: string(),
+    },
+    ["decision", "reason"],
+  ),
+  Run: object(
+    {
+      id: string(),
+      taskId: string(),
+      harness: string(),
+      sessionId: nullable({ type: "string" }),
+      purpose: ref("RunPurpose"),
+      effort: ref("Effort"),
+      trust: ref("Trust"),
+      status: { type: "string", enum: ["queued", "running", "parked", "ended"] },
+      outcome: nullable({ type: "string" }),
+      initiator: string(),
+      toolCalls: integer(),
+      usage: ref("Usage"),
+      usageReported: boolean("Absent on legacy runs."),
+      usageEvents: integer(),
+      usageIssues: arr(string()),
+      usageCostReported: boolean("False means tokens were reported but dollars were not; the cost is unknown, not zero."),
+      model: string("The model the harness reported in its usage messages; absent when it did not say."),
+      reservedCostUsd: number("The dollar ceiling this run was admitted with; absent on runs from before the daily guard."),
+      harnessStarted: boolean("False when a capture was cancelled or failed before the harness started; absent on legacy runs."),
+      templateRole: ref("Role"),
+      templateVersion: integer(),
+      templateHash: string(),
+      promptKind: ref("PromptKind"),
+      brief: object({ goal: string(), contract: ref("Contract"), hash: string() }, ["goal", "contract", "hash"], "The task as this run saw it. Verification uses this pinned goal and contract; absent on legacy runs."),
+      verdict: { oneOf: [ref("Verdict"), { type: "null" }] },
+      verdictSource: nullable(ref("VerdictSource")),
+      final: nullable({ type: "string" }),
+      snapshot: { oneOf: [ref("SnapshotRef"), { type: "null" }], description: "The capture taken before this run, with the changes observed after it. Absent when the task did not opt in, on runs before the feature, and on a run stopped by a capture failure (which carries snapshotError)." },
+      snapshotError: nullable({ type: "string", description: "Why a requested capture failed and the run did not start." }),
+      startedAt: integer(),
+      endedAt: nullable({ type: "integer" }),
+    },
+    [
+      "id",
+      "taskId",
+      "harness",
+      "sessionId",
+      "purpose",
+      "effort",
+      "trust",
+      "status",
+      "outcome",
+      "initiator",
+      "toolCalls",
+      "usage",
+      "templateRole",
+      "templateVersion",
+      "templateHash",
+      "promptKind",
+      "verdict",
+      "verdictSource",
+      "final",
+      "startedAt",
+      "endedAt",
+    ],
+  ),
+  Session: closedObject(
+    {
+      id: string(),
+      taskId: string(),
+      harness: string(),
+      nativeId: nullable({ type: "string" }),
+      cwd: string(),
+      state: { type: "string", enum: ["live", "lost", "closed"] },
+      lostReason: nullable({ type: "string" }),
+      createdAt: integer(),
+      usedAt: integer(),
+    },
+    ["id", "taskId", "harness", "nativeId", "cwd", "state", "lostReason", "createdAt", "usedAt"],
+  ),
+  VEvent: {
+    description: "A recorded task event. Unknown kinds must be ignored by clients.",
+    oneOf: [
+      closedObject({ kind: { const: "user" }, text: string(), via: string() }, ["kind", "text"]),
+      closedObject({ kind: { const: "route" }, route: ref("Route"), effort: ref("Effort"), shape: ref("Shape"), harness: string(), confidence: number(), reason: string() }, ["kind", "route", "effort", "shape", "harness", "confidence", "reason"]),
+      closedObject({ kind: { const: "run" }, runId: string(), phase: { type: "string", enum: ["start", "end"] }, harness: string(), purpose: ref("RunPurpose"), promptKind: ref("PromptKind"), templateHash: string(), outcome: string() }, ["kind", "runId", "phase", "harness", "purpose"]),
+      closedObject({ kind: { const: "session" }, id: string(), state: { type: "string", enum: ["live", "lost"] }, note: string() }, ["kind", "id", "state"]),
+      closedObject({ kind: { const: "text" }, text: string() }, ["kind", "text"]),
+      closedObject({ kind: { const: "thinking" }, text: string() }, ["kind", "text"]),
+      closedObject({ kind: { const: "tool" }, id: string(), name: string(), input: string(), phase: { type: "string", enum: ["start", "end"] }, ok: boolean(), error: string() }, ["kind", "id", "name", "input", "phase"]),
+      closedObject({ kind: { const: "source" }, url: string(), title: string(), span: string(), accessedAt: integer(), tool: string() }, ["kind", "url"]),
+      closedObject({ kind: { const: "usage" }, input: number(), output: number(), cacheRead: number(), cost: number(), costReported: boolean() }, ["kind", "input", "output", "cacheRead", "cost"]),
+      closedObject({ kind: { const: "notice" }, text: string() }, ["kind", "text"]),
+      closedObject({ kind: { const: "error" }, text: string() }, ["kind", "text"]),
+      closedObject({ kind: { const: "limit" }, reason: { type: "string", enum: ["budget", "cost", "loop", "time", "usage", "auth"] }, text: string() }, ["kind", "reason", "text"]),
+      closedObject({ kind: { const: "verdict" }, decision: ref("Decision"), reason: string(), source: ref("VerdictSource") }, ["kind", "decision", "reason", "source"]),
+      closedObject({ kind: { const: "check" }, checkId: string(), check: { type: "string", enum: ["cmd", "test", "file", "citations", "retrieval", "support", "judge", "human"] }, ok: boolean(), detail: string() }, ["kind", "checkId", "check", "ok", "detail"]),
+      closedObject({ kind: { const: "handoff" }, phase: { type: "string", enum: ["asked", "accepted", "failed"] }, route: ref("Route"), taskId: string(), reason: string() }, ["kind", "phase", "reason"]),
+      closedObject({ kind: { const: "steer" }, noteId: string(), text: string(), phase: { type: "string", enum: ["queued", "read", "withdrawn"] } }, ["kind", "noteId", "text", "phase"]),
+      closedObject({ kind: { const: "status" }, from: ref("Status"), to: ref("Status"), reason: string() }, ["kind", "from", "to"]),
+      closedObject({ kind: { const: "context" }, promptKind: ref("PromptKind"), chars: integer(), stableChars: integer(), cut: arr(string()) }, ["kind", "promptKind", "chars", "stableChars", "cut"]),
+      closedObject({ kind: { const: "exit" }, code: nullable({ type: "integer" }) }, ["kind", "code"]),
+    ],
+  },
+  StoredEvent: closedObject(
+    { seq: integer(), taskId: string(), runId: nullable({ type: "string" }), ts: integer(), event: ref("VEvent") },
+    ["seq", "taskId", "runId", "ts", "event"],
+  ),
+  CheckResult: closedObject(
+    {
+      id: integer(),
+      taskId: string(),
+      runId: nullable({ type: "string" }),
+      checkId: string(),
+      kind: { type: "string", enum: ["cmd", "test", "file", "citations", "retrieval", "support", "judge", "human"] },
+      ok: boolean(),
+      detail: string(),
+      attempt: integer(),
+      ts: integer(),
+    },
+    ["id", "taskId", "runId", "checkId", "kind", "ok", "detail", "attempt", "ts"],
+  ),
+  LedgerRow: object(
+    { id: integer(), ts: integer(), taskId: nullable({ type: "string" }), runId: nullable({ type: "string" }), action: string(), initiator: string(), device: nullable({ type: "string" }), detail: { type: "object", additionalProperties: true } },
+    ["id", "ts", "taskId", "runId", "action", "initiator", "device", "detail"],
+  ),
+  Quote: closedObject({ rowId: integer(), author: { type: "string", enum: ["person", "host"] }, taskId: nullable({ type: "string" }), text: string() }, ["rowId", "author", "taskId", "text"]),
+  /** What a client sends: the row to quote, optionally only a selected part of it. */
+  QuoteInput: closedObject({ rowId: integer("Thread row id."), text: string("Only this selected part of the row, when present.") }, ["rowId"]),
+  Frame: closedObject(
+    { decision: { type: "string", enum: ["continue", "new", "ack"] }, taskId: string(), reason: ref("FrameReason"), confidence: number(), alt: nullable({ type: "string" }), noteId: nullable({ type: "string" }) },
+    ["decision", "taskId", "reason", "confidence", "alt", "noteId"],
+  ),
+  AttachmentRef: closedObject(
+    {
+      id: string(),
+      name: string(),
+      mime: string(),
+      bytes: integer(),
+      status: ref("AttachmentStatus"),
+      pages: nullable({ type: "integer" }),
+      textChars: integer(),
+      textTruncated: boolean(),
+      createdAt: integer(),
+    },
+    ["id", "name", "mime", "bytes", "status", "pages", "textChars", "textTruncated", "createdAt"],
+  ),
+  ThreadRow: object(
+    {
+      id: integer(),
+      ts: integer(),
+      author: { type: "string", enum: ["person", "host"] },
+      kind: { type: "string", enum: ["say", "report", "card", "status"] },
+      text: string(),
+      taskId: nullable({ type: "string" }),
+      cardId: nullable({ type: "string" }),
+      pointer: nullable({ type: "string" }),
+      delivery: { type: "string", enum: ["sent", "suppressed"] },
+      quote: { oneOf: [ref("Quote"), { type: "null" }] },
+      frame: { oneOf: [ref("Frame"), { type: "null" }] },
+      attachments: { oneOf: [arr(ref("AttachmentRef")), { type: "null" }] },
+    },
+    ["id", "ts", "author", "kind", "text", "taskId", "cardId", "pointer", "delivery"],
+  ),
+  SearchSnippetPart: closedObject({ text: string(), hit: boolean() }, ["text", "hit"], "An excerpt part. Clients render it as text; `hit` is a highlight, never markup."),
+  SearchConversationHit: closedObject(
+    {
+      id: string(),
+      title: string(),
+      status: ref("Status"),
+      updatedAt: integer(),
+      latestRowId: nullable({ type: "integer", description: "The newest visible message in the conversation, or null." }),
+      snippet: arr(ref("SearchSnippetPart")),
+    },
+    ["id", "title", "status", "updatedAt", "latestRowId", "snippet"],
+  ),
+  SearchMessageHit: closedObject(
+    {
+      rowId: integer(),
+      ts: integer(),
+      author: { type: "string", enum: ["person", "host"] },
+      kind: { type: "string", enum: ["say", "report", "card", "status"] },
+      conversationId: nullable({ type: "string" }),
+      conversationTitle: nullable({ type: "string" }),
+      conversationStatus: nullable({ type: "string" }),
+      snippet: arr(ref("SearchSnippetPart")),
+    },
+    ["rowId", "ts", "author", "kind", "conversationId", "conversationTitle", "conversationStatus", "snippet"],
+  ),
+  SearchView: closedObject(
+    {
+      query: string(),
+      limit: integer("The per-group result bound that was applied."),
+      conversations: arr(ref("SearchConversationHit")),
+      messages: arr(ref("SearchMessageHit")),
+      truncated: boolean("True when either group has more matches than the limit."),
+      note: nullable({ type: "string" }),
+    },
+    ["query", "limit", "conversations", "messages", "truncated", "note"],
+  ),
+  ThreadContextView: closedObject(
+    {
+      anchorId: integer(),
+      conversationId: nullable({ type: "string" }),
+      conversationTitle: nullable({ type: "string" }),
+      rows: arr(ref("ThreadRow")),
+      tasks: arr(ref("Task")),
+      hasOlder: boolean(),
+      hasNewer: boolean(),
+      olderId: nullable({ type: "integer", description: "The nearest message older than the window, or null." }),
+      newerId: nullable({ type: "integer", description: "The nearest message newer than the window, or null." }),
+    },
+    ["anchorId", "conversationId", "conversationTitle", "rows", "tasks", "hasOlder", "hasNewer", "olderId", "newerId"],
+  ),
+  Note: object(
+    {
+      id: string(),
+      taskId: string(),
+      text: string(),
+      mode: { type: "string", enum: ["push", "fold", "interrupt"] },
+      status: { type: "string", enum: ["queued", "read", "withdrawn"] },
+      device: string(),
+      createdAt: integer(),
+      readAt: nullable({ type: "integer" }),
+      attachments: { oneOf: [arr(ref("AttachmentRef")), { type: "null" }] },
+    },
+    ["id", "taskId", "text", "mode", "status", "device", "createdAt", "readAt"],
+  ),
+  CardOption: closedObject({ id: string(), label: string(), irreversible: boolean() }, ["id", "label"]),
+  Card: closedObject(
+    {
+      id: string(),
+      taskId: nullable({ type: "string" }),
+      kind: ref("CardKind"),
+      title: string(),
+      body: string(),
+      options: arr(ref("CardOption")),
+      allowText: boolean(),
+      data: { type: "object", additionalProperties: { type: "string" }, description: "Hidden handler data, such as the exact proposal a proposal card displayed. Never rendered." },
+      status: { type: "string", enum: ["open", "answered", "expired"] },
+      answer: {
+        oneOf: [closedObject({ option: nullable({ type: "string" }), text: nullable({ type: "string" }), device: string() }, ["option", "text", "device"]), { type: "null" }],
+      },
+      createdAt: integer(),
+      answeredAt: nullable({ type: "integer" }),
+    },
+    ["id", "taskId", "kind", "title", "body", "options", "allowText", "status", "answer", "createdAt", "answeredAt"],
+  ),
+  LiveUsage: object(
+    {
+      toolCalls: integer(),
+      minutes: number(),
+      cost: number(),
+      input: integer(),
+      output: integer(),
+      cacheRead: integer(),
+    },
+    ["toolCalls", "minutes", "cost", "input", "output", "cacheRead"],
+  ),
+  TaskDetail: object(
+    {
+      task: ref("Task"),
+      runs: arr(ref("Run")),
+      live: nullable(ref("LiveUsage")),
+      events: arr(ref("StoredEvent")),
+      checks: arr(ref("CheckResult")),
+      notes: arr(ref("Note")),
+      cards: arr(ref("Card")),
+      sessions: arr(ref("Session")),
+      children: arr(ref("Task")),
+      parent: { oneOf: [ref("Task"), { type: "null" }] },
+      ledger: arr(ref("LedgerRow")),
+    },
+    ["task", "runs", "live", "events", "checks", "notes", "cards", "sessions", "children", "parent", "ledger"],
+  ),
+  DecisionOption: closedObject({ id: string(), label: string(), irreversible: boolean() }, ["id", "label"]),
+  DecisionItem: closedObject(
+    {
+      key: string(),
+      kind: ref("DecisionKind"),
+      ref: nullable({ type: "string" }),
+      title: string(),
+      detail: string(),
+      options: arr(ref("DecisionOption")),
+      allowText: boolean(),
+      taskId: nullable({ type: "string" }),
+      rootId: nullable({ type: "string" }),
+      rootTitle: nullable({ type: "string" }),
+      source: string(),
+      important: boolean(),
+      position: number(),
+      createdAt: integer(),
+      updatedAt: integer(),
+      decision: nullable({ type: "string" }),
+    },
+    ["key", "kind", "ref", "title", "detail", "options", "allowText", "taskId", "rootId", "rootTitle", "source", "important", "position", "createdAt", "updatedAt", "decision"],
+  ),
+  DecisionView: closedObject(
+    { items: arr(ref("DecisionItem")), recent: arr(ref("DecisionItem")), truncated: boolean(), basis: string() },
+    ["items", "recent", "truncated", "basis"],
+  ),
+  SourceReport: closedObject(
+    { at: integer(), accessedAt: nullable({ type: "integer" }), span: nullable({ type: "string" }), tool: nullable({ type: "string" }), harness: nullable({ type: "string" }), runId: nullable({ type: "string" }) },
+    ["at", "accessedAt", "span", "tool", "harness", "runId"],
+  ),
+  SourceRef: object(
+    {
+      url: string(),
+      citationKey: string(),
+      host: string(),
+      title: nullable({ type: "string" }),
+      cited: boolean(),
+      consulted: boolean(),
+      partial: boolean(),
+      firstSeen: integer(),
+      lastSeen: integer(),
+      taskIds: arr(string()),
+      tools: arr(string()),
+      excerpt: nullable({ type: "string" }),
+      reported: boolean(),
+      reportedBy: arr(string()),
+      reports: arr(ref("SourceReport")),
+    },
+    ["url", "citationKey", "host", "title", "cited", "consulted", "partial", "firstSeen", "lastSeen", "taskIds", "tools", "excerpt", "reported", "reportedBy", "reports"],
+  ),
+  SourcesView: closedObject(
+    { taskId: string(), rootId: string(), sources: arr(ref("SourceRef")), truncated: boolean(), tasksTruncated: boolean(), toolCalls: integer() },
+    ["taskId", "rootId", "sources", "truncated", "tasksTruncated", "toolCalls"],
+  ),
+  ClaimMarker: closedObject({ marker: string(), url: nullable({ type: "string" }) }, ["marker", "url"]),
+  ClaimRef: closedObject(
+    {
+      id: string(),
+      taskId: string(),
+      text: string(),
+      cited: boolean(),
+      via: { type: ["string", "null"], enum: ["link", "url", "marker", null] },
+      sources: arr(string()),
+      markers: arr(ref("ClaimMarker")),
+      reason: string(),
+      noChange: boolean(),
+    },
+    ["id", "taskId", "text", "cited", "via", "sources", "markers", "reason"],
+  ),
+  CitationView: closedObject(
+    {
+      taskId: string(),
+      rootId: string(),
+      answerTaskId: string(),
+      answerPresent: boolean(),
+      claims: arr(ref("ClaimRef")),
+      cited: integer(),
+      total: integer(),
+      exempt: integer(),
+      coverage: number(),
+      markers: arr(ref("ClaimMarker")),
+      unresolved: integer(),
+      note: string(),
+      truncated: boolean(),
+    },
+    ["taskId", "rootId", "answerTaskId", "answerPresent", "claims", "cited", "total", "exempt", "coverage", "markers", "unresolved", "note", "truncated"],
+  ),
+  EvidenceTask: object(
+    {
+      id: string(),
+      parentId: nullable({ type: "string" }),
+      depth: integer(),
+      title: string(),
+      goal: string(),
+      role: ref("Role"),
+      route: nullable(ref("Route")),
+      effort: ref("Effort"),
+      harness: nullable({ type: "string" }),
+      status: ref("Status"),
+      planKey: nullable({ type: "string" }),
+      statusReason: nullable({ type: "string" }),
+      result: nullable({ type: "string" }),
+      createdAt: integer(),
+      updatedAt: integer(),
+    },
+    ["id", "parentId", "depth", "title", "goal", "role", "route", "effort", "harness", "status", "planKey", "statusReason", "result", "createdAt", "updatedAt"],
+  ),
+  EvidenceCheck: object(
+    {
+      id: integer(),
+      taskId: string(),
+      runId: nullable({ type: "string" }),
+      checkId: string(),
+      kind: { type: "string", enum: ["cmd", "test", "file", "citations", "retrieval", "support", "judge", "human"] },
+      ok: boolean(),
+      detail: string(),
+      attempt: integer(),
+      ts: integer(),
+      reviewerHarness: nullable({ type: "string" }),
+      reviewerRunId: nullable({ type: "string" }),
+      independent: nullable({ type: "boolean" }),
+    },
+    ["id", "taskId", "runId", "checkId", "kind", "ok", "detail", "attempt", "ts", "reviewerHarness", "reviewerRunId", "independent"],
+  ),
+  EvidenceBundle: object(
+    {
+      format: { type: "string", const: "vicbot.evidence/1.2" },
+      generatedAt: integer(),
+      requested: string(),
+      conversation: closedObject({ id: string(), title: string(), goal: string(), status: ref("Status"), result: nullable({ type: "string" }) }, ["id", "title", "goal", "status", "result"]),
+      tasks: arr(ref("EvidenceTask")),
+      runs: arr(ref("Run")),
+      checks: arr(ref("EvidenceCheck")),
+      sources: arr(ref("SourceRef")),
+      sourcesTruncated: boolean(),
+      tasksTruncated: boolean(),
+      citations: ref("CitationView"),
+      files: closedObject({ declared: arr(string()), changed: { oneOf: [arr(string()), { type: "null" }] } }, ["declared", "changed"]),
+      verdict: {
+        oneOf: [
+          closedObject(
+            { decision: ref("Decision"), reason: string(), source: ref("VerdictSource"), runId: nullable({ type: "string" }), purpose: nullable(ref("RunPurpose")), at: integer() },
+            ["decision", "reason", "source", "runId", "purpose", "at"],
+          ),
+          { type: "null" },
+        ],
+      },
+      review: closedObject({ recorded: boolean(), independent: nullable({ type: "boolean" }), note: string() }, ["recorded", "independent", "note"]),
+      openQuestions: arr(string()),
+    },
+    ["format", "generatedAt", "requested", "conversation", "tasks", "runs", "checks", "sources", "sourcesTruncated", "tasksTruncated", "citations", "files", "verdict", "review", "openQuestions"],
+    "The versioned evidence bundle. Every field is read from the record; nothing is fetched and no model is called.",
+  ),
+  SavedSource: object(
+    {
+      id: string(),
+      url: string(),
+      title: nullable({ type: "string" }),
+      note: string(),
+      tags: arr(string()),
+      origin: ref("SavedSourceOrigin"),
+      originDetail: nullable({ type: "string" }),
+      taskId: nullable({ type: "string" }),
+      rootId: nullable({ type: "string" }),
+      createdAt: integer(),
+      updatedAt: integer(),
+      status: ref("SavedSourceStatus"),
+      checkedAt: nullable({ type: "integer" }),
+      httpStatus: nullable({ type: "integer" }),
+      contentType: nullable({ type: "string" }),
+      bytes: nullable({ type: "integer" }),
+      checkError: nullable({ type: "string" }),
+      authors: arr(string()),
+      year: nullable({ type: "integer" }),
+      venue: nullable({ type: "string" }),
+      doi: nullable({ type: "string" }),
+      metadataSource: nullable(ref("PaperProvider")),
+      metadataFetchedAt: nullable({ type: "integer" }),
+    },
+    ["id", "url", "title", "note", "tags", "origin", "originDetail", "taskId", "rootId", "createdAt", "updatedAt", "status", "checkedAt", "httpStatus", "contentType", "bytes", "checkError"],
+    "A durable saved source. Catalog fields are optional because older and manual rows do not have them. A lookup is not evidence and a check is only reachability.",
+  ),
+  LibraryView: closedObject(
+    { items: arr(ref("SavedSource")), total: integer(), matched: integer(), tags: arr(closedObject({ tag: string(), count: integer() }, ["tag", "count"])), cap: integer() },
+    ["items", "total", "matched", "tags", "cap"],
+  ),
+  SaveSourceInput: object(
+    {
+      url: string("Public http(s) URL. Normalized and used as a dedupe key."),
+      title: string(),
+      note: string(),
+      tags: arr(string()),
+      taskId: string(),
+      origin: ref("SavedSourceOrigin"),
+      originDetail: string(),
+      authors: arr(string()),
+      year: integer(),
+      venue: string(),
+      doi: string(),
+      metadataSource: ref("PaperProvider"),
+    },
+    ["url"],
+  ),
+  SaveSourceResult: closedObject(
+    { item: ref("SavedSource"), created: boolean(), mergedBy: { type: "string", enum: ["url", "doi"] } },
+    ["item", "created"],
+    "mergedBy is present only when an existing row was filled: url for a normalized-URL match, doi for an exact-DOI match.",
+  ),
+  PaperIntakeInput: object(
+    {
+      text: string("The forwarded post. Must contain a DOI, arXiv id/URL or non-social public URL."),
+      cwd: string("Working directory for the briefing task."),
+      effort: { type: "string", enum: ["quick", "standard", "deep"] },
+      brief: { type: "boolean", description: "Default true. false saves and recalls without starting a task." },
+    },
+    ["text"],
+  ),
+  PaperRecallMatch: closedObject(
+    { item: ref("SavedSource"), why: arr(string()), excerpt: string() },
+    ["item", "why", "excerpt"],
+    "why names exact signals only (title mention, author, tag, venue, shared terms). excerpt is the saved note itself.",
+  ),
+  PaperRecallNote: closedObject(
+    {
+      note: closedObject({ key: string(), subject: string(), text: string() }, ["key", "subject", "text"]),
+      why: arr(string()),
+      excerpt: string("The exact best-matching chunk of the note, not a summary."),
+      ord: integer("Zero-based chunk number of the excerpt."),
+      chunks: integer("Total chunks in the note; ord + 1 of chunks is the position."),
+    },
+    ["note", "why", "excerpt", "ord", "chunks"],
+    "A long-term memory note recalled for the forwarded paper. Selection uses the derived FTS5 chunk index; a note is scored on its whole text and its closest chunk.",
+  ),
+  WechatArticleView: closedObject(
+    {
+      url: string("The fetched WeChat article URL."),
+      title: nullable({ type: "string" }),
+      excerpt: string("A short page excerpt, not the person's note."),
+      paperUrl: nullable({ type: "string" }),
+      fetched: boolean(),
+      note: nullable({ type: "string" }),
+    },
+    ["url", "title", "excerpt", "paperUrl", "fetched", "note"],
+    "Best-effort page reading for a forwarded WeChat article, present only when VICBOT_WECHAT_READ_ARTICLES=1 or the WeChat /read command enabled it. It is unverified page text, not a source of truth.",
+  ),
+  PaperIntakeResult: closedObject(
+    {
+      item: ref("SavedSource"),
+      created: boolean(),
+      alreadySaved: boolean(),
+      lookupNote: nullable({ type: "string" }),
+      matches: arr(ref("PaperRecallMatch")),
+      notes: arr(ref("PaperRecallNote")),
+      task: nullable(ref("Task")),
+      article: nullable(ref("WechatArticleView")),
+      paperFound: boolean("False means a forwarded WeChat article was saved as a post because no DOI, arXiv id or publisher link was found."),
+    },
+    ["item", "created", "alreadySaved", "lookupNote", "matches", "notes", "task", "article", "paperFound"],
+    "The saved record, exact recall matches, and the briefing task when one was started. A forwarded WeChat article is not fetched by default; its card text is parsed, and only a DOI, arXiv id or publisher link makes it a paper. Set VICBOT_WECHAT_READ_ARTICLES=1 to read the page. Prompt blocks are internal and are not returned.",
+  ),
+  UpdateSourceInput: object(
+    {
+      title: string(),
+      note: string(),
+      tags: arr(string()),
+      authors: arr(string()),
+      year: { type: ["integer", "null"] },
+      venue: string(),
+      doi: string(),
+    },
+    [],
+    "An empty string clears a text field; authors: [] and year: null clear those fields. Any metadata edit clears metadataSource and metadataFetchedAt.",
+  ),
+  PaperLookupParsed: closedObject(
+    {
+      kind: ref("PaperLookupKind"),
+      doi: string(),
+      url: string(),
+      title: string(),
+      author: string(),
+      topic: string(),
+      year: integer(),
+    },
+    ["kind"],
+  ),
+  PaperCandidate: closedObject(
+    {
+      url: string(),
+      title: string(),
+      authors: arr(string()),
+      year: nullable({ type: "integer" }),
+      venue: nullable({ type: "string" }),
+      doi: nullable({ type: "string" }),
+      kind: nullable({ type: "string" }),
+      provider: { type: "string", enum: ["openalex", "crossref", "url"] },
+      match: ref("PaperLookupKind"),
+      savedId: nullable({ type: "string" }),
+    },
+    ["url", "title", "authors", "year", "venue", "doi", "kind", "provider", "match", "savedId"],
+  ),
+  PaperLookupResult: closedObject(
+    {
+      parsed: ref("PaperLookupParsed"),
+      exact: boolean("True only for a DOI or direct URL. A title, author or topic is a search."),
+      candidates: arr(ref("PaperCandidate")),
+      providers: arr({ type: "string", enum: ["openalex", "crossref", "url"] }),
+      fetchedAt: integer(),
+      note: nullable({ type: "string" }),
+    },
+    ["parsed", "exact", "candidates", "providers", "fetchedAt", "note"],
+  ),
+  LookupInput: closedObject({ query: string("DOI, arXiv id/URL, public URL, title, “title by author”, author, or topic:…") }, ["query"]),
+  UsageTotals: closedObject(
+    {
+      input: number(),
+      output: number(),
+      cacheRead: number(),
+      cost: number(),
+      runs: integer(),
+      reportedRuns: integer(),
+      unreportedRuns: integer(),
+      unknownRuns: integer(),
+      partialRuns: integer(),
+      costUnknownRuns: integer(),
+    },
+    ["input", "output", "cacheRead", "cost", "runs", "reportedRuns", "unreportedRuns", "unknownRuns", "partialRuns", "costUnknownRuns"],
+  ),
+  UsageRoot: closedObject(
+    {
+      rootId: string(),
+      title: string(),
+      status: nullable(ref("Status")),
+      cost: number(),
+      input: number(),
+      output: number(),
+      cacheRead: number(),
+      runs: integer(),
+      unreportedRuns: integer(),
+      unknownRuns: integer(),
+      partialRuns: integer(),
+      costUnknownRuns: integer(),
+      lastEndedAt: integer(),
+    },
+    ["rootId", "title", "status", "cost", "input", "output", "cacheRead", "runs", "unreportedRuns", "unknownRuns", "partialRuns", "costUnknownRuns", "lastEndedAt"],
+  ),
+  UsageRun: closedObject(
+    {
+      id: string(),
+      taskId: string(),
+      rootId: string(),
+      title: string(),
+      harness: string(),
+      purpose: ref("RunPurpose"),
+      outcome: nullable({ type: "string" }),
+      endedAt: integer(),
+      usage: ref("Usage"),
+      reported: { type: "string", enum: ["reported", "none", "unknown"] },
+      costReported: { type: "string", enum: ["reported", "none", "unknown"] },
+      partial: boolean(),
+      issues: arr(string()),
+    },
+    ["id", "taskId", "rootId", "title", "harness", "purpose", "outcome", "endedAt", "usage", "reported", "costReported", "partial", "issues"],
+  ),
+  DailyCapView: closedObject(
+    {
+      limitUsd: nullable(number()),
+      problem: nullable(string()),
+      spentUsd: number(),
+      recordedUsd: number(),
+      heldUsd: number(),
+      reservedUsd: number(),
+      remainingUsd: nullable(number()),
+      reached: boolean(),
+      resetsAt: integer(),
+      costUnknownRuns: integer(),
+      runningRuns: integer(),
+      truncated: boolean(),
+    },
+    ["limitUsd", "problem", "spentUsd", "recordedUsd", "heldUsd", "reservedUsd", "remainingUsd", "reached", "resetsAt", "costUnknownRuns", "runningRuns", "truncated"],
+  ),
+  UsageView: closedObject(
+    {
+      asOf: integer(),
+      scope: closedObject({ rootId: nullable({ type: "string" }), title: nullable({ type: "string" }) }, ["rootId", "title"]),
+      daySince: integer(),
+      timeZone: string(),
+      basis: string(),
+      today: ref("UsageTotals"),
+      allTime: ref("UsageTotals"),
+      byRoot: arr(ref("UsageRoot")),
+      roots: integer(),
+      rootsTruncated: boolean(),
+      recent: arr(ref("UsageRun")),
+      running: integer(),
+      scannedRuns: integer(),
+      runLimit: integer(),
+      truncated: boolean(),
+      cap: ref("DailyCapView"),
+    },
+    ["asOf", "scope", "daySince", "timeZone", "basis", "today", "allTime", "byRoot", "roots", "rootsTruncated", "recent", "running", "scannedRuns", "runLimit", "truncated", "cap"],
+  ),
+  SystemHarness: closedObject(
+    {
+      id: string(),
+      name: string(),
+      available: boolean("Selectable now: probe-available and not paused by the start-failure breaker."),
+      probeAvailable: boolean("The harness command answered its probe."),
+      state: { type: "string", enum: ["ok", "degraded", "blocked", "trial"] },
+      retryAt: nullable({ type: "integer", description: "When a blocked harness may be tried again." }),
+      problem: nullable({ type: "string", description: "Last start problem, clipped for display." }),
+    },
+    ["id", "name", "available", "probeAvailable", "state", "retryAt", "problem"],
+  ),
+  SystemCounts: closedObject(
+    {
+      tasks: integer(),
+      openTasks: integer("Tasks in any non-final status, including children."),
+      conversations: integer("Root tasks, excluding merged conversations."),
+      runs: integer(),
+      runningRuns: integer(),
+      messages: integer("Visible messages; suppressed deliveries are excluded."),
+      openCards: integer(),
+      watchesArmed: integer(),
+      watchesDue: integer(),
+      watchDeliveriesPending: integer(),
+      attachments: integer(),
+      attachmentBytes: integer(),
+      library: integer(),
+    },
+    ["tasks", "openTasks", "conversations", "runs", "runningRuns", "messages", "openCards", "watchesArmed", "watchesDue", "watchDeliveriesPending", "attachments", "attachmentBytes", "library"],
+  ),
+  SystemStorage: closedObject(
+    {
+      databaseBytes: nullable({ type: "integer", description: "Null for an in-memory store or a path that is not a regular file." }),
+      walBytes: nullable({ type: "integer" }),
+      logBytes: nullable({ type: "integer", description: "Size of the active event log." }),
+      logFiles: integer("Existing active and rotated log files."),
+    },
+    ["databaseBytes", "walBytes", "logBytes", "logFiles"],
+  ),
+  SystemView: closedObject(
+    {
+      version: string(),
+      bun: string(),
+      platform: string(),
+      arch: string(),
+      pid: integer(),
+      mode: { type: "string", enum: ["development", "production"] },
+      startedAt: integer(),
+      uptimeSec: integer(),
+      time: integer(),
+      memory: closedObject({ rss: integer(), heapUsed: integer(), heapTotal: integer() }, ["rss", "heapUsed", "heapTotal"]),
+      storage: ref("SystemStorage"),
+      counts: ref("SystemCounts"),
+      harness: arr(ref("SystemHarness")),
+      dailyCap: ref("DailyCapView"),
+    },
+    ["version", "bun", "platform", "arch", "pid", "mode", "startedAt", "uptimeSec", "time", "memory", "storage", "counts", "harness", "dailyCap"],
+  ),
+  SystemLogEntry: closedObject(
+    {
+      ts: string(),
+      level: { type: "string", enum: ["info", "warn", "error"] },
+      event: string(),
+      version: nullable({ type: "string" }),
+      pid: nullable({ type: "integer" }),
+      details: {
+        type: "object",
+        description: "The allowlisted, redacted detail subset; never prompts, message text, headers or environment values.",
+        additionalProperties: { oneOf: [{ type: "string" }, { type: "number" }] },
+      },
+    },
+    ["ts", "level", "event", "version", "pid", "details"],
+  ),
+  SystemLogView: closedObject(
+    {
+      entries: arr(ref("SystemLogEntry")),
+      limit: integer(),
+      exists: boolean("False when the log file is missing or is not a regular file."),
+      truncated: boolean("Older bytes, malformed lines or the limit cut the result."),
+      malformed: integer(),
+    },
+    ["entries", "limit", "exists", "truncated", "malformed"],
+  ),
+  MarketSkill: closedObject({ id: string(), name: string(), when: string(), keywords: arr(string()), steps: arr(string()), guardrails: arr(string()) }, ["id", "name", "when", "keywords", "steps", "guardrails"]),
+  MarketSource: closedObject({ title: string(), url: string(), why: string() }, ["title", "url", "why"]),
+  MarketTool: closedObject({ name: string(), kind: ref("MarketToolKind"), url: nullable({ type: "string" }), note: string() }, ["name", "kind", "url", "note"]),
+  MarketPack: closedObject(
+    {
+      format: { type: "string", const: "vicbot.pack/1" },
+      id: string(),
+      name: string(),
+      version: string(),
+      discipline: string(),
+      summary: string(),
+      tags: arr(string()),
+      persona: closedObject({ title: string(), guidance: arr(string()) }, ["title", "guidance"]),
+      skills: arr(ref("MarketSkill")),
+      sources: arr(ref("MarketSource")),
+      tools: arr(ref("MarketTool")),
+      cautions: arr(string()),
+    },
+    ["format", "id", "name", "version", "discipline", "summary", "tags", "persona", "skills", "sources", "tools", "cautions"],
+  ),
+  MarketInstall: object(
+    {
+      pack: ref("MarketPack"),
+      origin: ref("MarketOrigin"),
+      source: string(),
+      digest: string(),
+      enabled: boolean(),
+      installedAt: integer(),
+      updatedAt: integer(),
+    },
+    ["pack", "origin", "source", "digest", "enabled", "installedAt", "updatedAt"],
+  ),
+  MarketEntry: object(
+    {
+      pack: ref("MarketPack"),
+      origin: ref("MarketOrigin"),
+      source: string(),
+      digest: string(),
+      installed: { oneOf: [ref("MarketInstall"), { type: "null" }] },
+      updateAvailable: boolean(),
+      availableInCatalog: boolean(),
+    },
+    ["pack", "origin", "source", "digest", "installed", "updateAvailable", "availableInCatalog"],
+  ),
+  MarketView: object(
+    {
+      packs: arr(ref("MarketEntry")),
+      disciplines: arr(closedObject({ discipline: string(), count: integer() }, ["discipline", "count"])),
+      installed: integer(),
+      enabled: integer(),
+      problems: arr(closedObject({ source: string(), problem: string() }, ["source", "problem"])),
+    },
+    ["packs", "disciplines", "installed", "enabled", "problems"],
+  ),
+  MarketEnableInput: closedObject({ enabled: boolean() }, ["enabled"]),
+  MarketInstallResult: object({ install: ref("MarketInstall"), market: ref("MarketView") }, ["install", "market"]),
+  MarketRemoveResult: object({ removed: boolean(), market: ref("MarketView") }, ["removed", "market"]),
+  Watch: object(
+    {
+      id: integer(),
+      goal: string(),
+      cadence: ref("WatchCadence"),
+      atMinute: integer("Local wall-clock minutes after midnight, 0..1439."),
+      weekday: nullable({ type: "integer" }),
+      status: { type: "string", enum: ["armed", "paused"] },
+      delivery: ref("WatchDelivery"),
+      nextAt: integer(),
+      lastRunAt: nullable({ type: "integer" }),
+      lastTaskId: nullable({ type: "string" }),
+      lastNote: nullable({ type: "string" }),
+      createdAt: integer(),
+      updatedAt: integer(),
+    },
+    ["id", "goal", "cadence", "atMinute", "weekday", "status", "delivery", "nextAt", "lastRunAt", "lastTaskId", "lastNote", "createdAt", "updatedAt"],
+  ),
+  WatchChange: closedObject(
+    {
+      previousTaskId: string(),
+      previousAt: integer(),
+      currentTaskId: string(),
+      currentAt: integer(),
+      newCount: integer(),
+      droppedCount: integer(),
+      commonCount: integer(),
+      newSources: arr(string()),
+      droppedSources: arr(string()),
+      coverageBefore: number(),
+      coverageAfter: number(),
+      claimsBefore: integer(),
+      claimsAfter: integer(),
+      summary: string(),
+    },
+    ["previousTaskId", "previousAt", "currentTaskId", "currentAt", "newCount", "droppedCount", "commonCount", "newSources", "droppedSources", "coverageBefore", "coverageAfter", "claimsBefore", "claimsAfter", "summary"],
+  ),
+  WatchView: object({ ...({} as Record<string, unknown>), change: { oneOf: [ref("WatchChange"), { type: "null" }] } }, ["change"], "A Watch plus the diff between its two most recent completed runs."),
+  WatchList: closedObject({ watches: arr(ref("WatchView")), timeZone: string(), timeZoneOffset: integer() }, ["watches", "timeZone", "timeZoneOffset"]),
+  NewWatchInput: object(
+    {
+      goal: string(),
+      cadence: ref("WatchCadence"),
+      at: string("Local time HH:MM."),
+      weekday: { oneOf: [{ type: "integer", minimum: 0, maximum: 6 }, { type: "string" }], description: "0=Sunday..6=Saturday, or an English weekday name; weekly only." },
+      delivery: ref("WatchDelivery"),
+    },
+    ["goal", "at"],
+  ),
+  WatchDeliveryInput: closedObject({ delivery: ref("WatchDelivery") }, ["delivery"]),
+  WatchSourceMemoryEntry: closedObject(
+    {
+      url: string(),
+      seen: integer(),
+      missed: integer(),
+      firstTaskId: string(),
+      firstAt: integer(),
+      lastTaskId: string(),
+      lastAt: integer(),
+      current: boolean(),
+      newThisRun: boolean(),
+      returned: boolean(),
+    },
+    ["url", "seen", "missed", "firstTaskId", "firstAt", "lastTaskId", "lastAt", "current", "newThisRun", "returned"],
+  ),
+  WatchSourceMemory: object(
+    {
+      runs: integer(),
+      distinct: integer(),
+      recurring: integer(),
+      currentCount: integer(),
+      absentCount: integer(),
+      returnedCount: integer(),
+      newCount: integer(),
+      sources: arr(ref("WatchSourceMemoryEntry")),
+      truncated: boolean(),
+      summary: string(),
+    },
+    ["runs", "distinct", "recurring", "currentCount", "absentCount", "returnedCount", "newCount", "sources", "truncated", "summary"],
+  ),
+  Attachment: object(
+    {
+      id: string(),
+      name: string(),
+      mime: string(),
+      bytes: integer(),
+      status: ref("AttachmentStatus"),
+      pages: nullable({ type: "integer" }),
+      textChars: integer(),
+      textTruncated: boolean(),
+      createdAt: integer(),
+      taskId: nullable({ type: "string" }),
+      rootId: nullable({ type: "string" }),
+      error: nullable({ type: "string" }),
+      updatedAt: integer(),
+    },
+    ["id", "name", "mime", "bytes", "status", "pages", "textChars", "textTruncated", "createdAt", "taskId", "rootId", "error", "updatedAt"],
+  ),
+  AttachmentHit: object(
+    {
+      id: string(),
+      name: string(),
+      mime: string(),
+      bytes: integer(),
+      status: ref("AttachmentStatus"),
+      pages: nullable({ type: "integer" }),
+      textChars: integer(),
+      textTruncated: boolean(),
+      createdAt: integer(),
+      taskId: nullable({ type: "string" }),
+      rootId: nullable({ type: "string" }),
+      error: nullable({ type: "string" }),
+      updatedAt: integer(),
+      snippet: arr(closedObject({ text: string(), hit: boolean() }, ["text", "hit"])),
+      rank: number(),
+    },
+    ["id", "name", "mime", "bytes", "status", "pages", "textChars", "textTruncated", "createdAt", "taskId", "rootId", "error", "updatedAt", "snippet", "rank"],
+  ),
+  AttachmentListView: closedObject(
+    { items: arr(ref("Attachment")), total: integer(), bytes: integer(), textChars: integer(), cap: integer(), maxBytes: integer(), maxTextChars: integer() },
+    ["items", "total", "bytes", "textChars", "cap", "maxBytes", "maxTextChars"],
+  ),
+  AttachmentsView: closedObject({ taskId: string(), rootId: string(), attachments: arr(ref("Attachment")), truncated: boolean(), cap: integer() }, ["taskId", "rootId", "attachments", "truncated", "cap"]),
+  AttachmentSearchView: closedObject({ query: string(), items: arr(ref("AttachmentHit")), truncated: boolean(), note: nullable({ type: "string" }) }, ["query", "items", "truncated", "note"]),
+  AttachmentUpload: closedObject({ attachment: ref("Attachment") }, ["attachment"]),
+  Device: closedObject({ id: string(), name: string(), scope: ref("Scope"), createdAt: integer(), lastSeen: nullable({ type: "integer" }), revoked: boolean() }, ["id", "name", "scope", "createdAt", "lastSeen", "revoked"]),
+  TemplateRow: object(
+    {
+      role: ref("Role"),
+      version: integer(),
+      hash: string(),
+      status: ref("TemplateStatus"),
+      protocol: string(),
+      policy: string(),
+      parent: nullable({ type: "integer" }),
+      runs: integer(),
+      passes: integer(),
+      createdAt: integer(),
+      note: nullable({ type: "string" }),
+      generation: integer(),
+    },
+    ["role", "version", "hash", "status", "protocol", "policy", "parent", "runs", "passes", "createdAt", "note"],
+  ),
+  Preview: object(
+    {
+      route: nullable(ref("Route")),
+      effort: ref("Effort"),
+      shape: ref("Shape"),
+      designated: nullable({ type: "string" }),
+      confidence: number(),
+      reason: string(),
+      web: boolean(),
+      text: string(),
+      research: boolean(),
+      idea: boolean(),
+      /** The harness intake would select for this route, effort, shape and web need; null when none serves it. */
+      harness: nullable(string()),
+      frame: closedObject({ decision: { type: "string", enum: ["continue", "new", "ack"] }, taskId: string(), reason: ref("FrameReason"), confidence: number(), alt: nullable({ type: "string" }) }, ["decision", "taskId", "reason", "confidence", "alt"]),
+      packs: arr(closedObject({ id: string(), name: string(), version: string(), skills: arr(string()) }, ["id", "name", "version", "skills"])),
+      attachments: { oneOf: [closedObject({ count: integer(), names: arr(string()) }, ["count", "names"]), { type: "null" }] },
+    },
+    ["route", "effort", "shape", "designated", "confidence", "reason", "web", "text", "research", "idea", "harness", "frame", "packs", "attachments"],
+  ),
+  Say: closedObject({ ts: integer(), from: string(), to: string(), text: string(), tone: { type: "string", enum: ["plain", "ok", "bad", "ask"] }, taskId: string() }, ["ts", "from", "to", "text", "tone", "taskId"]),
+  RosterEntry: object(
+    {
+      taskId: string(),
+      key: string(),
+      name: string(),
+      role: { type: "string", enum: ["conversation", "part", "handoff"] },
+      title: string(),
+      route: nullable({ type: "string" }),
+      harness: nullable({ type: "string" }),
+      status: ref("Status"),
+      activity: { type: "string", enum: ["running", "queued", "idle"] },
+      purpose: nullable({ type: "string" }),
+      lastStep: nullable({ type: "string" }),
+      lastAt: nullable({ type: "integer" }),
+      conclusion: nullable({ type: "string" }),
+      openCards: integer(),
+    },
+    ["taskId", "key", "name", "role", "title", "route", "harness", "status", "activity", "purpose", "lastStep", "lastAt", "conclusion", "openCards"],
+  ),
+  Need: object(
+    {
+      key: string(),
+      taskId: string(),
+      cardId: nullable({ type: "string" }),
+      source: { type: "string", enum: ["card", "status"] },
+      label: string(),
+      who: string(),
+      title: string(),
+      detail: string(),
+      since: integer(),
+      important: boolean(),
+      position: number(),
+    },
+    ["key", "taskId", "cardId", "source", "label", "who", "title", "detail", "since", "important", "position"],
+  ),
+  Part: closedObject({ id: string(), key: string(), title: string(), route: nullable({ type: "string" }), harness: nullable({ type: "string" }), status: ref("Status"), lead: nullable({ type: "string" }) }, ["id", "key", "title", "route", "harness", "status", "lead"]),
+  Board: object(
+    {
+      goal: string(),
+      status: ref("Status"),
+      route: nullable({ type: "string" }),
+      effort: string(),
+      owner: nullable({ type: "string" }),
+      bots: arr(string()),
+      roster: arr(ref("RosterEntry")),
+      needs: arr(ref("Need")),
+      truncated: boolean(),
+      doneWhen: arr(string()),
+      parts: arr(ref("Part")),
+      findings: arr(closedObject({ from: string(), taskId: string(), text: string() }, ["from", "taskId", "text"])),
+      files: arr(string()),
+      open: arr(string()),
+      checks: arr(closedObject({ taskId: string(), id: string(), ok: boolean(), detail: string(), attempt: integer() }, ["taskId", "id", "ok", "detail", "attempt"])),
+      packs: arr(closedObject({ id: string(), name: string(), version: string(), selectedVersion: string(), skills: arr(string()) }, ["id", "name", "version", "selectedVersion", "skills"])),
+      budget: closedObject({ used: ref("Budget"), limit: ref("Budget") }, ["used", "limit"]),
+    },
+    ["goal", "status", "route", "effort", "owner", "bots", "roster", "needs", "truncated", "doneWhen", "parts", "findings", "files", "open", "checks", "packs", "budget"],
+  ),
+  Team: closedObject({ rootId: string(), discussion: arr(ref("Say")), board: ref("Board") }, ["rootId", "discussion", "board"]),
+  EventRequest: {
+    description:
+      "The single write endpoint. Every variant accepts an optional `id`; a repeated id from the same device returns the stored prior result without running the action again. Content-Type must contain application/json.",
+    oneOf: [
+      closedObject({ type: { const: "say" }, id: string(), text: string(), taskId: string(), context: string(), fresh: boolean(), quote: ref("QuoteInput"), route: ref("Route"), effort: ref("Effort"), cwd: string(), mode: ref("Mode"), interrupt: boolean(), attachments: arr(string()), browser: boolean(), browserMode: { type: "string", enum: ["headless", "headful"] }, snapshot: boolean("Capture the target task's working folder before its next worker run. On a new task it sets the choice; on an existing one it switches it on or off.") }, ["type", "text"]),
+      closedObject({ type: { const: "reframe" }, id: string(), rowId: integer(), to: string("A conversation id, or new.") }, ["type", "rowId", "to"]),
+      closedObject({ type: { const: "route" }, id: string(), taskId: string(), route: ref("Route") }, ["type", "taskId", "route"]),
+      closedObject({ type: { const: "cancel" }, id: string(), taskId: string() }, ["type", "taskId"]),
+      closedObject({ type: { const: "withdraw" }, id: string(), noteId: string() }, ["type", "noteId"]),
+      closedObject({ type: { const: "contract" }, id: string(), taskId: string(), contract: ref("Contract") }, ["type", "taskId", "contract"]),
+      closedObject({ type: { const: "trust" }, id: string(), taskId: string(), trust: ref("Trust") }, ["type", "taskId"]),
+      closedObject({ type: { const: "snapshot" }, id: string(), taskId: string(), enabled: boolean("On captures before future worker runs; off disables them.") }, ["type", "taskId", "enabled"]),
+      closedObject({ type: { const: "answer" }, id: string(), cardId: string(), option: nullable({ type: "string" }), text: nullable({ type: "string" }) }, ["type", "cardId"]),
+      closedObject({ type: { const: "decision-add" }, id: string(), title: string(), detail: string(), options: arr(string()) }, ["type", "title"]),
+      closedObject({ type: { const: "decision-important" }, id: string(), key: string(), important: boolean() }, ["type", "key"]),
+      closedObject({ type: { const: "decision-move" }, id: string(), key: string(), dir: { type: "string", enum: ["up", "down"] } }, ["type", "key", "dir"]),
+      closedObject({ type: { const: "decision-decide" }, id: string(), key: string(), decision: string() }, ["type", "key", "decision"]),
+      closedObject({ type: { const: "decision-dismiss" }, id: string(), key: string() }, ["type", "key"]),
+      closedObject({ type: { const: "preview" }, id: string(), text: string(), quote: ref("QuoteInput"), attachments: arr(string()), route: ref("Route"), effort: ref("Effort"), context: string(), fresh: boolean() }, ["type", "text"]),
+      closedObject({ type: { const: "profile" }, id: string(), text: string() }, ["type"]),
+      closedObject({ type: { const: "keeper" }, id: string() }, ["type"]),
+    ],
+  },
+  EventResponse: {
+    type: "object",
+    additionalProperties: true,
+    description:
+      "The action's result. say/reframe may return {task?, note?, row?}; route/cancel/contract/trust/snapshot return the affected task or note; answer returns the answered card; decision actions return queue rows; preview returns Preview; profile returns {text}; keeper returns a report of archived tasks, contradictions, tuning work and the self-review task (or why none started).",
+  },
+  HarnessReload: closedObject(
+    {
+      reloadedAt: integer(),
+      harness: arr(ref("Harness")),
+      harnesses: { ...arr(ref("Harness")), deprecated: true, description: "Pre-rename alias of `harness`; the same array. New clients read `harness`." },
+      mapping: { type: "object", additionalProperties: { type: ["string", "null"] } },
+    },
+    ["reloadedAt", "harness", "mapping"],
+  ),
+  HarnessToggle: closedObject(
+    {
+      id: string(),
+      disabled: { ...arr(string()), description: "Every disabled harness id after the change." },
+      added: { ...arr(string()), description: "Ids loaded by the hot reload." },
+      removed: { ...arr(string()), description: "Ids unloaded by the hot reload." },
+      pending: { ...arr(string()), description: "User plugins waiting for a plugin card before they load." },
+      harness: arr(ref("Harness")),
+      harnesses: { ...arr(ref("Harness")), deprecated: true, description: "Pre-rename alias of `harness`; the same array." },
+      mapping: { type: "object", additionalProperties: { type: ["string", "null"] } },
+    },
+    ["id", "disabled", "added", "removed", "pending", "harness", "mapping"],
+  ),
+  TelemetryStatus: closedObject(
+    {
+      enabled: { type: ["boolean", "null"], description: "The person's answer; null until asked." },
+      active: boolean("True when a report will be sent: enabled, a destination is configured and no environment opt-out is set."),
+      blocked: boolean("DO_NOT_TRACK=1 or VICBOT_TELEMETRY=0 is set; nothing is sent whatever the answer."),
+      configured: boolean("A telemetry endpoint or custom sink exists."),
+      installId: string("A random id made on this host; not derived from hardware or accounts."),
+      lastSentAt: nullable(integer()),
+    },
+    ["enabled", "active", "blocked", "configured", "installId", "lastSentAt"],
+  ),
+  TelemetryView: object(
+    {
+      enabled: { type: ["boolean", "null"] },
+      active: boolean(),
+      blocked: boolean(),
+      configured: boolean(),
+      installId: string(),
+      lastSentAt: nullable(integer()),
+      preview: object({}, [], "The exact report that would be sent next (schema 1): counts, versions, built-in harness ids and model names only."),
+    },
+    ["enabled", "active", "preview"],
+  ),
+  PairCode: closedObject({ code: string(), expiresAt: integer("Epoch milliseconds; codes are single-use and expire after five minutes.") }, ["code", "expiresAt"]),
+  PairInput: closedObject({ code: string(), name: string() }, ["code"]),
+  PairResult: closedObject({ device: ref("Device"), token: string("Shown once. store it as a secret; only its SHA-256 hash is kept on the host.") }, ["device", "token"]),
+  PairCodeInput: closedObject({ scope: ref("Scope") }, []),
+  Profile: closedObject({ text: string() }, ["text"]),
+  MemoryNote: closedObject(
+    { key: string(), subject: string(), source: string(), updated: string(), chars: integer(), chunks: integer(), excerpt: string() },
+    ["key", "subject", "source", "updated", "chars", "chunks", "excerpt"],
+  ),
+  MemoryIndex: closedObject(
+    {
+      backend: { const: "sqlite-fts5" },
+      status: { type: "string", enum: ["fresh", "unavailable"] },
+      notes: integer(),
+      chunks: integer(),
+      fingerprint: nullable(string()),
+    },
+    ["backend", "status", "notes", "chunks", "fingerprint"],
+  ),
+  MemoryChunking: closedObject({ maxChars: integer(), overlap: integer() }, ["maxChars", "overlap"]),
+  MemoryRetrieval: closedObject({ exact: string(), content: string(), fallback: string(), rebuild: string() }, ["exact", "content", "fallback", "rebuild"]),
+  MemoryView: closedObject(
+    { catalog: string(), notes: arr(ref("MemoryNote")), index: ref("MemoryIndex"), chunking: ref("MemoryChunking"), retrieval: ref("MemoryRetrieval"), truncated: boolean() },
+    ["catalog", "notes", "index", "chunking", "retrieval", "truncated"],
+  ),
+  MemoryHit: closedObject(
+    { key: string(), subject: string(), source: string(), updated: string(), whole: boolean(), ord: integer(), chunks: integer(), why: string(), excerpt: string() },
+    ["key", "subject", "source", "updated", "whole", "ord", "chunks", "why", "excerpt"],
+  ),
+  MemorySearch: closedObject({ query: string(), hits: arr(ref("MemoryHit")), index: ref("MemoryIndex") }, ["query", "hits", "index"]),
+  Removed: closedObject({ removed: boolean() }, ["removed"]),
+};
+
+// WatchView is Watch plus change. Express the inheritance without relying on allOf in generated clients.
+{
+  const watch = schemas.Watch as { properties: Record<string, unknown>; required: string[] };
+  const view = schemas.WatchView as { properties: Record<string, unknown>; required: string[] };
+  const change = view.properties.change;
+  view.properties = { ...watch.properties, change };
+  view.required = [...watch.required, "change"];
+}
+
+const SCOPE_TEXT: Record<RouteScope, string> = {
+  open: "No device token is required. The Host allowlist and the non-GET Origin rule still apply.",
+  paired: "Any paired device may call this route, including a notify-scope device.",
+  standard: "Requires a standard or full-scope device.",
+  full: "Requires a full-scope device.",
+};
+
+const SECURITY = [{ bearerAuth: [] }, { queryToken: [] }];
+
+interface QuerySpec {
+  name: string;
+  schema: Record<string, unknown>;
+  required?: boolean;
+  description?: string;
+}
+
+interface BodySpec {
+  schema?: string;
+  description?: string;
+  example?: unknown;
+  contentType?: string;
+}
+
+interface ResponseSpec {
+  schema?: string | Record<string, unknown>;
+  description?: string;
+  example?: unknown;
+  contentType?: string;
+  fileTypes?: string[];
+  sse?: boolean;
+}
+
+interface OperationSpec {
+  summary: string;
+  description?: string;
+  tag: string;
+  query?: QuerySpec[];
+  header?: QuerySpec[];
+  body?: BodySpec;
+  response?: ResponseSpec;
+  errors?: number[];
+  scopeNote?: string;
+}
+
+const ok = (schema?: string, description = "OK", example?: unknown): ResponseSpec => ({ schema, description, example });
+
+/** Exported for the contract test: every key must match one served route, and no served route may lack one. */
+export const OPERATIONS: Record<string, OperationSpec> = {
+  "GET /healthz": {
+    summary: "Liveness probe",
+    description: "For service managers and phones checking whether the daemon is up. Reveals no private data.",
+    tag: "system",
+    response: ok("Health", "The daemon is up.", { ok: true, version: VERSION, pid: 12345, uptimeSec: 3600, busy: 0 }),
+  },
+  "GET /v1/openapi.json": {
+    summary: "This OpenAPI document",
+    description: "The contract is generated from the daemon's live route table and operation metadata. It is open so a client project can generate types before pairing; it contains no conversation data.",
+    tag: "system",
+    response: { description: "An OpenAPI 3.1 document.", contentType: "application/json" },
+    errors: [400],
+  },
+  "GET /v1/meta": {
+    summary: "Daemon, device, harness and capability metadata",
+    description: "Read this before showing capability-dependent controls. `capabilities` is additive: a client must hide a control when a capability is absent or false.",
+    tag: "system",
+    response: ok("Meta"),
+  },
+  "GET /v1/browser": {
+    summary: "Open browser sessions",
+    description: "Lists the task sessions the daemon is holding. It never returns a grant token, a cookie or a profile path. A session survives between runs of the same task, so a sign-in is not repeated every turn.",
+    tag: "browser",
+    response: ok("BrowserView", "The capability and its sessions.", { enabled: true, maxSessions: 3, sessions: [{ taskId: "t_0123456789", headful: false, url: "https://example.com/", openedAt: 1730000000000, lastUsed: 1730000001000 }] }),
+  },
+  "POST /v1/browser/{action}": {
+    summary: "Drive a task's browser",
+    description: "One action per call: open, snapshot, click, fill, select, press, wait, back, reload, screenshot, switch, status, close or reset. A harness sends the per-run `x-vicbot-browser` grant token that the daemon put in its environment; a paired device may instead send its bearer token and name a taskId in the body. The task's trust decides whether the session may act or only read. Every action is written to the task as a tool event, and a navigation is also recorded as a source. Only public http(s) URLs are allowed; local and private hosts are refused, and a navigation host is resolved before the page loads. A browser session keeps cookies for its own task only.",
+    tag: "browser",
+    body: { schema: "BrowserActionInput", example: { taskId: "t_0123456789", url: "https://example.com/" } },
+    response: ok("BrowserResult", "The action result and a fresh page snapshot where one applies.", {
+      ok: true,
+      action: "snapshot",
+      text: "# Example Domain\nhttps://example.com/\nMode: act — this session can click and type.\n\n## Page text\nThis domain is for use in illustrative examples.",
+      url: "https://example.com/",
+      title: "Example Domain",
+      refs: 1,
+      truncated: false,
+    }),
+    errors: [404],
+  },
+  "POST /v1/tasks/{id}/browser": {
+    summary: "Enable or disable a task's browser",
+    description: "The person's per-task switch. Enabling it lets worker runs for this task use the daemon-held browser; the task's trust still decides whether a run may click and type or only read. Disabling revokes live grants and closes the session but keeps the task's browser profile. Standard scope.",
+    tag: "browser",
+    body: { schema: "BrowserSetting", example: { enabled: true, mode: "headless" } },
+    response: ok("BrowserSettingResult"),
+    errors: [404],
+  },
+  "POST /v1/harness/reload": {
+    summary: "Rescan and re-probe harness plugins",
+    description: "Rebuilds the harness registry from manifests and publishes it atomically. The probes execute third-party commands with inherited credentials, so this needs full scope.",
+    tag: "harness",
+    response: ok("HarnessReload", "The refreshed registry and route mapping.", { reloadedAt: 1730000000000, harness: [], harnesses: [], mapping: {} }),
+  },
+  "POST /v1/harness/{id}/disable": {
+    summary: "Stop loading a harness",
+    description: "Adds the id to the disabled list in harness-state.json and hot-reloads. Built-ins can be disabled too. Running tasks keep the adapter they started with; new selections fail over. Full scope.",
+    tag: "harness",
+    response: ok("HarnessToggle"),
+  },
+  "POST /v1/harness/{id}/enable": {
+    summary: "Load a disabled harness again",
+    description: "Removes the id from the disabled list and hot-reloads. A user plugin whose current form was never allowed opens a plugin card instead of loading. Full scope.",
+    tag: "harness",
+    response: ok("HarnessToggle"),
+  },
+  "GET /v1/telemetry": {
+    summary: "Usage statistics status and preview",
+    description: "The stored answer, whether a report will be sent, and the exact next report. Reports carry counts, versions, built-in harness ids and model names only; never message text, prompts, titles, paths, device names or keys. Full scope.",
+    tag: "system",
+    response: ok("TelemetryView"),
+  },
+  "POST /v1/telemetry/enable": {
+    summary: "Send anonymous usage statistics",
+    description: "Records consent. At most one report a day is sent while an endpoint is configured and no environment opt-out is set. Full scope.",
+    tag: "system",
+    response: ok("TelemetryStatus"),
+  },
+  "POST /v1/telemetry/disable": {
+    summary: "Stop sending usage statistics",
+    description: "Records the refusal; nothing more is sent. Full scope.",
+    tag: "system",
+    response: ok("TelemetryStatus"),
+  },
+  "GET /v1/stream": {
+    summary: "Server-sent events",
+    description:
+      "Opens a `text/event-stream`. The stream starts with `: ready`, then replays up to 500 missed thread rows when `cursor` is non-zero, then forwards live BusMessage frames. Heartbeat comment `: ping` every 15 seconds. There is no SSE `event:` or `id:` field; every frame is a default message event containing a JSON BusMessage. Reconnect with the last thread-row id as `cursor`; task, card, note, decision and attachment state must be refetched after a gap.",
+    tag: "thread",
+    query: [
+      { name: "cursor", schema: { type: "integer", minimum: 0 }, description: "Last thread-row id already seen. 0 or absent means no replay." },
+    ],
+    response: { sse: true, description: "BusMessage frames. A frame is `data: <json>\\n\\n`; comments are ignored by EventSource." },
+  },
+  "GET /v1/thread": {
+    summary: "Thread rows after a cursor",
+    description: "Returns up to 300 rows in ascending id order. Poll for gaps or use /v1/stream; pass the last row id you saw as `after`. `cursor` belongs to the SSE replay, not to this route.",
+    tag: "thread",
+    query: [{ name: "after", schema: { type: "integer", minimum: 0 }, description: "Return rows with id greater than this." }],
+    response: { schema: arr(ref("ThreadRow")), description: "An array of ThreadRow." },
+  },
+  "GET /v1/search": {
+    summary: "Search conversations and messages locally",
+    description:
+      "SQLite FTS5 with the trigram tokenizer over root conversations (title and goal) and message text. Every whitespace-separated term must match; up to 8 terms are used and the query is 2–200 characters. Terms of three or more characters match substrings through the index, including Chinese, Japanese and Korean character runs. A query containing a shorter term uses a bounded local substring scan instead, because the trigram index cannot match it; the `note` says so. Suppressed thread rows are excluded. Snippets are plain parts with a `hit` flag, never HTML. Read-only and open to paired devices.",
+    tag: "thread",
+    query: [
+      { name: "q", schema: { type: "string", minLength: 2, maxLength: 200 }, required: true, description: "Search terms." },
+      { name: "limit", schema: { type: "integer", minimum: 1, maximum: 25 }, description: "Per-group result bound; default 10." },
+    ],
+    response: ok("SearchView"),
+    errors: [400],
+  },
+  "GET /v1/thread/{id}/context": {
+    summary: "A bounded window around one message",
+    description:
+      "Returns the message, up to `before` older and `after` newer messages from the same conversation (default 30 each, maximum 100), plus the tasks needed to resolve the conversation. Suppressed rows are omitted. `hasOlder` and `hasNewer` say whether the conversation continues beyond the window; `olderId` and `newerId` name the adjacent messages, so a client holding that row knows the view is contiguous there. This is how a client opens an older search hit that is not in the newest 300 thread rows. Read-only and open to paired devices.",
+    tag: "thread",
+    query: [
+      { name: "before", schema: { type: "integer", minimum: 0, maximum: 100 }, description: "Older rows to include; default 30." },
+      { name: "after", schema: { type: "integer", minimum: 0, maximum: 100 }, description: "Newer rows to include; default 30." },
+    ],
+    response: ok("ThreadContextView"),
+    errors: [400, 404],
+  },
+  "GET /v1/tasks": {
+    summary: "Recent conversations",
+    description: "Up to 300 tasks ordered by last update, newest first.",
+    tag: "tasks",
+    response: { schema: arr(ref("Task")), description: "An array of Task." },
+  },
+  "GET /v1/usage": {
+    summary: "Recorded spend across every conversation",
+    description: "Read-only. Running runs are counted but excluded from totals until they end. Missing cost is labeled, never treated as zero.",
+    tag: "usage",
+    response: ok("UsageView"),
+  },
+  "GET /v1/system": {
+    summary: "Daemon health, storage and queue counts",
+    description:
+      "A read-only operational summary: runtime identity and uptime, memory, database/WAL/log sizes, live record counts, harness probe and breaker state, and today's host-wide spend guard. Counts are exact reads of what is stored, not a claim about content quality. It carries no absolute paths, environment values, prompts, message text or tokens.",
+    tag: "system",
+    response: ok("SystemView", "A read-only operational summary.", {
+      version: "1.0.0",
+      bun: "1.4.2",
+      platform: "darwin",
+      arch: "arm64",
+      pid: 4321,
+      mode: "production",
+      startedAt: 1730000000000,
+      uptimeSec: 3600,
+      time: 1730003600000,
+      memory: { rss: 118000000, heapUsed: 42000000, heapTotal: 61000000 },
+      storage: { databaseBytes: 5242880, walBytes: 32768, logBytes: 8192, logFiles: 1 },
+      counts: {
+        tasks: 24,
+        openTasks: 3,
+        conversations: 6,
+        runs: 51,
+        runningRuns: 1,
+        messages: 180,
+        openCards: 2,
+        watchesArmed: 1,
+        watchesDue: 0,
+        watchDeliveriesPending: 0,
+        attachments: 4,
+        attachmentBytes: 1048576,
+        library: 12,
+      },
+      harness: [{ id: "null", name: "Null harness", available: true, probeAvailable: true, state: "ok", retryAt: null, problem: null }],
+      dailyCap: {
+        limitUsd: 5,
+        problem: null,
+        spentUsd: 1.25,
+        recordedUsd: 1.25,
+        heldUsd: 0,
+        reservedUsd: 0,
+        remainingUsd: 3.75,
+        reached: false,
+        resetsAt: 1730073600000,
+        costUnknownRuns: 0,
+        runningRuns: 0,
+        truncated: false,
+      },
+    }),
+  },
+  "GET /v1/system/logs": {
+    summary: "Recent sanitized daemon events",
+    description:
+      "Newest-first records from the active JSONL event log, bounded to the newest 256 KiB and at most 200 records. The log stores an allowlisted detail subset and is redacted at write time, and each record is redacted again when read. Malformed lines are counted, never returned. Needs a full-scope device; older rotated files are not read.",
+    tag: "system",
+    query: [{ name: "limit", schema: { type: "integer", minimum: 1, maximum: 200 }, description: "Records to return; default 50." }],
+    response: ok("SystemLogView", "Recent sanitized event records.", {
+      entries: [
+        {
+          ts: "2026-11-29T07:00:00.000Z",
+          level: "info",
+          event: "daemon.started",
+          version: "1.0.0",
+          pid: 4321,
+          details: { version: "1.0.0", count: 1 },
+        },
+      ],
+      limit: 50,
+      exists: true,
+      truncated: false,
+      malformed: 0,
+    }),
+    errors: [400],
+  },
+  "GET /v1/tasks/{id}": {
+    summary: "One conversation's full detail",
+    description: "Returns the task, its runs, stored events, checks, notes, cards, sessions, children, parent and the newest 100 ledger rows.",
+    tag: "tasks",
+    response: ok("TaskDetail"),
+    errors: [404],
+  },
+  "GET /v1/tasks/{id}/snapshots/{runId}": {
+    summary: "One run's workspace capture",
+    description: "The paths, kinds, sizes and modes captured before the run, plus the change list observed after it. File contents and hashes stay on the daemon. A change list is evidence of a difference, not proof the harness made every edit. Returns 404 when the run has no capture or its manifest is missing.",
+    tag: "tasks",
+    response: ok("SnapshotDetail", "The capture and its observed changes.", {
+      snapshot: {
+        id: "t4b951f2f78-r7c2a91d0e33",
+        taskId: "t4b951f2f78",
+        runId: "r7c2a91d0e33",
+        cwd: "/home/me/project",
+        createdAt: 1730000000000,
+        complete: true,
+        files: 1,
+        dirs: 0,
+        bytes: 6,
+        excluded: 0,
+        skipped: 0,
+        changes: { observedAt: 1730000001000, complete: true, reason: null, added: 1, modified: 0, deleted: 0, paths: [{ path: "note.txt", kind: "added" }], truncated: false },
+      },
+      id: "t4b951f2f78-r7c2a91d0e33",
+      taskId: "t4b951f2f78",
+      runId: "r7c2a91d0e33",
+      cwd: "/home/me/project",
+      createdAt: 1730000000000,
+      complete: true,
+      bytes: 6,
+      files: [{ path: "keep.txt", kind: "file", size: 6, mode: 420 }],
+      filesTruncated: false,
+      dirs: [],
+      dirsTruncated: false,
+      skipped: [],
+      excluded: [],
+      pathsTruncated: false,
+    }),
+    errors: [404],
+  },
+  "GET /v1/tasks/{id}/snapshots/{runId}/restore": {
+    summary: "Read-only restore preview",
+    description: "Compares a capture with the working folder now and reports the writes, deletes, new and removed directories a restore would need. Every content blob a write would use is checked against its manifest hash; an incomplete capture, a moved folder, a special file, a conflicting excluded directory or an unusable blob is a blocker. Nothing is written. Applying a restore is not implemented.",
+    tag: "tasks",
+    response: ok("RestorePreview", "The plan and its blockers; no files changed.", {
+      taskId: "t4b951f2f78",
+      runId: "r7c2a91d0e33",
+      capture: { cwd: "/home/me/project", createdAt: 1730000000000, files: 1, dirs: 0, bytes: 6 },
+      observedAt: 1730000001000,
+      complete: true,
+      blockers: [],
+      actions: { write: 1, delete: 1, mkdir: 0, rmdir: 0, keep: 0, unchanged: 0 },
+      paths: [
+        { path: "note.txt", action: "delete", kind: "file" },
+        { path: "keep.txt", action: "write", kind: "file" },
+      ],
+      truncated: false,
+      blobs: { checked: 1, ok: 1, bytes: 6, issues: [], issueCount: 0 },
+      note: "Read-only preview. Nothing in the working folder was changed. Applying a restore is not implemented yet.",
+    }),
+    errors: [404, 409, 429, 503],
+  },
+  "GET /v1/tasks/{id}/usage": {
+    summary: "Recorded spend for one conversation tree",
+    description: "The same UsageView scoped to the task's root conversation.",
+    tag: "usage",
+    response: ok("UsageView"),
+    errors: [404],
+  },
+  "GET /v1/tasks/{id}/team": {
+    summary: "Discussion and shared board",
+    description: "Read from the record; this never calls a model. Agent conclusions are claims, not evidence.",
+    tag: "tasks",
+    response: ok("Team"),
+    errors: [404],
+  },
+  "GET /v1/tasks/{id}/sources": {
+    summary: "Observed and reported source ledger",
+    description: "URLs observed in the conversation tree, deduplicated and labeled. This is not a fetch log: an observed URL does not prove the page was read, and a harness-reported fetch remains unverified.",
+    tag: "research",
+    response: ok("SourcesView"),
+    errors: [404],
+  },
+  "GET /v1/tasks/{id}/citations": {
+    summary: "Claim-level citation extraction",
+    description: "Reads the conversation's final answer and attaches URLs and [n] markers to the sentence where they appear. It does not judge entailment.",
+    tag: "research",
+    response: ok("CitationView"),
+    errors: [404],
+  },
+  "GET /v1/tasks/{id}/evidence": {
+    summary: "Evidence bundle, bibliography or reading copy",
+    description: "JSON is the default. `format=md`, `html`, `bibtex`/`bib` or `ris` returns a file built from the record; nothing is fetched and no model is called. The HTML reading copy is self-contained, has no scripts or external assets, escapes record text and is intended for the browser's print-to-PDF action; it is not a generated PDF.",
+    tag: "research",
+    query: [{ name: "format", schema: { type: "string", enum: ["json", "md", "html", "bibtex", "bib", "ris"] }, description: "Response format. Default json." }],
+    response: {
+      schema: "EvidenceBundle",
+      description: "EvidenceBundle for json; text/markdown, text/html, application/x-bibtex or application/x-research-info-systems for the file formats.",
+      fileTypes: ["text/markdown", "text/html", "application/x-bibtex", "application/x-research-info-systems"],
+    },
+    errors: [400, 404],
+  },
+  "GET /v1/cards": {
+    summary: "Cards",
+    description: "Open cards across every conversation, or all recent cards. Newest first, capped at 200.",
+    tag: "cards",
+    query: [{ name: "open", schema: { type: "string", enum: ["1"] }, description: "Only open cards." }],
+    response: { schema: arr(ref("Card")), description: "An array of Card." },
+  },
+  "GET /v1/decisions": {
+    summary: "The person's decision queue",
+    description: "Derived on read from open cards, waiting tasks and manual decisions. Stars and order are personal metadata and never enter a prompt or evidence bundle.",
+    tag: "cards",
+    response: ok("DecisionView"),
+  },
+  "GET /v1/library": {
+    summary: "Saved sources",
+    description: "Search covers title, URL, note, tags, provenance, status, authors, venue, DOI and year. The dialog renders at most 200 rows; JSON is complete up to the library cap.",
+    tag: "library",
+    query: [
+      { name: "q", schema: { type: "string" }, description: "Case-insensitive substring search." },
+      { name: "tag", schema: { type: "string" }, description: "Exact tag filter." },
+    ],
+    response: ok("LibraryView"),
+  },
+  "POST /v1/library": {
+    summary: "Save a source",
+    description: "Saves a public URL with optional metadata. Re-saving the same normalized URL fills blanks; an exact DOI also dedupes. A title or note you already have is never overwritten.",
+    tag: "library",
+    body: { schema: "SaveSourceInput", example: { url: "https://example.org/paper", title: "A paper", tags: ["methods"] } },
+    response: ok("SaveSourceResult", "The saved row and whether it was created or merged.", { item: { id: "lib_0123456789", url: "https://example.org/paper", title: "A paper", note: "", tags: ["methods"], origin: "manual", originDetail: null, taskId: null, rootId: null, createdAt: 1730000000000, updatedAt: 1730000000000, status: "unchecked", checkedAt: null, httpStatus: null, contentType: null, bytes: null, checkError: null }, created: true }),
+  },
+  "POST /v1/library/lookup": {
+    summary: "Find a paper from one box",
+    description: "Parses a DOI, arXiv id/URL, public URL, title, “title by author”, author or `topic:` query. A DOI or direct URL is exact; everything else returns at most three ranked candidates. Nothing is saved. A pasted public URL that is not a DOI or arXiv link is resolved locally and works at standard scope; a DOI (including `doi.org` and arXiv URLs), title, author or topic queries OpenAlex (and Crossref for a DOI fallback) and needs full scope.",
+    tag: "library",
+    scopeNote: "The route accepts standard scope only for an ordinary public URL; a DOI, arXiv link or any provider query additionally requires full scope and returns 403 otherwise.",
+    body: { schema: "LookupInput", example: { query: "Array programming with NumPy" } },
+    response: {
+      schema: "PaperLookupResult",
+      example: {
+        parsed: { kind: "title", title: "Array programming with NumPy" },
+        exact: false,
+        candidates: [
+          { url: "https://doi.org/10.1038/s41586-020-2649-2", title: "Array programming with NumPy", authors: ["A. Author"], year: 2020, venue: "Nature", doi: "10.1038/s41586-020-2649-2", kind: "article", provider: "openalex", match: "title", savedId: null },
+        ],
+        providers: ["openalex"],
+        fetchedAt: 1730000000000,
+        note: null,
+      },
+    },
+  },
+  "POST /v1/papers": {
+    summary: "Forward a post about a paper",
+    description: "Parses the post locally, saves one durable library record, and recalls related saved records and long-term memory notes by exact title/author/tag/DOI mention and term overlap. Memory notes come from the derived FTS5 chunk index; a note is scored on its whole text and its closest chunk, and the excerpt is that exact chunk with `ord`/`chunks` giving its position. With `brief` (the default) it also starts an explore task whose context blocks are the paper, the recalled rows and the recalled notes, under a judge contract that requires exact quotation and labels speculation. A public `mp.weixin.qq.com` article link is not fetched by default; its card text is parsed, and only a DOI, arXiv id or publisher link makes it a paper. Set `VICBOT_WECHAT_READ_ARTICLES=1` (or use the WeChat `/read` command) to fetch the page; a page that exposes a paper link is saved and briefed with the excerpt labeled as unverified article text. An article without a paper link is saved as a post without a briefing. Any post with a DOI, arXiv id or publisher URL saves at standard scope; only the catalog lookup needs full scope, and below full the identifier URL is saved with a note that the lookup was skipped. Social-only links are refused because they do not identify a paper.",
+    tag: "library",
+    scopeNote: "Requires standard scope. A DOI or arXiv catalog lookup runs only at full scope; at standard scope the identifier URL is saved without a lookup.",
+    body: { schema: "PaperIntakeInput", example: { text: "New paper on retrieval: https://arxiv.org/abs/2401.12345 #RAG", effort: "standard" } },
+    response: ok("PaperIntakeResult"),
+    errors: [400],
+  },
+  "GET /v1/library/export": {
+    summary: "Export the library",
+    description: "Returns the whole library as a BibTeX or RIS attachment. The export never fetches a saved URL.",
+    tag: "library",
+    query: [{ name: "format", schema: { type: "string", enum: ["bibtex", "bib", "ris"] }, description: "Default bibtex." }],
+    response: { description: "A file attachment.", fileTypes: ["application/x-bibtex", "application/x-research-info-systems"] },
+    errors: [400],
+  },
+  "POST /v1/library/{id}/update": {
+    summary: "Edit a saved source",
+    description: "An empty string clears a text field; authors: [] and year: null clear those fields. Any metadata edit makes the metadata manual again.",
+    tag: "library",
+    body: { schema: "UpdateSourceInput", example: { title: "Corrected title" } },
+    response: ok("SavedSource"),
+    errors: [404],
+  },
+  "POST /v1/library/{id}/delete": {
+    summary: "Remove a saved source",
+    description: "Deletes the saved row only. Conversations, citations and evidence bundles are separate records and are unchanged.",
+    tag: "library",
+    response: ok("Removed"),
+    errors: [404],
+  },
+  "POST /v1/library/{id}/check": {
+    summary: "Check a saved URL once",
+    description: "Fetches through the guarded fetcher and stores only status, HTTP code, content type, byte count, error text and time. The body is never stored. Reachability is not support for a claim.",
+    tag: "library",
+    response: ok("SavedSource"),
+    errors: [404],
+  },
+  "GET /v1/attachments": {
+    summary: "Unclaimed files",
+    description: "Files not yet attached to a message, newest 100. Bytes never leave the host through this view.",
+    tag: "attachments",
+    response: ok("AttachmentListView"),
+  },
+  "POST /v1/attachments": {
+    summary: "Upload a file",
+    description: "Sends raw bytes, not JSON and not multipart. The file name is required in `x-vicbot-name` (URL-encoded accepted). PDFs are capped at 20 MiB; text formats at 2 MiB. The file is untrusted person input, never a source or evidence.",
+    tag: "attachments",
+    header: [
+      { name: "x-vicbot-name", required: true, schema: { type: "string" }, description: "File name, URL-encoded if needed." },
+      { name: "content-type", schema: { type: "string" }, description: "Optional declared MIME type. Kind is detected from bytes and extension." },
+    ],
+    body: {
+      contentType: "application/octet-stream",
+      description: "Raw file bytes.",
+    },
+    response: ok("AttachmentUpload"),
+    errors: [409, 413, 415, 429, 500],
+  },
+  "GET /v1/attachments/search": {
+    summary: "Full-text file search",
+    description: "SQLite FTS5 over extracted text. The first 8 whitespace-separated terms must all match; query length is 2–200 characters. Returns up to 20 hits; `truncated` says more matched, and `note` states when terms were dropped or CJK matching is limited.",
+    tag: "attachments",
+    query: [{ name: "q", schema: { type: "string", minLength: 2, maxLength: 200 }, required: true, description: "Search terms." }],
+    response: ok("AttachmentSearchView"),
+  },
+  "GET /v1/attachments/{id}": {
+    summary: "Download a file",
+    description: "Returns the stored bytes with the recorded MIME type and an attachment Content-Disposition.",
+    tag: "attachments",
+    response: { description: "The file bytes.", fileTypes: ["*/*"] },
+    errors: [404],
+  },
+  "POST /v1/attachments/{id}/delete": {
+    summary: "Delete a stored file",
+    description: "Deletes the metadata row and, when no other row shares it, the stored bytes. An unknown id returns `{removed:false}` rather than 404. A file still uploading returns 409 and is not removed. A file already attached to a conversation can be deleted; later turns no longer see it, though text already sent to a harness remains in that run's record.",
+    tag: "attachments",
+    response: ok("Removed"),
+    errors: [409],
+  },
+  "GET /v1/tasks/{id}/attachments": {
+    summary: "Files attached to a conversation",
+    tag: "attachments",
+    response: ok("AttachmentsView"),
+    errors: [404],
+  },
+  "GET /v1/market": {
+    summary: "Domain packs",
+    description: "Declarative personas, skills, reading and tool links. Installing a pack never runs code and never changes trust, budget, checks or verdicts.",
+    tag: "market",
+    query: [
+      { name: "q", schema: { type: "string" }, description: "Search names, summaries, tags and skills." },
+      { name: "discipline", schema: { type: "string" }, description: "Exact discipline filter." },
+    ],
+    response: ok("MarketView"),
+  },
+  "POST /v1/market/{id}/install": {
+    summary: "Install a pack",
+    description: "Records a snapshot of the current catalog pack in SQLite. Later catalog edits do not change it until reinstalled. No pack code runs and no URL is fetched.",
+    tag: "market",
+    response: ok("MarketInstallResult"),
+    errors: [404],
+  },
+  "POST /v1/market/{id}/remove": {
+    summary: "Remove an installed pack",
+    description: "Removes the installed snapshot from SQLite. A bundled pack remains in the catalog and can be installed again. A conversation keeps its pinned pack ids, so removing does not rewrite its history; later turns simply skip the missing pack.",
+    tag: "market",
+    response: ok("MarketRemoveResult"),
+    errors: [404],
+  },
+  "POST /v1/market/{id}/enable": {
+    summary: "Enable or disable an installed pack",
+    description: "Turns pack guidance on or off for later turns. A conversation keeps the pack ids and skill choices pinned when it started; a disabled or removed pack is skipped until it is enabled again, so one conversation's change does not alter another's pins.",
+    tag: "market",
+    body: { schema: "MarketEnableInput", example: { enabled: true } },
+    response: ok("MarketInstallResult"),
+    errors: [404],
+  },
+  "GET /v1/templates": {
+    summary: "Template versions",
+    description: "The frozen prompt templates and their recorded pass counts. Read-only.",
+    tag: "templates",
+    response: { schema: arr(ref("TemplateRow")), description: "An array of TemplateRow." },
+  },
+  "GET /v1/profile": {
+    summary: "Standing instructions",
+    description: "The person's standing instructions sent with every task, or an empty string.",
+    tag: "templates",
+    response: ok("Profile", "The current profile text.", { text: "" }),
+  },
+  "GET /v1/memory": {
+    summary: "Long-term memory catalog and index status",
+    description: "The bounded catalog injected into prompts plus up to 500 long notes' metadata and derived chunk counts; `truncated` says when the list was cut. Note files are authoritative; the FTS5 index is rebuilt when a file changes. Read-only, and no note text is edited here.",
+    tag: "memory",
+    response: ok("MemoryView"),
+  },
+  "GET /v1/memory/search": {
+    summary: "Recall long-term memory",
+    description: "The same recall a task bundle uses. A query that names a note key or subject returns the whole note; otherwise the best content chunk is returned with the shared terms named. Local and deterministic: no model call and no network. At most five notes.",
+    tag: "memory",
+    query: [{ name: "q", required: true, schema: { type: "string" }, description: "Task title and goal text to recall against." }],
+    response: ok("MemorySearch"),
+    errors: [400],
+  },
+  "GET /v1/watches": {
+    summary: "Standing research watches",
+    description: "Each watch includes a deterministic diff between its two most recent completed runs. Absence means the newest answer did not cite a URL, not that the page disappeared.",
+    tag: "watches",
+    response: ok("WatchList"),
+  },
+  "POST /v1/watches": {
+    summary: "Create a watch",
+    description: "Creates a standing research watch. Each firing is a fresh deep, web-capable run under a citations-plus-review contract; overlapping runs are skipped and missed slots catch up once.",
+    tag: "watches",
+    body: { schema: "NewWatchInput", example: { goal: "Track new single-cell clustering benchmarks", cadence: "weekly", at: "09:00", weekday: 1 } },
+    response: ok("Watch"),
+  },
+  "GET /v1/watches/{id}/sources": {
+    summary: "Cited-source memory for a watch",
+    description: "Reads up to 50 recent completed answers. Counts recurring, new, absent and returning cited URLs; it does not fetch pages.",
+    tag: "watches",
+    response: ok("WatchSourceMemory"),
+    errors: [404],
+  },
+  "POST /v1/watches/{id}/pause": {
+    summary: "Pause a watch",
+    description: "Stops future firings. A run already in flight is not cancelled and its report is still recorded.",
+    tag: "watches",
+    response: ok("Watch"),
+    errors: [404],
+  },
+  "POST /v1/watches/{id}/resume": {
+    summary: "Resume a watch",
+    description: "Re-arms the watch at its next scheduled slot on the host clock. Slots missed while paused are skipped, not caught up; a run already in flight is not affected. Resuming a watch that is already armed changes nothing.",
+    tag: "watches",
+    response: ok("Watch"),
+    errors: [404],
+  },
+  "POST /v1/watches/{id}/delivery": {
+    summary: "Set watch delivery",
+    description: "Telegram delivery requires the bridge allowlist and never names a chat id in the response.",
+    tag: "watches",
+    body: { schema: "WatchDeliveryInput", example: { delivery: "telegram" } },
+    response: ok("Watch"),
+    errors: [404],
+  },
+  "POST /v1/watches/{id}/delete": {
+    summary: "Delete a watch",
+    description: "Removes the watch and its delivery intent. Past runs and their reports remain in the conversation record.",
+    tag: "watches",
+    response: ok("Removed"),
+    errors: [404],
+  },
+  "POST /v1/events": {
+    summary: "The one write endpoint",
+    description:
+      "Says or reframes a message, routes, cancels, withdraws, edits a contract, grants trust, toggles workspace snapshots, answers a card, manages decisions, previews routing, sets the profile or runs the keeper. Every variant accepts an optional `id` for idempotent retries. Notify devices may only answer question/approval cards; preview is read-only. The profile and keeper types, full trust, irreversible options and cmd/test/retrieval/support checks need full scope. A say with attachments returns 404 for an unknown upload and 409 when a file was already claimed, is still uploading, belongs to another device, or its conversation is cancelled.",
+    tag: "events",
+    body: { schema: "EventRequest", example: { type: "say", text: "Summarize the latest single-cell clustering benchmarks", id: "3f1c0a1e-2b3c-4d5e-8f90-123456789abc" } },
+    response: ok("EventResponse", "The action result. Shape depends on the variant."),
+    errors: [404, 409],
+  },
+  "GET /v1/devices": {
+    summary: "Paired devices",
+    description: "Device records without token hashes. The loopback local actor is not a device row and cannot be listed or revoked.",
+    tag: "devices",
+    response: { schema: arr(ref("Device")), description: "An array of Device." },
+  },
+  "POST /v1/devices/code": {
+    summary: "Create a pairing code",
+    description: "The code is eight characters, single-use and valid for five minutes. Scope is fixed when the code is created; there is no endpoint to change it later.",
+    tag: "devices",
+    body: { schema: "PairCodeInput", example: { scope: "standard" } },
+    response: ok("PairCode", "The code and its expiry.", { code: "ABCD2345", expiresAt: 1730000300000 }),
+  },
+  "POST /v1/devices/pair": {
+    summary: "Redeem a pairing code",
+    description: "Open route: no existing token is needed. It is still Host- and Origin-guarded. The token is returned once and stored only as a hash.",
+    tag: "devices",
+    body: { schema: "PairInput", example: { code: "ABCD2345", name: "phone" } },
+    response: ok("PairResult"),
+    errors: [400],
+  },
+  "POST /v1/devices/{id}/revoke": {
+    summary: "Revoke a device",
+    description: "The token stops authenticating immediately and no further SSE updates are sent to streams it opened; those streams are closed. Bytes already sent cannot be recalled. Revoking an unknown id returns 400, not 404.",
+    tag: "devices",
+    response: ok("Device"),
+    errors: [400],
+  },
+};
+
+const RESPONSE_NAMES: Record<number, string> = {
+  400: "BadRequest",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "NotFound",
+  409: "Conflict",
+  413: "PayloadTooLarge",
+  415: "UnsupportedMediaType",
+  429: "TooManyRequests",
+  500: "InternalServerError",
+  503: "ServiceUnavailable",
+};
+
+const schemaOf = (schema: string | Record<string, unknown>) => (typeof schema === "string" ? ref(schema) : schema);
+
+function successResponse(spec: ResponseSpec | undefined): Record<string, unknown> {
+  const response = spec ?? {};
+  if (response.sse) {
+    return {
+      description: response.description ?? "A server-sent event stream.",
+      content: { "text/event-stream": { schema: { type: "string" }, example: ': ready\n\ndata: {"type":"thread","row":{"id":1}}\n\n' } },
+    };
+  }
+  if (response.fileTypes) {
+    const content: Record<string, unknown> = {};
+    for (const type of response.fileTypes) {
+      content[type] = { schema: { type: "string", format: "binary" } };
+    }
+    if (response.schema) content["application/json"] = { schema: schemaOf(response.schema) };
+    return { description: response.description ?? "A file attachment.", content };
+  }
+  const contentType = response.contentType ?? "application/json";
+  const schema = response.schema ? schemaOf(response.schema) : { type: "object", additionalProperties: true };
+  return {
+    description: response.description ?? "OK",
+    content: { [contentType]: { schema, ...(response.example !== undefined ? { example: response.example } : {}) } },
+  };
+}
+
+function parameters(path: string, spec: OperationSpec): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const match of path.matchAll(/\{([A-Za-z0-9_]+)\}/g)) {
+    const name = match[1]!;
+    out.push({
+      name,
+      in: "path",
+      required: true,
+      schema: { type: "string" },
+      description: name === "id" ? "Resource id from the path. Watch ids are numeric; other ids are opaque strings." : undefined,
+    });
+  }
+  for (const query of spec.query ?? []) {
+    out.push({ name: query.name, in: "query", required: query.required === true, schema: query.schema, ...(query.description ? { description: query.description } : {}) });
+  }
+  for (const header of spec.header ?? []) {
+    out.push({ name: header.name, in: "header", required: header.required === true, schema: header.schema, ...(header.description ? { description: header.description } : {}) });
+  }
+  return out;
+}
+
+function buildOperation(path: string, method: string, scope: RouteScope, spec: OperationSpec): Record<string, unknown> {
+  const description = [spec.description, spec.scopeNote, SCOPE_TEXT[scope]].filter(Boolean).join("\n\n");
+  const codes = new Set<number>([400, 403, ...(scope === "open" ? [] : [401]), ...(method === "GET" ? [] : [503]), ...(spec.errors ?? [])]);
+  const responses: Record<string, unknown> = { "200": successResponse(spec.response) };
+  for (const code of [...codes].sort((a, b) => a - b)) {
+    const name = RESPONSE_NAMES[code];
+    if (name) responses[String(code)] = { $ref: `#/components/responses/${name}` };
+  }
+  const operation: Record<string, unknown> = {
+    operationId: operationId(method, path),
+    summary: spec.summary,
+    description,
+    tags: [spec.tag],
+    "x-vicbot-scope": scope,
+    security: scope === "open" ? [] : SECURITY,
+    responses,
+  };
+  const params = parameters(path, spec);
+  if (params.length) operation.parameters = params;
+  if (spec.body) {
+    const contentType = spec.body.contentType ?? "application/json";
+    const schema = spec.body.schema ? ref(spec.body.schema) : { type: "string", format: "binary" };
+    operation.requestBody = {
+      required: true,
+      description: spec.body.description,
+      content: { [contentType]: { schema, ...(spec.body.example !== undefined ? { example: spec.body.example } : {}) } },
+    };
+  }
+  return operation;
+}
+
+const TAG_DESCRIPTIONS: Record<string, string> = {
+  system: "Liveness, version, capabilities and this contract.",
+  thread: "The conversation record and its live event stream.",
+  tasks: "Conversations, runs, the team board and task detail.",
+  research: "Sources, citations and the evidence bundle. Read from the record; not a fetch log and not entailment.",
+  cards: "Questions that need a person and the person-controlled decision queue.",
+  library: "Durable saved sources, one-box paper lookup, the paper inbox, DOI dedupe and BibTeX/RIS export.",
+  attachments: "Local files and FTS5 search. File content is untrusted person input, never evidence.",
+  market: "Declarative domain packs: personas, skills, reading and tool links. No pack runs code.",
+  watches: "Standing research runs and their cited-source history.",
+  events: "The single write endpoint for messages, answers, decisions and control actions.",
+  devices: "Pairing, scopes and revocation. Tokens are shown once and stored hashed.",
+  templates: "Frozen prompt templates and the person's standing instructions.",
+  memory: "Long-term memory: the derived chunk index, its catalog and the exact recall a task receives. Read-only.",
+  usage: "Recorded spend. Missing or unreported cost is labeled, never treated as zero.",
+  browser: "The daemon-held browser: per-task sessions, a per-run grant and public-URL policy.",
+};
+
+function components(): Record<string, unknown> {
+  const responses: Record<string, unknown> = {};
+  const descriptions: Record<number, string> = {
+    400: "Request validation or handler error.",
+    401: "No valid device token (and not the trusted loopback machine actor).",
+    403: "Bad Host or Origin (plain text), or the device scope is insufficient (JSON).",
+    404: "The referenced resource does not exist.",
+    409: "The file or attachment is already claimed, the conversation is cancelled or over its file cap, or the store is full.",
+    413: "The file or request exceeds a size cap.",
+    415: "The file type is not accepted, or a PDF/text file failed its content check.",
+    429: "Another upload is in progress; one active upload and one waiter are allowed.",
+    500: "The daemon could not store the uploaded bytes.",
+    503: "The daemon is shutting down and this is a non-GET request.",
+  };
+  for (const [code, name] of Object.entries(RESPONSE_NAMES)) {
+    const status = Number(code);
+    const content: Record<string, unknown> = { "application/json": { schema: ref("Error") } };
+    if (status === 403) content["text/plain"] = { schema: { type: "string" }, example: "Bad host" };
+    responses[name] = { description: descriptions[status], content };
+  }
+  return {
+    securitySchemes: {
+      bearerAuth: {
+        type: "http",
+        scheme: "bearer",
+        bearerFormat: "vb_…",
+        description: "Preferred. `Authorization: Bearer vb_…`. The scheme text and space are case-sensitive. The token is compared by SHA-256 hash.",
+      },
+      queryToken: {
+        type: "apiKey",
+        in: "query",
+        name: "token",
+        description: "Fallback for EventSource, which cannot set headers. Works on every guarded route. If both are present, the Authorization header wins.",
+      },
+    },
+    responses,
+    schemas,
+  };
+}
+
+/** Build the OpenAPI 3.1 document for the daemon's current route table. */
+export function openApiDocument(routeMap: Record<string, unknown>): Record<string, unknown> {
+  const descriptors = describeRoutes(routeMap);
+  const paths: Record<string, Record<string, unknown>> = {};
+  const missing: string[] = [];
+  for (const descriptor of descriptors) {
+    const path = openApiPath(descriptor.path);
+    const key = `${descriptor.method} ${path}`;
+    const spec = OPERATIONS[key];
+    if (!spec) {
+      missing.push(key);
+      continue;
+    }
+    paths[path] ??= {};
+    paths[path]![descriptor.method.toLowerCase()] = buildOperation(path, descriptor.method, descriptor.scope, spec);
+  }
+  if (missing.length) throw new Error(`OpenAPI is missing operation metadata for: ${missing.join(", ")}`);
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "VicBot daemon API",
+      version: VERSION,
+      summary: "The HTTP contract for a local-first personal agent daemon.",
+      description: [
+        "VicBot is one daemon serving the web shell, `/v1` JSON and SSE. It is local-first: it binds loopback by default, has no multi-tenant accounts, and has no built-in TLS.",
+        "**Base URL.** `http://<host>:<port>` with `VICBOT_HOST` and `VICBOT_PORT`; defaults are 127.0.0.1:7420.",
+        "**Authentication.** A loopback request with an exact loopback Host and `VICBOT_LOCAL_TRUST` not `0` is the full-scope device `local` and needs no token. Other clients redeem a pairing code and send `Authorization: Bearer vb_…` (or `?token=` where headers are impossible).",
+        "**Scopes.** `full` includes `standard`, which includes `notify`. Each operation carries `x-vicbot-scope` with the minimum scope. A notify device can read and answer question/approval cards; it cannot write anything else.",
+        "**Errors.** api handlers return `{error}` JSON with the listed status. A bad Host or Origin is plain text and is rejected before authentication. Unknown paths are plain-text `Not found` and are not part of this contract.",
+        "**Compatibility.** `/v1` fields are additive: clients must ignore unknown object fields. Removing a field or changing its meaning requires a new path prefix. The evidence bundle carries its own `format` version. OpenAPI is generated from the live route table; `tests/api-contract.test.ts` fails on route/scope drift.",
+        "**Not provided.** No CORS headers, no WebSocket, no built-in TLS, no per-conversation ACL (paired devices see all conversations), no Range or multipart handling at the application layer.",
+      ].join("\n\n"),
+      license: { name: "MIT" },
+    },
+    servers: [
+      {
+        url: "http://{host}:{port}",
+        description: "The daemon. Use the host and port it was started with; the default is loopback.",
+        variables: { host: { default: "127.0.0.1" }, port: { default: String(PORT) } },
+      },
+    ],
+    tags: Object.entries(TAG_DESCRIPTIONS).map(([name, description]) => ({ name, description })),
+    paths,
+    components: components(),
+    "x-vicbot-contract": "tests/api-contract.test.ts",
+  };
+}
