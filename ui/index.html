@@ -44,6 +44,7 @@
           <button id="status-btn" class="ghost small" type="button" hidden>Status</button>
           <button id="devices-btn" class="ghost small" hidden>Devices</button>
           <button id="install-btn" class="ghost small" type="button" hidden>Install app</button>
+          <button id="fb-side" class="ghost small" type="button">Feedback</button>
         </div>
       </footer>
     </aside>
@@ -423,6 +424,29 @@
         <button class="small" value="close">Close</button>
       </form>
     </dialog>
+
+    <div id="fb" class="fb">
+      <section id="fb-panel" class="fb-panel" role="dialog" aria-modal="false" aria-labelledby="fb-title" hidden>
+        <header class="fb-head">
+          <h3 id="fb-title">Send feedback</h3>
+          <button type="button" id="fb-close" class="ghost icon-btn fb-x" aria-label="Close feedback">×</button>
+        </header>
+        <p class="hint">Ideas, bugs, anything. It goes to the VicBot maintainer's mailbox with only what you write here, the VicBot version and your OS.</p>
+        <textarea id="fb-text" rows="5" maxlength="5000" placeholder="What should be better?" aria-label="Feedback"></textarea>
+        <input id="fb-contact" type="email" maxlength="200" placeholder="Your email for a reply (optional)" autocomplete="email" aria-label="Your email (optional)" />
+        <div class="fb-row">
+          <span id="fb-msg" class="hint" role="status"></span>
+          <button type="button" id="fb-send" class="small primary">Send</button>
+        </div>
+      </section>
+      <div id="fb-launch-wrap" class="fb-launch-wrap">
+        <button type="button" id="fb-launch" class="fb-launch" aria-controls="fb-panel" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2Z" /></svg>
+          <span>Feedback</span>
+        </button>
+        <button type="button" id="fb-hide" class="fb-hide" title="Hide this button (Feedback stays in the sidebar)" aria-label="Hide the feedback button">×</button>
+      </div>
+    </div>
 
     <script type="module" src="./app.ts"></script>
   </body>

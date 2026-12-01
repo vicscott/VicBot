@@ -10,7 +10,7 @@ import { browserView, closeBrowsers, grantFor, runBrowserAction, setTaskBrowser,
 import { bus, deferBus } from "./bus";
 import { BOUNDS, dailyCapUsd, HOST, LIMITS, PORT, ROUTE_THRESHOLD, SNAPSHOT, VERSION } from "./config";
 import { acquireLock } from "./daemon/lock";
-import { installLifecycle, shutdownSignal, stopping } from "./daemon/lifecycle";
+import { installLifecycle, restartDaemon, shutdownSignal, stopping } from "./daemon/lifecycle";
 import { conversationOf, decideFrame } from "./engine/frame";
 import { ideaGoal, isIdea } from "./engine/intent";
 import { openCard, withQuote } from "./engine/host";
@@ -49,6 +49,8 @@ import { deferWake } from "./wake/kick";
 import { deferMemoryEffects, ensureMemory, instructionsBody, memorySearchView, memoryView, runPendingMemoryEffects, setInstructions } from "./wake/memory";
 import { startTimers } from "./wake/timers";
 import { setDisabled } from "./harness/state";
+import { submitFeedback } from "./feedback";
+import { applyUpdate, blockedReason, checkForUpdate, lastUpdateStatus, setRestart, updateCheckEnabled } from "./update";
 import { buildTelemetryReport, setTelemetry, shouldAskTelemetry, telemetryStatus } from "./telemetry";
 import { refreshHarnesses, startHarnessWatch, stopHarnessWatch } from "./harness/watch";
 import { createWatch, listWatches, pauseWatch, removeWatch, resumeWatch, setWatchDelivery, watchSourceMemory } from "./watch";
@@ -583,6 +585,21 @@ export function routes(): Record<string, unknown> {
     "/v1/harness/:id/enable": {
       POST: api((req, actor) => toggleHarness(req.params.id!, false, actor), { scope: "full" }),
     },
+    /** Feedback from the page to the maintainer's mailbox; see src/feedback.ts. */
+    "/v1/feedback": {
+      POST: api(async (req, actor) => submitFeedback((await body(req)) as { text: unknown; contact?: unknown; page?: unknown }, actor.device)),
+    },
+    /** Updates from the checkout's upstream branch: the last check, a fresh check, and a fast-forward plus restart. */
+    "/v1/update": api(() => ({ status: lastUpdateStatus(), enabled: updateCheckEnabled(), auto: process.env.VICBOT_AUTO_UPDATE === "1" }), { scope: "full" }),
+    "/v1/update/check": {
+      POST: api(async () => {
+        const status = await checkForUpdate();
+        return { status, blocked: blockedReason(status) };
+      }, { scope: "full" }),
+    },
+    "/v1/update/apply": {
+      POST: api(() => applyUpdate(), { scope: "full" }),
+    },
     /** Usage statistics: the stored answer and the exact report that would be sent next. */
     "/v1/telemetry": api(() => ({ ...telemetryStatus(), preview: buildTelemetryReport() }), { scope: "full" }),
     "/v1/telemetry/enable": {
@@ -1010,12 +1027,25 @@ function addrInUse(err: unknown): boolean {
   return code === "EADDRINUSE" || /EADDRINUSE|address already in use/i.test((err as Error).message ?? "");
 }
 
+/** A replacement started by a restart waits for the old daemon to release the lock. */
+async function acquireLockWaiting() {
+  const deadline = Date.now() + (Number(process.env.VICBOT_WAIT_LOCK_MS) || 0);
+  for (;;) {
+    try {
+      return acquireLock();
+    } catch (err) {
+      if (Date.now() >= deadline || (err as { exitCode?: number }).exitCode !== 2) throw err;
+      await Bun.sleep(250);
+    }
+  }
+}
+
 export async function serve() {
   // Refuse a bad guard value instead of starting without the limit the operator asked for.
   const cap = dailyCapUsd();
   if (cap.problem) throw new Error(cap.problem);
   // Ownership first: a second daemon must not recover, mutate, or claim anything.
-  const lock = acquireLock();
+  const lock = await acquireLockWaiting();
   logEvent("info", "daemon.starting", { version: VERSION, port: PORT });
   type Served = { stop(force?: boolean): void; url: URL };
   let server: Served | null = null;
@@ -1066,6 +1096,7 @@ export async function serve() {
     startTimers();
     startHarnessWatch();
     askTelemetry();
+    setRestart(restartDaemon);
     telegram = startTelegram();
     wechat = startWechat();
     console.log(`VicBot ${VERSION} on ${server.url}`);

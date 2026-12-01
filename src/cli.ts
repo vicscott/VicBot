@@ -84,6 +84,8 @@ const HELP = `vic — VicBot
                                      conformance-check a stdio plugin; runs its code
   vic harness reload                 re-scan manifests and re-probe; full scope; runs plugin code
   vic harness disable|enable <id>    stop or resume loading a harness (built-ins too); full scope
+  vic update [check|apply] [--json]  check GitHub for new commits; apply fast-forwards and restarts
+  vic feedback <text>                send feedback to the maintainer
   vic telemetry [status|on|off|preview] [--json]
                                      anonymous daily usage statistics; off until you agree
   vic browser                        daemon-held browser sessions
@@ -1365,6 +1367,38 @@ async function main(argv: string[]): Promise<void> {
         process.stdout.write(cfg.content);
       }
       console.error(`\ninstall:   ${cfg.install}\nuninstall: ${cfg.uninstall}\n${cfg.notes.map((n) => `note: ${n}`).join("\n")}`);
+      return;
+    }
+    case "update": {
+      const sub = rest[0] ?? "check";
+      if (rest.length > 1 || (sub !== "check" && sub !== "apply")) throw new Error("usage: vic update [check|apply]");
+      type Status = { supported: boolean; problem: string | null; upstream: string | null; current: string | null; latest: string | null; behind: number; ahead: number; dirty: boolean; commits: string[] };
+      if (sub === "apply") {
+        const r = await call<{ ok: boolean; message: string }>("/v1/update/apply", {});
+        console.log(r.ok ? `${r.message} The daemon is restarting.` : `Not updated: ${r.message}`);
+        if (!r.ok) process.exitCode = 1;
+        return;
+      }
+      const { status: s, blocked } = await call<{ status: Status; blocked: string | null }>("/v1/update/check", {});
+      if (values.json) return console.log(JSON.stringify({ ...s, blocked }, null, 2));
+      if (!s.supported || s.problem) {
+        console.log(`Cannot check for updates: ${s.problem}`);
+        return;
+      }
+      if (!s.behind) {
+        console.log(`Up to date with ${s.upstream} (${s.current}).`);
+        return;
+      }
+      console.log(`${s.behind} new commit(s) on ${s.upstream}: ${s.current} → ${s.latest}`);
+      for (const c of s.commits) console.log(`  ${c}`);
+      console.log(blocked ? `\nCannot apply now: ${blocked}.` : "\nRun `vic update apply` to fast-forward and restart.");
+      return;
+    }
+    case "feedback": {
+      if (!text) throw new Error("usage: vic feedback <text>");
+      const r = await call<{ delivered: boolean; mailto: string | null; error: string | null }>("/v1/feedback", { text });
+      if (r.delivered) console.log("Thanks, your feedback was sent.");
+      else console.log(`Saved, but not sent from this host${r.error ? ` (${r.error})` : ""}. Open this link to send it from your mail app:\n${r.mailto}`);
       return;
     }
     case "telemetry": {

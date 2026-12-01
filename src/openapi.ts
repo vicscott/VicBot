@@ -110,7 +110,7 @@ const enums = {
   WatchCadence: { type: "string", enum: ["daily", "weekly"] },
   WatchDelivery: { type: "string", enum: ["none", "telegram"] },
   TemplateStatus: { type: "string", enum: ["active", "candidate", "retired"] },
-  CardKind: { type: "string", enum: ["route", "question", "budget", "blocked", "contradiction", "approval", "result", "idea", "proposal", "plugin", "telemetry"] },
+  CardKind: { type: "string", enum: ["route", "question", "budget", "blocked", "contradiction", "approval", "result", "idea", "proposal", "plugin", "telemetry", "update"] },
   DecisionKind: { type: "string", enum: ["card", "task", "manual"] },
   FrameReason: {
     type: "string",
@@ -1510,6 +1510,43 @@ const schemas: Record<string, unknown> = {
     },
     ["id", "disabled", "added", "removed", "pending", "harness", "mapping"],
   ),
+  FeedbackInput: closedObject(
+    {
+      text: string("What the person wrote; up to 5000 characters. Shaped credentials are redacted before storage."),
+      contact: string("Optional reply address."),
+      page: string("Optional short page hint such as `#home`."),
+    },
+    ["text"],
+  ),
+  FeedbackResult: closedObject(
+    {
+      id: string(),
+      status: { type: "string", enum: ["pending", "sent", "failed"] },
+      delivered: boolean("True when the email was sent from this host."),
+      mailto: nullable(string("A mailto: link that sends the same message from the person's own mail app; present when not delivered.")),
+      error: nullable(string()),
+    },
+    ["id", "status", "delivered", "mailto", "error"],
+  ),
+  UpdateStatus: object(
+    {
+      supported: boolean(),
+      problem: nullable(string()),
+      branch: nullable(string()),
+      upstream: nullable(string()),
+      current: nullable(string()),
+      latest: nullable(string()),
+      behind: integer(),
+      ahead: integer(),
+      dirty: boolean(),
+      commits: arr(string()),
+      checkedAt: nullable(integer()),
+    },
+    ["supported", "behind", "ahead"],
+  ),
+  UpdateView: object({ status: nullable(ref("UpdateStatus")), enabled: boolean(), auto: boolean() }, ["status", "enabled", "auto"]),
+  UpdateCheck: object({ status: ref("UpdateStatus"), blocked: nullable(string("Why the update cannot be applied now.")) }, ["status", "blocked"]),
+  UpdateApply: object({ ok: boolean(), message: string(), from: string(), to: string() }, ["ok", "message"]),
   TelemetryStatus: closedObject(
     {
       enabled: { type: ["boolean", "null"], description: "The person's answer; null until asked." },
@@ -1689,6 +1726,32 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     description: "Removes the id from the disabled list and hot-reloads. A user plugin whose current form was never allowed opens a plugin card instead of loading. Full scope.",
     tag: "harness",
     response: ok("HarnessToggle"),
+  },
+  "POST /v1/feedback": {
+    summary: "Send feedback to the maintainer",
+    description: "Stores the message, then emails it to the maintainer with the Agent Mail CLI when it is installed and signed in on this host; unsent messages are retried. Otherwise the response carries a mailto: link. Only the text, the optional contact, the VicBot version and the OS are sent. At most 10 per hour.",
+    tag: "system",
+    body: { schema: "FeedbackInput", example: { text: "The board is great.", contact: "me@example.com" } },
+    response: ok("FeedbackResult"),
+    errors: [400],
+  },
+  "GET /v1/update": {
+    summary: "Last update check",
+    description: "The result of the most recent check of the checkout's upstream branch, if any. Full scope.",
+    tag: "system",
+    response: ok("UpdateView"),
+  },
+  "POST /v1/update/check": {
+    summary: "Check GitHub for updates",
+    description: "Runs `git fetch` for the upstream branch and compares it with HEAD. Never changes the working tree. Full scope.",
+    tag: "system",
+    response: ok("UpdateCheck"),
+  },
+  "POST /v1/update/apply": {
+    summary: "Update and restart",
+    description: "Fast-forwards the checkout to its upstream branch, runs `bun install` if the lockfile changed (rolling back on failure), then restarts the daemon. Refuses a checkout with uncommitted changes or local commits. Full scope.",
+    tag: "system",
+    response: ok("UpdateApply"),
   },
   "GET /v1/telemetry": {
     summary: "Usage statistics status and preview",

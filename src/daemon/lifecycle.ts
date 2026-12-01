@@ -18,6 +18,9 @@ export interface LifecycleDeps {
 }
 
 let shuttingDown = false;
+let installed: LifecycleDeps | null = null;
+/** Runs after the lock is released; returns the exit code. Set only by a restart. */
+let afterStop: (() => number) | null = null;
 const shutdownAbort = new AbortController();
 
 /** Aborts when shutdown begins; read-only scans use it so they do not outlive the daemon. */
@@ -79,10 +82,41 @@ export async function shutdown(reason: string, deps: LifecycleDeps): Promise<voi
   deps.lock.release();
   logEvent("info", "daemon.stopped", { durationMs: Date.now() - started });
   console.log("VicBot: stopped");
-  (deps.exit ?? ((code: number) => process.exit(code)))(0);
+  let code = 0;
+  try {
+    code = afterStop?.() ?? 0;
+  } catch (err) {
+    console.error("VicBot: could not start the replacement daemon:", err instanceof Error ? err.message : err);
+    code = 1;
+  }
+  (deps.exit ?? ((code: number) => process.exit(code)))(code);
+}
+
+/**
+ * Stops like SIGTERM, then comes back. Under launchd or systemd (both restart on a failed exit) the
+ * daemon exits 75 and lets the manager start the new code. Otherwise it starts a detached
+ * replacement with the same command once the lock and port are released.
+ */
+export function restartDaemon(reason: string): void {
+  if (!installed) return;
+  const managed = !!process.env.INVOCATION_ID || process.env.XPC_SERVICE_NAME === "com.vicbot.agent";
+  afterStop = () => {
+    // 75 (EX_TEMPFAIL) is a failed exit, so KeepAlive/Restart=on-failure starts the new code.
+    if (managed) return 75;
+    const child = Bun.spawn([process.execPath, ...process.argv.slice(1)], {
+      cwd: process.cwd(),
+      env: { ...process.env, VICBOT_WAIT_LOCK_MS: "30000" },
+      stdio: ["ignore", "inherit", "inherit"],
+      detached: true,
+    });
+    child.unref();
+    return 0;
+  };
+  void shutdown(`restart: ${reason}`, installed);
 }
 
 export function installLifecycle(deps: LifecycleDeps): void {
+  installed = deps;
   process.on("SIGTERM", () => void shutdown("SIGTERM", deps));
   process.on("SIGINT", () => void shutdown("SIGINT", deps));
 }

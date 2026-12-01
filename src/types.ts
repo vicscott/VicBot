@@ -450,7 +450,7 @@ export interface CardOption {
 export interface Card {
   id: string;
   taskId: string | null;
-  kind: "route" | "question" | "budget" | "blocked" | "contradiction" | "approval" | "result" | "idea" | "proposal" | "plugin" | "telemetry";
+  kind: "route" | "question" | "budget" | "blocked" | "contradiction" | "approval" | "result" | "idea" | "proposal" | "plugin" | "telemetry" | "update";
   title: string;
   body: string;
   options: CardOption[];

@@ -19,6 +19,7 @@ import { researchContract, researchSubquestions, researchTemplate } from "./rese
 import { settle } from "./settle";
 import { answerPluginCard } from "../harness/watch";
 import { setTelemetry } from "../telemetry";
+import { answerUpdateCard } from "../update";
 
 export interface Actor {
   device: string;
@@ -659,6 +660,9 @@ export function answerCard(cardId: string, option: string | null, text: string |
       break;
     case "plugin":
       answerPluginCard(card, opt?.id ?? null, actor.device);
+      break;
+    case "update":
+      answerUpdateCard(opt?.id ?? null);
       break;
     case "telemetry":
       if (!opt) break;

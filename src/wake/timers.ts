@@ -1,6 +1,8 @@
 import { TIMERS } from "../config";
 import { logEvent } from "../log";
+import { feedbackTick } from "../feedback";
 import { telemetryTick } from "../telemetry";
+import { updateTick } from "../update";
 import { watchTick } from "../watch";
 import { db } from "../store";
 import { kick } from "./kick";
@@ -49,6 +51,8 @@ export function startTimers(): void {
     if (now - telemetryCheckedAt >= TELEMETRY_CHECK_MS) {
       telemetryCheckedAt = now;
       void telemetryTick(now);
+      void feedbackTick(now).catch(() => undefined);
+      void updateTick(now).catch(() => undefined);
     }
   }, TIMERS.tickMs);
 }
