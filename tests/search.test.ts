@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPairCode, redeemPairCode } from "../src/auth";
 import { createTask } from "../src/engine/create";
+import { saveSource } from "../src/library";
 import { SearchError, searchView, threadContext } from "../src/search";
 import { routes } from "../src/server";
 import { closeDb, db, Store, useStore } from "../src/store";
@@ -54,6 +55,27 @@ test("hostile FTS syntax is literal text, never an operator", () => {
     expect(view.query).toBe(q.trim());
   }
   expect(searchView("NEAR(").messages).toHaveLength(1);
+});
+
+test("saved Library sources are a bounded metadata-only search group", () => {
+  const first = saveSource({
+    url: "https://example.org/cohort-methods",
+    title: "Cohort methods handbook",
+    note: "Recruitment and measurement notes.",
+    tags: ["cohort", "methods"],
+  }).item;
+  saveSource({ url: "https://example.net/cohort-data", title: "Cohort data dictionary" });
+  saveSource({ url: "https://example.com/unrelated", title: "Unrelated reading" });
+
+  const view = searchView("cohort");
+  expect(view.library.map((hit) => hit.id)).toContain(first.id);
+  expect(view.library.every((hit) => hit.title.toLowerCase().includes("cohort"))).toBe(true);
+  expect(view.library[0]).not.toHaveProperty("note");
+  expect(view.library[0]!.snippet.map((part) => part.text).join("")).toContain("Cohort");
+
+  const bounded = searchView("cohort", 1);
+  expect(bounded.library).toHaveLength(1);
+  expect(bounded.truncated).toBe(true);
 });
 
 test("the substring scan treats LIKE wildcards as literal text", () => {

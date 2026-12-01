@@ -1,0 +1,145 @@
+#!/usr/bin/env bun
+/**
+ * Patches generated Capacitor Android & iOS native projects with:
+ * - Cleartext / LAN network permissions (so phones can reach `http://<lan-ip>:7420`)
+ * - VicBot app icons
+ * - Version syncing from root `package.json`
+ * - Android release signing hook (uses CI keystore env vars when set, falls back to debug signing so the APK is always installable)
+ */
+
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const ROOT = resolve(import.meta.dir, "..");
+const MOBILE_DIR = join(ROOT, "mobile");
+const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string };
+const VERSION = pkg.version;
+const [maj = 1, min = 0, pat = 0] = VERSION.split(".").map((n) => Number.parseInt(n, 10) || 0);
+const VERSION_CODE = maj * 10000 + min * 100 + pat;
+
+const ICON_512 = join(ROOT, "ui", "icons", "icon-512.png");
+const ICON_192 = join(ROOT, "ui", "icons", "icon-192.png");
+
+// ── Android ───────────────────────────────────────────────────────────────
+
+const androidDir = join(MOBILE_DIR, "android");
+if (existsSync(androidDir)) {
+  console.log(`==> Configuring Android native project (v${VERSION}, code ${VERSION_CODE})...`);
+
+  // 1. Network security config allowing LAN HTTP connections to user's local VicBot host.
+  const xmlDir = join(androidDir, "app", "src", "main", "res", "xml");
+  mkdirSync(xmlDir, { recursive: true });
+  writeFileSync(
+    join(xmlDir, "network_security_config.xml"),
+    `<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+  <base-config cleartextTrafficPermitted="true">
+    <trust-anchors>
+      <certificates src="system" />
+    </trust-anchors>
+  </base-config>
+</network-security-config>
+`,
+  );
+
+  // 2. Patch AndroidManifest.xml with usesCleartextTraffic & networkSecurityConfig.
+  const manifestPath = join(androidDir, "app", "src", "main", "AndroidManifest.xml");
+  if (existsSync(manifestPath)) {
+    let manifest = readFileSync(manifestPath, "utf8");
+    if (!manifest.includes("android:usesCleartextTraffic")) {
+      manifest = manifest.replace(
+        "<application",
+        '<application\n        android:usesCleartextTraffic="true"\n        android:networkSecurityConfig="@xml/network_security_config"',
+      );
+      writeFileSync(manifestPath, manifest);
+    }
+  }
+
+  // 3. Copy VicBot launcher icons across mipmap densities.
+  const resDir = join(androidDir, "app", "src", "main", "res");
+  for (const density of ["mipmap-mdpi", "mipmap-hdpi", "mipmap-xhdpi", "mipmap-xxhdpi", "mipmap-xxxhdpi"]) {
+    const dir = join(resDir, density);
+    if (!existsSync(dir)) continue;
+    const src = density === "mipmap-xxxhdpi" || density === "mipmap-xxhdpi" ? ICON_512 : ICON_192;
+    for (const name of ["ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"]) {
+      const dst = join(dir, name);
+      if (existsSync(dst)) copyFileSync(src, dst);
+    }
+  }
+
+  // 4. Patch app/build.gradle versionName, versionCode, and release signing config.
+  const gradlePath = join(androidDir, "app", "build.gradle");
+  if (existsSync(gradlePath)) {
+    let gradle = readFileSync(gradlePath, "utf8");
+    gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${VERSION_CODE}`);
+    gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${VERSION}"`);
+    if (!gradle.includes("VICBOT_KEYSTORE_PATH")) {
+      const signingBlock = `    signingConfigs {
+        release {
+            def ksPath = System.getenv("VICBOT_KEYSTORE_PATH")
+            if (ksPath != null && !ksPath.isEmpty()) {
+                storeFile file(ksPath)
+                storePassword System.getenv("VICBOT_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("VICBOT_KEY_ALIAS")
+                keyPassword System.getenv("VICBOT_KEY_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig (System.getenv("VICBOT_KEYSTORE_PATH") ? signingConfigs.release : signingConfigs.debug)
+`;
+      gradle = gradle.replace(/    buildTypes \{\s*release \{\r?\n/, signingBlock);
+    }
+    writeFileSync(gradlePath, gradle);
+  }
+  console.log("✓ Android native project configured.");
+}
+
+// ── iOS ───────────────────────────────────────────────────────────────────
+
+const iosDir = join(MOBILE_DIR, "ios");
+if (existsSync(iosDir)) {
+  console.log(`==> Configuring iOS native project (v${VERSION})...`);
+
+  // 1. Patch Info.plist with ATS & Local Network usage description + version.
+  const plistPath = join(iosDir, "App", "App", "Info.plist");
+  if (existsSync(plistPath)) {
+    let plist = readFileSync(plistPath, "utf8");
+    if (!plist.includes("NSAppTransportSecurity")) {
+      const ats = `	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>VicBot connects to your self-hosted VicBot daemon on your local network.</string>
+</dict>`;
+      plist = plist.replace(/<\/dict>\s*<\/plist>\s*$/, `${ats}\n</plist>\n`);
+    }
+    plist = plist.replace(
+      /(<key>CFBundleShortVersionString<\/key>\s*<string>)[^<]*(<\/string>)/,
+      `$1${VERSION}$2`,
+    );
+    plist = plist.replace(
+      /(<key>CFBundleVersion<\/key>\s*<string>)[^<]*(<\/string>)/,
+      `$1${VERSION_CODE}$2`,
+    );
+    writeFileSync(plistPath, plist);
+  }
+
+  // 2. Install VicBot 1024x1024 icon into AppIcon.appiconset if on macOS with sips, or copy 512px PNG.
+  const iconSetDir = join(iosDir, "App", "App", "Assets.xcassets", "AppIcon.appiconset");
+  const iosIcon = join(iconSetDir, "AppIcon-512@2x.png");
+  if (existsSync(iconSetDir) && existsSync(ICON_512)) {
+    if (process.platform === "darwin" && existsSync("/usr/bin/sips")) {
+      const res = Bun.spawnSync(["/usr/bin/sips", "-z", "1024", "1024", ICON_512, "--out", iosIcon]);
+      if (res.exitCode !== 0) copyFileSync(ICON_512, iosIcon);
+    } else {
+      copyFileSync(ICON_512, iosIcon);
+    }
+  }
+  console.log("✓ iOS native project configured.");
+}

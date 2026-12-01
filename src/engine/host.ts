@@ -5,6 +5,7 @@ import { telegramChats } from "../telegram-config";
 import { watchSourceMemory } from "../watch";
 import { FINAL, type AttachmentRef, type Card, type Frame, type Quote, type Task, type ThreadRow } from "../types";
 import { stepOf } from "../progress";
+import { humanizeSourcePaths } from "../references";
 import { told } from "../wake/memory";
 import { parseProposal, proposalData, proposalText } from "./proposal";
 import { stripVerdict } from "./verdict";
@@ -63,7 +64,7 @@ export function openCard(c: Pick<Card, "taskId" | "kind" | "title" | "body" | "o
 
 /** Cuts at a paragraph or line break when one is close, so markdown is not split mid-block. */
 function short(text: string | null, n = 700): string {
-  const t = stripVerdict(text ?? "").replace(/\n{3,}/g, "\n\n").trim();
+  const t = humanizeSourcePaths(stripVerdict(text ?? "")).replace(/\n{3,}/g, "\n\n").trim();
   if (t.length <= n) return t;
   const cut = Math.max(t.lastIndexOf("\n\n", n), t.lastIndexOf("\n", n));
   return (cut > n * 0.5 ? t.slice(0, cut) : t.slice(0, n - 1)).trimEnd() + "…";
@@ -207,6 +208,14 @@ export function report(task: Task): void {
     openCard({ taskId: task.id, kind: "idea", title: "Take this idea further?", body: "Nothing heavy runs unless you pick one. The idea is kept in memory either way.", options: [{ id: "explore", label: "Explore it" }, { id: "build", label: "Build it" }, { id: "keep", label: "Just keep it" }], allowText: false });
     return;
   }
+  if (task.status === "done" && task.role === "triage" && task.meta.triageMode === "ack") {
+    hostQuiet(`Noted #${task.id} (ack)`, task.id);
+    return;
+  }
+  if (task.status === "done" && (task.role === "chat" || task.role === "triage")) {
+    hostSay(short(task.result, 1600) || "(no reply)", task.id, "report");
+    return;
+  }
   if (task.status === "done" && task.meta.kind === "self-improvement") {
     hostSay(`Done: ${line}\n${short(task.result) || "(no text answer; see the task for files and checks)"}\n\n${improvementHandoff(task)}`, task.id, "report");
     return;
@@ -226,8 +235,8 @@ export function isStatusQuestion(text: string): boolean {
 }
 
 /** Answered from the store, so the person gets a reply even while every worker is busy. */
-export function statusSummary(): string {
-  const tasks = db().tasks(100).filter((t) => !t.parentId);
+export function statusSummary(excludeTaskId?: string): string {
+  const tasks = db().tasks(100).filter((t) => !t.parentId && t.id !== excludeTaskId);
   const active = tasks.filter((t) => !FINAL.includes(t.status));
   const open = db().cards({ open: true }).length;
   if (!active.length) return `Nothing is running.${open ? ` ${open} card(s) wait for you.` : ""}`;

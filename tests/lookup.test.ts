@@ -41,6 +41,23 @@ function crossref(over: Record<string, unknown> = {}): Record<string, unknown> {
   };
 }
 
+function pubmedRecord(over: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    uid: "21561347",
+    title: "FOLFIRINOX versus gemcitabine for metastatic pancreatic cancer.",
+    pubdate: "2011 May 12",
+    authors: [{ name: "Conroy T" }, { name: "Desseigne F" }],
+    fulljournalname: "The New England journal of medicine",
+    source: "N Engl J Med",
+    pubtype: ["Clinical Trial, Phase III", "Journal Article"],
+    articleids: [
+      { idtype: "pubmed", idtypen: 1, value: "21561347" },
+      { idtype: "doi", idtypen: 3, value: "10.1056/NEJMoa1011923" },
+    ],
+    ...over,
+  };
+}
+
 function fake(handler: (url: string, init: RequestInit) => Response | Promise<Response>) {
   const calls: { url: string; init: RequestInit }[] = [];
   return {
@@ -73,10 +90,33 @@ test("one box parses identifiers before free text and leaves search queries expl
   expect(parseLookupQuery("title: Array programming with NumPy")).toEqual({ kind: "title", title: "Array programming with NumPy" });
   expect(parseLookupQuery("author: Vaswani")).toEqual({ kind: "author", author: "Vaswani" });
   expect(parseLookupQuery("Vaswani")).toEqual({ kind: "author", author: "Vaswani" });
+  expect(parseLookupQuery("FOLFIRINOX pancreatic cancer Conroy NEJM")).toEqual({
+    kind: "keywords",
+    keywords: "FOLFIRINOX pancreatic cancer",
+    author: "Conroy",
+    venue: "New England Journal of Medicine",
+  });
+  expect(parseLookupQuery("pancreatic cancer 2024 NEJM")).toEqual({
+    kind: "keywords",
+    keywords: "pancreatic cancer",
+    venue: "New England Journal of Medicine",
+    year: 2024,
+  });
+  expect(parseLookupQuery("FOLFIRINOX pancreatic cancer Conroy et al.")).toEqual({
+    kind: "keywords",
+    keywords: "FOLFIRINOX pancreatic cancer",
+    author: "Conroy",
+  });
+  expect(parseLookupQuery("Array programming with NumPy")).toEqual({ kind: "title", title: "Array programming with NumPy" });
   expect(parseLookupQuery("single-cell RNA-seq clustering 2024")).toEqual({ kind: "title", title: "single-cell RNA-seq clustering", year: 2024 });
   expect(parseLookupQuery("topic:single-cell RNA-seq clustering 2024")).toEqual({ kind: "topic", topic: "single-cell RNA-seq clustering", year: 2024 });
 
   expect(normalizeDoi(" https://doi.org/10.1038%2FNATURE12373 ")).toBe("10.1038/nature12373");
+  expect(normalizeDoi("10.1016/j.ccell.2024.08.005（点击收藏）")).toBe("10.1016/j.ccell.2024.08.005");
+  expect(parseLookupQuery("参见 10.1016/j.ccell.2024.08.005。")).toEqual({
+    kind: "doi",
+    doi: "10.1016/j.ccell.2024.08.005",
+  });
   expect(normalizeDoi("10.1/x")).toBeNull();
   expect(() => parseLookupQuery("https://user:pw@example.com/x")).toThrow("credentials");
   expect(() => parseLookupQuery("ftp://example.com/x")).toThrow("only public");
@@ -208,15 +248,96 @@ test("author and topic queries use structured OpenAlex filters, not provider rel
   expect(t.exact).toBe(false);
 });
 
-test("provider failures are reported honestly and do not fall through to Crossref text search", async () => {
-  const down = fake(() => response({ error: "boom" }, 500));
+test("PubMed-style keywords search OpenAlex with the author filter", async () => {
+  const f = fake(() =>
+    response({
+      results: [
+        work({
+          doi: "https://doi.org/10.1056/NEJMoa1011923",
+          title: "FOLFIRINOX versus Gemcitabine for Metastatic Pancreatic Cancer",
+          publication_year: 2011,
+          authorships: [{ author: { display_name: "Conroy T" } }],
+          primary_location: { source: { display_name: "New England Journal of Medicine" } },
+        }),
+      ],
+    }),
+  );
+  const r = await lookupPapers("FOLFIRINOX pancreatic cancer Conroy NEJM", deps(f));
+
+  expect(f.calls).toHaveLength(1);
+  const params = new URL(f.calls[0]!.url).searchParams;
+  expect(r.parsed).toEqual({
+    kind: "keywords",
+    keywords: "FOLFIRINOX pancreatic cancer",
+    author: "Conroy",
+    venue: "New England Journal of Medicine",
+  });
+  expect(params.get("search")).toBe("FOLFIRINOX pancreatic cancer");
+  expect(params.get("filter")).toBe("raw_author_name.search:Conroy");
+  expect(r.providers).toEqual(["openalex"]);
+  expect(r.candidates[0]!.venue).toBe("New England Journal of Medicine");
+});
+
+test("an empty OpenAlex result falls back to PubMed author and journal fields", async () => {
+  const f = fake((url) => {
+    const host = new URL(url).hostname;
+    if (host === "api.openalex.org") return response({ results: [] });
+    if (url.includes("/esearch.fcgi")) return response({ esearchresult: { idlist: ["21561347"] } });
+    if (url.includes("/esummary.fcgi")) return response({ result: { uids: ["21561347"], "21561347": pubmedRecord() } });
+    return response({}, 404);
+  });
+  const r = await lookupPapers("FOLFIRINOX pancreatic cancer Conroy NEJM", deps(f));
+
+  expect(f.calls.map((call) => new URL(call.url).hostname)).toEqual(["api.openalex.org", "eutils.ncbi.nlm.nih.gov", "eutils.ncbi.nlm.nih.gov"]);
+  const search = new URL(f.calls[1]!.url).searchParams;
+  expect(search.get("db")).toBe("pubmed");
+  expect(search.get("term")).toContain("FOLFIRINOX pancreatic cancer");
+  expect(search.get("term")).toContain("Conroy[Author]");
+  expect(search.get("term")).toContain('"New England Journal of Medicine"[Journal]');
+  expect(new URL(f.calls[2]!.url).searchParams.get("id")).toBe("21561347");
+  expect(r.providers).toEqual(["pubmed"]);
+  expect(r.candidates).toEqual([
+    {
+      url: "https://doi.org/10.1056/nejmoa1011923",
+      title: "FOLFIRINOX versus gemcitabine for metastatic pancreatic cancer",
+      authors: ["Conroy T", "Desseigne F"],
+      year: 2011,
+      venue: "The New England journal of medicine",
+      doi: "10.1056/nejmoa1011923",
+      kind: "Clinical Trial, Phase III",
+      provider: "pubmed",
+      match: "keywords",
+      savedId: null,
+    },
+  ]);
+  expect(r.note).toBeNull();
+});
+
+test("PubMed also covers an unavailable OpenAlex without inventing a Crossref text search", async () => {
+  const f = fake((url) => {
+    const host = new URL(url).hostname;
+    if (host === "api.openalex.org") return response({ error: "unavailable" }, 503);
+    if (url.includes("/esearch.fcgi")) return response({ esearchresult: { idlist: ["21561347"] } });
+    if (url.includes("/esummary.fcgi")) return response({ result: { uids: ["21561347"], "21561347": pubmedRecord() } });
+    return response({}, 404);
+  });
+  const r = await lookupPapers("FOLFIRINOX pancreatic cancer Conroy NEJM", deps(f));
+
+  expect(f.calls.map((call) => new URL(call.url).hostname)).toEqual(["api.openalex.org", "eutils.ncbi.nlm.nih.gov", "eutils.ncbi.nlm.nih.gov"]);
+  expect(r.providers).toEqual(["pubmed"]);
+  expect(r.candidates[0]!.doi).toBe("10.1056/nejmoa1011923");
+  expect(r.note).toContain("OpenAlex was unavailable; showing results from the other catalog");
+});
+
+test("provider failures are reported honestly after the PubMed fallback", async () => {
+  const down = fake((url) => (url.includes("eutils.ncbi.nlm.nih.gov") ? response({ esearchresult: { idlist: [] } }) : response({ error: "boom" }, 500)));
   const r = await lookupPapers("single-cell RNA-seq clustering", deps(down));
-  expect(down.calls).toHaveLength(1);
+  expect(down.calls).toHaveLength(2);
   expect(r.candidates).toEqual([]);
   expect(r.note).toContain("OpenAlex is unavailable");
 
   clearLookupCache();
-  const limited = fake(() => response({ error: "slow down" }, 429, { "retry-after": "30" }));
+  const limited = fake((url) => (url.includes("eutils.ncbi.nlm.nih.gov") ? response({ esearchresult: { idlist: [] } }) : response({ error: "slow down" }, 429, { "retry-after": "30" })));
   const l = await lookupPapers("another topic query", deps(limited));
   expect(l.candidates).toEqual([]);
   expect(l.note).toContain("rate-limiting");

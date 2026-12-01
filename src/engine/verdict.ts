@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { LIMITS } from "../config";
 import { DECISIONS, EFFORTS, ROUTES, type Brief, type PlanItem, type Verdict, type VerdictSource } from "../types";
+import { normalizeKeywords } from "./lexicon";
+import { normalizeTriage } from "./triage";
 
 export const VERDICT_PATH = ".vicbot/verdict.json";
 
@@ -75,8 +77,12 @@ export function normalize(raw: unknown): Verdict | null {
   if (wake && typeof wake.afterMinutes === "number" && wake.afterMinutes > 0) out.wake = { afterMinutes: Math.min(wake.afterMinutes, 7 * 24 * 60), note: cap(wake.note, 500) ?? "follow up" };
   const plan = parsePlan(v.plan);
   if (plan?.length) out.plan = plan;
+  const keywords = normalizeKeywords(v.keywords);
+  if (keywords.length) out.keywords = keywords;
   const policy = cap(v.policy, 4000);
   if (policy) out.policy = policy;
+  const triage = normalizeTriage(v.triage);
+  if (triage) out.triage = triage;
   if (out.decision === "human" && !out.ask) out.ask = out.reason.slice(0, LIMITS.verdictAsk);
   return out;
 }
@@ -118,7 +124,10 @@ function fromTag(text: string | null, why: string): { verdict: Verdict | null; s
   return { verdict: null, source: "missing", note: why };
 }
 
-/** Strips the verdict tag from text shown to the person. */
+/** Strips the verdict tag and leaked harness directives (e.g. `::browser-complete{...}`) from text shown to the person. */
 export function stripVerdict(text: string): string {
-  return text.replace(/<verdict>[\s\S]*?<\/verdict>/g, "").trim();
+  return text
+    .replace(/<verdict>[\s\S]*?<\/verdict>/g, "")
+    .replace(/^[ \t]*::[a-z0-9_-]+\{[^\n]*\}[ \t]*\r?\n?/gim, "")
+    .trim();
 }

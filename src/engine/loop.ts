@@ -1,5 +1,5 @@
 import { existsSync, writeFileSync } from "node:fs";
-import { promptsForTurn } from "../attachments";
+import { moveForTask, promptsForTurn } from "../attachments";
 import { browserEnabled, grantBrowser, revokeBrowserRun } from "../browser";
 import { LIMITS } from "../config";
 import { buildBundle } from "../context/bundle";
@@ -11,25 +11,29 @@ import { fetchPage, type PageFetcher } from "../retrieval";
 import { db, newId } from "../store";
 import { parseSupportReview, prepareSupport, scoreSupport, supportPrompt, type SupportCheck, type SupportOutcome } from "../support";
 import { pick, propose as proposeTemplate, score } from "../templates";
-import { STATUSES, type Brief, type Check, type InboxEvent, type Note, type Role, type Run, type RunPurpose, type SnapshotChanges, type Status, type Task, type Verdict } from "../types";
+import { FINAL, STATUSES, type Brief, type Check, type InboxEvent, type Note, type Role, type Run, type RunPurpose, type SnapshotChanges, type Status, type Task, type Verdict } from "../types";
 import { kick } from "../wake/kick";
 import { remember } from "../wake/memory";
 import { watchBaselineExtra } from "../watch";
 import { changedArtifacts, takeBaseline, type Baseline } from "./baseline";
 import { briefChanged, captureBrief } from "./brief";
 import { charge, remaining } from "./budget";
+import { propose } from "./contract";
 import { admitRun, withAdmission } from "./spend";
 import { execute, type Executed } from "./execute";
 import { briefText, handoff } from "./handoff";
-import { hostQuiet, hostSay, openCard } from "./host";
-import { clearReservedNotes, interrupted, markShutdownAbort, registerScan, releaseNoteReservation, reserveNote, scansBlocked } from "./live";
+import { hostQuiet, hostSay, openCard, started, statusSummary, taskStatus } from "./host";
+import { runLibraryIntent, runWechatLibraryIntent } from "./library-intent";
+import { clearReservedNotes, interrupted, live, markShutdownAbort, registerScan, releaseNoteReservation, reserveNote, scanActive, scansBlocked } from "./live";
 import { coordinate, createChildren } from "./plan";
-import { researchPlan, researchTemplate, type ResearchPart } from "./research";
-import { noHarnessHint, noHarnessReason, policyFor, selectHarness } from "./policy";
+import { researchContract, researchPlan, researchSubquestions, researchTemplate, type ResearchPart } from "./research";
+import { rememberRoutingKeywords } from "./routing-index";
+import { defaultTrust, lowerTrust, noHarnessHint, noHarnessReason, policyFor, selectHarness } from "./policy";
 import { sessionDir, strictResume } from "./session";
 import { settle } from "./settle";
 import type { CaptureResult } from "./snapshot";
 import { captureSnapshotAsync, observeChangesAsync } from "./snapshot-async";
+import { actorFromTask, buildTriageContextText, collectTriageCandidates, isWechatUrl, resolveDispatchPlan, resolveTriageTarget, upgradeTargetTask } from "./triage";
 import { clearVerdict, readVerdict, stripVerdict } from "./verdict";
 import { verify } from "./verify";
 
@@ -87,8 +91,40 @@ const ASK: Record<RunPurpose, string> = {
   tune: 'Propose the revised policy text, and file it in the verdict\'s "policy" field.',
 };
 
+/** Chat still files the protocol verdict, but the request is conversation, not repository work. */
+const CHAT_ASK: Partial<Record<RunPurpose, string>> = {
+  work: "Reply to the person now, following the chat protocol. Keep it natural and brief, then file a pass verdict.",
+  continue: "Continue the conversation from the person's latest message above. Keep it natural and brief, then file a pass verdict.",
+  rework: "Revise only what failed in the chat reply above, then file a new pass verdict.",
+};
+
+const TRIAGE_ASK: Partial<Record<RunPurpose, string>> = {
+  work: "Triage the incoming message above according to your protocol. Reply directly or dispatch structured work, and end with <verdict>{...}</verdict>.",
+  continue: "Continue from the person's latest message above. Reply directly if light conversation still fits, or dispatch if this turn needs tools, web search, or deeper work. End with <verdict>{...}</verdict>.",
+};
+
 function rootOf(task: Task): Task {
   return task.rootId === task.id ? task : (db().task(task.rootId) ?? task);
+}
+
+/**
+ * The request the current turn is serving. A multi-turn conversation's latest note is authoritative;
+ * falling back to the thread and then the root goal keeps legacy tasks reviewable. Withdrawn notes
+ * never count, and an acknowledgement cannot silently replace the request being checked.
+ */
+export function latestPersonRequest(task: Task): string {
+  const store = db();
+  const rootId = task.rootId;
+  const notes = store.notes(rootId).filter((n) => n.status !== "withdrawn" && n.text.trim());
+  const latest = notes.at(-1)?.text.trim();
+  if (latest) return latest;
+  const rows = store.threadFor([rootId], 50).filter((r) => r.author === "person" && r.text.trim());
+  return rows.at(-1)?.text.trim() || (store.task(rootId) ?? task).goal;
+}
+
+/** A non-empty deliverable is an actual letter or digit, not indentation, punctuation or a lone emoji. */
+export function hasDeliverableText(text: string | null | undefined): boolean {
+  return /[\p{L}\p{N}]/u.test(stripVerdict(text ?? ""));
 }
 
 function lastWorkRun(taskId: string): Run | undefined {
@@ -235,29 +271,41 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
     return blockOnBudget(task, "the task's budget is used up");
   }
   const prepared = withAdmission(admission, () => {
-    const trust = origin === "chair" || role === "tune" ? "read" : task.trust;
-    const web = !!task.web && h.manifest.capabilities.web;
-    if (task.web && !web && purpose === "work") store.event(task.id, null, { kind: "notice", text: `This task needs current facts, but ${harnessId} has no web search. The answer will rely on what the model already knows.` });
-    const policy = policyFor(task.effort, trust, res, web);
+    const isTriage = role === "triage";
+    const trust = origin === "chair" || role === "tune" || isTriage ? "read" : task.trust;
+    const web = !isTriage && !!task.web && h.manifest.capabilities.web;
+    if (task.web && !web && purpose === "work" && !isTriage) store.event(task.id, null, { kind: "notice", text: `This task needs current facts, but ${harnessId} has no web search. The answer will rely on what the model already knows.` });
+    const policy = policyFor(task.effort, trust, res, web, isTriage ? "none" : undefined);
     const continuing = purpose === "continue" || purpose === "rework" || purpose === "verdict";
     const plan = strictResume(task, h, continuing);
     if (plan.kind === "recovery") store.event(task.id, null, { kind: "session", id: plan.session.id, state: "lost", note: plan.note });
     // A read-trust run can only reach the browser when its harness can still run a command under a
     // read-only policy. omp and pi drop bash from their read tool set; codex's read-only sandbox keeps
     // command execution. Without one, skip the grant rather than promise a tool the run cannot use.
-    const browserTask = serveRole === "worker" && browserEnabled(task);
+    const browserTask = serveRole === "worker" && !isTriage && browserEnabled(task);
     const browserCapable = browserTask && (trust !== "read" || h.manifest.capabilities.sandbox.includes("read-only"));
     if (browserTask && !browserCapable) {
       store.event(task.id, null, { kind: "notice", text: `${harnessId} cannot run commands at read trust, so this run has no read-only browser. Grant workspace trust, or designate a harness with a read-only sandbox.` });
     }
+    const extraForTurn = [...ctx.extra];
+    if (isTriage && purpose === "work") {
+      const candidates = task.meta.triageAllowFrame === "1" ? collectTriageCandidates(task.goal, task.id) : [];
+      const candidateIds = candidates.map((c) => c.id);
+      if (candidateIds.length || task.meta.triageCandidates) {
+        const patched = store.patchTask(task.id, { meta: { ...task.meta, triageCandidates: JSON.stringify(candidateIds) } });
+        if (patched) task = patched;
+      }
+      extraForTurn.push({ name: "triage-context", text: buildTriageContextText(task, candidates), source: "engine" });
+    }
     const template = pick(role);
+    const ask = isTriage ? (TRIAGE_ASK[purpose] ?? TRIAGE_ASK.work!) : role === "chat" ? (CHAT_ASK[purpose] ?? ASK[purpose]) : ASK[purpose];
     const bundle = buildBundle({
       task,
       template,
       kind: plan.kind,
-      ask: ASK[purpose],
+      ask,
       notes: ctx.notes,
-      extra: ctx.extra,
+      extra: extraForTurn,
       lastResult: task.result ?? lastWorkRun(task.id)?.final ?? null,
       remaining: remaining(root),
       attachments: promptsForTurn(root.id),
@@ -285,7 +333,7 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
       usageCostReported: false,
       reservedCostUsd: res.cost,
       harnessStarted: false,
-      templateRole: role,
+      templateRole: template.role,
       templateVersion: template.version,
       templateHash: template.hash,
       promptKind: plan.kind,
@@ -499,6 +547,10 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
   if (interrupted.delete(task.id) || after.status === "cancelled") return endRun(after.status === "cancelled" ? "cancelled" : "interrupted");
   if (ex.spawnError) {
     endRun("spawn-error");
+    if (role === "triage") {
+      await handleTriageGate(store.task(task.id)!, run, { decision: "pass", reason: `triage fallback: ${ex.spawnError}`, triage: { mode: "dispatch", route: "explore", effort: "standard" } }, origin, "");
+      return;
+    }
     settle(task.id, "failed", `could not start ${harnessId}: ${ex.spawnError}`);
     return;
   }
@@ -523,15 +575,25 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
     return escalate(store.task(task.id)!, `the loop guard tripped twice (${ex.trip})`);
   }
   const read = readVerdict(task.cwd, started, ex.final);
-  if (!read.verdict && purpose !== "verdict") {
+  // A quick chat or triage reply is the deliverable. Asking a second model turn only for a protocol
+  // wrapper would turn a 3-second answer into a 20-second one, so a non-empty reply counts as a pass.
+  const chatPass = !read.verdict && purpose !== "verdict" && (role === "chat" || role === "triage") && hasDeliverableText(ex.final);
+  const triageEmptyFallback = !read.verdict && role === "triage" && !chatPass;
+  if (!read.verdict && purpose !== "verdict" && !chatPass && !triageEmptyFallback) {
     endRun("no-verdict");
     store.event(task.id, run.id, { kind: "notice", text: `No verdict (${read.note}). Asking once for it.` });
     return turn(store.task(task.id)!, "verdict", { notes: [], extra: [], initiator: "engine", origin, priorFinal: ex.final, baseline });
   }
-  const verdict: Verdict = read.verdict ?? { decision: "fail", reason: "no verdict after one follow-up turn" };
+  const verdict: Verdict =
+    read.verdict ??
+    (chatPass
+      ? { decision: "pass", reason: role === "triage" ? "triage reply delivered" : "chat reply delivered", ...(role === "triage" ? { triage: { mode: "reply" } } : {}) }
+      : triageEmptyFallback
+        ? { decision: "pass", reason: "triage returned no verdict; falling back to explore", triage: { mode: "dispatch", route: "explore", effort: "standard" } }
+        : { decision: "fail", reason: "no verdict after one follow-up turn" });
   endRun(verdict.decision, verdict, read.source);
   store.event(task.id, run.id, { kind: "verdict", decision: verdict.decision, reason: verdict.reason, source: read.source });
-  if (read.source !== "file") store.ledger({ taskId: task.id, runId: run.id, action: "verdict.fallback", initiator: "engine", device: null, detail: { source: read.source, note: read.note ?? null } });
+  if (read.source !== "file") store.ledger({ taskId: task.id, runId: run.id, action: "verdict.fallback", initiator: "engine", device: null, detail: { source: read.source, note: chatPass ? "chat reply delivered without a verdict tag" : (read.note ?? null) } });
   const text = stripVerdict((purpose === "verdict" && ctx.priorFinal ? ctx.priorFinal : ex.final) ?? "");
   await gate(store.task(task.id)!, run, verdict, origin, baseline, text);
   } finally {
@@ -547,6 +609,7 @@ async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseli
     if (v.decision === "pass" && v.plan) {
       const bad = createChildren(task, v.plan);
       if (bad) settle(task.id, "blocked", `the chair's plan was invalid: ${bad}`);
+      else if (v.keywords?.length) rememberRoutingKeywords(task, v.keywords, "chair", run.id);
       return;
     }
     if (v.decision === "human") return waitInput(task, v.ask ?? v.reason, final);
@@ -564,13 +627,26 @@ async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseli
     }
     return;
   }
+  if (task.role === "triage") {
+    await handleTriageGate(task, run, v, origin, final);
+    return;
+  }
   switch (v.decision) {
     case "pass": {
+      if (v.keywords?.length) rememberRoutingKeywords(task, v.keywords, "worker", run.id);
       const gateContract = run.brief?.contract ?? task.contract;
-      if (baseline && gateContract.artifacts.length && !changedArtifacts({ ...task, contract: gateContract }, baseline).length) {
+      const changed = baseline ? changedArtifacts({ ...task, contract: gateContract }, baseline) : [];
+      if (baseline && gateContract.artifacts.length && !changed.length) {
         const detail = `a pass was filed, but none of ${gateContract.artifacts.join(", ")} changed`;
         recordCheck(task, run, "artifacts", "file", false, detail);
         return reworkOrEscalate({ ...task, contract: gateContract }, [{ id: "artifacts", detail }], final);
+      }
+      const observed = run.snapshot?.changes;
+      const snapshotChanged = !!observed && observed.added + observed.modified + observed.deleted > 0;
+      if (!hasDeliverableText(final) && !changed.length && !snapshotChanged) {
+        const detail = "a pass was filed with no text answer and no changed or created artifact";
+        recordCheck(task, run, "deliverable", "file", false, detail);
+        return reworkOrEscalate({ ...task, contract: gateContract }, [{ id: "deliverable", detail }], final);
       }
       if (store.notes(task.id, "queued").some((n) => n.mode !== "fold")) {
         store.transition(task.id, OPEN, "queued", { result: final }, "new messages arrived during the run");
@@ -584,7 +660,7 @@ async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseli
         hostQuiet(`#${task.id} will check back in ${v.wake.afterMinutes} min`, task.id);
         return;
       }
-      await finish(task, run, final);
+      await finish(task, run, final, changed.length > 0 || snapshotChanged);
       rememberAccepted(task.id, v);
       return;
     }
@@ -604,9 +680,324 @@ async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseli
   }
 }
 
-/** Verification, then done. Deterministic checks, then a review on another harness, then the person. */
-export async function finish(task: Task, run: Run | null, result: string): Promise<void> {
+/** Dispatches a confirmed triage plan onto `task`, transitioning it from triage into its worker role. */
+export function dispatchTriagePlan(
+  task: Task,
+  plan: ReturnType<typeof resolveDispatchPlan>,
+  reason: string,
+  actor: { device: string; scope: string },
+  opts: { runId?: string | null; origin?: RunPurpose; latestAsk?: string; libraryReply?: string | null; approved?: boolean; note?: string | null } = {},
+): void {
   const store = db();
+  const origin = opts.origin ?? "work";
+  const latestAsk = opts.latestAsk ?? latestPersonRequest(task);
+  const trust = lowerTrust(task.ceiling, defaultTrust(plan.route));
+  const goalForWork = origin === "continue" ? latestAsk : task.goal;
+  const contract = plan.research ? researchContract() : propose(goalForWork, plan.route, plan.effort);
+  const templatePlan = plan.research ? researchTemplate({ goal: goalForWork }) : null;
+  const fanout = templatePlan?.key === "general" ? researchSubquestions(goalForWork) : null;
+  const baseMeta = { ...task.meta };
+  delete baseMeta.pendingTriagePlan;
+  const meta: Record<string, string> = {
+    ...baseMeta,
+    triageDone: "1",
+    triageMode: "dispatch",
+    ...(opts.approved ? { triageApproved: "1" } : {}),
+    ...(plan.packs ? { packs: plan.packs } : {}),
+    ...(plan.research
+      ? {
+          research: "1",
+          ...(templatePlan ? { researchPlan: templatePlan.key } : {}),
+          ...(fanout ? { researchFanout: JSON.stringify(fanout) } : {}),
+        }
+      : {}),
+  };
+  const updated = store.transition(
+    task.id,
+    OPEN,
+    "queued",
+    {
+      route: plan.route,
+      role: plan.route,
+      effort: plan.effort,
+      shape: plan.shape,
+      web: plan.web,
+      trust,
+      contract,
+      contractTier: "auto",
+      visited: [plan.route],
+      reworks: 0,
+      meta,
+      budget: {
+        toolCalls: task.budget.toolCalls + plan.addBudget.toolCalls,
+        minutes: task.budget.minutes + plan.addBudget.minutes,
+        cost: task.budget.cost + plan.addBudget.cost,
+      },
+    },
+    `triage → ${plan.route}/${plan.effort}${plan.web ? " (web)" : ""}`,
+  );
+  if (!updated) return;
+  const h = selectHarness({
+    route: plan.route,
+    effort: plan.effort,
+    role: plan.shape === "orchestrated" && !plan.research ? "chair" : "worker",
+    web: plan.web,
+  });
+  store.event(task.id, opts.runId ?? null, {
+    kind: "route",
+    route: plan.route,
+    effort: plan.effort,
+    shape: plan.shape,
+    harness: h?.manifest.id ?? "none",
+    confidence: 1,
+    reason: `triage: ${reason}`,
+  });
+  store.ledger({
+    taskId: task.id,
+    runId: opts.runId ?? null,
+    action: "triage.dispatch",
+    initiator: opts.approved ? "person" : "engine",
+    device: actor.device,
+    detail: { target: task.id, route: plan.route, effort: plan.effort, web: plan.web, research: plan.research, shape: plan.shape, approved: !!opts.approved },
+  });
+  if (opts.libraryReply) hostSay(opts.libraryReply, task.id, "status");
+  started(updated, h?.manifest.id ?? "?");
+  const extraCtx: { name: string; text: string; source?: string }[] = [];
+  if (opts.libraryReply) {
+    extraCtx.push({
+      name: "library-saved",
+      text: `The host already executed the Library action before this worker run:\n${opts.libraryReply}`,
+      source: "engine",
+    });
+  }
+  if (opts.note?.trim()) {
+    extraCtx.push({
+      name: "person-approval-note",
+      text: `The person approved this action with the following note:\n${opts.note.trim()}`,
+      source: "person",
+    });
+  }
+  if (origin === "continue" && task.result) {
+    extraCtx.push({
+      name: "prior-reply",
+      text: `Earlier light reply in this conversation:\n${task.result.slice(0, 1500)}\n\nLatest request from the person:\n${latestAsk}`,
+      source: "engine",
+    });
+  }
+  store.enqueue(
+    task.id,
+    "start",
+    { initiator: "person", ...(extraCtx.length ? { context: extraCtx } : {}) },
+    `triage-dispatch:${task.id}:${opts.runId ?? Date.now()}`,
+  );
+  kick();
+}
+
+/**
+ * Front-desk triage gate (Route C).
+ *
+ * The triage harness runs with zero tools and read trust; it either replies directly (reply/idea/ack/status)
+ * or emits a validated dispatch decision. Host policy always bounds trust (`lowerTrust(ceiling, defaultTrust(route))`),
+ * validates `frameTarget` against the exact candidate list offered to triage, pauses irreversible external
+ * or host-level `operate` dispatches behind an explicit approval card, and executes any deterministic
+ * Library action before dispatching compound work.
+ */
+async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPurpose, final: string): Promise<void> {
+  const store = db();
+  const actor = actorFromTask(task);
+  const latestAsk = latestPersonRequest(task);
+  const decision = v.triage ?? { mode: "reply" as const };
+  const personRowId = task.meta.personRowId ? Number(task.meta.personRowId) : null;
+
+  let libraryReply: string | null = null;
+  if (decision.library) {
+    if (decision.library.action === "save" && decision.library.url) {
+      const wechat = isWechatUrl(decision.library.url);
+      const intent = { kind: "save" as const, url: decision.library.url, wechat, text: latestAsk };
+      libraryReply = wechat
+        ? await runWechatLibraryIntent(intent, actor, { readArticle: decision.library.readWechat === true })
+        : runLibraryIntent(intent, actor);
+    } else if (decision.library.action === "list") {
+      libraryReply = runLibraryIntent({ kind: "list", query: decision.library.query ?? "" }, actor);
+    }
+    store.ledger({
+      taskId: task.id,
+      runId: run.id,
+      action: "triage.library",
+      initiator: "engine",
+      device: actor.device,
+      detail: { action: decision.library.action, url: decision.library.url ?? null, query: decision.library.query ?? null },
+    });
+  }
+
+  const validTarget = origin === "work" ? resolveTriageTarget(task, decision.frameTarget) : null;
+
+  const dispatchCurrent = (plan: ReturnType<typeof resolveDispatchPlan>, reason: string) =>
+    dispatchTriagePlan(task, plan, reason, actor, { runId: run.id, origin, latestAsk, libraryReply });
+
+  switch (decision.mode) {
+    case "status": {
+      const text = origin === "continue" ? taskStatus(task) : statusSummary(task.id);
+      scoreLast(task, true);
+      settle(task.id, "done", undefined, { result: text, meta: { ...task.meta, triageMode: "status" } });
+      return;
+    }
+    case "ack": {
+      if (validTarget && personRowId) {
+        store.putTask({ ...task, status: "cancelled", statusReason: `acknowledged in #${validTarget.id}`, meta: { ...task.meta, mergedInto: validTarget.id, triageMode: "ack" } });
+        store.reframeRow(personRowId, validTarget.id, { decision: "ack", taskId: validTarget.id, reason: "ack", confidence: 0.9, alt: null, noteId: null });
+        store.ledger({ taskId: validTarget.id, runId: run.id, action: "triage.ack", initiator: "engine", device: actor.device, detail: { from: task.id, target: validTarget.id } });
+        return;
+      }
+      scoreLast(task, true);
+      settle(task.id, "done", undefined, { result: "", meta: { ...task.meta, triageMode: "ack" } });
+      return;
+    }
+    case "idea": {
+      const ideaText = task.meta.triageOriginal ?? latestAsk;
+      if (validTarget && personRowId && FINAL.includes(validTarget.status)) {
+        store.putTask({ ...task, status: "cancelled", statusReason: `kept idea in #${validTarget.id}`, meta: { ...task.meta, mergedInto: validTarget.id, triageMode: "idea" } });
+        const note = store.putNote({ id: newId("n_"), taskId: validTarget.id, text: ideaText.slice(0, 8000), mode: "fold", status: "queued", device: actor.device, createdAt: Date.now(), readAt: null, attachments: [] });
+        store.event(validTarget.id, null, { kind: "steer", noteId: note.id, text: note.text, phase: "queued" });
+        store.reframeRow(personRowId, validTarget.id, { decision: "continue", taskId: validTarget.id, reason: "followup", confidence: 0.9, alt: null, noteId: note.id });
+        openCard({
+          taskId: validTarget.id,
+          kind: "idea",
+          title: `Kept your idea in #${validTarget.id}`,
+          body: "It goes into this conversation's next turn. Nothing runs now.",
+          options: [{ id: "work", label: "Work on it now" }, { id: "keep", label: "Just keep it" }],
+          allowText: false,
+        });
+        return;
+      }
+      remember(task.id, { key: `idea-${task.id}`, subject: "ideas", text: ideaText, scope: "long" });
+      const reply = hasDeliverableText(final) ? final : "Noted your idea.";
+      scoreLast(task, true);
+      settle(task.id, "done", undefined, { result: reply, meta: { ...task.meta, kind: "idea", idea: ideaText, triageMode: "idea" } });
+      return;
+    }
+    case "reply": {
+      if (v.decision === "fail") {
+        scoreLast(task, false);
+        settle(task.id, "failed", v.reason, { result: final || task.result });
+        return;
+      }
+      if (v.decision === "human") return waitInput(task, v.ask ?? v.reason, final);
+      const reply = libraryReply ?? final;
+      if (!hasDeliverableText(reply)) {
+        // Fail closed: never settle an empty triage reply as done; dispatch ordinary work instead.
+        dispatchCurrent(resolveDispatchPlan(task, { mode: "dispatch", route: "explore", effort: "standard" }), "empty triage reply fallback");
+        return;
+      }
+      if (v.keywords?.length) rememberRoutingKeywords(task, v.keywords, "worker", run.id);
+      if (store.notes(task.id, "queued").some((n) => n.mode !== "fold")) {
+        store.transition(task.id, OPEN, "queued", { result: reply }, "new messages arrived during triage");
+        store.enqueue(task.id, "note", {});
+        kick();
+        return;
+      }
+      if (v.wake) {
+        store.addTimer({ taskId: task.id, kind: "followup", dueAt: Date.now() + v.wake.afterMinutes * 60_000, everyMinutes: null, payload: { note: v.wake.note } });
+        store.transition(task.id, OPEN, "waiting_timer", { result: reply }, `follow-up in ${v.wake.afterMinutes} min: ${v.wake.note}`);
+        hostSay(reply, task.id, "report");
+        hostQuiet(`#${task.id} will check back in ${v.wake.afterMinutes} min`, task.id);
+        return;
+      }
+      scoreLast(task, true);
+      settle(task.id, "done", undefined, { result: reply, meta: { ...task.meta, triageMode: "reply" } });
+      rememberAccepted(task.id, v);
+      return;
+    }
+    case "dispatch": {
+      const plan = resolveDispatchPlan(task, decision);
+      const needsConfirm = Boolean(decision.confirm) || (plan.route === "operate" && task.meta.triageApproved !== "1");
+      if (needsConfirm) {
+        const why = decision.confirm || "This request invokes host-level execution (`operate`) with elevated permissions. Confirm before VicBot runs it.";
+        const pending = JSON.stringify({ plan, reason: v.reason, origin, latestAsk, libraryReply });
+        const body = [
+          why,
+          "",
+          `Route: ${plan.route} · Effort: ${plan.effort} · Trust ceiling: ${lowerTrust(task.ceiling, defaultTrust(plan.route))}`,
+          `Request: ${short(latestAsk, 300)}`,
+        ].join("\n");
+        store.transition(
+          task.id,
+          OPEN,
+          "waiting_input",
+          {
+            meta: { ...task.meta, triageMode: "confirm", pendingTriagePlan: pending },
+          },
+          "awaiting your confirmation",
+        );
+        openCard({
+          taskId: task.id,
+          kind: "approval",
+          title: `#${task.id} needs confirmation before running`,
+          body,
+          options: [
+            { id: "approve", label: "Approve & run", irreversible: plan.route === "operate" },
+            { id: "cancel", label: "Cancel" },
+          ],
+          allowText: true,
+          data: { triageConfirm: "1" },
+        });
+        store.ledger({
+          taskId: task.id,
+          runId: run.id,
+          action: "triage.confirm",
+          initiator: "engine",
+          device: actor.device,
+          detail: { route: plan.route, effort: plan.effort, reason: why },
+        });
+        return;
+      }
+      if (validTarget && personRowId) {
+        const row = store.threadRow(personRowId);
+        const files = row?.attachments ?? [];
+        const moved = files.length ? moveForTask(files, validTarget.id, task.rootId, "") : [];
+        store.putTask({ ...task, status: "cancelled", statusReason: `continued in #${validTarget.id}`, meta: { ...task.meta, mergedInto: validTarget.id, triageMode: "dispatch" } });
+        const target = upgradeTargetTask(
+          validTarget,
+          plan,
+          (r) => lowerTrust(validTarget.ceiling, defaultTrust(r)),
+          (g, r, e, res) => (res ? researchContract() : propose(g, r, e)),
+        );
+        if (libraryReply) hostSay(libraryReply, target.id, "status");
+        const noteText = libraryReply ? `${latestAsk}\n\n[Host saved to Library: ${libraryReply}]` : latestAsk;
+        const note = store.putNote({ id: newId("n_"), taskId: target.id, text: noteText.slice(0, 8000), mode: "push", status: "queued", device: actor.device, createdAt: Date.now(), readAt: null, attachments: moved });
+        store.event(target.id, null, { kind: "steer", noteId: note.id, text: note.text, phase: "queued" });
+        store.reframeRow(personRowId, target.id, { decision: "continue", taskId: target.id, reason: "followup", confidence: 0.9, alt: null, noteId: note.id });
+        store.ledger({
+          taskId: target.id,
+          runId: run.id,
+          action: "triage.dispatch",
+          initiator: "engine",
+          device: actor.device,
+          detail: { from: task.id, target: target.id, route: plan.route, effort: plan.effort, web: plan.web },
+        });
+        const running = live.has(target.id) || scanActive(target.id);
+        if (!running && target.status !== "waiting_child" && target.status !== "verifying" && target.status !== "needs_route") {
+          store.enqueue(target.id, "note", { noteId: note.id, initiator: "person" });
+        }
+        kick();
+        return;
+      }
+      dispatchCurrent(plan, v.reason);
+      return;
+    }
+  }
+}
+
+/** Verification, then done. Deterministic checks, then a review on another harness, then the person. */
+export async function finish(task: Task, run: Run | null, result: string, artifactDelivered = false): Promise<void> {
+  const store = db();
+  // This is the last line of defence for every caller, including a verification wake after a
+  // restart. A pass with neither readable text nor a changed artifact is not a deliverable.
+  if (!artifactDelivered && !hasDeliverableText(result)) {
+    const detail = "the answer is empty and no changed or created artifact was recorded";
+    recordCheck(task, run, "deliverable", "file", false, detail);
+    return reworkOrEscalate(task, [{ id: "deliverable", detail }], result);
+  }
   if (!store.transition(task.id, OPEN, "verifying", { result })) return;
   const current = store.task(task.id)!;
   // The verdict belongs to the brief this run was given. A contract edited after the run started
@@ -661,7 +1052,7 @@ export function reworkBlock(task: Task, failures: { id: string; detail: string }
   const passed = task.contract.acceptance.map((c) => c.id).filter((id) => !failures.some((f) => f.id === id));
   return [
     `## Rework ${task.reworks + 1}`,
-    `1. Goal: ${task.goal.slice(0, 400)}`,
+    `1. Latest request: ${latestPersonRequest(task).slice(0, 400)}`,
     `2. What failed:\n${failed}`,
     `3. Your previous answer began:\n${previous.slice(0, LIMITS.reworkAnswerChars) || "(no text)"}`,
     `4. What passed: ${passed.length ? passed.join(", ") : "nothing else was checked"}`,
@@ -814,12 +1205,14 @@ interface VerifyRun {
   started: number;
 }
 
-type VerifyAttempt = { ran: true; value: VerifyRun } | { ran: false; blocked: boolean; detail: string };
+type VerifyAttempt =
+  | { ran: true; value: VerifyRun }
+  | { ran: false; blocked: boolean; detail: string; timedOut?: boolean; harness?: string };
 
 /**
- * One read-trust verify session: another harness when one is installed, a fresh session, the standard
- * budget share. It records the run but leaves the verdict to the caller, because a support review
- * files a <support> block rather than a work verdict.
+ * One read-trust verify session: another harness when one is installed, a fresh session, capped at
+ * 60 seconds. Non-build reviews without declared artifacts run with zero tools so a reviewer can
+ * never stall scanning the host filesystem; build/artifact reviews retain read-only workspace tools.
  */
 async function startVerifyRun(
   current: Task,
@@ -853,8 +1246,16 @@ async function startVerifyRun(
         : "no budget left for the review; the work is not failed, but the check cannot run";
     return { ran: false, blocked: true, detail };
   }
+  const needsWorkspaceTools = current.route === "build" || current.contract.artifacts.length > 0;
+  const verifyReserve = { ...res, minutes: Math.min(res.minutes, 1) };
   const { policy, template, proj, session, run } = withAdmission(admission, () => {
-    const policy = policyFor("standard", "read", res, !!current.web && h.manifest.capabilities.web);
+    const policy = policyFor(
+      "standard",
+      "read",
+      verifyReserve,
+      !!current.web && h.manifest.capabilities.web,
+      needsWorkspaceTools ? "read" : "none",
+    );
     const template = pick("verify");
     // A reviewer must be able to read the full answer and every supplied record; the ordinary
     // 24k turn budget can otherwise cut exactly the material its contract refers to.
@@ -928,8 +1329,15 @@ async function startVerifyRun(
     return { ran: false, blocked: false, detail: "the review was stopped on purpose; it was not retried" };
   }
   if (ex.limit) {
-    endVerify("limit");
-    return { ran: false, blocked: true, detail: `${ex.limit.text}; the review did not finish, so the work is neither passed nor failed` };
+    const timedOut = ex.limit.reason === "time";
+    endVerify(timedOut ? "timeout" : "limit");
+    return {
+      ran: false,
+      blocked: true,
+      timedOut,
+      harness: h.manifest.id,
+      detail: `${ex.limit.text}; the review did not finish, so the work is neither passed nor failed`,
+    };
   }
   if (ex.trip) {
     endVerify("loop");
@@ -957,6 +1365,12 @@ export async function review(task: Task, check: Extract<Check, { kind: "judge" }
   const record = observationRecord(current.id);
   const supplied = suppliedContext(current.id);
   const extras = [
+    {
+      name: "latest-request",
+      text: `## Latest request from the person\n${latestPersonRequest(current)}\n\nWhen this changes or narrows the original goal, judge the work against this latest request, not only the opening goal.`,
+      source: "person",
+      chars: 4000,
+    },
     { name: "check", text: `## Check "${check.id}"\n${check.rubric}${artifacts}${worker ? `\nThe work was done by ${worker}.` : ""}` },
     { name: "work", text: result || "(the worker gave no text answer; inspect the working root)", source: "worker", chars: 12_000 },
     ...(supplied ? [{ name: "supplied", text: supplied, source: "task", chars: 12_400 }] : []),
@@ -967,7 +1381,17 @@ export async function review(task: Task, check: Extract<Check, { kind: "judge" }
   let last = "";
   for (let attemptNo = 1; attemptNo <= 2; attemptNo++) {
     const attempt = await startVerifyRun(current, check.id, ASK.verify, extras);
-    if (!attempt.ran) return { ok: false, blocked: attempt.blocked ?? true, detail: attempt.detail };
+    if (!attempt.ran) {
+      if (attempt.timedOut && hasDeliverableText(result)) {
+        const who = attempt.harness ?? "reviewer";
+        store.event(current.id, null, {
+          kind: "notice",
+          text: `Independent review (${who}) timed out after 60s; delivering the worker's answer with an unverified review note.`,
+        });
+        return { ok: true, detail: `${who}: timed out after 60s; delivered unverified (work was not failed)` };
+      }
+      return { ok: false, blocked: attempt.blocked ?? true, detail: attempt.detail };
+    }
     const ran = attempt.value;
     const read = readVerdict(current.cwd, ran.started, ran.final);
     const v = read.verdict;

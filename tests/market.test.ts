@@ -6,7 +6,7 @@ import { sha256 } from "../src/auth";
 import { buildBundle } from "../src/context/bundle";
 import { createTask } from "../src/engine/create";
 import { team } from "../src/engine/team";
-import { composeMarketView, digestPack, installPack, loadCatalog, MAX_BLOCK_CHARS, marketView, matchPacks, packBlock, packDirs, parsePack, PACK_DIR, previewPacks, removePack, setPackEnabled } from "../src/market";
+import { composeMarketView, digestPack, installPack, loadCatalog, MAX_BLOCK_CHARS, marketView, matchPacks, packBlock, packDirs, parsePack, PACK_DIR, previewPacks, refreshRemoteMarket, removePack, setPackEnabled } from "../src/market";
 import { routes } from "../src/server";
 import { db, Store, useStore } from "../src/store";
 import { pick, seedTemplates } from "../src/templates";
@@ -261,7 +261,7 @@ test("the composer preview matches the quoted and idea text a task will be creat
   const preview = async (body: Record<string, unknown>) => {
     const res = await post(body);
     expect(res.status).toBe(200);
-    return (await res.json()) as { idea: boolean; packs: { id: string }[] };
+    return (await res.json()) as { idea: boolean; triage: boolean; packs: { id: string }[] };
   };
 
   const quoted = await preview({ text: "make a study plan", quote: { rowId: row.id } });
@@ -287,8 +287,14 @@ test("the composer preview matches the quoted and idea text a task will be creat
   const suppressed = await post({ text: "make a study plan", quote: { rowId: suppressedRow.id } });
   expect(suppressed.status).toBe(400);
 
-  const idea = await preview({ text: "What if we used single-cell RNA-seq to study treatment resistance?" });
+  const natural = await preview({ text: "What if we used single-cell RNA-seq to study treatment resistance?" });
+  expect(natural.idea).toBe(false);
+  expect(natural.triage).toBe(true);
+  expect(natural.packs.map((p) => p.id)).toEqual(["scrna-seq"]);
+
+  const idea = await preview({ text: "/idea What if we used single-cell RNA-seq to study treatment resistance?" });
   expect(idea.idea).toBe(true);
+  expect(idea.triage).toBe(false);
   expect(idea.packs.map((p) => p.id)).toEqual(["scrna-seq"]);
 });
 
@@ -477,5 +483,39 @@ test("the expected bundled pack files exist", () => {
   for (const id of ["scrna-seq", "brain-mri", "spatial-omics", "genomics-variants", "biostatistics"]) {
     const parsed = JSON.parse(readFileSync(join(PACK_DIR, id, "pack.json"), "utf8")) as { id: string };
     expect(parsed.id).toBe(id);
+  }
+});
+
+test("an optional remote catalog is digest-checked and merged without replacing bundled packs", async () => {
+  const base = parsePack(JSON.parse(readFileSync(join(PACK_DIR, "biostatistics", "pack.json"), "utf8")));
+  const pack = parsePack({ ...base, id: "remote-test", name: "Remote test pack", version: "1.0.1" });
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      Response.json({
+        format: "vicbot.market/1",
+        packs: [
+          { pack, digest: digestPack(pack), source: "packs/remote-test/pack.json" },
+          { ...base, digest: "0".repeat(64) },
+        ],
+      }),
+  });
+  const priorUrl = process.env.VICBOT_MARKET_URL;
+  const priorHttp = process.env.VICBOT_MARKET_ALLOW_HTTP;
+  try {
+    process.env.VICBOT_MARKET_URL = `http://127.0.0.1:${server.port}/catalog.json`;
+    process.env.VICBOT_MARKET_ALLOW_HTTP = "1";
+    await refreshRemoteMarket(true);
+    const catalog = loadCatalog();
+    expect(catalog.entries.find((e) => e.pack.id === "remote-test")).toMatchObject({ origin: "remote", digest: digestPack(pack) });
+    expect(catalog.entries.filter((e) => e.pack.id === "biostatistics")).toHaveLength(1);
+    expect(catalog.problems.some((p) => p.problem.includes("digest"))).toBe(true);
+  } finally {
+    server.stop();
+    if (priorUrl === undefined) delete process.env.VICBOT_MARKET_URL;
+    else process.env.VICBOT_MARKET_URL = priorUrl;
+    if (priorHttp === undefined) delete process.env.VICBOT_MARKET_ALLOW_HTTP;
+    else process.env.VICBOT_MARKET_ALLOW_HTTP = priorHttp;
   }
 });

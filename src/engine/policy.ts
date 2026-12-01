@@ -20,16 +20,17 @@ export function lowerTrust(parent: Trust, wanted: Trust): Trust {
 }
 
 /** The one table that decides sandbox, tools and thinking. Adapters translate it into flags. */
-export function policyFor(effort: Effort, trust: Trust, reserve: Reserve, web = false): HarnessPolicy {
+export function policyFor(effort: Effort, trust: Trust, reserve: Reserve, web = false, tools?: HarnessPolicy["tools"]): HarnessPolicy {
+  const toolMode = tools ?? TOOLS[trust];
   return {
     trust,
     sandbox: SANDBOX[trust],
-    tools: TOOLS[trust],
+    tools: toolMode,
     approvals: "never",
     thinking: THINKING[effort],
-    network: trust !== "read",
-    web,
-    maxToolCalls: reserve.toolCalls,
+    network: toolMode !== "none" && trust !== "read",
+    web: toolMode !== "none" && web,
+    maxToolCalls: toolMode === "none" ? 0 : reserve.toolCalls,
     maxMinutes: reserve.minutes,
     maxCost: reserve.cost,
   };

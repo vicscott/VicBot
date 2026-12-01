@@ -10,6 +10,7 @@ import { answerCard, intake, type Actor } from "./engine/tasks";
 import { db } from "./store";
 import { startWatchDelivery } from "./telegram-delivery";
 import { safeTelegramError, telegramConfig, type Sender, type TelegramConfig } from "./telegram-config";
+import { transcribeAudio, transcriptionConfig, type TranscriptionConfig } from "./transcribe";
 import type { Card, ThreadRow } from "./types";
 
 export { telegramConfig };
@@ -44,6 +45,13 @@ interface TelegramDocument {
   file_size?: number;
 }
 
+interface TelegramVoice {
+  file_id: string;
+  duration?: number;
+  mime_type?: string;
+  file_size?: number;
+}
+
 interface TelegramMessage {
   message_id: number;
   date: number;
@@ -53,7 +61,7 @@ interface TelegramMessage {
   caption?: string;
   document?: TelegramDocument;
   photo?: unknown;
-  voice?: unknown;
+  voice?: TelegramVoice;
   audio?: unknown;
   video?: unknown;
   video_note?: unknown;
@@ -65,6 +73,10 @@ interface TelegramMessage {
 export interface TelegramUpdate {
   update_id: number;
   message?: TelegramMessage;
+}
+
+export interface TelegramDeps {
+  transcribe?: (bytes: Uint8Array, mime: string) => Promise<string>;
 }
 
 export function newTelegramState(): TelegramState {
@@ -189,7 +201,7 @@ Send /paper <post with an arXiv, DOI or publisher URL> to save it and start a br
 Reply /paper to a forwarded post to use that message's text.
 Use /paper save <post> to save and recall without starting a briefing.`;
 
-/** Telegram is standard scope, so a DOI or arXiv intake saves its identifier URL without a catalog lookup. */
+/** An explicit paper command may enrich a DOI or arXiv identifier from the public metadata catalogs. */
 async function handlePaperCommand(state: TelegramState, chatId: string, text: string, msg: TelegramMessage, send: Sender): Promise<void> {
   let body = text.replace(/^\/paper(?:@\w+)?\s*/i, "").trim();
   let brief = true;
@@ -200,7 +212,7 @@ async function handlePaperCommand(state: TelegramState, chatId: string, text: st
   if (!body) body = msg.reply_to_message?.text?.trim() ?? "";
   if (!body) return void (await send(chatId, PAPER_USAGE));
   try {
-    const r = await wechatInbox(body, { brief }, actorFor(chatId));
+    const r = await wechatInbox(body, { brief, allowCatalog: true }, actorFor(chatId));
     const lines = [
       `${r.created ? "Saved" : "Already saved; existing note kept"}: ${oneLine(r.item.title ?? r.item.url).slice(0, 200)}`,
       r.item.url,
@@ -239,13 +251,53 @@ function mib(bytes: number): string {
 }
 
 function unsupportedMedia(msg: TelegramMessage): string | null {
-  if (msg.voice) return "Voice notes are not supported yet. Send a PDF or UTF-8 text document instead.";
   if (msg.photo) return "Photos are not supported yet. Send the file as a document (PDF or UTF-8 text).";
   if (msg.audio) return "Audio files are not supported yet. Send a PDF or UTF-8 text document instead.";
   if (msg.video || msg.video_note) return "Videos are not supported yet. Send a PDF or UTF-8 text document instead.";
   if (msg.animation) return "Animations are not supported. Send a PDF or UTF-8 text document instead.";
   if (msg.sticker) return "Stickers are not supported. Send a PDF or UTF-8 text document instead.";
   return null;
+}
+
+/** Telegram voice notes are OGG/Opus; keep the download and the provider request bounded. */
+async function handleVoice(
+  cfg: TelegramConfig,
+  chatId: string,
+  msg: TelegramMessage,
+  send: Sender,
+  deps: TelegramDeps,
+  asr: TranscriptionConfig | null = transcriptionConfig(),
+): Promise<string | null> {
+  const voice = msg.voice;
+  if (!voice || !voice.file_id) {
+    await send(chatId, "Telegram returned a voice note without a file id.");
+    return null;
+  }
+  if (!deps.transcribe && !asr) {
+    await send(chatId, "Voice transcription is not configured on this host. Send text or a PDF instead.");
+    return null;
+  }
+  try {
+    const info = (await telegramCall(cfg, "getFile", { file_id: voice.file_id }, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS))) as
+      | { file_path?: unknown; file_size?: unknown }
+      | null;
+    const filePath = telegramFilePath(info?.file_path);
+    const cap = asr?.maxBytes ?? 20 * 1024 * 1024;
+    const declared = typeof voice.file_size === "number" ? voice.file_size : typeof info?.file_size === "number" ? info.file_size : null;
+    if (declared !== null && (declared < 0 || declared > cap)) throw new Error(`the voice note is larger than ${mib(cap)}`);
+    const bytes = await downloadTelegramFile(cfg, filePath, cap);
+    const mime = typeof voice.mime_type === "string" && /^audio\//i.test(voice.mime_type) ? voice.mime_type : "audio/ogg";
+    const text = deps.transcribe
+      ? await deps.transcribe(bytes, mime)
+      : (await transcribeAudio(bytes, mime, {}, asr)).text;
+    if (!text.trim()) throw new Error("the transcription service returned no text");
+    const heard = text.trim();
+    await send(chatId, `Heard: ${heard.slice(0, 3500)}`);
+    return heard;
+  } catch (err) {
+    await send(chatId, `Voice: ${safeTelegramError(cfg, err)}`);
+    return null;
+  }
 }
 
 /** The largest file the existing attachment store can accept for this likely kind. */
@@ -406,7 +458,13 @@ async function handleDocument(cfg: TelegramConfig, state: TelegramState, chatId:
 }
 
 /** One update, in order. Exported so the routing and answer rules are testable without the network. */
-export async function handleTelegramUpdate(cfg: TelegramConfig, state: TelegramState, update: TelegramUpdate, send: Sender): Promise<void> {
+export async function handleTelegramUpdate(
+  cfg: TelegramConfig,
+  state: TelegramState,
+  update: TelegramUpdate,
+  send: Sender,
+  deps: TelegramDeps = {},
+): Promise<void> {
   const msg = update.message;
   if (!msg) return;
   const chatId = String(msg.chat.id);
@@ -422,9 +480,11 @@ export async function handleTelegramUpdate(cfg: TelegramConfig, state: TelegramS
   }
 
   if (msg.document) return handleDocument(cfg, state, chatId, msg, send);
-  const unsupported = unsupportedMedia(msg);
+  const transcribed = msg.voice ? await handleVoice(cfg, chatId, msg, send, deps) : null;
+  if (msg.voice && !transcribed) return;
+  const unsupported = msg.voice ? null : unsupportedMedia(msg);
   if (unsupported) return void (await send(chatId, unsupported));
-  const text = msg.text?.trim() ?? "";
+  const text = transcribed?.trim() ?? msg.text?.trim() ?? "";
   if (!text) return;
   if (text === "/start" || text === "/help") return void (await send(chatId, HELP));
   if (text === "/id") return void (await send(chatId, `chat id ${chatId}`));
@@ -522,7 +582,7 @@ let started: { stop(): void } | null = null;
  * Start long polling when VICBOT_TELEGRAM_TOKEN is set. A token without an allowlist is a
  * configuration error, not an open bot: it does not start.
  */
-export function startTelegram(): { stop(): void } | null {
+export function startTelegram(deps: TelegramDeps = {}): { stop(): void } | null {
   if (started) return started;
   const cfg = telegramConfig();
   if (!cfg) return null;
@@ -564,7 +624,7 @@ export function startTelegram(): { stop(): void } | null {
         for (const update of updates ?? []) {
           offset = Math.max(offset, update.update_id + 1);
           saveOffset(offset);
-          await handleTelegramUpdate(cfg, state, update, send).catch((err: unknown) => console.warn(`Telegram: ${safeTelegramError(cfg, err)}`));
+          await handleTelegramUpdate(cfg, state, update, send, deps).catch((err: unknown) => console.warn(`Telegram: ${safeTelegramError(cfg, err)}`));
         }
         if (!updates?.length && cfg.pollSec === 0) await Bun.sleep(250);
       } catch (err) {

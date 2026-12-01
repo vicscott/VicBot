@@ -1,0 +1,13 @@
+{
+  "appId": "com.vicbot.app",
+  "appName": "VicBot",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  },
+  "ios": {
+    "contentInset": "automatic",
+    "limitsNavigationsToAppBoundDomains": false
+  }
+}

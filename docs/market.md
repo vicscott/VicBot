@@ -44,7 +44,8 @@ changing what a conversation used.
 
 Any paired device can read the market. A **standard** device can install, enable, disable and remove,
 because a pack is declarative and installation changes no process or file. A **notify** device sees the
-market read-only. The API never fetches a remote catalog.
+market read-only. By default the API never fetches a remote catalog; an operator can opt in with
+`VICBOT_MARKET_URL` as described below.
 
 ## How a task gets a pack
 
@@ -205,6 +206,36 @@ POST /v1/market/:id/enable      { "enabled": true|false }
 pack ids return 404. Installing, enabling and removing write a `market.*` ledger event with the device
 and pack id; the ledger never contains the pack body.
 
+## Optional remote catalog
+
+The catalog can also read one read-only HTTP(S) index and merge it with the bundled and local packs.
+The URL is not set by default:
+
+```sh
+VICBOT_MARKET_URL=https://market.example.com/catalog.json
+```
+
+For an intentionally trusted plain-HTTP host only, add `VICBOT_MARKET_ALLOW_HTTP=1`. HTTPS is the
+default requirement. The daemon fetches the index when the Market is read, caches it for five minutes,
+and keeps the last good index if a refresh fails.
+
+The index is data, not code:
+
+```json
+{
+  "format": "vicbot.market/1",
+  "packs": [
+    { "pack": { "format": "vicbot.pack/1", "...": "..." }, "digest": "sha256…", "source": "packs/example/pack.json" }
+  ]
+}
+```
+
+Each entry must parse as a pack and carry the lowercase SHA-256 of its canonical pack document. An
+invalid entry is reported as a problem and skipped; it cannot hide the rest of the catalog. A bundled
+or local pack with the same id wins over the remote copy. Installing still snapshots the pack into
+SQLite, and an update is still explicit. Remote packs never execute code and are not installed
+automatically.
+
 ## CLI
 
 ```sh
@@ -240,9 +271,9 @@ and an open Board.
 
 ## Deliberate limits
 
-- **No remote marketplace.** The catalog is the bundled `packs/` directory plus the local
-  `~/.vicbot/packs` directory. There is no download, registry URL, remote index or automatic install.
-  To share a pack, copy its JSON and review it.
+- **No default remote marketplace.** The catalog is the bundled `packs/` directory plus the local
+  `~/.vicbot/packs` directory. A remote read-only index is opt-in through `VICBOT_MARKET_URL`; there
+  is no automatic install.
 - **No executable packs.** A pack cannot ship a harness, hook, command or UI extension. Executable
   harness remain the separate full-scope plugin path. Packs cannot create contract checks.
 - **No signature or trust chain.** The SHA-256 digest is an integrity and provenance aid, not a

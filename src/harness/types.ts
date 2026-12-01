@@ -40,7 +40,7 @@ export interface Manifest {
 export interface HarnessPolicy {
   trust: Trust;
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
-  tools: "read" | "edit" | "all";
+  tools: "none" | "read" | "edit" | "all";
   approvals: "never";
   thinking: "low" | "medium" | "high";
   network: boolean;

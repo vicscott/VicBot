@@ -51,14 +51,14 @@ const HELP = `vic — VicBot
   vic watch sources <id>             cited-source memory across recent completed runs
   vic watch pause|resume|telegram|rm <id>
   vic library ls [query] [--tag tag]   saved sources, with provenance and retrieval status
-  vic library find <DOI|title|author|topic|URL> [--add N]
+  vic library find <DOI|title|author|topic|keywords|URL> [--add N]
                                      parse one box; show exact match or up to 3 candidates
   vic library add <url> [--title t] [--note n] [--tag tag] [--task id]
                                      [--authors "A; B"] [--year y] [--venue v] [--doi d]
   vic library rm <id>
   vic library check <id>             fetch once with the guarded fetcher; stores status, not the page
   vic library export [--format bibtex|ris] [--out file]
-  vic paper <post> [--cwd dir] [--effort e] [--save-only]
+  vic paper <post> [--cwd dir] [--effort e] [--save-only] [--read]
                                      forward a post with a paper link: save it, recall related
                                      records and notes, and start a briefing (--save-only: no task)
   vic market ls [query] [--discipline d]  domain packs: bots, skills, reading and tool links
@@ -93,6 +93,9 @@ const HELP = `vic — VicBot
                                      enable the browser for a task (trust decides act vs read)
   vic browser <task> <command> ...   drive that task's browser: open/snapshot/click/fill/press/
                                      select/wait/back/reload/screenshot/switch/status/close
+  vic outlook status|login|logout     Microsoft 365 / Outlook connector
+  vic outlook mail list|read|send ...  inbox and sending; see: vic outlook help
+  vic outlook calendar list|add ...    calendar window and new events; see: vic outlook help
   vic service print [--platform linux|macos|windows] [--out file]
                                      print a service unit/plist/task; registers nothing
   vic service install [--platform p] [--out file] [--yes] [--force-platform]
@@ -458,9 +461,22 @@ function lookupDescription(parsed: PaperLookupParsed): string {
       return parsed.author ? `title search “${parsed.title}” by ${parsed.author}` : `title search “${parsed.title}”`;
     case "author":
       return `works by ${parsed.author}${parsed.year ? ` in ${parsed.year}` : ""}`;
-    default:
+    case "keywords": {
+      const terms = [parsed.keywords, parsed.author ? `by ${parsed.author}` : null, parsed.venue, parsed.year ? String(parsed.year) : null]
+        .filter((value): value is string => !!value)
+        .join(" · ");
+      return `keyword search ${terms}`;
+    }
+    case "topic":
       return `topic search “${parsed.topic ?? ""}”${parsed.year ? ` (${parsed.year})` : ""}`;
   }
+}
+
+function lookupProviderLabel(provider: PaperCandidate["provider"]): string {
+  if (provider === "openalex") return "OpenAlex";
+  if (provider === "crossref") return "Crossref";
+  if (provider === "pubmed") return "PubMed";
+  return "direct URL";
 }
 
 function printLookup(result: PaperLookupResult): void {
@@ -478,7 +494,7 @@ function printLookup(result: PaperLookupResult): void {
     console.log(`\n${i + 1}. ${candidate.title}`);
     if (citation.length) console.log(`   ${citation.join(" · ")}`);
     if (candidate.doi) console.log(`   doi:${candidate.doi}`);
-    const provider = candidate.provider === "openalex" ? "OpenAlex" : candidate.provider === "crossref" ? "Crossref" : "direct URL";
+    const provider = lookupProviderLabel(candidate.provider);
     console.log(`   ${candidate.url}  [${provider}]${candidate.savedId ? ` · saved as ${candidate.savedId}` : ""}`);
   });
   if (result.note) console.log(`\n${result.note}`);
@@ -500,6 +516,11 @@ async function main(argv: string[]): Promise<void> {
   if (argv[0] === "__snapshot-worker") {
     const { runSnapshotChild } = await import("./engine/snapshot-child");
     runSnapshotChild();
+    return;
+  }
+  if (argv[0] === "outlook") {
+    const { outlookCommand } = await import("./outlook-cli");
+    await outlookCommand(argv.slice(1));
     return;
   }
   const { values, positionals } = parseArgs({
@@ -538,6 +559,7 @@ async function main(argv: string[]): Promise<void> {
       discipline: { type: "string" },
       "no-run": { type: "boolean" },
       "save-only": { type: "boolean" },
+      read: { type: "boolean" },
       yes: { type: "boolean" },
       force: { type: "boolean" },
       "force-platform": { type: "boolean" },
@@ -856,14 +878,14 @@ async function main(argv: string[]): Promise<void> {
       }
       if (sub === "find") {
         const query = rest.slice(1).join(" ").trim();
-        if (!query) throw new Error("usage: vic library find <DOI|title|author|topic|URL> [--add N]");
+        if (!query) throw new Error("usage: vic library find <DOI|title|author|topic|keywords|URL> [--add N]");
         const result = await call<PaperLookupResult>("/v1/library/lookup", { query });
         printLookup(result);
         if (values.add) {
           const pick = Number(values.add);
           if (!Number.isInteger(pick) || pick < 1 || pick > result.candidates.length) throw new Error("--add must pick a candidate number shown above");
           const candidate = result.candidates[pick - 1]!;
-          const provider = candidate.provider === "openalex" ? "OpenAlex" : candidate.provider === "crossref" ? "Crossref" : null;
+          const provider = candidate.provider === "url" ? null : lookupProviderLabel(candidate.provider);
           const r = await call<{ item: SavedSource; created: boolean; mergedBy?: string }>("/v1/library", {
             url: candidate.url,
             ...(candidate.provider === "url" ? {} : { title: candidate.title, metadataSource: candidate.provider }),
@@ -925,7 +947,7 @@ async function main(argv: string[]): Promise<void> {
       throw new Error("usage: vic library ls|find|add|rm|check|export ...");
     }
     case "paper": {
-      if (!text.trim()) throw new Error("usage: vic paper \"<forwarded post with an arXiv, DOI or publisher link>\" [--cwd dir] [--effort e] [--save-only]");
+      if (!text.trim()) throw new Error("usage: vic paper \"<forwarded post with an arXiv, DOI or publisher link>\" [--cwd dir] [--effort e] [--save-only] [--read]");
       const r = await call<{
         item: SavedSource;
         created: boolean;
@@ -936,7 +958,7 @@ async function main(argv: string[]): Promise<void> {
         task: Task | null;
         article?: { url: string; title: string | null; excerpt: string; paperUrl: string | null; fetched: boolean; note: string | null } | null;
         paperFound?: boolean;
-      }>("/v1/papers", { text, cwd: values.cwd, effort: values.effort, brief: values["save-only"] !== true });
+      }>("/v1/papers", { text, cwd: values.cwd, effort: values.effort, brief: values["save-only"] !== true, read: values.read === true });
       console.log(`${r.created ? "saved" : "already saved; existing note kept"} ${r.item.id}  ${r.item.title ?? r.item.url}`);
       console.log(r.item.url);
       if (r.article) {

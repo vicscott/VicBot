@@ -11,3 +11,9 @@ docs/loop-comms-session.md
 
 # compiled binary output
 dist/
+
+# mobile build outputs (generated cleanly from ui/ + Capacitor)
+mobile/node_modules/
+mobile/www/
+mobile/android/
+mobile/ios/

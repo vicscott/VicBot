@@ -2,6 +2,8 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writ
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { HOST, HOME, PORT, ROOT, VERSION } from "./config";
+import { OUTLOOK_ENV_KEYS } from "./outlook";
+import { TRANSCRIPTION_ENV_KEYS } from "./transcribe";
 import { WECHAT_ENV_KEYS } from "./wechat-config";
 
 export type ServicePlatform = "linux" | "macos" | "windows";
@@ -84,7 +86,17 @@ function serviceEnv(home: string, host: string, port: number): Record<string, st
   const env: Record<string, string> = { VICBOT_HOME: home, VICBOT_HOST: host, VICBOT_PORT: String(port) };
   if (process.env.PATH) env.PATH = process.env.PATH;
   // Include the optional remote-client settings so the daemon behaves like the shell it was generated from.
-  const keys = ["VICBOT_ALLOWED_HOSTS", "VICBOT_TELEGRAM_TOKEN", "VICBOT_TELEGRAM_CHATS", "VICBOT_TELEGRAM_API", ...WECHAT_ENV_KEYS];
+  const keys = [
+    "VICBOT_ALLOWED_HOSTS",
+    "VICBOT_MARKET_URL",
+    "VICBOT_MARKET_ALLOW_HTTP",
+    "VICBOT_TELEGRAM_TOKEN",
+    "VICBOT_TELEGRAM_CHATS",
+    "VICBOT_TELEGRAM_API",
+    ...WECHAT_ENV_KEYS,
+    ...TRANSCRIPTION_ENV_KEYS,
+    ...OUTLOOK_ENV_KEYS,
+  ];
   for (const key of keys) {
     const value = process.env[key];
     if (value) env[key] = value;
@@ -110,6 +122,9 @@ export function serviceConfig(platform: ServicePlatform, opts: ServiceOptions = 
   if (process.env.VICBOT_TELEGRAM_TOKEN) secretNotes.push("The generated file contains your Telegram bot token; keep it readable only by you (chmod 600).");
   if (process.env.VICBOT_WECHAT_TOKEN || process.env.VICBOT_WECHAT_AES_KEY || process.env.VICBOT_WECHAT_APP_SECRET) {
     secretNotes.push("The generated file contains WeChat callback credentials; keep it readable only by you (chmod 600).");
+  }
+  if (process.env.VICBOT_ASR_API_KEY || process.env.OPENAI_API_KEY) {
+    secretNotes.push("The generated file contains a speech-provider API key; keep it readable only by you (chmod 600).");
   }
 
   if (platform === "linux") {
@@ -330,7 +345,14 @@ export interface ServiceStatusResult {
 
 const SERVICE_LABEL = "com.vicbot.agent";
 const SERVICE_TASK = "VicBot";
-const SECRET_ENV = ["VICBOT_TELEGRAM_TOKEN", "VICBOT_WECHAT_TOKEN", "VICBOT_WECHAT_AES_KEY", "VICBOT_WECHAT_APP_SECRET"];
+const SECRET_ENV = [
+  "VICBOT_TELEGRAM_TOKEN",
+  "VICBOT_WECHAT_TOKEN",
+  "VICBOT_WECHAT_AES_KEY",
+  "VICBOT_WECHAT_APP_SECRET",
+  "VICBOT_ASR_API_KEY",
+  "OPENAI_API_KEY",
+];
 
 /** Keep command failures printable without echoing a token that a wrapper or manager copied into stderr. */
 export function redactSecrets(value: string): string {

@@ -35,6 +35,10 @@ test("a forwarded post yields the paper identifier, tags and a title hint", () =
   expect(doi.kind).toBe("doi");
   expect(doi.doi).toBe("10.1038/s41586-020-2649-2");
 
+  const chinese = parseForwarded("NEJM Evidence重磅｜DIPLOMA-2 10.1016/j.ccell.2024.08.005（点击收藏） #PDAC");
+  expect(chinese.kind).toBe("doi");
+  expect(chinese.doi).toBe("10.1016/j.ccell.2024.08.005");
+
   const text = parseForwarded("arxiv:2401.12345 changed how I think about retrieval");
   expect(text.kind).toBe("arxiv");
 
@@ -85,6 +89,129 @@ test("recall names exact authors, tags, titles and notes from the saved library 
   expect(recall.matches.some((m) => m.item.url.includes("unrelated"))).toBe(false);
   expect(recall.notes[0]?.note.key).toBe("rag-gap");
   expect(recall.notes[0]?.why.join(" ")).toContain("the note names this paper by title");
+});
+
+test("generic WeChat fallback titles and furniture do not recall each other", async () => {
+  const first = await paperInbox(
+    "Title: WeChat article\nhttps://mp.weixin.qq.com/s/generic-first",
+    { brief: false, allowCatalog: false },
+    actor,
+  );
+  const second = await paperInbox(
+    "Title: WeChat article\nhttps://mp.weixin.qq.com/s/generic-second",
+    { brief: false, allowCatalog: false },
+    actor,
+  );
+  const untitled = await paperInbox("https://mp.weixin.qq.com/s/generic-untitled", { brief: false, allowCatalog: false }, actor);
+  remember("t_generic_title", {
+    key: "generic-title-note",
+    subject: "wechat-article",
+    text: "WeChat article — 微信公众号文章，阅读原文。",
+    scope: "long",
+  });
+
+  expect(first.item.id).not.toBe(second.item.id);
+  expect(untitled.item.title).toBe("Untitled paper — mp.weixin.qq.com");
+  const recall = recallFor(second.item);
+  expect(recall.matches).toEqual([]);
+  expect(recall.notes).toEqual([]);
+});
+
+test("stem variants of generic article, title and sharing words do not create recall", () => {
+  saveSource({
+    url: "https://example.org/generic-stems-a",
+    title: "Studies of methods and results",
+    note: "Shared saved articles, forwarded posts and titles from the library.",
+    tags: [],
+    authors: [],
+  });
+  const target = saveSource({
+    url: "https://example.org/generic-stems-b",
+    title: "Sharing papers: a review of reports",
+    note: "Saving studies, sharing articles and forwarding posts from the library.",
+    tags: [],
+    authors: [],
+  }).item;
+  expect(recallFor(target).matches).toEqual([]);
+});
+
+test("shared distinctive terms still recall records with generic fallback titles", () => {
+  const prior = saveSource({
+    url: "https://example.org/generic-distinct-a",
+    title: "WeChat article",
+    note: "Title: WeChat article\nRetrieval quality for grounded long-form answers.",
+    tags: [],
+    authors: [],
+  }).item;
+  const target = saveSource({
+    url: "https://example.org/generic-distinct-b",
+    title: "WeChat article",
+    note: "Title: WeChat article\nEvidence selection improves retrieval quality in long-form answers.",
+    tags: [],
+    authors: [],
+  }).item;
+
+  const match = recallFor(target).matches.find((m) => m.item.id === prior.id)!;
+  expect(match).toBeDefined();
+  expect(match.why.join(" ")).toContain("shared terms:");
+  expect(match.why.join(" ")).toContain("quality");
+  expect(match.why.join(" ")).not.toMatch(/\b(?:wechat|article|title)\b/i);
+});
+
+test("Chinese WeChat furniture is generic, while Chinese content terms still recall", () => {
+  saveSource({
+    url: "https://example.org/chinese-generic-a",
+    title: "微信公众平台文章",
+    note: "微信公众号文章 阅读原文 链接",
+    tags: [],
+    authors: [],
+  });
+  const generic = saveSource({
+    url: "https://example.org/chinese-generic-b",
+    title: "微信公众平台文章",
+    note: "微信公众号文章 阅读原文 链接",
+    tags: [],
+    authors: [],
+  }).item;
+  expect(recallFor(generic).matches).toEqual([]);
+
+  const prior = saveSource({
+    url: "https://example.org/chinese-content-a",
+    title: "WeChat article",
+    note: "单细胞测序与空间转录组",
+    tags: [],
+    authors: [],
+  }).item;
+  const target = saveSource({
+    url: "https://example.org/chinese-content-b",
+    title: "WeChat article",
+    note: "单细胞测序的质量控制",
+    tags: [],
+    authors: [],
+  }).item;
+  const match = recallFor(target).matches.find((m) => m.item.id === prior.id)!;
+  expect(match).toBeDefined();
+  expect(match.why.join(" ")).toContain("shared terms:");
+});
+
+test("generic titles do not disable exact title matching for a real saved title", () => {
+  const prior = saveSource({
+    url: "https://example.org/exact-title-a",
+    title: "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks",
+    note: "The original RAG paper.",
+    tags: [],
+    authors: [],
+  }).item;
+  const target = saveSource({
+    url: "https://example.org/exact-title-b",
+    title: "WeChat article",
+    note: "Title: WeChat article\nReading Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks again.",
+    tags: [],
+    authors: [],
+  }).item;
+
+  const match = recallFor(target).matches.find((m) => m.item.id === prior.id)!;
+  expect(match.why.join(" ")).toContain("the forwarded post names your saved paper");
 });
 
 test("a long memory note is recalled through its best chunk, not just its first line", () => {

@@ -59,8 +59,9 @@ vic service print --platform windows --out vicbot-task.xml
 ```
 
 The install/uninstall commands and platform notes are printed to stderr, so stdout stays clean for
-redirection. The generated file bakes in `PATH` (harness probing uses it) and `VICBOT_ALLOWED_HOSTS` when
-set, so regenerate it after moving Bun or a harness CLI.
+redirection. The generated file bakes in `PATH` (harness probing uses it), `VICBOT_ALLOWED_HOSTS`, and
+the configured Telegram, WeChat, speech and Outlook settings, so regenerate it after moving Bun, a
+harness CLI or a credential. A generated file with a bridge/provider key is written mode `0600`.
 
 ### Diagnose a host or client
 
@@ -142,8 +143,8 @@ schtasks /Run /TN VicBot
 
 Treat this definition as experimental until it has actually been run on Windows.
 This is a per-user task that starts at logon and restarts on failure — not a true Windows service.
-Because Task Scheduler XML has no environment block, the action runs through `cmd` to set
-`VICBOT_HOME`/`VICBOT_HOST`/`VICBOT_PORT`/`PATH` and redirects output to `$VICBOT_HOME\logs\vicbot.log`.
+Because Task Scheduler XML has no environment block, the action runs through `cmd` to set the same
+generated environment and redirects output to `$VICBOT_HOME\logs\vicbot.log`.
 For a true service, wrap the same command with WinSW or NSSM.
 
 ## Structured event log
@@ -211,8 +212,10 @@ $VICBOT_HOME/
   never the public internet; pair devices with `vic pair`.
 - No built-in TLS. Put a reverse proxy in front if the network is not already encrypted, and keep
   `VICBOT_ALLOWED_HOSTS` in sync.
-- The daemon runs as your user and passes its environment to every harness. Treat harness plugins as
-  trusted local code (see [harness-plugins.md](harness-plugins.md)).
+- The daemon runs as your user and passes ordinary environment variables to harnesses. Telegram,
+  WeChat and `VICBOT_ASR_API_KEY` credentials are filtered from child environments. An explicit
+  `OPENAI_API_KEY` is still inherited because provider-backed harness CLIs commonly use it. Treat
+  harness plugins as trusted local code (see [harness-plugins.md](harness-plugins.md)).
 
 ## Honest limits in this version
 

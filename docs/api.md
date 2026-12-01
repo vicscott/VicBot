@@ -190,6 +190,7 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `GET /v1/attachments/search?q=` | paired | FTS5 search with snippets. |
 | `GET /v1/attachments/:id` | paired | Download bytes. |
 | `POST /v1/attachments/:id/delete` | standard | Delete an unclaimed file; unknown id returns `{removed:false}`. |
+| `POST /v1/transcribe` | standard | Raw audio to the configured OpenAI-compatible speech service; returns text and provider labels, storing neither. |
 | `GET /v1/market?q=&discipline=` | paired | Domain packs and install state. |
 | `POST /v1/market/:id/install` | standard | Install a snapshot. |
 | `POST /v1/market/:id/remove` | standard | Remove an install. |
@@ -227,6 +228,12 @@ reload or a restart.
 `preview`, `profile`, `keeper`. `say` accepts `snapshot: true` to capture the target task's
 workspace, or `false` to opt out explicitly, including when the daemon default is on; `snapshot`
 toggles the flag for future runs of an existing task.
+
+`preview` also returns `related`: up to three conversations that match the composed text, with the
+conversation a `say` would continue first. `reason` is `similar`, `followup`, `quote` or `mention`;
+`score` is a relative match strength from literal overlap and the conversation's learned topic terms, not a literal share of terms;
+an explicit new conversation, a message inside a conversation, a reminder and a bare acknowledgment
+return an empty list.
 
 Every variant accepts an optional `id`. Retrying with the same id from the same device returns the
 stored prior result without running the action again. Ids are kept without a TTL, so use a fresh UUID

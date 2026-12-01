@@ -5,7 +5,8 @@ import { clip, normalizeUrl } from "./urls";
 /**
  * Paper lookup for the saved-source library.
  *
- * A DOI or URL is an identifier and resolves to one candidate. A title, author or topic is a search:
+ * A DOI or URL is an identifier and resolves to one candidate. A title, author, keyword phrase or
+ * topic is a search:
  * the result is always a small set of metadata candidates, never an automatic save or a claim that a
  * paper is the one the person meant. The daemon is the only caller of the fixed OpenAlex and Crossref
  * endpoints; the raw query is sent in a POST body, is not written to the ledger, and is kept in the
@@ -13,7 +14,8 @@ import { clip, normalizeUrl } from "./urls";
  * one-line text before they leave this module.
  *
  * OpenAlex is preferred because its title and author filters are materially better than Crossref's
- * bibliographic search. Crossref is the fallback for a DOI record and for provider failure.
+ * bibliographic search. PubMed's E-utilities are the fallback for a search with no usable OpenAlex
+ * result, and Crossref confirms a DOI record.
  */
 
 export const LOOKUP = {
@@ -41,12 +43,103 @@ export interface LookupDeps {
 
 const OPENALEX = "https://api.openalex.org/works";
 const CROSSREF = "https://api.crossref.org/works";
-const ALLOWED_HOSTS = new Set(["api.openalex.org", "api.crossref.org"]);
+const PUBMED_SEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi";
+const PUBMED_SUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi";
+const ALLOWED_HOSTS = new Set(["api.openalex.org", "api.crossref.org", "eutils.ncbi.nlm.nih.gov"]);
 const OPENALEX_SELECT = "id,doi,title,publication_year,authorships,primary_location,type,cited_by_count";
 const CONTROL = /[\u0000-\u001F\u007F-\u009F​-‏‪-‮⁠-⁯﻿]+/g;
 const DOI_RE = /(10\.\d{4,9}\/[^\s"'<>]+)/i;
 const ARXIV_RE = /(?:arxiv:\s*|arxiv\.org\/(?:abs|pdf)\/)([a-z-]+\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?/i;
 const YEAR = "(1[5-9]\\d{2}|20\\d{2}|21\\d{2})";
+
+/**
+ * Journal abbreviations people actually type. Multi-word aliases are matched before one-word
+ * aliases, and only at the end of the query, so a title that merely mentions a journal is not
+ * stripped by accident.
+ */
+const JOURNALS: ReadonlyArray<readonly [string, string]> = [
+  ["new england journal of medicine", "New England Journal of Medicine"],
+  ["n engl j med", "New England Journal of Medicine"],
+  ["nejm", "New England Journal of Medicine"],
+  ["journal of clinical oncology", "Journal of Clinical Oncology"],
+  ["j clin oncol", "Journal of Clinical Oncology"],
+  ["jco", "Journal of Clinical Oncology"],
+  ["jama oncology", "JAMA Oncology"],
+  ["jama oncol", "JAMA Oncology"],
+  ["jama", "JAMA"],
+  ["lancet oncology", "The Lancet Oncology"],
+  ["lancet oncol", "The Lancet Oncology"],
+  ["the lancet", "The Lancet"],
+  ["lancet", "The Lancet"],
+  ["annals of surgery", "Annals of Surgery"],
+  ["ann surg", "Annals of Surgery"],
+  ["british journal of surgery", "British Journal of Surgery"],
+  ["br j surg", "British Journal of Surgery"],
+  ["clinical cancer research", "Clinical Cancer Research"],
+  ["clin cancer res", "Clinical Cancer Research"],
+  ["cancer discovery", "Cancer Discovery"],
+  ["cancer discov", "Cancer Discovery"],
+  ["nature medicine", "Nature Medicine"],
+  ["nat med", "Nature Medicine"],
+  ["sci transl med", "Science Translational Medicine"],
+  ["science translational medicine", "Science Translational Medicine"],
+  ["journal of the national cancer institute", "Journal of the National Cancer Institute"],
+  ["j natl cancer inst", "Journal of the National Cancer Institute"],
+  ["jnci", "Journal of the National Cancer Institute"],
+  ["ca cancer j clin", "CA: A Cancer Journal for Clinicians"],
+  ["ca: a cancer journal for clinicians", "CA: A Cancer Journal for Clinicians"],
+  ["european journal of cancer", "European Journal of Cancer"],
+  ["eur j cancer", "European Journal of Cancer"],
+  ["bmj", "BMJ"],
+  ["gut", "Gut"],
+  ["radiology", "Radiology"],
+];
+const JOURNAL_ALIASES: ReadonlyArray<readonly [string, string]> = [...JOURNALS].sort((a, b) => b[0].length - a[0].length);
+
+const AUTHOR_STOP = new Set([
+  "a",
+  "an",
+  "and",
+  "all",
+  "are",
+  "cancer",
+  "care",
+  "clinical",
+  "cohort",
+  "data",
+  "disease",
+  "efficacy",
+  "for",
+  "from",
+  "in",
+  "is",
+  "journal",
+  "meta",
+  "model",
+  "models",
+  "need",
+  "of",
+  "on",
+  "open",
+  "outcomes",
+  "patient",
+  "patients",
+  "phase",
+  "randomized",
+  "randomised",
+  "research",
+  "results",
+  "review",
+  "safety",
+  "study",
+  "the",
+  "therapy",
+  "to",
+  "treatment",
+  "trial",
+  "with",
+  "you",
+]);
 
 type Json = Record<string, unknown>;
 
@@ -92,6 +185,66 @@ function splitYear(text: string): { text: string; year?: number } {
   return { text };
 }
 
+function journalAtEnd(text: string): { text: string; venue?: string } {
+  const lower = text.toLowerCase();
+  for (const [alias, full] of JOURNAL_ALIASES) {
+    if (!lower.endsWith(alias)) continue;
+    const before = text.slice(0, text.length - alias.length);
+    if (before && !/[\s,;:，；：]$/u.test(before)) continue;
+    const remaining = before.replace(/[\s,;:，；：]+$/u, "").trim();
+    if (remaining) return { text: remaining, venue: full };
+  }
+  return { text };
+}
+
+/** A PubMed-style author at the end of a query is a person, not another topic keyword. */
+function surnameAtEnd(text: string): { text: string; author?: string } {
+  let work = text.replace(/\s+et\s+al\.?\s*$/i, "").trim();
+  const words = work.split(/\s+/u);
+  if (words.length < 3) return { text: work };
+  let start = words.length - 1;
+  if (!/^[\p{Lu}][\p{L}'-]{1,30}$/u.test(words[start]!.replace(/[.,;:]+$/u, ""))) return { text: work };
+  if (/^[A-Z0-9-]{2,}$/u.test(words[start]!)) return { text: work };
+  if (AUTHOR_STOP.has(words[start]!.toLowerCase())) return { text: work };
+  while (start > 1 && /^(?:van|von|de|da|del|der|la|le|bin|al)$/i.test(words[start - 1]!)) start -= 1;
+  if (start === 0) return { text: work };
+  const author = words.slice(start).join(" ").replace(/[.,;:]+$/u, "").trim();
+  work = words.slice(0, start).join(" ").trim();
+  return author ? { text: work, author } : { text: work };
+}
+
+interface SearchParts {
+  keywords: string;
+  author?: string;
+  venue?: string;
+  year?: number;
+}
+
+/** Separate trailing year, journal abbreviation and author, then keep the rest as search terms. */
+function searchParts(raw: string): SearchParts {
+  const leadingYear = splitYear(raw.replace(/[.,;]+$/u, "").trim());
+  const journal = journalAtEnd(leadingYear.text.trim());
+  const trailingYear = splitYear(journal.text.trim());
+  const person = surnameAtEnd(trailingYear.text);
+  const year = trailingYear.year ?? leadingYear.year;
+  return {
+    keywords: clean(person.text, LOOKUP.maxQueryChars),
+    ...(person.author ? { author: clean(person.author, LOOKUP.maxAuthorChars) } : {}),
+    ...(journal.venue ? { venue: journal.venue } : {}),
+    ...(year ? { year } : {}),
+  };
+}
+
+function structuredSearch(raw: string): PaperLookupParsed | null {
+  const parts = searchParts(raw);
+  // A trailing journal or "et al." is the signal that this is a PubMed-style query rather than a
+  // title. A normal sentence-cased title can end in a proper noun ("… with NumPy"), so a trailing
+  // capitalised word alone is not enough evidence to strip it from the search terms.
+  if (!parts.venue && !/\bet\s+al\.?\s*$/i.test(raw)) return null;
+  if (tokens(parts.keywords).length < 1) return null;
+  return { kind: "keywords", keywords: parts.keywords, ...(parts.author ? { author: parts.author } : {}), ...(parts.venue ? { venue: parts.venue } : {}), ...(parts.year ? { year: parts.year } : {}) };
+}
+
 const textKey = (value: string): string => clean(value, 1_000).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 function tokens(value: string): string[] {
@@ -131,6 +284,10 @@ function trimDoi(raw: string): string {
   } catch {
     // Keep the original text; validDoi will reject malformed encodings.
   }
+  // A pasted citation may run straight into Chinese punctuation (`…08.005（点击收藏）`).
+  // DOI punctuation is ASCII, so truncate at the first CJK mark before balancing brackets.
+  const cjk = doi.search(/[。，；：！？、（）【】「」《》〈〉“”‘’]/u);
+  if (cjk >= 0) doi = doi.slice(0, cjk);
   for (;;) {
     const before = doi;
     doi = doi.replace(/[.,;:!?'"]+$/, "");
@@ -169,6 +326,18 @@ export function parseLookupQuery(raw: unknown): PaperLookupParsed {
   if (topicOnly) {
     const topic = splitYear(clean(topicOnly[1], LOOKUP.maxQueryChars));
     return { kind: "topic", topic: topic.text, ...(topic.year ? { year: topic.year } : {}) };
+  }
+  const keywordOnly = /^(?:keywords?|kw):\s*(.+)$/i.exec(query);
+  if (keywordOnly) {
+    const parts = searchParts(clean(keywordOnly[1], LOOKUP.maxQueryChars));
+    if (!parts.keywords) throw new Error("enter at least one keyword");
+    return {
+      kind: "keywords",
+      keywords: parts.keywords,
+      ...(parts.author ? { author: parts.author } : {}),
+      ...(parts.venue ? { venue: parts.venue } : {}),
+      ...(parts.year ? { year: parts.year } : {}),
+    };
   }
 
   let u: URL | null = null;
@@ -230,6 +399,12 @@ export function parseLookupQuery(raw: unknown): PaperLookupParsed {
     };
   }
 
+  // PubMed-style free text: "FOLFIRINOX pancreatic cancer Conroy NEJM" or "pancreatic cancer 2024
+  // NEJM". A plain title with no author, journal or explicit keywords still takes the title path,
+  // preserving the existing OpenAlex behaviour.
+  const structured = structuredSearch(query);
+  if (structured) return structured;
+
   const free = splitYear(query);
   // A short name-like query is more likely an author than a title. The interpretation is shown in
   // the UI, and the person can still refine it with title: or a quoted phrase.
@@ -259,6 +434,12 @@ function openAlexUrl(parsed: PaperLookupParsed, query: string, key?: string): st
     const filter = [`title.search:${parsed.title}`];
     if (parsed.author) filter.push(`raw_author_name.search:${parsed.author}`);
     params.set("filter", filter.join(","));
+  } else if (parsed.kind === "keywords" && parsed.keywords) {
+    params.set("search", parsed.keywords);
+    const filter: string[] = [];
+    if (parsed.author) filter.push(`raw_author_name.search:${parsed.author}`);
+    if (parsed.year) filter.push(`publication_year:${parsed.year}`);
+    if (filter.length) params.set("filter", filter.join(","));
   } else if (parsed.kind === "author" && parsed.author) {
     const filter = [`raw_author_name.search:${parsed.author}`];
     if (parsed.year) filter.push(`publication_year:${parsed.year}`);
@@ -285,6 +466,33 @@ function doiPath(doi: string): string {
  */
 function crossrefUrl(doi: string): string {
   return `${CROSSREF}/${encodeURIComponent(doi)}`;
+}
+
+/** ESearch understands field tags, so the author and journal are filters rather than loose words. */
+function pubmedTerm(parsed: PaperLookupParsed): string {
+  const terms: string[] = [];
+  const body = parsed.keywords ?? parsed.topic ?? parsed.title ?? "";
+  if (body) terms.push(body);
+  if (parsed.author) terms.push(`${parsed.author}[Author]`);
+  if (parsed.venue) terms.push(`"${parsed.venue.replace(/"/g, "")}"[Journal]`);
+  if (parsed.year) terms.push(`${parsed.year}[dp]`);
+  return terms.join(" ").trim();
+}
+
+function pubmedSearchUrl(parsed: PaperLookupParsed): string {
+  const params = new URLSearchParams({
+    db: "pubmed",
+    retmode: "json",
+    retmax: "10",
+    sort: "relevance",
+    term: pubmedTerm(parsed),
+  });
+  return `${PUBMED_SEARCH}?${params.toString()}`;
+}
+
+function pubmedSummaryUrl(ids: string[]): string {
+  const params = new URLSearchParams({ db: "pubmed", retmode: "json", id: ids.join(",") });
+  return `${PUBMED_SUMMARY}?${params.toString()}`;
 }
 
 async function readJson(url: string, provider: PaperProvider, deps: LookupDeps): Promise<unknown> {
@@ -404,6 +612,52 @@ function crossrefCandidate(value: unknown, match: PaperLookupParsed["kind"]): Pa
   };
 }
 
+function pubmedCandidate(value: unknown, match: PaperLookupParsed["kind"]): PaperCandidate | null {
+  const work = asRecord(value);
+  if (!work) return null;
+  const pmid = clean(work.uid, 40);
+  const doi = asArray(work.articleids)
+    .map((item) => {
+      const id = asRecord(item);
+      return id?.idtype === "doi" ? doiFromProvider(id.value) : null;
+    })
+    .find((value): value is string => !!value) ?? null;
+  const url = urlFor(doi, pmid ? `https://pubmed.ncbi.nlm.nih.gov/${encodeURIComponent(pmid)}/` : "");
+  if (!url) return null;
+  const title = clean(work.title, LOOKUP.maxTitleChars).replace(/\.$/u, "") || doi || url;
+  const authors = asArray(work.authors)
+    .map((author) => clean(asRecord(author)?.name, LOOKUP.maxAuthorChars))
+    .filter(Boolean)
+    .slice(0, LOOKUP.maxAuthors);
+  const year = yearFrom(/^(?:1[5-9]\d{2}|20\d{2}|21\d{2})/.exec(clean(work.pubdate, 40))?.[0]);
+  return {
+    url,
+    title,
+    authors,
+    year,
+    venue: clean(work.fulljournalname, LOOKUP.maxVenueChars) || clean(work.source, LOOKUP.maxVenueChars) || null,
+    doi,
+    kind: clean(asArray(work.pubtype)[0], 40) || "article",
+    provider: "pubmed",
+    match,
+    savedId: null,
+  };
+}
+
+async function pubmedCandidates(parsed: PaperLookupParsed, deps: LookupDeps): Promise<PaperCandidate[]> {
+  const search = asRecord(asRecord(await readJson(pubmedSearchUrl(parsed), "pubmed", deps))?.esearchresult);
+  const ids = asArray(search?.idlist)
+    .map((id) => clean(id, 40))
+    .filter((id) => /^\d+$/.test(id))
+    .slice(0, 10);
+  if (!ids.length) return [];
+  const summary = asRecord(asRecord(await readJson(pubmedSummaryUrl(ids), "pubmed", deps))?.result);
+  if (!summary) return [];
+  return ids
+    .map((id) => pubmedCandidate(summary[id], parsed.kind))
+    .filter((candidate): candidate is PaperCandidate => !!candidate);
+}
+
 const EXCLUDED_TYPES = new Set(["component", "dataset", "paratext", "peer-review", "libguides", "reference-entry", "standard"]);
 const DEMOTED_TYPES = new Set(["review", "editorial", "erratum", "retraction", "letter"]);
 const DEMOTED_TITLE = /^(?:review of|faculty opinions recommendation|correction(?: to)?|corrigendum|erratum|retraction|comment on|figure\b|table\b)/i;
@@ -426,8 +680,15 @@ function score(candidate: PaperCandidate, parsed: PaperLookupParsed): number {
     value += titleSim * 50;
     if (titleSim === 1) value += 20;
   }
+  if (parsed.keywords) value += similarity(parsed.keywords, `${candidate.title} ${candidate.venue ?? ""}`) * 45;
   if (parsed.author) value += authorOverlap(parsed.author, candidate.authors) * 40;
   if (parsed.year && candidate.year === parsed.year) value += 5;
+  if (parsed.venue && candidate.venue) {
+    const want = textKey(parsed.venue);
+    const have = textKey(candidate.venue);
+    if (want === have) value += 30;
+    else if (want.includes(have) || have.includes(want)) value += 12;
+  }
   if (candidate.doi) value += 1;
   if (parsed.kind === "author") value += authorOverlap(parsed.author ?? "", candidate.authors) * 20;
   // A review or editorial is usually a poor answer next to the paper it discusses, but it is the
@@ -457,7 +718,13 @@ function sortCandidates(candidates: PaperCandidate[], parsed: PaperLookupParsed)
     .map((row) => row.candidate);
 }
 
-const label = (provider: PaperProvider): string => (provider === "openalex" ? "OpenAlex" : "Crossref");
+const PROVIDER_LABEL: Record<PaperProvider, string> = {
+  openalex: "OpenAlex",
+  crossref: "Crossref",
+  pubmed: "PubMed",
+};
+
+const label = (provider: PaperProvider): string => PROVIDER_LABEL[provider];
 
 function failureNote(failures: ProviderFailure[], hasCandidates: boolean): string | null {
   if (!failures.length) return null;
@@ -467,7 +734,10 @@ function failureNote(failures: ProviderFailure[], hasCandidates: boolean): strin
       ? `${label(rateLimited.provider)} is rate-limiting lookups; these results came from the other catalog.`
       : `${label(rateLimited.provider)} is rate-limiting lookups. Try again shortly.`;
   }
-  if (failures.length >= 2) return "OpenAlex and Crossref are unavailable right now. Try again later, or save a paper URL directly.";
+  if (failures.length >= 2) {
+    const names = [...new Set(failures.map((failure) => label(failure.provider)))];
+    return `${names.join(" and ")} are unavailable right now. Try again later, or save a paper URL directly.`;
+  }
   const one = failures[0]!;
   return hasCandidates
     ? `${label(one.provider)} was unavailable; showing results from the other catalog.`
@@ -545,6 +815,20 @@ async function runLookup(parsed: PaperLookupParsed, query: string, deps: LookupD
       provider = "openalex";
     } catch (err) {
       if (!notFound(err)) failures.push(failureOf("openalex", err));
+    }
+    candidates = dedupe(candidates).filter(usable);
+    // OpenAlex can miss a specialist PubMed query (or be rate-limited). PubMed also understands
+    // author/journal fields, so try it only after OpenAlex produced nothing usable.
+    if (!candidates.length) {
+      try {
+        const fallback = await pubmedCandidates(parsed, deps);
+        if (fallback.length) {
+          candidates = fallback;
+          provider = "pubmed";
+        }
+      } catch (err) {
+        if (!notFound(err)) failures.push(failureOf("pubmed", err));
+      }
     }
   }
 

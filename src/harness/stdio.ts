@@ -43,7 +43,8 @@ export function create(manifest: Manifest): Adapter {
               if (!sentTurn) {
                 sentTurn = true;
                 const prompt = spec.system ? `${spec.system}\n\n${spec.prompt}` : spec.prompt;
-                proc.write(JSON.stringify({ t: "turn", prompt, tools: [], policy: spec.policy }));
+                const policy = spec.policy.tools === "none" ? { ...spec.policy, tools: "read" as const } : spec.policy;
+                proc.write(JSON.stringify({ t: "turn", prompt, tools: [], policy }));
               }
               break;
             case "text":

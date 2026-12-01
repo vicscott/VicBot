@@ -12,7 +12,8 @@ import type { BusMessage } from "../src/types";
 
 const ROOT = resolve(import.meta.dir, "..");
 const FIXTURE = join(ROOT, "tests/fixtures/apply-event-crash.ts");
-const IDEA = "I think we could add a weekly recap view.";
+const IDEA_TEXT = "I think we could add a weekly recap view.";
+const IDEA = `/idea ${IDEA_TEXT}`;
 const actor: Actor = { device: "device-crash", scope: "full" };
 const key = "device-crash:crash-1";
 const initialMemory = process.env.VICBOT_MEMORY_DIR;
@@ -151,7 +152,7 @@ test("a crash before the idempotency write leaves no message or memory file to d
   expect(store.inbox(retried.task!.id).filter((row) => row.kind === "start")).toHaveLength(1);
   expect((store.idempotent(key) as IntakeResult).task?.id).toBe(retried.task!.id);
   expect(store.pendingMemoryEffects()).toHaveLength(0);
-  expect(readFileSync(notePath(memory, retried.task!.id), "utf8")).toContain(IDEA);
+  expect(readFileSync(notePath(memory, retried.task!.id), "utf8")).toContain(IDEA_TEXT);
   expect(readFileSync(toldPath(memory, retried.task!.id), "utf8")).toContain("Noted your idea");
 });
 
@@ -167,7 +168,7 @@ test("a child that commits and exits before a response leaves one message, one n
   expect(store.inbox(saved.task!.id).filter((row) => row.kind === "start")).toHaveLength(1);
   expect(store.pendingMemoryEffects()).toHaveLength(0);
   const memory = memoryOf(dir);
-  expect(readFileSync(notePath(memory, saved.task!.id), "utf8")).toContain(IDEA);
+  expect(readFileSync(notePath(memory, saved.task!.id), "utf8")).toContain(IDEA_TEXT);
   expect(readFileSync(toldPath(memory, saved.task!.id), "utf8")).toContain("Noted your idea");
 
   // The retry body differs on purpose: the stored response wins and no second message appears.
@@ -194,7 +195,7 @@ test("a crash after commit replays the journal on the next boot, without a dupli
   const report = runPendingMemoryEffects();
   expect(report).toEqual({ applied: 2, pending: 0, skipped: 0, lastError: null, remaining: 0 });
   expect(store.pendingMemoryEffects()).toHaveLength(0);
-  expect(readFileSync(notePath(memory, saved.task!.id), "utf8")).toContain(IDEA);
+  expect(readFileSync(notePath(memory, saved.task!.id), "utf8")).toContain(IDEA_TEXT);
   expect(readFileSync(toldPath(memory, saved.task!.id), "utf8")).toContain("Noted your idea");
 });
 
@@ -228,7 +229,7 @@ test("a note is journaled as complete only after the manifest includes it", asyn
   const store = useStore(new Store(join(dir.path, "vicbot-v1.db")));
   const saved = store.idempotent(key) as IntakeResult;
   const memory = memoryOf(dir);
-  expect(readFileSync(notePath(memory, saved.task!.id), "utf8")).toContain(IDEA);
+  expect(readFileSync(notePath(memory, saved.task!.id), "utf8")).toContain(IDEA_TEXT);
   expect(readFileSync(toldPath(memory, saved.task!.id), "utf8")).toContain("Noted your idea");
   expect(readFileSync(join(memory, "manifest.md"), "utf8")).toContain(`idea-${saved.task!.id}`);
   // The told.md row was completed; only the note row waits for its own completion.
@@ -295,7 +296,7 @@ test("a note whose manifest rebuild fails stays pending and completes on a later
   } finally {
     errors.mockRestore();
   }
-  expect(readFileSync(notePath(memory, saved.task!.id), "utf8")).toContain(IDEA);
+  expect(readFileSync(notePath(memory, saved.task!.id), "utf8")).toContain(IDEA_TEXT);
   const kept = store.pendingMemoryEffects();
   expect(kept).toHaveLength(1);
   expect(kept[0]!.target).toContain("long/notes");
@@ -562,7 +563,7 @@ test("a crash between writing a file and clearing its journal row replays withou
   const saved = store.idempotent(key) as IntakeResult;
   const memory = memoryOf(dir);
   const note = readFileSync(notePath(memory, saved.task!.id), "utf8");
-  expect(note).toContain(IDEA);
+  expect(note).toContain(IDEA_TEXT);
   expect(store.pendingMemoryEffects()).toHaveLength(2);
 
   const report = runPendingMemoryEffects();
@@ -634,7 +635,7 @@ test("a failed write rolls the message and its memory effects back, then holds n
   expect(retried.task).toBeDefined();
   expect(store.tasks()).toHaveLength(1);
   expect(people(store)).toBe(1);
-  expect(readFileSync(notePath(memory, retried.task!.id), "utf8")).toContain(IDEA);
+  expect(readFileSync(notePath(memory, retried.task!.id), "utf8")).toContain(IDEA_TEXT);
   expect(seen.some((message) => message.type === "thread" && message.row.author === "person")).toBe(true);
   expect(wakes).toBeGreaterThan(0);
   off();
@@ -657,7 +658,7 @@ test("a filesystem write failure keeps the accepted message and retries the effe
   expect(result.task).toBeDefined();
   expect(store.tasks()).toHaveLength(1);
   expect(store.idempotent(key)).toBeDefined();
-  expect(readFileSync(notePath(memory, result.task!.id), "utf8")).toContain(IDEA);
+  expect(readFileSync(notePath(memory, result.task!.id), "utf8")).toContain(IDEA_TEXT);
   const pending = store.pendingMemoryEffects();
   expect(pending).toHaveLength(1);
   expect(pending[0]!.target).toContain("told.md");
@@ -698,7 +699,7 @@ test("a journal bookkeeping failure after commit cannot turn the accepted messag
   expect(report.pending).toBe(0);
   expect(report.remaining).toBe(0);
   expect(store.pendingMemoryEffects()).toHaveLength(0);
-  expect(readFileSync(notePath(memory, result.task!.id), "utf8")).toContain(IDEA);
+  expect(readFileSync(notePath(memory, result.task!.id), "utf8")).toContain(IDEA_TEXT);
   expect(readFileSync(toldPath(memory, result.task!.id), "utf8").split("\n").filter((line) => line.includes("Noted your idea"))).toHaveLength(1);
 });
 
@@ -722,7 +723,7 @@ test("a full journal refuses the message before commit and leaves it retryable",
   const retried = applyEvent(idea(), actor) as IntakeResult;
   expect(retried.task).toBeDefined();
   expect(store.tasks()).toHaveLength(1);
-  expect(readFileSync(notePath(memory, retried.task!.id), "utf8")).toContain(IDEA);
+  expect(readFileSync(notePath(memory, retried.task!.id), "utf8")).toContain(IDEA_TEXT);
   expect(readFileSync(toldPath(memory, retried.task!.id), "utf8")).toContain("Noted your idea");
 });
 
@@ -746,7 +747,7 @@ test("the journal byte bound refuses the message before commit", () => {
   const retried = applyEvent(idea(), actor) as IntakeResult;
   expect(retried.task).toBeDefined();
   expect(store.tasks()).toHaveLength(1);
-  expect(readFileSync(notePath(memory, retried.task!.id), "utf8")).toContain(IDEA);
+  expect(readFileSync(notePath(memory, retried.task!.id), "utf8")).toContain(IDEA_TEXT);
 });
 
 test("a journal that cannot be read refuses the message instead of bypassing the bound", () => {

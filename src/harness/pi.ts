@@ -62,6 +62,27 @@ export function systemFile(spec: RunSpec): string | null {
 }
 
 export function piArgv(cmd: string[], spec: RunSpec, file: string | null): string[] {
+  if (spec.policy.tools === "none") {
+    const argv = [
+      ...cmd,
+      "-p",
+      "--mode",
+      "json",
+      "--session-dir",
+      spec.sessionDir,
+      "--thinking",
+      "minimal",
+      "--no-tools",
+      "--no-extensions",
+      "--no-mcp",
+      "--no-skills",
+      "--no-context-files",
+    ];
+    if (spec.resume) argv.push("--session", spec.resume);
+    if (file) argv.push("--system-prompt", file);
+    argv.push(spec.prompt);
+    return argv;
+  }
   const argv = [...cmd, "-p", "--mode", "json", "--session-dir", spec.sessionDir, "--thinking", spec.policy.thinking];
   if (spec.resume) argv.push("--session", spec.resume);
   if (spec.policy.tools !== "all") argv.push("--tools", spec.policy.tools === "read" ? READ_TOOLS : EDIT_TOOLS);
@@ -70,13 +91,19 @@ export function piArgv(cmd: string[], spec: RunSpec, file: string | null): strin
   return argv;
 }
 
+export function piSpawnEnv(overrides?: Record<string, string>): Record<string, string> {
+  return { PI_CACHE_RETENTION: process.env.PI_CACHE_RETENTION || "long", ...(overrides ?? {}) };
+}
+
 export function create(manifest: Manifest): Adapter {
   return {
     manifest,
     spawn(spec): HarnessRun {
       let session: string | null = spec.resume;
       mkdirSync(spec.sessionDir, { recursive: true });
-      const proc = spawnJsonl(piArgv(manifest.entry.cmd, spec, systemFile(spec)), { cwd: spec.cwd, env: spec.env });
+      // pi's long prompt cache is safe with VicBot's stable system prefix and same-task resume only.
+      // A daemon-wide or per-run setting still wins; default to the longer retention otherwise.
+      const proc = spawnJsonl(piArgv(manifest.entry.cmd, spec, systemFile(spec)), { cwd: spec.cwd, env: piSpawnEnv(spec.env) });
       return {
         events: drive(proc, piFamilyParser((id) => (session = id))),
         sessionId: () => session,

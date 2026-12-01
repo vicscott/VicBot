@@ -1,6 +1,6 @@
 {
   "name": "vicbot",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "bin": {
@@ -9,6 +9,9 @@
   "scripts": {
     "start": "bun src/cli.ts serve",
     "build": "bun build --compile src/cli.ts --outfile dist/vic",
+    "package:macos": "bun scripts/package-macos.ts",
+    "package:windows": "bun scripts/package-windows.ts",
+    "package:mobile:web": "bun scripts/build-mobile-web.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

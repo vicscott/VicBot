@@ -1,0 +1,248 @@
+name: Release (macOS, Windows, Android, iOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/update (e.g. v1.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+              TAG="${{ github.ref_name }}"
+            else
+              TAG="v$VER"
+            fi
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - run: bun scripts/package-macos.ts --arch=${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/release/VicBot-*-macOS-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+
+  windows:
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - run: bun scripts/package-windows.ts
+      - name: Build NSIS Setup.exe
+        shell: pwsh
+        run: |
+          $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+          if (-not $makensis) {
+            choco install nsis -y
+            $env:Path += ";C:\Program Files (x86)\NSIS"
+          }
+          makensis "/DAPP_VERSION=${{ needs.meta.outputs.version }}" packaging\windows\vicbot.nsi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/release/VicBot-*-Windows-x64-Setup.exe
+            dist/release/VicBot-*-Windows-x64.zip
+          if-no-files-found: error
+
+  android:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - run: bun install --frozen-lockfile
+      - run: bun run package:mobile:web
+      - name: Generate and configure Capacitor Android project
+        working-directory: mobile
+        env:
+          CI: "true"
+        run: |
+          bun install
+          ./node_modules/.bin/cap telemetry off || true
+          ./node_modules/.bin/cap add android </dev/null
+          bun ../scripts/configure-mobile-native.ts
+      - name: Prepare Android release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS_PATH="$RUNNER_TEMP/vicbot-release.jks"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            echo "VICBOT_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "VICBOT_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "VICBOT_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "VICBOT_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v -keystore "$KS_PATH" -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias vicbot -storepass vicbotrelease -keypass vicbotrelease \
+              -dname "CN=VicBot, OU=Mobile, O=VicBot, L=Local, S=Local, C=US"
+            echo "VICBOT_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "VICBOT_KEYSTORE_PASSWORD=vicbotrelease" >> "$GITHUB_ENV"
+            echo "VICBOT_KEY_ALIAS=vicbot" >> "$GITHUB_ENV"
+            echo "VICBOT_KEY_PASSWORD=vicbotrelease" >> "$GITHUB_ENV"
+          fi
+      - name: Build signed Android APK
+        working-directory: mobile/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease
+          mkdir -p ../../dist/release
+          cp app/build/outputs/apk/release/app-release.apk "../../dist/release/VicBot-${{ needs.meta.outputs.version }}-Android.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/release/VicBot-*-Android.apk
+          if-no-files-found: error
+
+  ios:
+    needs: meta
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - run: bun run package:mobile:web
+      - name: Generate and configure Capacitor iOS project
+        working-directory: mobile
+        env:
+          CI: "true"
+        run: |
+          bun install
+          ./node_modules/.bin/cap telemetry off || true
+          ./node_modules/.bin/cap add ios </dev/null
+          bun ../scripts/configure-mobile-native.ts
+      - name: Build iOS IPA (unsigned for AltStore/SideStore/Sideloadly)
+        working-directory: mobile/ios/App
+        run: |
+          if [ -d "App.xcworkspace" ]; then
+            xcodebuild \
+              -workspace App.xcworkspace \
+              -scheme App \
+              -sdk iphoneos \
+              -configuration Release \
+              -derivedDataPath ../build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM="" \
+              build
+          else
+            xcodebuild \
+              -project App.xcodeproj \
+              -scheme App \
+              -sdk iphoneos \
+              -configuration Release \
+              -derivedDataPath ../build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM="" \
+              build
+          fi
+          APP_PATH="../build/Build/Products/Release-iphoneos/App.app"
+          test -d "$APP_PATH"
+          rm -rf ../ipa-stage && mkdir -p ../ipa-stage/Payload ../../../dist/release
+          cp -R "$APP_PATH" ../ipa-stage/Payload/VicBot.app
+          (cd ../ipa-stage && zip -rq "../../../dist/release/VicBot-${{ needs.meta.outputs.version }}-iOS-unsigned.ipa" Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist/release/VicBot-*-iOS-unsigned.ipa
+          if-no-files-found: error
+
+  release:
+    needs: [meta, macos, windows, android, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: List release assets
+        run: ls -lh artifacts/
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: VicBot ${{ needs.meta.outputs.tag }}
+          draft: false
+          prerelease: false
+          files: artifacts/*
+          body: |
+            ## VicBot ${{ needs.meta.outputs.tag }} — 全平台安装包
+
+            ### 下载与安装指南
+
+            - **macOS (Apple Silicon / Intel)**：`VicBot-${{ needs.meta.outputs.version }}-macOS-arm64.dmg` / `x64.dmg`
+              拖入「应用程序」后双击启动，自动拉起本地后台并打开 `http://127.0.0.1:7420`。
+            - **Windows (x64)**：`VicBot-${{ needs.meta.outputs.version }}-Windows-x64-Setup.exe`（安装版）或 `VicBot-${{ needs.meta.outputs.version }}-Windows-x64.zip`（免安装绿色版）
+              双击 `VicBot` 快捷方式静默启动本地服务并打开界面。
+            - **Android**：`VicBot-${{ needs.meta.outputs.version }}-Android.apk`
+              手机直接下载安装（允许「未知来源应用」），打开后在「主机连接」中填写电脑局域网/Tailscale 地址及 `vic pair` 配对码即可随时使用。
+            - **iOS**：`VicBot-${{ needs.meta.outputs.version }}-iOS-unsigned.ipa`
+              由于未配置 Apple Developer 付费企业签名，可通过 **AltStore / SideStore / Sideloadly** 自签安装到 iPhone；**免签名零安装方式**：直接用 iPhone Safari 访问你的 VicBot 主机地址 → 点击分享 →「添加到主屏幕」，同样获得全屏原生 PWA 体验。
+
+            ### 手机连接电脑主机配置（局域网 / Tailscale）
+            ```bash
+            # 1. 在电脑端允许局域网监听（或通过 Tailscale 访问）
+            VICBOT_HOST=0.0.0.0 VICBOT_ALLOW_PUBLIC=1 vic serve
+
+            # 2. 生成一次性配对码
+            vic pair
+            ```
+            然后在手机 App 的「主机连接」弹窗中输入电脑地址（如 `http://192.168.1.10:7420`）和配对码完成绑定。

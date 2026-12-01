@@ -5,7 +5,7 @@ import { db } from "./store";
 import { TEMPLATE_TEXT } from "./templates-embedded";
 import type { Role, TemplateRow } from "./types";
 
-export const ROLES: Role[] = ["explore", "build", "operate", "verify", "chair", "tune"];
+export const ROLES: Role[] = ["explore", "build", "operate", "chat", "triage", "verify", "chair", "tune"];
 
 interface Source {
   role: Role;

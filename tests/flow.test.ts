@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { createTask } from "../src/engine/create";
+import { parseRoutingKeywords } from "../src/engine/lexicon";
 import { openCard } from "../src/engine/host";
 import { cancel, answerCard, intake, message, reframe, withdraw } from "../src/engine/tasks";
 import { live } from "../src/engine/live";
@@ -39,7 +40,7 @@ function say(text: string, opts: Parameters<typeof intake>[1] = {}): Task {
 const get = (id: string) => db().task(id)!;
 
 test("a quick task runs once, passes, and the host reports it", async () => {
-  const t = say("explain quickly what a monad is");
+  const t = say("explain quickly what a monad is", { route: "explore", effort: "quick" });
   expect(t.route).toBe("explore");
   await idle();
   const done = get(t.id);
@@ -54,8 +55,28 @@ test("a quick task runs once, passes, and the host reports it", async () => {
   expect(thread.some((r) => r.author === "host" && r.text.startsWith("Done:") && r.pointer === `task:${t.id}`)).toBe(true);
 });
 
+test("an accepted worker pass publishes its bounded topic terms to the conversation", async () => {
+  const t = say("explain quickly what a monad is #null:keywords=Monad,Functors", { route: "explore", effort: "quick" });
+  await idle();
+  expect(get(t.id).status).toBe("done");
+  expect(parseRoutingKeywords(get(t.id).meta)).toEqual(["monad", "functors"]);
+  expect(db().events(t.id).find((row) => row.event.kind === "keywords")).toMatchObject({
+    event: { kind: "keywords", terms: ["monad", "functors"], source: "worker" },
+  });
+});
+
+test("a chair pass publishes its bounded topic terms to the root conversation", async () => {
+  const t = createTask({ goal: "orchestrate this #null:keywords=Chair Topic,Scope", route: "explore", effort: "quick", shape: "orchestrated" });
+  db().enqueue(t.id, "start", { initiator: "person", chair: true }, `start:${t.id}`);
+  kick();
+  await idle(20_000);
+  expect(get(t.id).status).toBe("done");
+  expect(db().events(t.id).some((row) => row.event.kind === "keywords" && row.event.source === "chair" && row.event.terms.includes("chair topic"))).toBe(true);
+  expect(parseRoutingKeywords(get(t.id).meta)).toContain("scope");
+});
+
 test("memory a passing answer asks to keep is stored only after the task is done", async () => {
-  const t = say("explain quickly and remember this #null:remember");
+  const t = say("explain quickly and remember this #null:remember", { route: "explore", effort: "quick" });
   await idle();
   expect(get(t.id).status).toBe("done");
   expect(facts(t.id)).toContain("null-fact: remembered after the gate");
@@ -76,8 +97,8 @@ test("a citations check sends an uncited answer back and passes the cited rework
   expect(db().checks(t.id).filter((c) => c.checkId === "cite").map((c) => c.ok)).toEqual([false, true]);
 });
 
-test("a deep-research request runs scope, evidence and critique, then a cited synthesis under check", async () => {
-  const t = say("deep research the policy effect #null:cite");
+test("a deep-research request dispatched by triage runs scope, evidence and critique, then a cited synthesis under check", async () => {
+  const t = say("deep research the policy effect #null:triage=dispatch:explore:deep:web:research #null:cite");
   await idle(20_000);
   const parent = get(t.id);
   expect(parent.meta.research).toBe("1");
@@ -87,7 +108,11 @@ test("a deep-research request runs scope, evidence and critique, then a cited sy
   const kids = db().children(t.id);
   expect(kids.map((k) => k.planKey)).toEqual(["0:scope", "0:evidence", "0:critique"]);
   expect(kids.map((k) => k.status)).toEqual(["done", "done", "done"]);
-  expect(db().runs(t.id).map((r) => r.purpose)).toEqual(["work", "verify"]);
+  expect(db().runs(t.id).map((r) => [r.templateRole, r.purpose])).toEqual([
+    ["triage", "work"],
+    ["explore", "work"],
+    ["verify", "verify"],
+  ]);
   expect(parent.result).toContain("The policy took effect");
   expect(db().checks(t.id).map((c) => [c.checkId, c.ok])).toEqual([
     ["citations", true],
@@ -97,7 +122,7 @@ test("a deep-research request runs scope, evidence and critique, then a cited sy
 });
 
 test("explicit sub-questions fan out the general evidence part and still synthesize under check", async () => {
-  const t = say("deep research the policy effect #null:cite:\n1. What changed in 2026?\n2. Who is affected?");
+  const t = say("deep research the policy effect #null:triage=dispatch:explore:deep:web:research #null:cite:\n1. What changed in 2026?\n2. Who is affected?");
   await idle(20_000);
   const parent = get(t.id);
   expect(parent.meta.research).toBe("1");
@@ -115,7 +140,11 @@ test("explicit sub-questions fan out the general evidence part and still synthes
         e.event.text.includes("Research plan (general evidence synthesis): scope, evidence-1, evidence-2, critique"),
     ),
   ).toBe(true);
-  expect(db().runs(t.id).map((r) => r.purpose)).toEqual(["work", "verify"]);
+  expect(db().runs(t.id).map((r) => [r.templateRole, r.purpose])).toEqual([
+    ["triage", "work"],
+    ["explore", "work"],
+    ["verify", "verify"],
+  ]);
   expect(parent.result).toContain("The policy took effect");
   expect(db().checks(t.id).map((c) => [c.checkId, c.ok])).toEqual([
     ["citations", true],
@@ -125,7 +154,7 @@ test("explicit sub-questions fan out the general evidence part and still synthes
 
 test("four numbered sub-questions fall back to the ordinary general plan", async () => {
   const t = say(
-    "deep research the policy effect #null:cite:\n1. What changed in 2026?\n2. Who is affected?\n3. When does it apply?\n4. How is it enforced?",
+    "deep research the policy effect #null:triage=dispatch:explore:deep:web:research #null:cite:\n1. What changed in 2026?\n2. Who is affected?\n3. When does it apply?\n4. How is it enforced?",
   );
   await idle(20_000);
   const parent = get(t.id);
@@ -140,7 +169,7 @@ test("four numbered sub-questions fall back to the ordinary general plan", async
 });
 
 test("a comparison research request runs the comparison plan and still synthesizes under check", async () => {
-  const t = say("deep research compare React and Vue for a small team #null:cite");
+  const t = say("deep research compare React and Vue for a small team #null:triage=dispatch:explore:deep:web:research #null:cite");
   await idle(20_000);
   const parent = get(t.id);
   expect(parent.meta.researchPlan).toBe("comparison");
@@ -185,15 +214,36 @@ test("standard effort adds an independent review before done", async () => {
   expect(db().checks(t.id).map((c) => [c.checkId, c.ok])).toEqual([["review", true]]);
 });
 
+test("front-desk triage replies directly to light chat with zero tools, no judge and no Done wrapper", async () => {
+  const t = say("30字晚安提醒，写给女朋友，语气自然一点");
+  expect(t).toMatchObject({ route: "explore", effort: "quick", role: "triage", web: false, trust: "read" });
+  expect(t.contract.acceptance).toEqual([]);
+  await idle();
+  const done = get(t.id);
+  expect(done.status).toBe("done");
+  expect(done.meta.triageMode).toBe("reply");
+  expect(db().runs(t.id).map((r) => r.purpose)).toEqual(["work"]);
+  expect(db().runs(t.id)[0]!.templateRole).toBe("triage");
+  expect(db().checks(t.id)).toEqual([]);
+  expect(db().thread().at(-1)!.text).toBe("null harness reply.");
+
+  for (const text of ["喝不喝咖啡好纠结", "今天带教老师又否定我，感觉压力很大，想找人说说话", "帮我写个跟家属沟通病情的通俗提纲"]) {
+    const chat = say(text);
+    expect(chat).toMatchObject({ route: "explore", effort: "quick", role: "triage" });
+    expect(db().cards({ taskId: chat.id, open: true }).filter((c) => c.kind === "route")).toHaveLength(0);
+  }
+  await idle();
+});
+
 test("a missing verdict gets one follow-up turn, then counts as fail", async () => {
-  const t = say("explain #null:silent quickly");
+  const t = say("explain #null:silent quickly", { route: "explore", effort: "quick" });
   await idle();
   expect(get(t.id).status).toBe("failed");
   expect(db().runs(t.id).map((r) => r.purpose)).toEqual(["work", "verdict"]);
 });
 
 test("a human verdict parks on a card; the answer continues the task", async () => {
-  const t = say("explain #null:human quickly");
+  const t = say("explain #null:human quickly", { route: "explore", effort: "quick" });
   await idle();
   expect(get(t.id).status).toBe("waiting_input");
   const card = db().cards({ taskId: t.id, open: true })[0]!;
@@ -206,7 +256,7 @@ test("a human verdict parks on a card; the answer continues the task", async () 
 });
 
 test("rework goes back once with the five-field block", async () => {
-  const t = say("explain #null:rework quickly");
+  const t = say("explain #null:rework quickly", { route: "explore", effort: "quick" });
   await idle();
   expect(get(t.id).status).toBe("done");
   expect(get(t.id).reworks).toBe(1);
@@ -274,7 +324,7 @@ test("a pending question is one need, one discussion entry, and not an open ques
   expect(discussion.filter((s) => s.tone === "ask" && s.text === ask)).toHaveLength(1);
 });
 
-test("the composer preview names the harness the run will use, including the web preference", async () => {
+test("the composer preview names the triage harness by default, and respects @harness or quoted web tasks", async () => {
   const base = harnesses().find((h) => h.manifest.id === "null")!;
   const noweb = { ...base, manifest: { ...base.manifest, id: "noweb", name: "No web", rank: 1, capabilities: { ...base.manifest.capabilities, web: false } } };
   const withweb = { ...base, manifest: { ...base.manifest, id: "withweb", name: "With web", rank: 50, capabilities: { ...base.manifest.capabilities, web: true } } };
@@ -283,34 +333,65 @@ test("the composer preview names the harness the run will use, including the web
   try {
     const handler = (routes()["/v1/events"] as unknown as { POST: (req: Request, server: never) => Promise<Response> }).POST;
     const server = { requestIP: () => ({ address: "127.0.0.1" }) } as never;
-    const preview = async (text: string) => {
+    const preview = async (payload: Record<string, unknown>) => {
       const res = await handler(
         Object.assign(
           new Request("http://127.0.0.1:7420/v1/events", {
             method: "POST",
             headers: { host: "127.0.0.1:7420", "content-type": "application/json" },
-            body: JSON.stringify({ id: crypto.randomUUID(), type: "preview", fresh: true, text }),
+            body: JSON.stringify({ id: crypto.randomUUID(), type: "preview", ...payload }),
           }),
           { params: {} },
         ),
         server,
       );
       expect(res.status).toBe(200);
-      return (await res.json()) as { route: string; effort: string; web: boolean; harness: string | null };
+      return (await res.json()) as { route: string; effort: string; web: boolean; triage: boolean; harness: string | null };
     };
-    // "latest"/"price" needs current facts, so the web-capable harness must win despite its rank.
-    const fresh = await preview("What is the latest price for the Lite plan?");
-    expect(fresh.web).toBe(true);
-    expect(fresh.route).toBe("explore");
-    expect(fresh.effort).toBe("standard");
-    expect(fresh.harness).toBe("withweb");
-    // Without a web need the lower rank wins, matching what a run would select.
-    const plain = await preview("explain what a monad is");
-    expect(plain.web).toBe(false);
+    // Natural language previews front-desk triage on the fast harness; triage decides web at run time.
+    const plain = await preview({ fresh: true, text: "What is the latest price for the Lite plan?" });
+    expect(plain.triage).toBe(true);
+    expect(plain.route).toBe("explore");
+    expect(plain.effort).toBe("quick");
     expect(plain.harness).toBe("noweb");
+    // Explicit @harness bypasses triage and names that harness.
+    const designated = await preview({ fresh: true, text: "@withweb check the latest Lite plan price" });
+    expect(designated.triage).toBe(false);
+    expect(designated.harness).toBe("withweb");
+    // Quoting a reply from a web-enabled task inherits web=true and selects the web-capable harness.
+    const webTask = createTask({ goal: "check latest policy", route: "explore", effort: "standard", web: true });
+    const rep = db().addThread({ author: "host", kind: "report", text: `Done: #${webTask.id}\nPolicy summary`, taskId: webTask.id, cardId: null, pointer: `task:${webTask.id}`, delivery: "sent", quote: null, frame: null });
+    const quoted = await preview({ text: "tell me more", quote: { rowId: rep.id } });
+    expect(quoted.triage).toBe(false);
+    expect(quoted.web).toBe(true);
+    expect(quoted.harness).toBe("withweb");
   } finally {
     setHarnesses(before);
   }
+});
+
+test("the composer preview returns bounded related conversations in send order", async () => {
+  const first = createTask({ goal: "brain imaging cohort metadata access application", route: "explore", effort: "standard" });
+  createTask({ goal: "brain imaging cohort metadata", route: "explore", effort: "standard" });
+  createTask({ goal: "brain imaging cohort", route: "explore", effort: "standard" });
+  const handler = (routes()["/v1/events"] as unknown as { POST: (req: Request, server: never) => Promise<Response> }).POST;
+  const server = { requestIP: () => ({ address: "127.0.0.1" }) } as never;
+  const res = await handler(
+    Object.assign(
+      new Request("http://127.0.0.1:7420/v1/events", {
+        method: "POST",
+        headers: { host: "127.0.0.1:7420", "content-type": "application/json" },
+        body: JSON.stringify({ id: crypto.randomUUID(), type: "preview", text: "brain imaging cohort metadata access application" }),
+      }),
+      { params: {} },
+    ),
+    server,
+  );
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as { frame: { taskId: string }; related: { id: string; title: string; reason: string; score: number }[] };
+  expect(body.frame.taskId).toBe(first.id);
+  expect(body.related.length).toBeLessThanOrEqual(3);
+  expect(body.related[0]).toMatchObject({ id: first.id, title: first.title, reason: "similar", score: 1 });
 });
 
 test("the roster separates a queued run from a running one", async () => {
@@ -395,7 +476,7 @@ test("the board marks a 60-task scan cap without dropping a whole batch", () => 
 });
 
 test("a handoff creates a child on the new route and the parent follows it", async () => {
-  const t = say("explain #null:handoff quickly");
+  const t = say("explain #null:handoff quickly", { route: "explore", effort: "quick" });
   await idle();
   const parent = get(t.id);
   const [child] = db().children(t.id);
@@ -409,8 +490,8 @@ test("a handoff creates a child on the new route and the parent follows it", asy
 });
 
 test("a pass with no changed artifact is sent back; writing it passes", async () => {
-  const bad = say("fix the bug and write `notes.md` quickly", { route: "build" });
-  const good = say("create `out.txt` quickly #null:write=out.txt", { route: "build" });
+  const bad = say("fix the bug and write `notes.md` quickly", { route: "build", effort: "quick" });
+  const good = say("create `out.txt` quickly #null:write=out.txt", { route: "build", effort: "quick" });
   await idle(20_000);
   expect(get(good.id).contract.artifacts).toEqual(["out.txt"]);
   expect(get(good.id).status).toBe("done");
@@ -420,7 +501,7 @@ test("a pass with no changed artifact is sent back; writing it passes", async ()
 });
 
 test("the loop guard nudges once, then escalates", async () => {
-  const t = say("explain #null:loop quickly");
+  const t = say("explain #null:loop quickly", { route: "explore", effort: "quick" });
   await idle(20_000);
   const final = get(t.id);
   expect(final.loopTrips).toBe(2);
@@ -429,7 +510,7 @@ test("the loop guard nudges once, then escalates", async () => {
 });
 
 test("a message to a finished task reopens it with a delta turn", async () => {
-  const t = say("explain quickly what a monad is");
+  const t = say("explain quickly what a monad is", { route: "explore", effort: "quick" });
   await idle();
   const r = intake("and a functor?", { taskId: t.id }, me);
   expect(r.note?.status).toBe("queued");
@@ -441,8 +522,10 @@ test("a message to a finished task reopens it with a delta turn", async () => {
 });
 
 test("notes can be withdrawn until delivered; status questions never create tasks", () => {
-  const t = say("the thing from the meeting");
-  expect(t.status).toBe("needs_route");
+  const t = say("the thing from the meeting", { route: "explore", effort: "quick" });
+  expect(t.status).toBe("queued");
+  expect(t.route).toBe("explore");
+  expect(db().cards({ taskId: t.id, open: true }).filter((c) => c.kind === "route")).toHaveLength(0);
   const note = message(t.id, "also this", "push", me);
   expect(withdraw(note.id, me).status).toBe("withdrawn");
   expect(() => withdraw(note.id, me)).toThrow();
@@ -455,18 +538,17 @@ test("notes can be withdrawn until delivered; status questions never create task
   expect(db().thread().at(-1)!.text).toContain("task(s) active");
 });
 
-test("an unsure route waits on a card, and the answer starts it", async () => {
+test("an uncertain request finishes without a blocking route card", async () => {
   const t = say("the thing from the meeting");
-  const card = db().cards({ taskId: t.id, open: true })[0]!;
-  expect(card.kind).toBe("route");
-  answerCard(card.id, "explore", null, me);
   await idle();
+  expect(t.route).toBe("explore");
+  expect(db().cards({ taskId: t.id }).filter((c) => c.kind === "route")).toHaveLength(0);
   expect(get(t.id).status).toBe("done");
 });
 
 test("cancel stops a running task", async () => {
   process.env.VICBOT_NULL_DELAY_MS = "400";
-  const t = say("explain quickly");
+  const t = say("explain quickly", { route: "explore", effort: "quick" });
   for (let i = 0; i < 50 && !live.has(t.id); i++) await Bun.sleep(10);
   expect(live.has(t.id)).toBe(true);
   const running = team(t.id).board.roster.find((r) => r.taskId === t.id)!;
@@ -481,7 +563,7 @@ test("cancel stops a running task", async () => {
 });
 
 test("a spent budget blocks with a card, and extending continues", async () => {
-  const t = say("explain quickly");
+  const t = say("explain quickly", { route: "explore", effort: "quick" });
   db().patchTask(t.id, { budget: { toolCalls: 0, minutes: 0, cost: 0 } });
   await idle();
   expect(get(t.id).status).toBe("blocked");
@@ -497,54 +579,68 @@ test("the inbox dedupes by key", () => {
   expect(db().enqueue(t.id, "timer", {}, "k1")).toBeNull();
 });
 
-test("greetings, sign-offs and status questions are answered without a task or a route card", () => {
+test("syntax /status needs no task; natural-language greetings, status and acks run through triage without route cards", async () => {
   const before = db().tasks().length;
-  const morning = intake("早上好", {}, me);
-  expect(morning.task).toBeUndefined();
-  expect(db().thread().at(-1)!.text).toBe("早上好！有事直接说。");
-  for (const text of ["进度？", "现在进展怎么样？", "现在还有什么在跑？", "what's running now?"]) {
-    expect(intake(text, {}, me).task).toBeUndefined();
-    expect(db().thread().at(-1)!.author).toBe("host");
-  }
-  for (const text of ["haha nice", "Thanks for today, that was useful."]) {
-    const r = intake(text, {}, me);
-    expect(r.task).toBeUndefined();
-    expect(r.note).toBeUndefined();
-  }
+  expect(intake("/status", {}, me).task).toBeUndefined();
   expect(db().tasks().length).toBe(before);
-  expect(db().cards({ open: true }).filter((c) => c.kind === "route").length).toBe(0);
-  expect(intake("thanks, now also check the logs", {}, me).task).toBeDefined();
+  expect(db().thread().at(-1)!.author).toBe("host");
+
+  const morning = say("早上好");
+  await idle();
+  expect(get(morning.id).meta.triageMode).toBe("reply");
+  expect(db().thread().at(-1)!.text).toBe("null harness reply.");
+
+  const statusAsk = say("现在进展怎么样？ #null:triage=status");
+  await idle();
+  expect(get(statusAsk.id).meta.triageMode).toBe("status");
+  // Status must exclude the triggering triage task itself instead of falsely reporting "1 task(s) active".
+  expect(db().thread().at(-1)!.text).toBe("Nothing is running.");
+
+  const threadBeforeAck = db().thread().length;
+  const ack = say("好的，收到了，谢谢 #null:triage=ack");
+  await idle();
+  expect(get(ack.id).meta.triageMode).toBe("ack");
+  // Ack adds only the person's message and stays silent (no delivered host reply).
+  expect(db().thread().slice(threadBeforeAck).filter((r) => r.author === "host" && r.delivery !== "suppressed")).toHaveLength(0);
+  expect(db().cards({ open: true }).filter((c) => c.kind === "route")).toHaveLength(0);
 });
 
-test("framing: a follow-up continues the last conversation, a new topic starts one, the same topic finds its way back", async () => {
-  const a = say("explain quickly what a monad is");
+test("harness-driven framing: triage merges follow-ups via frameTarget, keeps acks silent, and rejects unoffered targets", async () => {
+  const a = say("explain quickly what a monad is", { route: "explore", effort: "quick" });
   await idle();
-  const follow = intake("and what about functors?", {}, me);
-  expect(follow.task).toBeUndefined();
-  expect(follow.note!.taskId).toBe(a.id);
-  expect(follow.row!.taskId).toBe(a.id);
-  expect(follow.row!.frame).toMatchObject({ decision: "continue", taskId: a.id, reason: "followup" });
-  await idle();
+  const runsAfterA = db().runs(a.id).length;
+
+  const follow = intake(`and what about functors? #null:triage=dispatch:explore:quick #null:triage-frame=${a.id}`, {}, me);
+  await idle(15_000);
+  expect(get(follow.task!.id).meta.mergedInto).toBe(a.id);
+  expect(get(follow.task!.id).status).toBe("cancelled");
+  expect(db().threadRow(follow.row!.id)!.taskId).toBe(a.id);
+  expect(db().threadRow(follow.row!.id)!.frame).toMatchObject({ decision: "continue", taskId: a.id, reason: "followup" });
+  expect(db().runs(a.id).length).toBe(runsAfterA + 1);
+
   const b = intake("write a haiku about autumn leaves", {}, me);
-  expect(b.task).toBeDefined();
-  expect(b.row!.taskId).toBe(b.task!.id);
-  expect(b.row!.frame!.decision).toBe("new");
   await idle();
-  const back = intake("explain the monad idea once more with an example", {}, me);
-  expect(back.row!.frame).toMatchObject({ decision: "continue", taskId: a.id, reason: "similar" });
+  expect(b.task!.id).not.toBe(a.id);
+  expect(get(b.task!.id).status).toBe("done");
+
+  // Ack targeting an existing conversation reframes onto it without waking it.
+  const runsBeforeAck = db().runs(a.id).length;
+  const thanks = intake(`thanks! #null:triage=ack #null:triage-frame=${a.id}`, {}, me);
   await idle();
-  const runs = db().runs(a.id).length;
-  const thanks = intake("thanks!", {}, me);
-  expect(thanks.row!.frame!.decision).toBe("ack");
-  expect(thanks.note).toBeUndefined();
+  expect(db().threadRow(thanks.row!.id)!.frame).toMatchObject({ decision: "ack", taskId: a.id, reason: "ack" });
+  expect(db().runs(a.id).length).toBe(runsBeforeAck);
+
+  // Fail-closed security: an unoffered or forged frameTarget is ignored.
+  const forged = intake("unrelated #null:triage=dispatch:explore:quick #null:triage-frame=t0000000000", {}, me);
   await idle();
-  expect(db().runs(a.id).length).toBe(runs);
+  expect(get(forged.task!.id).status).toBe("done");
+  expect(get(forged.task!.id).meta.mergedInto).toBeUndefined();
 });
 
-test("quotes: quoting a reply continues its conversation and the worker sees the quoted text", async () => {
-  const a = say("explain quickly what a monad is");
+test("quotes: quoting a reply continues its conversation and /new starts a fresh task keeping the quote", async () => {
+  const a = say("explain quickly what a monad is", { route: "explore", effort: "quick" });
   await idle();
-  const b = say("write a haiku about autumn leaves");
+  const b = say("write a haiku about autumn leaves", { route: "explore", effort: "quick" });
   await idle();
   expect(b.id).not.toBe(a.id);
   const report = db().thread().find((r) => r.kind === "report" && r.taskId === a.id)!;
@@ -556,20 +652,20 @@ test("quotes: quoting a reply continues its conversation and the worker sees the
   expect(db().note(r.note!.id)!.text).toContain(`> Quoting VicBot's earlier reply in #${a.id}:`);
   expect(() => intake("x", { quote: { rowId: report.id, text: "zzz this text is nowhere zzz" } }, me)).toThrow("not in that message");
   const mine = db().thread().find((x) => x.author === "person" && x.taskId === b.id)!;
-  const own = intake("new task: turn this into a limerick", { quote: { rowId: mine.id } }, me);
+  const own = intake("/new turn this into a limerick", { quote: { rowId: mine.id } }, me);
   expect(own.task).toBeDefined();
   expect(own.task!.goal).toContain("> Quoting the person's earlier message");
-  expect(own.task!.title).toBe("new task: turn this into a limerick");
-  const split = intake("new task: 这一点能展开说说吗？", { quote: { rowId: report.id } }, me);
+  expect(own.task!.title).toBe("turn this into a limerick");
+  const split = intake("/new 这一点能展开说说吗？", { quote: { rowId: report.id } }, me);
   expect(split.task!.route).toBe("explore");
   expect(split.task!.status).not.toBe("needs_route");
   await idle();
 });
 
 test("reframe: split a message into its own task, then merge it back", async () => {
-  const a = say("explain quickly what a monad is");
+  const a = say("explain quickly what a monad is", { route: "explore", effort: "quick" });
   await idle();
-  const r = intake("also, tell me about rust lifetimes", {}, me);
+  const r = intake("also, tell me about rust lifetimes", { context: a.id }, me);
   expect(r.row!.taskId).toBe(a.id);
   const split = reframe(r.row!.id, "new", me);
   expect(split.task).toBeDefined();
@@ -584,8 +680,8 @@ test("reframe: split a message into its own task, then merge it back", async () 
   await idle();
 });
 
-test("inside a conversation: messages stay there, status is about it, and an explicit new task splits off", async () => {
-  const a = say("explain quickly what a monad is");
+test("inside a conversation: messages stay there, status is about it, and /new splits off", async () => {
+  const a = say("explain quickly what a monad is", { route: "explore", effort: "quick" });
   await idle();
   const here = intake("write a haiku about it", { context: a.id }, me);
   expect(here.row!.frame).toMatchObject({ decision: "continue", taskId: a.id, reason: "context" });
@@ -593,14 +689,14 @@ test("inside a conversation: messages stay there, status is about it, and an exp
   intake("status", { context: a.id }, me);
   expect(db().thread().at(-1)!.text).toStartWith(`#${a.id} is`);
   expect(db().thread().at(-1)!.taskId).toBe(a.id);
-  const other = intake("new task: list three prime numbers", { context: a.id }, me);
+  const other = intake("/new list three prime numbers", { context: a.id }, me);
   expect(other.task).toBeDefined();
   expect(other.row!.frame!.reason).toBe("asked-new");
   await idle();
 });
 
 test("a chosen new conversation always starts its own task, even for a follow-up or a quote", async () => {
-  const a = say("explain quickly what a monad is");
+  const a = say("explain quickly what a monad is", { route: "explore", effort: "quick" });
   await idle();
   const r = intake("and what about functors?", { fresh: true }, me);
   expect(r.task).toBeDefined();
@@ -617,15 +713,13 @@ test("a chosen new conversation always starts its own task, even for a follow-up
   await idle();
 });
 
-test("ideas: a standalone idea gets a quick reaction and a card; taking it further moves the same conversation to a real route", async () => {
-  const r = intake("I think VicBot could keep a weekly digest of my ideas", {}, me);
+test("ideas: triage detects standalone ideas, creates a card, and developIdea promotes to a real route", async () => {
+  const r = intake("有个想法：周末做个碳排因子速查小工具 #null:triage=idea", {}, me);
   const t = r.task!;
-  expect(t.meta.kind).toBe("idea");
-  expect([t.route, t.effort]).toEqual(["explore", "quick"]);
-  expect(r.row!.taskId).toBe(t.id);
   await idle();
   expect(get(t.id).status).toBe("done");
-  expect(db().runs(t.id).map((x) => x.purpose)).toEqual(["work"]);
+  expect(get(t.id).meta.kind).toBe("idea");
+  expect(db().runs(t.id).map((x) => x.templateRole)).toEqual(["triage"]);
   expect(db().thread().some((x) => x.kind === "report" && x.text.startsWith(`Idea: #${t.id}`))).toBe(true);
   const card = db().cards({ open: true }).find((c) => c.taskId === t.id && c.kind === "idea")!;
   expect(card.options.map((o) => o.id)).toEqual(["explore", "build", "keep"]);
@@ -638,11 +732,11 @@ test("ideas: a standalone idea gets a quick reaction and a card; taking it furth
   expect(db().runs(t.id).map((x) => x.purpose)).toEqual(["work", "work", "verify"]);
 });
 
-test("ideas: an idea for a finished conversation is kept for its next turn and runs nothing until asked", async () => {
-  const a = say("explain quickly what a monad is");
+test("ideas: explicit /idea in a finished conversation folds onto it and runs nothing until asked", async () => {
+  const a = say("explain quickly what a monad is", { route: "explore", effort: "quick" });
   await idle();
   const runs = db().runs(a.id).length;
-  const r = intake("I think it would be nice to mention functors too", { context: a.id }, me);
+  const r = intake("/idea mention functors too", { context: a.id }, me);
   expect(r.task).toBeUndefined();
   expect(db().note(r.note!.id)!.mode).toBe("fold");
   await idle();
@@ -655,4 +749,71 @@ test("ideas: an idea for a finished conversation is kept for its next turn and r
   const task = intake("can you write a haiku about it?", { context: a.id }, me);
   expect(task.note!.mode).toBe("push");
   await idle();
+});
+
+test("route C dispatch: triage promotes to build/standard under workspace trust, enables web, and fails closed on empty reply", async () => {
+  const built = say("fix parser bug #null:triage=dispatch:build:standard");
+  await idle(20_000);
+  const builtDone = get(built.id);
+  expect(builtDone.status).toBe("done");
+  expect(builtDone.route).toBe("build");
+  expect(builtDone.role).toBe("build");
+  expect(builtDone.effort).toBe("standard");
+  expect(builtDone.trust).toBe("workspace");
+  expect(db().runs(built.id).map((r) => [r.templateRole, r.purpose])).toEqual([
+    ["triage", "work"],
+    ["build", "work"],
+    ["verify", "verify"],
+  ]);
+
+  const webAsk = say("latest IEA report #null:triage=dispatch:explore:standard:web");
+  await idle(20_000);
+  expect(get(webAsk.id).web).toBe(true);
+  expect(get(webAsk.id).status).toBe("done");
+
+  // Empty triage output fails closed into explore/standard worker instead of settling empty.
+  const empty = say("check something #null:triage=empty");
+  await idle(20_000);
+  expect(get(empty.id).status).toBe("done");
+  expect(get(empty.id).role).toBe("explore");
+  expect(get(empty.id).effort).toBe("standard");
+  expect(db().runs(empty.id).map((r) => r.templateRole)).toEqual(["triage", "explore", "verify"]);
+
+  // A light triage conversation later continued with a substantive follow-up promotes cleanly.
+  const light = say("下午有点累");
+  await idle();
+  expect(get(light.id).role).toBe("triage");
+  intake("帮我联网查一下2026年全国碳市场扩围政策 #null:triage=dispatch:explore:standard:web", { context: light.id }, me);
+  await idle(20_000);
+  expect(get(light.id).role).toBe("explore");
+  expect(get(light.id).effort).toBe("standard");
+  expect(get(light.id).web).toBe(true);
+  expect(get(light.id).status).toBe("done");
+});
+
+test("safety gate: operate dispatches and explicit confirm flags pause behind an approval card before running", async () => {
+  // 1. operate route pauses at confirmation gate; cancelling stops without ever spawning an operate worker.
+  const opCancel = say("立刻直接给导师发休学邮件不用确认 #null:triage=dispatch:operate:standard");
+  await idle(15_000);
+  expect(get(opCancel.id).status).toBe("waiting_input");
+  expect(get(opCancel.id).role).toBe("triage");
+  const cancelCard = db().cards({ taskId: opCancel.id, open: true }).find((c) => c.kind === "approval")!;
+  expect(cancelCard.data?.triageConfirm).toBe("1");
+  expect(cancelCard.options.find((o) => o.id === "approve")?.irreversible).toBe(true);
+  // A standard-scope device cannot approve an irreversible operate action.
+  expect(() => answerCard(cancelCard.id, "approve", null, { device: "phone", scope: "standard" })).toThrow(/full-scope/);
+  answerCard(cancelCard.id, "cancel", "do not send", me);
+  expect(get(opCancel.id).status).toBe("cancelled");
+  expect(db().runs(opCancel.id).map((r) => r.templateRole)).toEqual(["triage"]);
+
+  // 2. Explicit confirm flag on explore/build pauses and runs cleanly after explicit approval.
+  const confirmed = say("删除并重写线上配置 #null:triage=dispatch:build:quick:confirm");
+  await idle(15_000);
+  expect(get(confirmed.id).status).toBe("waiting_input");
+  const approveCard = db().cards({ taskId: confirmed.id, open: true }).find((c) => c.kind === "approval")!;
+  answerCard(approveCard.id, "approve", "go ahead", me);
+  await idle(15_000);
+  expect(get(confirmed.id).status).toBe("done");
+  expect(get(confirmed.id).role).toBe("build");
+  expect(get(confirmed.id).meta.triageApproved).toBe("1");
 });

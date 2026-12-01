@@ -244,6 +244,66 @@ test("catalog metadata fills blanks, dedupes by DOI, and is searchable", () => {
   expect(() => saveSource({ url: "https://example.com/x", metadataSource: "google" })).toThrow("metadataSource");
 });
 
+test("WeChat share parameters dedupe, and reading a card upgrades the same row to its paper", () => {
+  const base = "https://mp.weixin.qq.com/s?__biz=MzA1&mid=265&idx=1&sn=fixture";
+  const article = `${base}&chksm=old&scene=21#wechat_redirect`;
+  const first = saveSource({
+    url: article,
+    articleUrl: article,
+    title: "WeChat article",
+    note: "NEJM Evidence重磅｜DIPLOMA-2 #PDAC #RPD",
+    tags: ["pdac", "rpd"],
+  });
+  expect(first.created).toBe(true);
+  expect(first.item.url).toBe(base);
+  expect((first.item as SavedSource & { articleUrl?: string }).articleUrl).toBe(base);
+  expect(db().countSavedSources()).toBe(1);
+
+  const sharedAgain = saveSource({
+    url: `${base}&chksm=new&scene=7`,
+    articleUrl: `${base}&exportkey=share`,
+  });
+  expect(sharedAgain.created).toBe(false);
+  expect(sharedAgain.item.id).toBe(first.item.id);
+  expect(sharedAgain.item.tags).toEqual(["pdac", "rpd"]);
+  expect(db().countSavedSources()).toBe(1);
+
+  const paper = saveSource({
+    url: "https://doi.org/10.1056/NEJMoa2401234",
+    articleUrl: `${base}&chksm=third&scene=1`,
+    title: "DIPLOMA-2: Adjuvant therapy in pancreatic cancer",
+    doi: "10.1056/NEJMoa2401234",
+    authors: ["A. Author"],
+    year: 2026,
+    venue: "NEJM Evidence",
+    metadataSource: "crossref",
+  });
+  expect(paper.created).toBe(false);
+  expect(paper.mergedBy).toBe("article");
+  expect(paper.item.id).toBe(first.item.id);
+  expect(paper.item.url).toBe("https://doi.org/10.1056/NEJMoa2401234");
+  expect(paper.item.title).toBe("DIPLOMA-2: Adjuvant therapy in pancreatic cancer");
+  expect(paper.item.note).toContain("DIPLOMA-2");
+  expect(paper.item.tags).toEqual(["pdac", "rpd"]);
+  expect(paper.item.authors).toEqual(["A. Author"]);
+  expect(paper.item.venue).toBe("NEJM Evidence");
+  expect(db().countSavedSources()).toBe(1);
+
+  const candidate: PaperCandidate = {
+    url: base,
+    title: "DIPLOMA-2",
+    authors: [],
+    year: 2026,
+    venue: null,
+    doi: null,
+    kind: null,
+    provider: "url",
+    match: "url",
+    savedId: null,
+  };
+  expect(annotateSaved([candidate])[0]!.savedId).toBe(first.item.id);
+});
+
 test("lookup candidates are marked saved by URL or exact DOI", () => {
   const saved = saveSource({ url: "https://publisher.example/paper", doi: "10.1038/nature12373" }).item;
   const candidate = (over: Partial<PaperCandidate>): PaperCandidate => ({

@@ -1,0 +1,19 @@
+{
+  "name": "vicbot-mobile",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Capacitor native Android & iOS wrapper for VicBot",
+  "scripts": {
+    "build:web": "bun ../scripts/build-mobile-web.ts",
+    "sync:android": "npx cap sync android && bun ../scripts/configure-mobile-native.ts",
+    "sync:ios": "npx cap sync ios && bun ../scripts/configure-mobile-native.ts"
+  },
+  "dependencies": {
+    "@capacitor/android": "^6.2.0",
+    "@capacitor/core": "^6.2.0",
+    "@capacitor/ios": "^6.2.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.2.0"
+  }
+}

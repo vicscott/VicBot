@@ -4,6 +4,7 @@ import { fetchPage, privateAddress, localHostname, type FetchedPage } from "./re
 import { db, newId } from "./store";
 import type { LibraryTag, LibraryView, PaperCandidate, PaperProvider, SavedSource, SavedSourceOrigin, SavedSourceStatus } from "./types";
 import { normalizeUrl } from "./urls";
+import { canonicalWechatArticleUrl, isGenericArticleTitle, isWechatArticleUrl } from "./wechat-identity";
 
 /**
  * The saved-source library is a durable, person-curated list. It is deliberately separate from the
@@ -30,6 +31,8 @@ export const LIBRARY = {
 
 export interface SaveSourceInput {
   url: unknown;
+  /** The forwarded WeChat article URL, when the saved work is a paper linked from that article. */
+  articleUrl?: unknown;
   title?: unknown;
   note?: unknown;
   tags?: unknown;
@@ -56,9 +59,11 @@ export interface UpdateSourceInput {
 export interface SaveSourceResult {
   item: SavedSource;
   created: boolean;
-  /** A DOI match means the incoming URL was not added: the same DOI is the same work. */
-  mergedBy?: "url" | "doi";
+  /** The existing row that was updated instead of adding a duplicate. */
+  mergedBy?: "url" | "doi" | "article";
 }
+
+type LibrarySource = SavedSource & { articleUrl?: string | null };
 
 interface SourceMetadata {
   authors?: string[];
@@ -73,7 +78,7 @@ type Actor = { device: string } | null;
 const ORIGINS: readonly SavedSourceOrigin[] = ["manual", "observed", "reported", "cited"];
 const ORIGIN_RANK: Record<SavedSourceOrigin, number> = { manual: 0, observed: 1, reported: 2, cited: 3 };
 const CONTROL = /[\u0000-\u001F\u007F-\u009F​-‏‪-‮⁠-⁯﻿]+/g;
-const METADATA_SOURCES: readonly PaperProvider[] = ["openalex", "crossref"];
+const METADATA_SOURCES: readonly PaperProvider[] = ["openalex", "crossref", "pubmed"];
 
 function optionalLine(v: unknown, field: string, max: number): string | null | undefined {
   if (v === undefined) return undefined;
@@ -119,7 +124,7 @@ function optionalDoi(v: unknown): string | null | undefined {
 
 function parseMetadataSource(v: unknown): PaperProvider | null {
   if (v === undefined || v === null || v === "") return null;
-  if (typeof v !== "string" || !METADATA_SOURCES.includes(v as PaperProvider)) throw new Error("metadataSource must be openalex or crossref");
+  if (typeof v !== "string" || !METADATA_SOURCES.includes(v as PaperProvider)) throw new Error("metadataSource must be openalex, crossref or pubmed");
   return v as PaperProvider;
 }
 
@@ -152,6 +157,14 @@ function normalizeTags(v: unknown): string[] | undefined {
   return out;
 }
 
+function optionalArticleUrl(v: unknown): string | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null || v === "") return null;
+  if (typeof v !== "string") throw new Error("articleUrl must be a string");
+  const normalized = saveableUrl(v);
+  return canonicalWechatArticleUrl(normalized) ?? null;
+}
+
 function parseOrigin(v: unknown): SavedSourceOrigin {
   if (v === undefined || v === null || v === "") return "manual";
   if (typeof v !== "string" || !ORIGINS.includes(v as SavedSourceOrigin)) throw new Error(`origin must be ${ORIGINS.join(", ")}`);
@@ -176,14 +189,15 @@ export function saveableUrl(raw: unknown): string {
   if (raw.trim().endsWith("…")) throw new Error("a truncated URL cannot be saved");
   const normalized = normalizeUrl(raw.trim());
   if (!normalized) throw new Error("only public http(s) URLs can be saved");
-  const u = new URL(normalized);
+  const canonical = canonicalWechatArticleUrl(normalized) ?? normalized;
+  const u = new URL(canonical);
   if (u.port !== "" && u.port !== "80" && u.port !== "443") throw new Error("only ports 80 and 443 can be saved");
   const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   if (localHostname(host)) throw new Error("local and private hosts cannot be saved");
   if (host.includes(":") || /^\d+\.\d+\.\d+\.\d+$/.test(host)) {
     if (privateAddress(host)) throw new Error("local and private hosts cannot be saved");
   }
-  return normalized;
+  return canonical;
 }
 
 function taskProvenance(raw: unknown): { taskId: string | null; rootId: string | null } {
@@ -282,8 +296,65 @@ function sourceByDoi(doi: string): SavedSource | null {
   }) ?? null;
 }
 
+function sourceByArticle(url: string): LibrarySource | null {
+  return (db().savedSources(LIBRARY.maxItems) as LibrarySource[]).find((item) => {
+    const alias = item.articleUrl ? canonicalWechatArticleUrl(item.articleUrl) : null;
+    return alias === url || (isWechatArticleUrl(item.url) && canonicalWechatArticleUrl(item.url) === url);
+  }) ?? null;
+}
+
+function libraryUrlIdentity(url: string): string {
+  return canonicalWechatArticleUrl(url) ?? url;
+}
+
+function richerTitle(existing: string | null, incoming: string | null | undefined): string | null {
+  if (!isGenericArticleTitle(existing)) return existing;
+  return incoming && !isGenericArticleTitle(incoming) ? incoming : (existing ?? incoming ?? null);
+}
+
+function mergeTags(left: string[], right: string[] | undefined): string[] {
+  return [...new Set([...left, ...(right ?? [])])].slice(0, LIBRARY.tags);
+}
+
+/**
+ * A WeChat card often saves the article first, then `/read` discovers the paper URL. These are one
+ * work, not two: keep the card's note/tags, upgrade the primary URL to the paper, and remember the
+ * article URL for later reads from another share link.
+ */
+function mergeDuplicateRows(
+  existing: LibrarySource,
+  duplicate: LibrarySource,
+  incoming: { title: string | null; note: string; tags: string[]; origin: SavedSourceOrigin; originDetail: string | null; taskId: string | null; rootId: string | null },
+): LibrarySource {
+  const keepExisting = !isWechatArticleUrl(existing.url) || isWechatArticleUrl(duplicate.url);
+  const primary = keepExisting ? existing : duplicate;
+  const secondary = primary === existing ? duplicate : existing;
+  const item: LibrarySource = {
+    ...primary,
+    title: richerTitle(richerTitle(primary.title, secondary.title), incoming.title),
+    note: primary.note || secondary.note || incoming.note,
+    tags: mergeTags(mergeTags(primary.tags, secondary.tags), incoming.tags),
+    articleUrl: primary.articleUrl ?? secondary.articleUrl ?? (isWechatArticleUrl(primary.url) ? canonicalWechatArticleUrl(primary.url) : null),
+    authors: primary.authors?.length ? primary.authors : (secondary.authors ?? []),
+    year: primary.year ?? secondary.year ?? null,
+    venue: primary.venue ?? secondary.venue ?? null,
+    doi: primary.doi ?? secondary.doi ?? null,
+    metadataSource: primary.metadataSource ?? secondary.metadataSource ?? null,
+    metadataFetchedAt: primary.metadataFetchedAt ?? secondary.metadataFetchedAt ?? null,
+    createdAt: Math.min(primary.createdAt, secondary.createdAt),
+  };
+  if (ORIGIN_RANK[incoming.origin] > ORIGIN_RANK[item.origin]) {
+    item.origin = incoming.origin;
+    item.originDetail = incoming.originDetail ?? null;
+    item.taskId = incoming.taskId;
+    item.rootId = incoming.rootId;
+  }
+  return item;
+}
+
 export function saveSource(input: SaveSourceInput, actor: Actor = null): SaveSourceResult {
   const url = saveableUrl(input.url);
+  const articleUrl = optionalArticleUrl(input.articleUrl);
   const title = optionalLine(input.title, "title", LIBRARY.titleChars);
   const note = optionalNote(input.note);
   const tags = normalizeTags(input.tags);
@@ -300,39 +371,64 @@ export function saveSource(input: SaveSourceInput, actor: Actor = null): SaveSou
   const store = db();
   const now = Date.now();
   const byUrl = store.savedSourceByUrl(url);
+  const byArticle = articleUrl ? sourceByArticle(articleUrl) : null;
   // The same DOI is the same work even when two catalogs or a publisher redirect offer different
   // landing-page URLs. This is a deliberate, exact-identifier dedupe; similar titles never merge.
-  const byDoi = !byUrl && metadata.doi ? sourceByDoi(metadata.doi) : null;
-  const existing = byUrl ?? byDoi;
-  const mergedBy: "url" | "doi" | undefined = byUrl ? "url" : byDoi ? "doi" : undefined;
+  const byDoi = metadata.doi ? sourceByDoi(metadata.doi) : null;
+  const candidates = [byUrl, byArticle, byDoi]
+    .filter((item): item is SavedSource => !!item)
+    .filter((item, index, all) => all.findIndex((other) => other.id === item.id) === index) as LibrarySource[];
+  const existing = candidates.sort((a, b) => Number(b.url === url) - Number(a.url === url) || Number(!isWechatArticleUrl(b.url)) - Number(!isWechatArticleUrl(a.url)))[0] ?? null;
+  const mergedBy: "url" | "doi" | "article" | undefined =
+    candidates.length > 1 ? "article" : byUrl ? "url" : byArticle ? "article" : byDoi ? "doi" : undefined;
 
   if (existing) {
-    const mergedTags = tags === undefined ? existing.tags : [...new Set([...existing.tags, ...tags])];
+    let item: LibrarySource = isWechatArticleUrl(existing.url) && !isWechatArticleUrl(url)
+      ? { ...existing, url }
+      : existing;
+    if (articleUrl) item.articleUrl = articleUrl;
+    for (const duplicate of candidates) {
+      if (duplicate.id === existing.id) continue;
+      item = mergeDuplicateRows(item, duplicate, {
+        title: title ?? null,
+        note: note ?? "",
+        tags: tags ?? [],
+        origin,
+        originDetail: originDetail ?? null,
+        taskId,
+        rootId,
+      });
+    }
+    const mergedTags = mergeTags(item.tags, tags);
     if (mergedTags.length > LIBRARY.tags) throw new Error(`a source can have at most ${LIBRARY.tags} tags`);
-    const item: SavedSource = {
-      ...existing,
-      ...fillMetadata(existing, metadata, now),
+    item = {
+      ...item,
+      ...fillMetadata(item, metadata, now),
+      title: richerTitle(item.title, title),
+      articleUrl: articleUrl ?? item.articleUrl ?? null,
       // Saving the same source again fills missing fields and unions tags; it never overwrites the
       // person's title or note. The edit form is the explicit way to change or clear them.
-      title: existing.title ?? title ?? null,
-      note: existing.note || note || "",
+      note: item.note || note || "",
       tags: mergedTags,
       updatedAt: now,
     };
-    if (ORIGIN_RANK[origin] > ORIGIN_RANK[existing.origin]) {
+    if (ORIGIN_RANK[origin] > ORIGIN_RANK[item.origin]) {
       item.origin = origin;
       item.originDetail = originDetail ?? null;
       item.taskId = taskId;
       item.rootId = rootId;
     }
     store.putSavedSource(item);
+    for (const duplicate of candidates) {
+      if (duplicate.id !== item.id) store.deleteSavedSource(duplicate.id);
+    }
     store.ledger({
       taskId: item.taskId,
       runId: null,
       action: "library.save",
       initiator: "person",
       device: actor?.device ?? null,
-      detail: { source: item.id, url: item.url, created: false, mergedBy, ...(byDoi ? { incomingUrl: url } : {}) },
+      detail: { source: item.id, url: item.url, created: false, mergedBy, incomingUrl: url },
     });
     return { item, created: false, ...(mergedBy ? { mergedBy } : {}) };
   }
@@ -341,6 +437,7 @@ export function saveSource(input: SaveSourceInput, actor: Actor = null): SaveSou
   const item: SavedSource = {
     id: newId("lib_"),
     url,
+    ...(articleUrl ? { articleUrl } : {}),
     title: title ?? null,
     note: note ?? "",
     tags: tags ?? [],
@@ -505,7 +602,12 @@ export function libraryView(query = "", tag = ""): LibraryView {
 export function annotateSaved(candidates: PaperCandidate[]): PaperCandidate[] {
   if (!candidates.length) return candidates;
   const saved = db().savedSources(LIBRARY.maxItems);
-  const byUrl = new Map(saved.map((item) => [item.url, item.id]));
+  const byUrl = new Map<string, string>();
+  for (const item of saved) {
+    byUrl.set(libraryUrlIdentity(item.url), item.id);
+    const alias = (item as LibrarySource).articleUrl;
+    if (alias) byUrl.set(libraryUrlIdentity(alias), item.id);
+  }
   const byDoi = new Map<string, string>();
   for (const item of saved) {
     const doi = item.doi ? normalizeDoi(item.doi) : null;
@@ -513,7 +615,7 @@ export function annotateSaved(candidates: PaperCandidate[]): PaperCandidate[] {
   }
   return candidates.map((candidate) => ({
     ...candidate,
-    savedId: byUrl.get(candidate.url) ?? (candidate.doi ? byDoi.get(candidate.doi.toLowerCase()) : undefined) ?? null,
+    savedId: byUrl.get(libraryUrlIdentity(candidate.url)) ?? (candidate.doi ? byDoi.get(candidate.doi.toLowerCase()) : undefined) ?? null,
   }));
 }
 

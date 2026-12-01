@@ -133,6 +133,7 @@ test("HTML extraction and term overlap are deterministic", () => {
   const overlap = termOverlap("The policy took effect in 2024 ([Official record](https://example.com/p)).", "The policy took effect in 2024.");
   expect(overlap.total).toBeGreaterThan(2);
   expect(overlap.share).toBeGreaterThan(0.5);
+  expect(termOverlap("neuroimaging", "neuroimaging").share).toBe(1);
   expect(termOverlap("The policy took effect in 2024.", "nothing related here").share).toBe(0);
 });
 

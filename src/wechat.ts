@@ -1,6 +1,8 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { bus } from "./bus";
-import type { Actor } from "./engine/tasks";
+import { intake, type Actor, type IntakeResult } from "./engine/tasks";
+import { statusSummary, taskStatus } from "./engine/host";
+import type { LookupDeps } from "./lookup";
 import { db } from "./store";
 import { oneLine } from "./urls";
 import { safeWechatError, wechatConfig, wechatProblem, type WechatConfig } from "./wechat-config";
@@ -27,15 +29,35 @@ export const WECHAT_HELP = `VicBot paper inbox
 Send a paper link (DOI, arXiv or publisher URL), or forward a WeChat article card.
 /read <article link> fetches a WeChat article page and looks for a paper link.
 /paper save <link> saves and recalls without starting a briefing.
+/id shows your OpenID.
 Only allowlisted WeChat users are served. Open VicBot for the full record and briefing.`;
+
+export const WECHAT_CHAT_HELP = `VicBot
+Send a message to start or continue a conversation.
+/new <message> starts a new conversation.
+/status shows current work.
+/paper <post> saves a paper and starts a briefing.
+/paper save <post> saves without a briefing.
+/read <WeChat article link> opts into fetching that article.
+/id shows your OpenID.
+/help shows this text.
+
+Only allowlisted WeChat users are served. Reports stay in VicBot unless the account has a verified
+enterprise customer-service channel.`;
+
+function helpFor(cfg: WechatConfig): string {
+  return cfg.chat ? WECHAT_CHAT_HELP : WECHAT_HELP;
+}
 
 export interface WechatState {
   /** Conversation root → the OpenID that started it, for final reports. */
   rootOpenid: Map<string, string>;
+  /** The conversation a WeChat user is currently continuing when chat mode is enabled. */
+  current: Map<string, string>;
 }
 
 export function newWechatState(): WechatState {
-  return { rootOpenid: new Map() };
+  return { rootOpenid: new Map(), current: new Map() };
 }
 
 export interface WechatMessage {
@@ -58,6 +80,7 @@ export interface WechatDeps {
   deadlineMs?: number;
   send?: WechatSender | null;
   article?: (url: string) => Promise<WechatArticle>;
+  lookup?: LookupDeps;
   /** Override article fetching for one request; defaults to the account config. */
   readArticle?: boolean;
   fetch?: typeof fetch;
@@ -371,28 +394,99 @@ function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   });
 }
 
+function hostReplySince(after: number): string | null {
+  return (
+    db()
+      .thread(after, 30)
+      .filter((r) => r.author === "host" && r.delivery === "sent" && r.kind !== "card")
+      .at(-1)?.text ?? null
+  );
+}
+
+function bindWechatConversation(state: WechatState, task: { id: string; rootId: string }, openid: string): void {
+  state.current.set(openid, task.id);
+  state.rootOpenid.set(task.rootId, openid);
+  const root = db().task(task.rootId);
+  if (root && root.meta.wechatOpenid !== openid) {
+    db().patchTask(root.id, { meta: { ...root.meta, wechatOpenid: openid } });
+  }
+}
+
+function openidForRoot(state: WechatState, root: string): string | null {
+  return state.rootOpenid.get(root) ?? db().task(root)?.meta.wechatOpenid ?? null;
+}
+
+function formatChatResult(result: IntakeResult, openid: string, state: WechatState, before: number, canSend: boolean): string {
+  if (result.task) {
+    bindWechatConversation(state, result.task, openid);
+    const route = result.task.route ? `${result.task.route} · ${result.task.effort}` : "waiting for a route";
+    return clipUtf8(
+      `#${result.task.id} ${result.task.title}\n${route}\n` +
+        (result.task.route
+          ? `Working in VicBot${canSend ? "; I'll send the report here when the account allows" : ""}.`
+          : "Open VicBot to choose where this goes, or start over with /new."),
+    );
+  }
+  if (result.note) {
+    const taskId = result.row?.taskId ?? state.current.get(openid);
+    if (taskId) {
+      state.current.set(openid, taskId);
+      const task = db().task(taskId);
+      if (task) bindWechatConversation(state, task, openid);
+      return clipUtf8(`Queued for #${taskId}; it reaches the task on its next turn.`);
+    }
+  }
+  if (result.row?.frame?.decision === "ack" && result.row.frame.taskId) {
+    return clipUtf8(`Noted in #${result.row.frame.taskId}.`);
+  }
+  return clipUtf8(hostReplySince(before) ?? "Noted.");
+}
+
 async function handleMessage(msg: WechatMessage, cfg: WechatConfig, state: WechatState, deps: WechatDeps): Promise<string> {
   if (!msg.from) return "";
   if (!cfg.openIds.has(msg.from)) return allowlistReply(cfg, msg.from);
-  if (msg.type === "event") return msg.event === "subscribe" ? WECHAT_HELP : "";
-  if (msg.type !== "text" && msg.type !== "link") return WECHAT_HELP;
+  if (msg.type === "event") return msg.event === "subscribe" ? helpFor(cfg) : "";
+  if (msg.type !== "text" && msg.type !== "link") return helpFor(cfg);
 
   let body = rawFromMessage(msg);
-  if (!body) return WECHAT_HELP;
+  if (!body) return helpFor(cfg);
+  if (/^\/(?:help|start)(?:@\w+)?(?:\s|$)/i.test(body)) return helpFor(cfg);
+  if (/^\/id(?:@\w+)?(?:\s|$)/i.test(body)) return `Your WeChat OpenID is ${msg.from}.`;
+  if (/^\/status(?:@\w+)?(?:\s|$)/i.test(body)) {
+    const current = state.current.get(msg.from);
+    const task = current ? db().task(current) : null;
+    return clipUtf8(task && task.status !== "cancelled" ? taskStatus(task) : statusSummary());
+  }
+
+  let fresh = false;
+  if (/^\/new(?:@\w+)?(?:\s|$)/i.test(body)) {
+    fresh = true;
+    body = body.replace(/^\/new(?:@\w+)?\s*/i, "").trim();
+  }
+  if (!body) return helpFor(cfg);
+
   let brief = true;
   let read = false;
+  let explicitPaper = false;
   if (/^\/read(?:@\w+)?(?:\s|$)/i.test(body)) {
+    explicitPaper = true;
     read = true;
     body = body.replace(/^\/read(?:@\w+)?\s*/i, "").trim();
   }
   if (/^\/paper(?:@\w+)?(?:\s|$)/i.test(body)) {
+    explicitPaper = true;
     body = body.replace(/^\/paper(?:@\w+)?\s*/i, "").trim();
     if (/^save\b/i.test(body)) {
       brief = false;
       body = body.slice(4).trim();
     }
   }
-  if (!body || !hasPaperCandidate(body)) return WECHAT_HELP;
+  if (/^\/[A-Za-z]/.test(body)) return "Unknown command. /help lists the commands.";
+  // An explicit command always means paper intake. In chat mode, a plain link is ordinary
+  // conversational input; paper-inbox-only mode keeps its existing link behaviour.
+  const paper = explicitPaper || (!fresh && !cfg.chat && hasPaperCandidate(body));
+  if (paper && (!body || (msg.type !== "link" && !hasPaperCandidate(body)))) return helpFor(cfg);
+  if (!paper && !cfg.chat) return helpFor(cfg);
 
   const key = msg.msgId ? `wechat:${cfg.appId ?? "plain"}:${msg.from}:${msg.msgId}` : null;
   if (key) {
@@ -407,17 +501,29 @@ async function handleMessage(msg: WechatMessage, cfg: WechatConfig, state: Wecha
 
   const work = (async (): Promise<string> => {
     try {
-      const r = await wechatInbox(body, { brief, allowCatalog: false, effort: "standard" }, actorFor(msg.from), {
-        article: deps.article,
-        // `/paper save` never fetches a page; explicit `/read` or the account opt-in does.
-        readArticle: brief && (read || (deps.readArticle ?? cfg.readArticles)),
-      });
-      if (r.task) state.rootOpenid.set(r.task.rootId, msg.from);
-      const reply = formatIntake(r, !!deps.send);
+      let reply: string;
+      if (paper) {
+        // An allowlisted sender explicitly asked for a paper; resolving public catalog metadata is
+        // safe even at standard scope. Saving still happens if the catalog is unavailable.
+        const r = await wechatInbox(body, { brief, allowCatalog: true, effort: "standard" }, actorFor(msg.from), {
+          article: deps.article,
+          lookup: deps.lookup,
+          // `/paper save` never fetches a page; explicit `/read` or the account opt-in does.
+          readArticle: brief && (read || (deps.readArticle ?? cfg.readArticles)),
+        });
+        if (r.task) {
+          bindWechatConversation(state, r.task, msg.from);
+        }
+        reply = formatIntake(r, !!deps.send);
+      } else {
+        const before = db().thread(0, 1).at(-1)?.id ?? 0;
+        const result = intake(body, { context: fresh ? undefined : state.current.get(msg.from), fresh }, actorFor(msg.from));
+        reply = formatChatResult(result, msg.from, state, before, !!deps.send);
+      }
       if (key) db().remember(key, reply);
       return reply;
     } catch (err) {
-      const reply = clipUtf8(`Paper inbox: ${(err as Error).message}`);
+      const reply = clipUtf8(`${paper ? "Paper inbox" : "VicBot"}: ${(err as Error).message}`);
       if (key) db().remember(key, reply);
       return reply;
     }
@@ -558,7 +664,7 @@ export function attachWechatForwarding(cfg: WechatConfig, state: WechatState, se
     if (m.type !== "thread" || m.row.author !== "host" || m.row.delivery !== "sent" || m.row.kind !== "report" || !m.row.taskId) return;
     const task = db().task(m.row.taskId);
     const root = task?.rootId;
-    const openid = root ? state.rootOpenid.get(root) : undefined;
+    const openid = root ? openidForRoot(state, root) : null;
     if (!openid) return;
     void send(openid, m.row.text).catch((err: unknown) => console.warn(`WeChat: ${safeWechatError(cfg, err)}`));
   });
@@ -606,7 +712,7 @@ export function startWechat(deps: WechatDeps = {}): { stop(): void } | null {
   console.log(
     `WeChat: callback on http://${cfg.callbackHost}:${cfg.callbackPort}${cfg.path} for ${cfg.publicHost} ` +
       `(${cfg.aesKey ? "safe mode" : "plaintext"}, ${cfg.openIds.size} allowed OpenID${cfg.openIds.size === 1 ? "" : "s"}, ` +
-      `${send ? "reports on" : "reports in VicBot only"}).`,
+      `${cfg.chat ? "chat mode" : "paper inbox only"}, ${send ? "reports on" : "reports in VicBot only"}).`,
   );
   if (!cfg.openIds.size) console.log("WeChat: no OpenIDs allowlisted yet; message the account to discover yours.");
   started = {

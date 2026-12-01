@@ -7,7 +7,7 @@ export type Shape = (typeof SHAPES)[number];
 export const TRUSTS = ["read", "workspace", "full"] as const;
 export type Trust = (typeof TRUSTS)[number];
 export type Mode = "interactive" | "unattended";
-export type Role = "explore" | "build" | "operate" | "verify" | "chair" | "tune";
+export type Role = "explore" | "build" | "operate" | "chat" | "triage" | "verify" | "chair" | "tune";
 
 export const STATUSES = [
   "needs_route",
@@ -179,6 +179,31 @@ export interface MemorySearchView {
   index: MemoryIndexView;
 }
 
+export const TRIAGE_MODES = ["reply", "dispatch", "idea", "ack", "status"] as const;
+export type TriageMode = (typeof TRIAGE_MODES)[number];
+
+export interface TriageLibraryAction {
+  action: "save" | "list";
+  url?: string;
+  query?: string;
+  readWechat?: boolean;
+}
+
+export interface TriageDecision {
+  mode: TriageMode;
+  route?: Route;
+  effort?: Effort;
+  web?: boolean;
+  research?: boolean;
+  orchestrate?: boolean;
+  /** Candidate root conversation id chosen by triage; validated against the supplied list. */
+  frameTarget?: string | null;
+  /** Deterministic Library action, standalone on reply or preceding a compound dispatch. */
+  library?: TriageLibraryAction;
+  /** When set, host pauses before dispatching and asks the person to approve an irreversible action. */
+  confirm?: string;
+}
+
 export interface Verdict {
   decision: Decision;
   reason: string;
@@ -189,7 +214,11 @@ export interface Verdict {
   remember?: MemoryWrite[];
   wake?: { afterMinutes: number; note: string };
   plan?: PlanItem[];
+  /** Bounded topic terms a worker or chair names for this conversation's local router index. */
+  keywords?: string[];
   policy?: string;
+  /** Front-desk triage decision produced by the `triage` role. */
+  triage?: TriageDecision;
 }
 
 export type VerdictSource = "file" | "tag" | "missing";
@@ -414,6 +443,7 @@ export type VEvent =
   | { kind: "error"; text: string }
   | { kind: "limit"; reason: "budget" | "cost" | "loop" | "time" | "usage" | "auth"; text: string }
   | { kind: "verdict"; decision: Decision; reason: string; source: VerdictSource }
+  | { kind: "keywords"; terms: string[]; source: "worker" | "chair" }
   | { kind: "check"; checkId: string; check: Check["kind"]; ok: boolean; detail: string }
   | { kind: "handoff"; phase: "asked" | "accepted" | "failed"; route?: Route; taskId?: string; reason: string }
   | { kind: "steer"; noteId: string; text: string; phase: "queued" | "read" | "withdrawn" }
@@ -588,13 +618,26 @@ export interface SearchMessageHit {
   snippet: SearchSnippetPart[];
 }
 
+/** A matching saved source. Only local saved metadata is returned; there is no page body. */
+export interface SearchLibraryHit {
+  id: string;
+  title: string;
+  url: string;
+  status: SavedSourceStatus;
+  tags: string[];
+  updatedAt: number;
+  snippet: SearchSnippetPart[];
+}
+
 export interface SearchView {
   query: string;
   /** Per-group bound actually applied. */
   limit: number;
   conversations: SearchConversationHit[];
   messages: SearchMessageHit[];
-  /** True when either group had more matches than `limit`. */
+  /** Saved Library sources whose local metadata contains every search term. */
+  library: SearchLibraryHit[];
+  /** True when any group had more matches than `limit`. */
   truncated: boolean;
   note: string | null;
 }
@@ -626,6 +669,19 @@ export interface Frame {
   /** Another conversation that was a close call, offered as a one-click alternative. */
   alt: string | null;
   noteId: string | null;
+}
+
+/** A conversation that looks related to the message currently being composed. */
+export interface RelatedConversationView {
+  /** The conversation (root task) id. */
+  id: string;
+  title: string;
+  status: Status;
+  /** When the conversation last had a message in either direction. */
+  touched: number;
+  /** Relative match strength, not a literal share of terms; 1 for an explicit quote or mention, 0 for a recent follow-up. */
+  score: number;
+  reason: Extract<FrameReason, "similar" | "followup" | "quote" | "mention">;
 }
 
 export interface Note {
@@ -1163,7 +1219,7 @@ export interface SourcesView {
 }
 
 /** A public bibliographic catalog the daemon may query for metadata. */
-export type PaperProvider = "openalex" | "crossref";
+export type PaperProvider = "openalex" | "crossref" | "pubmed";
 
 /**
  * A durable source the person chose to keep. It is copied out of a conversation, not a view over it:
@@ -1174,6 +1230,8 @@ export interface SavedSource {
   id: string;
   /** Normalized public http(s) URL; the dedupe key. */
   url: string;
+  /** Normalized WeChat article that led to this source, when saved through a forwarded card. */
+  articleUrl?: string | null;
   title: string | null;
   /** The person's note, not page text. */
   note: string;
@@ -1203,7 +1261,7 @@ export interface SavedSource {
   metadataFetchedAt?: number | null;
 }
 
-export type PaperLookupKind = "doi" | "url" | "title" | "author" | "topic";
+export type PaperLookupKind = "doi" | "url" | "title" | "author" | "topic" | "keywords";
 
 export interface PaperLookupParsed {
   kind: PaperLookupKind;
@@ -1213,6 +1271,10 @@ export interface PaperLookupParsed {
   author?: string;
   /** The free text after an explicit `topic:` prefix; omitted for title searches. */
   topic?: string;
+  /** PubMed-style keywords after the author, journal and year were separated. */
+  keywords?: string;
+  /** A recognised journal abbreviation, expanded to its full title for display and filtering. */
+  venue?: string;
   year?: number;
 }
 
@@ -1357,7 +1419,7 @@ export interface MarketPack {
   cautions: string[];
 }
 
-export type MarketOrigin = "bundled" | "local";
+export type MarketOrigin = "bundled" | "local" | "remote";
 
 /** An installed snapshot. Later catalog edits do not change it until the person reinstalls. */
 export interface MarketInstall {

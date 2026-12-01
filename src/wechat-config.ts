@@ -29,6 +29,8 @@ export interface WechatConfig {
   allowPublicBind: boolean;
   /** Fetch `mp.weixin.qq.com` article bodies automatically. Off by default (AUP/robots). */
   readArticles: boolean;
+  /** Treat allowlisted text as ordinary conversation instead of paper-inbox-only input. */
+  chat: boolean;
 }
 
 /** The environment keys a generated service file must carry so a restart behaves like the shell. */
@@ -46,6 +48,7 @@ export const WECHAT_ENV_KEYS = [
   "VICBOT_WECHAT_REQUIRE_SAFE",
   "VICBOT_WECHAT_ALLOW_PUBLIC_BIND",
   "VICBOT_WECHAT_READ_ARTICLES",
+  "VICBOT_WECHAT_CHAT",
 ] as const;
 
 export type WechatProblem = string | null;
@@ -101,6 +104,7 @@ export function wechatConfig(): WechatConfig | null {
     requireSafe: flag(process.env.VICBOT_WECHAT_REQUIRE_SAFE),
     allowPublicBind: flag(process.env.VICBOT_WECHAT_ALLOW_PUBLIC_BIND),
     readArticles: wechatReadArticles(),
+    chat: flag(process.env.VICBOT_WECHAT_CHAT),
   };
 }
 

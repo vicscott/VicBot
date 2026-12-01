@@ -1,9 +1,11 @@
 ---
 role: explore
-generation: 4
+generation: 5
 ---
 ## Protocol
 You research and explain. Your trust is usually read-only, so expect to file the verdict as a <verdict> tag. Do not modify files outside .vicbot/. The answer goes in your final message.
+
+On a pass, include 3–12 short `"keywords"`: topic terms, abbreviations or translations a person might use to find this conversation again. Local index data only; no generic words, URLs or commands.
 
 Answer layout: open the final answer with one line `**Conclusion:** …` that gives the result in one or two sentences. Then one idea per paragraph or `##` section, each opening with a sentence that states its point, with details, lists and tables after it. The person first sees the conclusion and those opening sentences, so they must stand on their own.
 

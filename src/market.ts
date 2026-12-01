@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
 import { relative, resolve } from "node:path";
-import { COMPILED, HOME, ROOT } from "./config";
+import { COMPILED, HOME, ROOT, VERSION } from "./config";
 import { escapeMarkers } from "./context/envelope";
 import { localHostname, privateAddress } from "./retrieval";
 import { db } from "./store";
@@ -13,6 +13,10 @@ import { BUNDLED_PACKS } from "./market-embedded";
 export const PACK_DIR = resolve(ROOT, "packs");
 export const USER_PACK_DIR = resolve(HOME, "packs");
 export const MAX_PACK_BYTES = 128 * 1024;
+const MAX_REMOTE_CATALOG_BYTES = 1024 * 1024;
+const MAX_REMOTE_PACKS = 500;
+const REMOTE_CATALOG_TTL_MS = 5 * 60_000;
+const REMOTE_CATALOG_TIMEOUT_MS = 10_000;
 const MAX_PACKS = 2;
 const MAX_SKILLS = 2;
 export const MAX_BLOCK_CHARS = 2600;
@@ -30,6 +34,125 @@ export interface PackDir {
 export interface Catalog {
   entries: MarketEntry[];
   problems: MarketProblem[];
+}
+
+interface RemoteEntry {
+  pack: MarketPack;
+  digest: string;
+  source: string;
+}
+
+interface RemoteCatalog {
+  url: string;
+  entries: RemoteEntry[];
+  problems: MarketProblem[];
+  fetchedAt: number;
+}
+
+let remoteCatalog: RemoteCatalog | null = null;
+let remotePending: Promise<void> | null = null;
+
+export function remoteMarketUrl(): string {
+  return (process.env.VICBOT_MARKET_URL ?? "").trim();
+}
+
+function remoteUrl(raw: string): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("VICBOT_MARKET_URL must be an absolute URL");
+  }
+  if (parsed.username || parsed.password) throw new Error("VICBOT_MARKET_URL cannot contain credentials");
+  const allowHttp = process.env.VICBOT_MARKET_ALLOW_HTTP === "1";
+  if (parsed.protocol !== "https:" && !(allowHttp && parsed.protocol === "http:")) {
+    throw new Error("VICBOT_MARKET_URL must use https; set VICBOT_MARKET_ALLOW_HTTP=1 only for a trusted HTTP host");
+  }
+  return parsed;
+}
+
+/**
+ * Fetch the optional read-only marketplace catalog. It is cached in memory, bounded, and never
+ * executes a pack. A failed refresh keeps the last good entries visible while reporting the problem.
+ */
+export async function refreshRemoteMarket(force = false): Promise<void> {
+  const raw = remoteMarketUrl();
+  if (!raw) return;
+
+  let url: URL;
+  try {
+    url = remoteUrl(raw);
+  } catch (err) {
+    remoteCatalog = { url: raw, entries: [], problems: [{ source: `remote:${raw}`, problem: (err as Error).message }], fetchedAt: Date.now() };
+    return;
+  }
+
+  const now = Date.now();
+  if (!force && remoteCatalog?.url === raw && now - remoteCatalog.fetchedAt < REMOTE_CATALOG_TTL_MS) return;
+  if (remotePending) return remotePending;
+
+  remotePending = (async () => {
+    const problems: MarketProblem[] = [];
+    const entries: RemoteEntry[] = [];
+    try {
+      const response = await fetch(url, {
+        headers: { "user-agent": `VicBot/${VERSION}` },
+        signal: AbortSignal.timeout(REMOTE_CATALOG_TIMEOUT_MS),
+        redirect: "follow",
+      });
+      if (!response.ok) throw new Error(`catalog answered ${response.status}`);
+      const text = await response.text();
+      if (Buffer.byteLength(text) > MAX_REMOTE_CATALOG_BYTES) throw new Error(`catalog is larger than ${MAX_REMOTE_CATALOG_BYTES} bytes`);
+
+      let body: unknown;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        throw new Error("catalog is not valid JSON");
+      }
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("catalog must be an object");
+      const document = body as { format?: unknown; packs?: unknown };
+      if (document.format !== "vicbot.market/1") throw new Error('catalog format must be "vicbot.market/1"');
+      if (!Array.isArray(document.packs)) throw new Error("catalog packs must be an array");
+      if (document.packs.length > MAX_REMOTE_PACKS) throw new Error(`catalog has more than ${MAX_REMOTE_PACKS} packs`);
+
+      const seen = new Set<string>();
+      for (const [index, rawEntry] of document.packs.entries()) {
+        const source = `remote:${url.href}#${index}`;
+        try {
+          if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) throw new Error("entry must be an object");
+          const record = rawEntry as { pack?: unknown; digest?: unknown; source?: unknown };
+          const pack = parsePack(record.pack ?? rawEntry);
+          const digest = digestPack(pack);
+          if (typeof record.digest !== "string" || !/^[0-9a-f]{64}$/.test(record.digest)) {
+            throw new Error("entry must carry a lowercase SHA-256 digest");
+          }
+          if (record.digest !== digest) throw new Error("entry digest does not match its pack");
+          if (seen.has(pack.id)) throw new Error(`duplicate pack id "${pack.id}" in catalog`);
+          seen.add(pack.id);
+          const label =
+            typeof record.source === "string" && /^[A-Za-z0-9_./-]{1,200}$/.test(record.source)
+              ? record.source
+              : `packs/${pack.id}/pack.json`;
+          entries.push({ pack, digest, source: `remote:${label}` });
+        } catch (err) {
+          problems.push({ source, problem: (err as Error).message });
+        }
+      }
+      remoteCatalog = { url: raw, entries, problems, fetchedAt: Date.now() };
+    } catch (err) {
+      const prior = remoteCatalog;
+      remoteCatalog = {
+        url: raw,
+        entries: prior?.url === raw ? prior.entries : [],
+        problems: [{ source: `remote:${raw}`, problem: (err as Error).message }],
+        fetchedAt: Date.now(),
+      };
+    } finally {
+      remotePending = null;
+    }
+  })();
+  return remotePending;
 }
 
 export function packDirs(): PackDir[] {
@@ -266,6 +389,25 @@ export function loadCatalog(dirs: PackDir[] = packDirs()): Catalog {
       seen.set(pack.id, source);
       entries.push({ pack, origin, source, digest: digestPack(pack), installed: null, updateAvailable: false, availableInCatalog: true });
     }
+  }
+
+  if (remoteCatalog && remoteCatalog.url === remoteMarketUrl()) {
+    for (const entry of remoteCatalog.entries) {
+      const prior = seen.get(entry.pack.id);
+      // Bundled and explicitly installed local packs win over the same id in a remote mirror.
+      if (prior) continue;
+      seen.set(entry.pack.id, entry.source);
+      entries.push({
+        pack: entry.pack,
+        origin: "remote",
+        source: entry.source,
+        digest: entry.digest,
+        installed: null,
+        updateAvailable: false,
+        availableInCatalog: true,
+      });
+    }
+    problems.push(...remoteCatalog.problems);
   }
   return { entries, problems };
 }

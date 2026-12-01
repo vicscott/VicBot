@@ -28,7 +28,7 @@ const actor: Actor = { device: "device-crash", scope: "full" };
 const event = {
   id: "crash-1",
   type: "say",
-  text: "I think we could add a weekly recap view.",
+  text: "/idea I think we could add a weekly recap view.",
   fresh: true,
 };
 

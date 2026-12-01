@@ -1,0 +1,26 @@
+vicbot.dpdns.org {
+	encode zstd gzip
+
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+	}
+
+	handle /v1/report {
+		reverse_proxy 127.0.0.1:8787
+	}
+
+	handle /healthz {
+		reverse_proxy 127.0.0.1:8787
+	}
+
+	handle_path /market/* {
+		root * /opt/vicbot-hub/market
+		file_server
+	}
+
+	handle {
+		root * /opt/vicbot-hub/market
+		file_server
+	}
+}

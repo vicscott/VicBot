@@ -10,13 +10,13 @@ export interface Proc {
 }
 
 /**
- * Harness workers receive the environment but not bridge credentials. A worker can run arbitrary
- * repository code; a bot token or WeChat AES key must not be one `env` read away.
+ * Harness workers receive the environment but not bridge or speech-provider credentials. A worker
+ * can run arbitrary repository code; those keys must not be one `env` read away.
  */
 export function harnessEnv(extra?: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && !/^VICBOT_(?:WECHAT|TELEGRAM)_/.test(key)) env[key] = value;
+    if (value !== undefined && !/^(?:VICBOT_(?:WECHAT|TELEGRAM)_|VICBOT_ASR_API_KEY$)/.test(key)) env[key] = value;
   }
   return extra ? { ...env, ...extra } : env;
 }

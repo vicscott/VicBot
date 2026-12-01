@@ -2,6 +2,7 @@ import { expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { VERSION } from "../src/config";
 import { pdfFixture } from "./fixtures/pdf";
 
 const ROOT = resolve(import.meta.dir, "..");
@@ -144,7 +145,7 @@ test("a compiled binary boots and runs its bundled surfaces outside the checkout
 
     const baseUrl = `http://127.0.0.1:${port}`;
     const health = (await (await fetch(`${baseUrl}/healthz`)).json()) as { ok?: boolean; version?: string };
-    expect(health).toMatchObject({ ok: true, version: "1.0.0" });
+    expect(health).toMatchObject({ ok: true, version: VERSION });
 
     const html = await (await fetch(`${baseUrl}/`)).text();
     const assets = [...html.matchAll(/(?:src|href)="([^"]+\.(?:js|css))"/g)].map((m) => m[1]!);
@@ -167,7 +168,7 @@ test("a compiled binary boots and runs its bundled surfaces outside the checkout
     expect(meta.harness?.find((h) => h.id === "null")?.available).toBe(true);
 
     const templates = (await (await fetch(`${baseUrl}/v1/templates`)).json()) as { role: string }[];
-    expect(templates.map((t) => t.role).sort()).toEqual(["build", "chair", "explore", "operate", "tune", "verify"]);
+    expect(templates.map((t) => t.role).sort()).toEqual(["build", "chair", "chat", "explore", "operate", "triage", "tune", "verify"]);
 
     const market = (await (await fetch(`${baseUrl}/v1/market`)).json()) as { packs?: { pack: { id: string } }[] };
     expect((market.packs ?? []).map((p) => p.pack.id).sort()).toEqual(["biostatistics", "brain-mri", "genomics-variants", "scrna-seq", "spatial-omics"]);

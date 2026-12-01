@@ -8,15 +8,17 @@ import { archiveNote } from "../wake/keeper";
 import { remember } from "../wake/memory";
 import { validateContract, propose } from "./contract";
 import { createTask, titleOf } from "./create";
-import { conversationOf, decideFrame, greetingReply, isAck } from "./frame";
-import { developGoal, ideaGoal, isIdea } from "./intent";
-import { hostSay, isStatusQuestion, openCard, personSaid, started, statusSummary, taskStatus, withQuote } from "./host";
+import { conversationOf } from "./frame";
+import { developGoal, ideaGoal } from "./intent";
+import { hostSay, openCard, personSaid, started, statusSummary, taskStatus, withQuote } from "./host";
 import { killRun, live, scanActive, takeReservedNotes } from "./live";
-import { rememberAccepted, reworkBlock } from "./loop";
+import { dispatchTriagePlan, rememberAccepted, reworkBlock } from "./loop";
 import { defaultTrust, lowerTrust, selectHarness } from "./policy";
 import { createProposalTask, parseProposal, proposalFromData, proposalText } from "./proposal";
 import { researchContract, researchSubquestions, researchTemplate } from "./research";
 import { settle } from "./settle";
+import { runLibraryIntent, runWechatLibraryIntent } from "./library-intent";
+import { isWechatUrl } from "./triage";
 import { answerPluginCard } from "../harness/watch";
 import { setTelemetry } from "../telemetry";
 import { answerUpdateCard } from "../update";
@@ -86,10 +88,11 @@ export function submit(
 ): Task {
   const d = decide(text);
   const quoted = extra.quote?.taskId ? conversationOf(extra.quote.taskId) : null;
-  const route = opts.route ?? (d.confidence >= ROUTE_THRESHOLD ? d.route : null) ?? quoted?.route ?? null;
-  const effort = opts.effort ?? (quoted && !d.route ? quoted.effort : d.effort);
-  const web = extra.web ?? (d.web || (!d.route && !!quoted?.web));
   const research = !extra.contract && d.research && opts.effort !== "quick" && (!opts.route || opts.route === "explore");
+  const chat = !extra.contract && !opts.route && !opts.effort && d.chat && !research;
+  const route = chat ? "explore" : (opts.route ?? (d.confidence >= ROUTE_THRESHOLD ? d.route : null) ?? quoted?.route ?? "explore");
+  const effort = chat ? "quick" : (opts.effort ?? (quoted && !d.route ? quoted.effort : d.effort));
+  const web = chat ? false : (extra.web ?? (d.web || (!d.route && !!quoted?.web)));
   const ask = d.text.trim() || text;
   const template = research ? researchTemplate({ goal: ask }) : null;
   const fanout = template?.key === "general" ? researchSubquestions(ask) : null;
@@ -115,28 +118,20 @@ export function submit(
     snapshot: opts.snapshot,
     cwd: opts.cwd,
     mode: opts.mode,
-    contract: extra.contract ?? (research ? researchContract() : undefined),
-    contractTier: extra.contract || research ? "auto" : undefined,
+    role: chat ? "chat" : undefined,
+    contract: extra.contract ?? (chat ? { acceptance: [], constraints: [], artifacts: [] } : research ? researchContract() : undefined),
+    contractTier: extra.contract || research || chat ? "auto" : undefined,
     meta: Object.keys(meta).length ? meta : undefined,
   });
   extra.onCreated?.(task);
-  ledger(task, "task.create", actor, { route, effort, shape: d.shape, confidence: d.confidence, research });
-  if (!route) {
-    openCard({
-      taskId: task.id,
-      kind: "route",
-      title: `Where should #${task.id} go?`,
-      body: `${task.title}\n\nRouter: ${d.reason}`,
-      options: ROUTES.map((r) => ({ id: r, label: r })),
-      allowText: false,
-    });
-    return task;
-  }
+  ledger(task, "task.create", actor, { route, effort, shape: d.shape, confidence: d.confidence, research, chat });
+  // The router now falls back to explore; a sent message never stops at a route card. assignRoute
+  // remains for legacy needs_route tasks and an explicit person choice.
   const h = selectHarness({ route, effort, role: d.shape === "orchestrated" && !research ? "chair" : "worker", designated: d.designated, web });
   const inherited = !opts.route && route !== d.route && quoted;
   // The person spoke before the router answered; keep that order in the record and the discussion.
   db().event(task.id, null, { kind: "user", text: task.goal, via: actor.device });
-  db().event(task.id, null, { kind: "route", route, effort, shape: d.shape, harness: h?.manifest.id ?? "none", confidence: opts.route ? 1 : inherited ? 1 : d.confidence, reason: opts.route ? "chosen by you" : inherited ? `same route as quoted #${quoted.id}` : d.reason });
+  db().event(task.id, null, { kind: "route", route, effort, shape: d.shape, harness: h?.manifest.id ?? "none", confidence: opts.route ? 1 : chat ? 0.7 : inherited ? 1 : d.confidence, reason: opts.route ? "chosen by you" : chat ? "light conversation: quick reply" : inherited ? `same route as quoted #${quoted.id}` : d.reason });
   db().enqueue(task.id, "start", { initiator: "person", ...(extra.context?.length ? { context: extra.context } : {}) }, `start:${task.id}`);
   kick();
   return task;
@@ -144,12 +139,14 @@ export function submit(
 
 const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
+const REPORT_HEADER = /^(?:Done|Idea|Blocked|Failed|Self-review): #t[0-9a-f]{10}\b/;
+
 /** Quotes come from the store, not the client: a selected part must actually appear in that message. */
 export function resolveQuote(q: { rowId: number; text?: string }): Quote {
   const store = db();
   const row = store.threadRow(Number(q.rowId));
   if (!row || row.delivery === "suppressed") throw new Error("that message is not in the thread");
-  const own = row.kind === "report" ? row.text.slice(row.text.indexOf("\n") + 1) : row.text;
+  const own = row.kind === "report" && REPORT_HEADER.test(row.text) ? row.text.slice(row.text.indexOf("\n") + 1) : row.text;
   const part = (q.text ?? "").trim();
   if (part && squash(part)) {
     const sources = [row.text, row.taskId ? (store.task(row.taskId)?.result ?? "") : ""];
@@ -165,10 +162,20 @@ export interface IntakeResult {
   row?: ThreadRow;
 }
 
+const MENTION_ID = /#(t[0-9a-f]{10})\b/;
+const SLASH_STATUS = /^\s*(?:\/status|status)\s*$/i;
+const SLASH_LIBRARY = /^\s*\/library(?:\s+(.*))?$/i;
+const SLASH_SAVE = /^\s*\/save\s+(https?:\/\/[^\s<>"'`]+)\s*$/i;
+const SLASH_IDEA = /^\s*\/idea\s+([\s\S]+)$/i;
+const SLASH_NEW = /^\s*\/new\s+([\s\S]+)$/i;
+
 /**
- * Everything the person says goes through here, and it always returns at once. A status question is
- * answered from the store. Anything else is framed: it continues a conversation (a note to its task)
- * or starts a new one (a new task with its own sidebar entry).
+ * Everything the person says goes through here, and it always returns at once.
+ *
+ * Only explicit syntax (taskId, quote, #task mention, active conversation context, `@harness`,
+ * explicit route/effort pins, and `/status`, `/save`, `/library`, `/idea`, `/new` slash commands)
+ * is interpreted locally. All natural-language intent, framing, light reply vs background dispatch,
+ * web need, idea detection, and Library actions are decided by the front-desk `triage` harness.
  */
 export function intake(text: string, opts: IntakeOptions, actor: Actor): IntakeResult {
   const clean = text.trim();
@@ -176,80 +183,128 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor): IntakeR
   const quote = opts.quote ? resolveQuote(opts.quote) : null;
   const body = withQuote(clean, quote);
   const mode = opts.interrupt ? "interrupt" : "push";
-  // Validate every file before any write. A status shortcut or an ack with a file would silently
-  // drop it, so a message with attachments is always framed like ordinary work.
+  // Validate every file before any write. A status shortcut or command must not silently drop files.
   const files = opts.attachments?.length ? resolveForMessage(opts.attachments, actor) : [];
   const bind = (taskId: string) => (files.length ? claimForTask(files, taskId, actor) : []);
   if (opts.taskId) {
-    // Reject a cancelled task and validate attachments before any side effect. A rejected file or
-    // message must not leave a snapshot toggle behind.
     writable(opts.taskId);
     const refs = bind(opts.taskId);
-    // A say aimed at an existing task may carry an explicit snapshot choice; it applies to that
-    // task's next run, not to the message. An omitted value leaves the task's flag untouched.
     if (typeof opts.snapshot === "boolean") setSnapshot(opts.taskId, opts.snapshot, actor);
     const note = message(opts.taskId, body, mode, actor, refs);
     const row = personSaid(clean, opts.taskId, quote, { decision: "continue", taskId: opts.taskId, reason: "explicit", confidence: 1, alt: null, noteId: note.id }, refs);
     return { note, row };
   }
-  if (!files.length && !quote && isStatusQuestion(clean)) {
+  if (!files.length && !quote && SLASH_STATUS.test(clean)) {
     const here = opts.context && !opts.fresh ? conversationOf(opts.context) : null;
     const row = personSaid(clean, here?.id ?? null);
     hostSay(here ? taskStatus(here) : statusSummary(), here?.id ?? null);
     return { row };
   }
-  // A bare greeting is answered by the host; it is not work and gets no task or route card.
-  const greeting = !files.length && !quote && !opts.route && !opts.effort ? greetingReply(clean) : null;
-  if (greeting) {
-    const row = personSaid(clean, null);
-    hostSay(greeting, null);
-    return { row };
+  if (!files.length && !quote && !opts.route && !opts.effort && !opts.interrupt) {
+    const saveCmd = SLASH_SAVE.exec(clean);
+    if (saveCmd) {
+      const url = saveCmd[1]!;
+      const here = opts.context && !opts.fresh ? conversationOf(opts.context) : null;
+      const row = personSaid(clean, here?.id ?? null);
+      const intent = { kind: "save" as const, url, wechat: isWechatUrl(url), text: clean };
+      if (intent.wechat) void runWechatLibraryIntent(intent, actor).then((reply) => hostSay(reply, here?.id ?? null));
+      else hostSay(runLibraryIntent(intent, actor), here?.id ?? null);
+      return { row };
+    }
+    const libCmd = SLASH_LIBRARY.exec(clean);
+    if (libCmd) {
+      const here = opts.context && !opts.fresh ? conversationOf(opts.context) : null;
+      const row = personSaid(clean, here?.id ?? null);
+      hostSay(runLibraryIntent({ kind: "list", query: (libCmd[1] ?? "").trim() }, actor), here?.id ?? null);
+      return { row };
+    }
   }
-  const decision = decideFrame({ text: clean, quoteTask: quote?.taskId, context: opts.fresh ? undefined : opts.context, fresh: opts.fresh, configured: !!(opts.route || opts.effort) });
-  ledger(decision.taskId ? db().task(decision.taskId) : null, "frame", actor, { ...decision });
-  // "haha nice" or "thanks for today" with no conversation to land in is kept as said, not run.
-  if (decision.decision === "new" && !files.length && !quote && !opts.route && !opts.effort && isAck(clean)) {
-    return { row: personSaid(clean, null) };
+
+  const newCmd = SLASH_NEW.exec(clean);
+  const askedFresh = !!newCmd;
+  const textBody = newCmd ? newCmd[1]!.trim() : clean;
+  const ideaCmd = !files.length && !opts.route && !opts.effort && !opts.interrupt ? SLASH_IDEA.exec(textBody) : null;
+
+  // Structural framing only: quote, #task mention, or active conversation view (unless fresh/configured).
+  const usable = (t: Task | null): t is Task => !!t && t.status !== "cancelled" && !t.meta.mergedInto;
+  const configured = !!(opts.route || opts.effort);
+  let target: { task: Task; reason: Frame["reason"] } | null = null;
+  if (!opts.fresh && !askedFresh) {
+    if (quote?.taskId) {
+      const t = conversationOf(quote.taskId);
+      if (usable(t)) target = { task: t, reason: "quote" };
+    }
+    if (!target) {
+      const mention = MENTION_ID.exec(textBody)?.[1];
+      if (mention) {
+        const t = conversationOf(mention);
+        if (usable(t)) target = { task: t, reason: "mention" };
+      }
+    }
+    if (!target && !configured && opts.context) {
+      const t = conversationOf(opts.context);
+      if (usable(t)) target = { task: t, reason: "context" };
+    }
   }
-  if (decision.decision === "ack" && !files.length) {
-    // An ack does not run the task, but an explicit choice still belongs to the conversation. A
-    // cancelled task cannot run again, so it is left alone rather than collecting a dead toggle.
-    const target = decision.taskId ? db().task(decision.taskId) : null;
-    if (typeof opts.snapshot === "boolean" && target && target.status !== "cancelled") setSnapshot(target.id, opts.snapshot, actor);
-    return { row: personSaid(clean, decision.taskId, quote, { ...decision, noteId: null }) };
+  if (target) {
+    writable(target.task.id);
+    if (ideaCmd && FINAL.includes(target.task.status)) {
+      if (typeof opts.snapshot === "boolean") setSnapshot(target.task.id, opts.snapshot, actor);
+      const ideaText = ideaCmd[1]!.trim();
+      const note = message(target.task.id, withQuote(ideaText, quote), "fold", actor);
+      const frame: Frame = { decision: "continue", taskId: target.task.id, reason: target.reason, confidence: target.reason === "context" ? 0.9 : 1, alt: null, noteId: note.id };
+      ledger(target.task, "frame", actor, { ...frame });
+      const row = personSaid(clean, target.task.id, quote, frame);
+      openCard({
+        taskId: target.task.id,
+        kind: "idea",
+        title: `Kept your idea in #${target.task.id}`,
+        body: "It goes into this conversation's next turn. Nothing runs now.",
+        options: [{ id: "work", label: "Work on it now" }, { id: "keep", label: "Just keep it" }],
+        allowText: false,
+      });
+      return { note, row };
+    }
+    const refs = bind(target.task.id);
+    if (typeof opts.snapshot === "boolean") setSnapshot(target.task.id, opts.snapshot, actor);
+    const note = message(target.task.id, body, mode, actor, refs);
+    const frame: Frame = { decision: "continue", taskId: target.task.id, reason: target.reason, confidence: target.reason === "context" ? 0.9 : 1, alt: null, noteId: note.id };
+    ledger(target.task, "frame", actor, { ...frame });
+    return { note, row: personSaid(clean, target.task.id, quote, frame, refs) };
   }
-  // "thanks" plus a file is not a no-op: keep it in the conversation it belongs to.
-  const cont = decision.decision === "continue" || decision.decision === "ack";
-  const idea = !files.length && !opts.route && !opts.effort && !opts.interrupt && isIdea(clean);
-  if (cont && idea && FINAL.includes(writable(decision.taskId).status)) {
-    if (typeof opts.snapshot === "boolean") setSnapshot(decision.taskId, opts.snapshot, actor);
-    const note = message(decision.taskId, body, "fold", actor);
-    const row = personSaid(clean, decision.taskId, quote, { ...decision, noteId: note.id });
-    openCard({ taskId: decision.taskId, kind: "idea", title: `Kept your idea in #${decision.taskId}`, body: "It goes into this conversation's next turn. Nothing runs now.", options: [{ id: "work", label: "Work on it now" }, { id: "keep", label: "Just keep it" }], allowText: false });
-    return { note, row };
-  }
-  if (cont) {
-    writable(decision.taskId);
-    const refs = bind(decision.taskId);
-    if (typeof opts.snapshot === "boolean") setSnapshot(decision.taskId, opts.snapshot, actor);
-    const note = message(decision.taskId, body, mode, actor, refs);
-    return { note, row: personSaid(clean, decision.taskId, quote, { ...decision, noteId: note.id }, refs) };
-  }
+
+  const parsed = decide(textBody);
+  const frameReason: Frame["reason"] = opts.fresh ? "chosen" : askedFresh || configured ? "asked-new" : "new";
   let row: ThreadRow | undefined;
   const onCreated = (t: Task) => {
     const refs = bind(t.id);
-    row = personSaid(clean, t.id, quote, { ...decision, taskId: t.id, noteId: null }, refs);
+    row = personSaid(clean, t.id, quote, { decision: "new", taskId: t.id, reason: frameReason, confidence: 1, alt: null, noteId: null }, refs);
   };
-  if (idea) return { task: submitIdea(clean, opts, actor, quote, onCreated), row };
-  const task = submit(clean, opts, actor, { quote, onCreated });
-  announce(task);
+  if (ideaCmd) return { task: submitIdea(ideaCmd[1]!.trim(), opts, actor, quote, onCreated), row };
+  if (configured || parsed.designated) {
+    const task = submit(textBody, opts, actor, { quote, onCreated });
+    announce(task);
+    return { task, row };
+  }
+  const task = submitTriage(textBody, opts, actor, { allowFrame: !opts.fresh && !askedFresh, quote, onCreated });
+  if (row) db().patchTask(task.id, { meta: { ...task.meta, personRowId: String(row.id) } });
   return { task, row };
 }
 
-/** An idea gets a short reaction from the quick route, and is kept in memory. Nothing heavy runs. */
+/** Explicit `/idea <text>` syntax: records the idea immediately in memory and runs a quick reaction. */
 function submitIdea(idea: string, opts: IntakeOptions, actor: Actor, quote: Quote | null, onCreated: (t: Task) => void): Task {
   const store = db();
-  const task = createTask({ goal: withQuote(ideaGoal(idea), quote), title: titleOf(idea), route: "explore", effort: "quick", web: false, snapshot: opts.snapshot, cwd: opts.cwd, mode: opts.mode, meta: { kind: "idea", idea } });
+  const task = createTask({
+    goal: withQuote(ideaGoal(idea), quote),
+    title: titleOf(idea),
+    route: "explore",
+    effort: "quick",
+    web: false,
+    snapshot: opts.snapshot,
+    cwd: opts.cwd,
+    mode: opts.mode,
+    meta: { kind: "idea", idea },
+  });
   onCreated(task);
   ledger(task, "task.create", actor, { route: "explore", effort: "quick", idea: true });
   remember(task.id, { key: `idea-${task.id}`, subject: "ideas", text: idea, scope: "long" });
@@ -258,6 +313,53 @@ function submitIdea(idea: string, opts: IntakeOptions, actor: Actor, quote: Quot
   store.event(task.id, null, { kind: "user", text: idea, via: actor.device });
   store.enqueue(task.id, "start", { initiator: "person" }, `start:${task.id}`);
   hostSay(`Noted your idea as #${task.id}. ${h ? h.manifest.id : "A quick worker"} will react briefly; nothing heavy runs unless you ask.`, task.id, "status");
+  kick();
+  return task;
+}
+
+/**
+ * Starts a lightweight front-desk triage turn (`role: "triage"`, zero tools, read trust).
+ * Light messages get a direct natural reply in one turn; substantive work is dispatched by triage
+ * to the right route, effort, web setting, or existing conversation under host-enforced trust.
+ */
+function submitTriage(
+  text: string,
+  opts: IntakeOptions,
+  actor: Actor,
+  extra: { allowFrame: boolean; quote?: Quote | null; onCreated?: (task: Task) => void },
+): Task {
+  const store = db();
+  const meta: Record<string, string> = {
+    triageAllowFrame: extra.allowFrame ? "1" : "0",
+    triageOriginal: text,
+    actorDevice: actor.device,
+    actorScope: actor.scope,
+    ...(opts.browser ? { browser: "1", ...(opts.browserMode ? { browserMode: opts.browserMode } : {}) } : {}),
+  };
+  const task = createTask({
+    goal: withQuote(text, extra.quote ?? null),
+    title: titleOf(text),
+    route: "explore",
+    effort: "quick",
+    shape: "single",
+    designated: null,
+    web: false,
+    trust: "read",
+    ceiling: "workspace",
+    snapshot: opts.snapshot,
+    cwd: opts.cwd,
+    mode: opts.mode,
+    role: "triage",
+    contract: { acceptance: [], constraints: [], artifacts: [] },
+    contractTier: "auto",
+    meta,
+  });
+  extra.onCreated?.(task);
+  ledger(task, "task.create", actor, { route: "explore", effort: "quick", shape: "single", triage: true });
+  const h = selectHarness({ route: "explore", effort: "quick", role: "worker" });
+  store.event(task.id, null, { kind: "user", text: task.goal, via: actor.device });
+  store.event(task.id, null, { kind: "route", route: "explore", effort: "quick", shape: "single", harness: h?.manifest.id ?? "none", confidence: 1, reason: "front-desk triage" });
+  store.enqueue(task.id, "start", { initiator: "person" }, `start:${task.id}`);
   kick();
   return task;
 }
@@ -587,6 +689,33 @@ export function answerCard(cardId: string, option: string | null, text: string |
       break;
     case "approval":
       if (!taskId) break;
+      if (card.data?.triageConfirm === "1") {
+        const task = need(taskId);
+        if (opt?.id === "approve") {
+          let pending: { plan: Parameters<typeof dispatchTriagePlan>[1]; reason: string; origin?: "work" | "continue"; latestAsk?: string; libraryReply?: string | null } | null = null;
+          try {
+            pending = task.meta.pendingTriagePlan ? JSON.parse(task.meta.pendingTriagePlan) : null;
+          } catch {
+            pending = null;
+          }
+          if (!pending?.plan) {
+            settle(taskId, "failed", "approved confirmation card had no pending dispatch plan");
+          } else {
+            dispatchTriagePlan(task, pending.plan, pending.reason || "approved by person", actor, {
+              origin: pending.origin,
+              latestAsk: pending.latestAsk,
+              libraryReply: pending.libraryReply,
+              approved: true,
+              note: text,
+            });
+          }
+        } else {
+          const nextMeta = { ...task.meta };
+          delete nextMeta.pendingTriagePlan;
+          settle(taskId, "cancelled", text ? `cancelled by you: ${text}` : "cancelled at confirmation gate", { meta: nextMeta });
+        }
+        break;
+      }
       if (opt?.id === "approve") {
         const done = settle(taskId, "done", `approved by you${text ? `: ${text}` : ""}`);
         const accepted = store.runs(taskId).filter((r) => r.verdict).at(-1)?.verdict;

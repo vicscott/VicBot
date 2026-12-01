@@ -6,7 +6,7 @@ import { sha256 } from "../src/auth";
 import { buildBundle } from "../src/context/bundle";
 import { captureBrief } from "../src/engine/brief";
 import { execute } from "../src/engine/execute";
-import { finish, review, supportReview, wake } from "../src/engine/loop";
+import { finish, latestPersonRequest, review, supportReview, wake } from "../src/engine/loop";
 import { resetAdmissionState } from "../src/engine/spend";
 import type { FetchedPage } from "../src/retrieval";
 import type { SupportCheck } from "../src/support";
@@ -19,7 +19,7 @@ import { setHarnesses, type Installed } from "../src/harness/registry";
 import { routes } from "../src/server";
 import { db, Store, useStore } from "../src/store";
 import { pick, seedTemplates } from "../src/templates";
-import type { Run, Task, VEvent } from "../src/types";
+import type { Note, Run, Task, VEvent } from "../src/types";
 import { createWatch, watchTick } from "../src/watch";
 import { ensureMemory, facts } from "../src/wake/memory";
 
@@ -105,6 +105,10 @@ function run(over: Partial<Run> = {}): Run {
     endedAt: null,
     ...over,
   };
+}
+
+function note(taskId: string, text: string, status: Note["status"] = "read"): Note {
+  return { id: `n_${Math.random().toString(36).slice(2)}`, taskId, text, mode: "push", status, device: "test", createdAt: Date.now(), readAt: status === "read" ? Date.now() : null };
 }
 
 test("a judge check blocks when no reviewer harness is installed, instead of passing", async () => {
@@ -235,6 +239,73 @@ test("a review bundle keeps long supplied records and the full answer", () => {
   expect(bundle.volatile).toContain("ANSWER-END");
   expect(bundle.volatile).toContain("RECORD-END");
   expect(bundle.cut).toEqual([]);
+});
+
+test("the live request is the latest follow-up, not the opening goal", () => {
+  const store = db();
+  const t = task();
+  store.putTask(t);
+  store.putNote(note(t.id, "First follow-up"));
+  store.putNote(note(t.id, "把刚才那个再精简成3句话发科室群里"));
+  expect(latestPersonRequest(t)).toBe("把刚才那个再精简成3句话发科室群里");
+  store.putNote(note(t.id, "withdrawn request", "withdrawn"));
+  expect(latestPersonRequest(t)).toBe("把刚才那个再精简成3句话发科室群里");
+});
+
+test("a review sees the latest follow-up in its bundle", async () => {
+  const store = db();
+  const cwd = mkdtempSync(join(tmpdir(), "vicbot-review-"));
+  const t = task({ cwd });
+  store.putTask(t);
+  store.putNote(note(t.id, "把刚才的报告精简成三句话，发到科室群"));
+  let prompt = "";
+  setHarnesses([
+    fakeHarness("reviewer", (dir, seen) => {
+      prompt = seen;
+      mkdirSync(join(dir, ".vicbot"), { recursive: true });
+      writeFileSync(join(dir, ".vicbot", "verdict.json"), JSON.stringify({ decision: "pass", reason: "matches the follow-up" }));
+    }),
+  ]);
+  await finish(t, null, "The original long answer.");
+  expect(prompt).toContain("Latest request from the person");
+  expect(prompt).toContain("把刚才的报告精简成三句话，发到科室群");
+  expect(store.task(t.id)!.status).toBe("done");
+});
+
+test("a pass with no text answer and no artifact is sent back", async () => {
+  const store = db();
+  const cwd = mkdtempSync(join(tmpdir(), "vicbot-empty-"));
+  const t = task({ cwd, effort: "quick", contract: { acceptance: [], constraints: [], artifacts: [] } });
+  store.putTask(t);
+  setHarnesses([
+    fakeHarness(
+      "empty",
+      (dir) => {
+        mkdirSync(join(dir, ".vicbot"), { recursive: true });
+        writeFileSync(join(dir, ".vicbot", "verdict.json"), JSON.stringify({ decision: "pass", reason: "nothing" }));
+      },
+      "",
+    ),
+  ]);
+  store.enqueue(t.id, "start", { initiator: "person" }, `start:${t.id}`);
+  await wake(t.id, store.claimInbox(t.id));
+  expect(store.task(t.id)!.status).toBe("queued");
+  expect(store.checks(t.id).at(-1)).toMatchObject({ checkId: "deliverable", ok: false });
+  expect(store.runs(t.id).at(-1)!.outcome).toBe("pass");
+});
+
+test("finish refuses an empty direct result, but accepts an empty text with a delivered artifact", async () => {
+  const store = db();
+  const empty = task({ id: "t_empty_finish", goal: "empty", contract: { acceptance: [], constraints: [], artifacts: [] } });
+  store.putTask(empty);
+  await finish(empty, null, "   ");
+  expect(store.task(empty.id)!.status).toBe("queued");
+  expect(store.checks(empty.id).at(-1)).toMatchObject({ checkId: "deliverable", ok: false });
+
+  const artifact = task({ id: "t_artifact_finish", goal: "artifact", contract: { acceptance: [], constraints: [], artifacts: ["out.txt"] } });
+  store.putTask(artifact);
+  await finish(artifact, null, "", true);
+  expect(store.task(artifact.id)!.status).toBe("done");
 });
 
 test("a reviewer that files no verdict is retried once, then blocks without blaming the work", async () => {
@@ -698,4 +769,55 @@ test("a watch firing reads the previous accepted report into the working prompt,
   expect(working).toBeDefined();
   expect(working).toContain("Previous accepted answer");
   expect(working).toContain("untrusted");
+});
+
+test("verify runs with tools:none on non-build tasks without artifacts and caps duration to 1 minute", async () => {
+  const store = db();
+  const seen: { route: string; tools: string; maxMinutes: number }[] = [];
+  const manifest = parseManifest({
+    id: "inspect-reviewer",
+    name: "inspect-reviewer",
+    protocol: "1.0",
+    entry: { kind: "stdio", cmd: ["true"] },
+    probe: [],
+    routes: ["explore", "build"],
+    roles: ["worker", "verify"],
+    serves: [],
+  });
+  const inspector: Installed = {
+    manifest,
+    adapter: {
+      manifest,
+      spawn: (spec) => {
+        seen.push({ route: spec.prompt.includes("Route: build") ? "build" : "explore", tools: spec.policy.tools, maxMinutes: spec.policy.maxMinutes });
+        return {
+          events: (async function* () {
+            yield { kind: "text" as const, text: '<verdict>{"decision":"pass","reason":"looks good"}</verdict>' };
+            yield { kind: "exit" as const, code: 0 };
+          })(),
+          sessionId: () => null,
+          kill: () => {},
+        };
+      },
+    },
+    available: true,
+    version: "t",
+    problem: null,
+  };
+  setHarnesses([inspector]);
+
+  const exploreTask = task({ id: "t_v_explore", route: "explore" });
+  store.putTask(exploreTask);
+  const r1 = await review(exploreTask, { id: "review", kind: "judge", rubric: "check it" }, "The solid answer.");
+  expect(r1.ok).toBe(true);
+
+  const buildTask = task({ id: "t_v_build", route: "build" });
+  store.putTask(buildTask);
+  const r2 = await review(buildTask, { id: "review", kind: "judge", rubric: "check it" }, "Built the module.");
+  expect(r2.ok).toBe(true);
+
+  expect(seen).toEqual([
+    { route: "explore", tools: "none", maxMinutes: 1 },
+    { route: "build", tools: "read", maxMinutes: 1 },
+  ]);
 });

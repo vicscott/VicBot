@@ -2,6 +2,7 @@ import { db } from "../store";
 import { FINAL, type Status, type Task } from "../types";
 import { kick } from "../wake/kick";
 import { appendProgress } from "../wake/memory";
+import { humanizeSourcePaths } from "../references";
 import { report } from "./host";
 
 /**
@@ -10,7 +11,8 @@ import { report } from "./host";
  */
 export function settle(taskId: string, to: Status, reason?: string, patch: Partial<Task> = {}): Task | null {
   const store = db();
-  const task = store.transition(taskId, ["needs_route", "queued", "working", "waiting_approval", "waiting_input", "waiting_child", "waiting_timer", "verifying", "done", "blocked", "failed"], to, patch, reason);
+  const clean = to === "done" && typeof patch.result === "string" ? { ...patch, result: humanizeSourcePaths(patch.result) } : patch;
+  const task = store.transition(taskId, ["needs_route", "queued", "working", "waiting_approval", "waiting_input", "waiting_child", "waiting_timer", "verifying", "done", "blocked", "failed"], to, clean, reason);
   if (!task) return null;
   appendProgress(task.id, `${to}${reason ? `: ${reason}` : ""}`);
   if (FINAL.includes(to)) {

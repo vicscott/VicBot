@@ -21,7 +21,8 @@ import {
   wechatSender,
 } from "../src/wechat";
 import { safeWechatError, wechatConfig, wechatProblem, wechatReady, type WechatConfig } from "../src/wechat-config";
-import { readWechatArticle } from "../src/wechat-article";
+import { findPaperLink, readWechatArticle } from "../src/wechat-article";
+import { wechatInbox } from "../src/wechat-intake";
 import { ensureMemory } from "../src/wake/memory";
 import type { WechatArticle } from "../src/wechat-article";
 
@@ -34,6 +35,7 @@ const TS = "1700000000";
 const NOW = () => Number(TS) * 1000;
 const NONCE = "nonce123";
 const OPENID = "openid_owner";
+const PAPER_ACTOR = { device: "wechat:test", scope: "standard" as const };
 let msgSeq = 0;
 let previousMemory: string | undefined;
 
@@ -71,6 +73,7 @@ function cfg(over: Partial<WechatConfig> = {}): WechatConfig {
     requireSafe: false,
     allowPublicBind: false,
     readArticles: false,
+    chat: false,
     ...over,
   };
 }
@@ -103,6 +106,10 @@ function signedPost(xml: string, cfgIn: WechatConfig): Request {
 
 async function post(xml: string, cfgIn: WechatConfig, deps = {}): Promise<Response> {
   return handleWechatRequest(signedPost(xml, cfgIn), cfgIn, newWechatState(), { now: NOW, deadlineMs: 5000, ...deps });
+}
+
+async function postWithState(xml: string, cfgIn: WechatConfig, state: ReturnType<typeof newWechatState>, deps = {}): Promise<Response> {
+  return handleWechatRequest(signedPost(xml, cfgIn), cfgIn, state, { now: NOW, deadlineMs: 5000, ...deps });
 }
 
 async function replyText(res: Response): Promise<string> {
@@ -276,6 +283,123 @@ test("a paper link elsewhere in the forwarded text is saved instead of the artic
   const saved = db().savedSources(10)[0]!;
   expect(saved.url).toBe(paperUrl);
   expect(saved.url).not.toBe(articleUrl);
+  expect(saved.title).toBe(article.title);
+});
+
+test("a read WeChat card keeps its Chinese title, commentary and tags", async () => {
+  const url = "https://mp.weixin.qq.com/s/chinese-card";
+  const paperUrl = "https://arxiv.org/abs/2408.00008";
+  const article: WechatArticle = {
+    url,
+    title: "WeChat article",
+    excerpt: "Page text only.",
+    paperUrl,
+    fetched: true,
+    note: null,
+  };
+  const raw = [
+    "Title: 单细胞代谢重编程的新机制",
+    "作者评论：这项工作把代谢和免疫连接起来，值得细读。#单细胞 #Metabolism",
+    url,
+  ].join("\n");
+  const result = await wechatInbox(raw, { brief: false }, PAPER_ACTOR, {
+    article: async () => article,
+    readArticle: true,
+  });
+  expect(result.paperFound).toBe(true);
+  expect(result.item.url).toBe(paperUrl);
+  expect(result.item.title).toBe("单细胞代谢重编程的新机制");
+  expect(result.item.note).toContain("作者评论：这项工作把代谢和免疫连接起来，值得细读。");
+  expect(result.item.note).toContain("#单细胞");
+  expect(result.item.note).toContain("Article excerpt (page text, unverified):");
+  expect(result.item.note.split(url)).toHaveLength(2);
+  expect(result.item.tags).toContain("单细胞");
+  expect(result.item.tags).toContain("metabolism");
+  expect(db().tasks()).toEqual([]);
+});
+
+test("an article without a paper link keeps the card description and tags", async () => {
+  const url = "https://mp.weixin.qq.com/s/chinese-no-paper";
+  const article: WechatArticle = {
+    url,
+    title: "微信公众平台",
+    excerpt: "The article page did not expose a paper link.",
+    paperUrl: null,
+    fetched: true,
+    note: null,
+  };
+  const raw = [
+    "卡片描述：这篇综述整理了肿瘤微环境中的代谢通路。#综述 #肿瘤",
+    url,
+  ].join("\n");
+  const result = await wechatInbox(raw, { brief: false }, PAPER_ACTOR, {
+    article: async () => article,
+    readArticle: true,
+  });
+  expect(result.paperFound).toBe(false);
+  expect(result.item.url).toBe(url);
+  expect(result.item.title).toBe("卡片描述：这篇综述整理了肿瘤微环境中的代谢通路。");
+  expect(result.item.note).toContain("卡片描述：这篇综述整理了肿瘤微环境中的代谢通路。");
+  expect(result.item.note).toContain("#综述");
+  expect(result.item.note.split(url)).toHaveLength(2);
+  expect(result.item.tags).toContain("综述");
+  expect(result.item.tags).toContain("肿瘤");
+  expect(db().tasks()).toEqual([]);
+});
+
+test("a paper link found in the forwarded text keeps the person's commentary and tags", async () => {
+  const articleUrl = "https://mp.weixin.qq.com/s/fallback-card";
+  const paperUrl = "https://example.org/paper-42.pdf";
+  const article: WechatArticle = {
+    url: articleUrl,
+    title: "微信公众平台",
+    excerpt: "",
+    paperUrl: null,
+    fetched: true,
+    note: null,
+  };
+  const raw = [
+    "Title: 值得关注的图神经网络论文",
+    "作者评论：图卷积和注意力结合得很好 #GNN #Graph",
+    `${articleUrl} ${paperUrl}`,
+  ].join("\n");
+  const result = await wechatInbox(raw, { brief: false }, PAPER_ACTOR, {
+    article: async () => article,
+    readArticle: true,
+  });
+  expect(result.paperFound).toBe(true);
+  expect(result.item.url).toBe(paperUrl);
+  expect(result.item.title).toBe("值得关注的图神经网络论文");
+  expect(result.item.note).toContain("作者评论：图卷积和注意力结合得很好");
+  expect(result.item.note).toContain("#GNN");
+  expect(result.item.tags).toContain("gnn");
+  expect(result.item.tags).toContain("graph");
+});
+
+test("DOI extraction stops before Chinese annotation and sentence punctuation", async () => {
+  const html = `<html><head><title>Cell paper</title></head><body><div id="js_content"><p>论文链接：10.1016/j.ccell.2024.08.005（点击收藏）</p></div></body></html>`;
+  const article = await readWechatArticle("https://mp.weixin.qq.com/s/doi-cjk", {
+    fetch: (async () => new Response(html, { status: 200, headers: { "content-type": "text/html" } })) as unknown as typeof fetch,
+  });
+  expect(article.paperUrl).toBe("https://doi.org/10.1016/j.ccell.2024.08.005");
+  expect(findPaperLink([], "参见 10.1038/s41586-020-2649-2。")).toBe("https://doi.org/10.1038/s41586-020-2649-2");
+  expect(findPaperLink([], "参见 (10.1038/s41586-020-2649-2)")).toBe("https://doi.org/10.1038/s41586-020-2649-2");
+});
+
+test("the reader extracts msg_source_url from scripts and decodes escaped URLs", async () => {
+  const doiHtml = String.raw`<html><head><title>DOI source</title></head><body><div id="js_content"><p>阅读原文</p></div><script>var msg_source_url = "http:\/\/dx.doi.org\/10.1016\/j.ccell.2024.08.005";</script></body></html>`;
+  const doiArticle = await readWechatArticle("https://mp.weixin.qq.com/s/source-doi", {
+    fetch: (async () => new Response(doiHtml, { status: 200, headers: { "content-type": "text/html" } })) as unknown as typeof fetch,
+  });
+  expect(doiArticle.paperUrl).toBe("https://doi.org/10.1016/j.ccell.2024.08.005");
+
+  const escapedHtml = String.raw`<html><head><title>Escaped source</title></head><body><div id="js_content"><p>No link here.</p></div><script>var msg_source_url = "\xZZ"; var source_url = "https:\/\/www.nature.com\/articles\/s41586-020-2649-2?utm_source=\x77\x65\x63\x68\x61\x74\u0026ref=share&amp;x=1";</script></body></html>`;
+  const escapedArticle = await readWechatArticle("https://mp.weixin.qq.com/s/source-escaped", {
+    fetch: (async () => new Response(escapedHtml, { status: 200, headers: { "content-type": "text/html" } })) as unknown as typeof fetch,
+  });
+  expect(escapedArticle.paperUrl).toBe(
+    "https://www.nature.com/articles/s41586-020-2649-2?utm_source=wechat&ref=share&x=1",
+  );
 });
 
 test("an article page is fetched only with /read or the account opt-in", async () => {
@@ -310,6 +434,96 @@ test("an article page is fetched only with /read or the account opt-in", async (
   expect(calls).toBe(1);
   expect(await replyText(read)).toContain(paperUrl);
   expect(db().tasks().length).toBe(1);
+});
+
+test("WeChat paper intake fills catalog metadata at standard scope", async () => {
+  const c = cfg();
+  const lookup = {
+    lookupHost: async () => [{ address: "8.8.8.8" }],
+    request: async (url: string) => {
+      if (!url.startsWith("https://api.openalex.org/works")) return new Response("not found", { status: 404 });
+      return Response.json({
+        id: "https://openalex.org/W999",
+        doi: "https://doi.org/10.1056/NEJMoa2401234",
+        title: "DIPLOMA-2: Adjuvant therapy in pancreatic cancer",
+        publication_year: 2026,
+        authorships: [{ author: { display_name: "A. Author" } }],
+        primary_location: { source: { display_name: "NEJM Evidence" } },
+        type: "article",
+        cited_by_count: 5,
+      });
+    },
+  };
+  const res = await post(message("/paper https://doi.org/10.1056/NEJMoa2401234 #PDAC"), c, { lookup, readArticle: false });
+  expect(await replyText(res)).toContain("Saved:");
+  const item = db().savedSources(10)[0]!;
+  expect(item.title).toBe("DIPLOMA-2: Adjuvant therapy in pancreatic cancer");
+  expect(item.authors).toEqual(["A. Author"]);
+  expect(item.year).toBe(2026);
+  expect(item.venue).toBe("NEJM Evidence");
+  expect(item.metadataSource).toBe("openalex");
+  expect(item.tags).toEqual(["pdac"]);
+});
+
+test("a later /read upgrades the same article row instead of creating a duplicate", async () => {
+  const c = cfg();
+  const base = "https://mp.weixin.qq.com/s?__biz=MzA1&mid=265&idx=1&sn=fixture";
+  const firstUrl = `${base}&chksm=first&scene=1`;
+  const secondUrl = `${base}&chksm=second&scene=7`;
+  const paperUrl = "https://doi.org/10.1056/NEJMoa2401234";
+  const lookup = {
+    lookupHost: async () => [{ address: "8.8.8.8" }],
+    request: async (url: string) => {
+      if (!url.startsWith("https://api.openalex.org/works")) return new Response("not found", { status: 404 });
+      return Response.json({
+        id: "https://openalex.org/W998",
+        doi: paperUrl,
+        title: "DIPLOMA-2: Adjuvant therapy in pancreatic cancer",
+        publication_year: 2026,
+        authorships: [{ author: { display_name: "A. Author" } }],
+        primary_location: { source: { display_name: "NEJM Evidence" } },
+        type: "article",
+        cited_by_count: 5,
+      });
+    },
+  };
+
+  const card = await post(
+    message("", {
+      type: "link",
+      title: "NEJM Evidence重磅｜DIPLOMA-2",
+      description: "Long-term outcomes in pancreatic cancer #PDAC #RPD",
+      url: firstUrl,
+    }),
+    c,
+    { lookup },
+  );
+  expect(await replyText(card)).toContain("Saved:");
+  const before = db().savedSources(10);
+  expect(before).toHaveLength(1);
+  expect(before[0]!.title).toBe("NEJM Evidence重磅｜DIPLOMA-2");
+  expect(before[0]!.tags).toEqual(["pdac", "rpd"]);
+
+  const article: WechatArticle = {
+    url: secondUrl,
+    title: "NEJM Evidence重磅｜DIPLOMA-2",
+    excerpt: "The paper is linked below.",
+    paperUrl,
+    fetched: true,
+    note: null,
+  };
+  const read = await post(message(`/read ${secondUrl}`), c, { article: async () => article, lookup, readArticle: false });
+  expect(await replyText(read)).toContain("Already saved");
+  const after = db().savedSources(10);
+  expect(after).toHaveLength(1);
+  expect(after[0]!.id).toBe(before[0]!.id);
+  expect(after[0]!.url).toBe(paperUrl.toLowerCase());
+  expect(after[0]!.articleUrl).toBe(base);
+  expect(after[0]!.note).toContain("Long-term outcomes");
+  expect(after[0]!.tags).toEqual(["pdac", "rpd"]);
+  expect(after[0]!.authors).toEqual(["A. Author"]);
+  expect(after[0]!.venue).toBe("NEJM Evidence");
+  expect(db().tasks()).toHaveLength(1);
 });
 
 test("stale signed requests are refused and safe mode can be required", async () => {
@@ -353,6 +567,56 @@ test("/paper save skips the briefing, and a non-WeChat paper link uses the ordin
   const direct = await post(message("https://example.org/paper-direct #direct"), c);
   expect(await replyText(direct)).toContain("Saved:");
   expect(db().tasks().length).toBe(1);
+});
+
+test("chat mode starts a conversation, continues it, and /new starts another", async () => {
+  const c = cfg({ chat: true });
+  const state = newWechatState();
+
+  const first = await replyText(await postWithState(message("Help me plan a quiet train trip"), c, state));
+  expect(first).toContain("Working in VicBot");
+  const tasks = db().tasks();
+  expect(tasks).toHaveLength(1);
+  expect(state.current.get(OPENID)).toBe(tasks[0]!.id);
+
+  const follow = await replyText(await postWithState(message("Add two garden stops to that plan"), c, state));
+  expect(follow).toContain(`Queued for #${tasks[0]!.id}`);
+  expect(db().tasks()).toHaveLength(1);
+  expect(state.current.get(OPENID)).toBe(tasks[0]!.id);
+
+  const status = await replyText(await postWithState(message("/status"), c, state));
+  expect(status).toContain(`#${tasks[0]!.id}`);
+
+  const unknown = await replyText(await postWithState(message("/reset"), c, state));
+  expect(unknown).toContain("Unknown command");
+  expect(db().tasks()).toHaveLength(1);
+
+  const fresh = await replyText(await postWithState(message("/new Plan a train trip to Kyoto"), c, state));
+  expect(fresh).toContain("Working in VicBot");
+  expect(db().tasks()).toHaveLength(2);
+  expect(state.current.get(OPENID)).not.toBe(tasks[0]!.id);
+});
+
+test("chat mode keeps a plain link conversational, while /paper still saves a paper", async () => {
+  const c = cfg({ chat: true });
+  const state = newWechatState();
+
+  const conversational = await replyText(
+    await postWithState(
+      message("", { type: "link", title: "The weekly note", description: "A note to summarize", url: "https://example.com/weekly-note" }),
+      c,
+      state,
+    ),
+  );
+  expect(conversational).toContain("Working in VicBot");
+  expect(db().tasks()).toHaveLength(1);
+  expect(db().savedSources(10)).toEqual([]);
+
+  const paper = await replyText(await postWithState(message("/paper https://arxiv.org/abs/2407.00007 #chat-paper"), c, state));
+  expect(paper).toContain("Saved:");
+  expect(paper).toContain("Briefing #");
+  expect(db().tasks()).toHaveLength(2);
+  expect(db().savedSources(10)[0]!.url).toContain("arxiv.org/abs/2407.00007");
 });
 
 test("the article reader extracts a paper link, a title and a short excerpt", async () => {
@@ -408,10 +672,12 @@ test("wechat config reads the environment and never needs a secret to be conside
     process.env.VICBOT_WECHAT_TOKEN = "tok";
     process.env.VICBOT_WECHAT_PUBLIC_HOST = "callback.example.com";
     process.env.VICBOT_WECHAT_OPENIDS = "a,b";
+    process.env.VICBOT_WECHAT_CHAT = "1";
     delete process.env.VICBOT_WECHAT_AES_KEY;
     const c = wechatConfig()!;
     expect(c.publicHost).toBe("callback.example.com");
     expect(c.openIds.size).toBe(2);
+    expect(c.chat).toBe(true);
     expect(wechatProblem(c)).toBeNull();
     expect(wechatReady()).toBe(true);
     expect(safeWechatError(c, new Error("token tok leaked"))).toContain("[redacted]");

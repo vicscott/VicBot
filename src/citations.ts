@@ -28,7 +28,11 @@ const MARKDOWN_LINK = /\[[^\]\n]{1,300}\]\(\s*https?:\/\/[^\s)]+\s*\)/g;
 const BARE_URL = /https?:\/\/[^\s<>"'`\]。，；：！？、（）【】「」]+/g;
 const ABBREV = /(?:\b(?:e\.g|i\.e|et\s+al|vs|Dr|Mr|Mrs|Ms|No|Fig|Eq)\.|(?:\b[A-Za-z]\.){2,})$/i;
 
-/** Code is not a claim and a URL inside it is not a citation. */
+/**
+ * Fenced code is not a claim and a URL or `[n]` marker inside inline code is not a citation.
+ * Non-citation inline code identifiers (like `` `HiGHS` ``) keep their readable text with only
+ * the backticks stripped so displayed claim sentences never lose words.
+ */
 function maskCode(text: string): string {
   let fenced = false;
   return text
@@ -40,7 +44,10 @@ function maskCode(text: string): string {
         return " ".repeat(line.length);
       }
       if (fenced) return " ".repeat(line.length);
-      return line.replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length));
+      return line.replace(/`([^`\n]*)`/g, (m, inner: string) => {
+        if (/https?:\/\/|\[\^?\d{1,3}(?:\s*[,，]\s*\^?\d{1,3})*\]/i.test(inner)) return " ".repeat(m.length);
+        return inner;
+      });
     })
     .join("\n");
 }

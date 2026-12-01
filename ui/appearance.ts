@@ -1,10 +1,15 @@
-type Backdrop = "aurora" | "nebula" | "tide" | "graphite" | "plain" | "custom";
+import { applyStaticI18n, getLang, isDevMode, setDevMode, setLang, type Lang } from "./i18n";
+
+type Backdrop = "morning" | "aurora" | "tide" | "twilight" | "sand" | "graphite" | "plain" | "custom";
+type Theme = "auto" | "light" | "dark";
 
 interface Appearance {
   backdrop: Backdrop;
   dim: number;
   blur: number;
   image: string | null;
+  theme: Theme;
+  reduce: boolean;
 }
 
 export interface AppearanceElements {
@@ -30,12 +35,16 @@ const MAX_IMAGE_EDGE = 2200;
 const MAX_IMAGE_FILE = 15_000_000;
 const MAX_IMAGE_DATA = 3_800_000;
 const BACKDROPS: { id: Exclude<Backdrop, "custom">; name: string; hint: string }[] = [
-  { id: "aurora", name: "Aurora", hint: "Soft lime and teal light" },
-  { id: "nebula", name: "Nebula", hint: "Violet and rose haze" },
-  { id: "tide", name: "Tide", hint: "A cool sea-glass current" },
+  { id: "morning", name: "Morning", hint: "Cool blue, warm apricot" },
+  { id: "aurora", name: "Aurora", hint: "Teal, indigo, thin lime" },
+  { id: "tide", name: "Tide", hint: "Sea glass and sky" },
+  { id: "twilight", name: "Twilight", hint: "Violet and rose, for dark" },
+  { id: "sand", name: "Sand", hint: "Paper and warm clay" },
   { id: "graphite", name: "Graphite", hint: "A quiet technical grid" },
   { id: "plain", name: "Plain", hint: "Just the interface" },
 ];
+/** Older stored ids keep working: nebula was folded into twilight. */
+const LEGACY_BACKDROPS: Record<string, Exclude<Backdrop, "custom">> = { nebula: "twilight" };
 
 function appearanceNumber(value: unknown, lo: number, hi: number, fallback: number): number {
   const n = Number(value);
@@ -43,7 +52,7 @@ function appearanceNumber(value: unknown, lo: number, hi: number, fallback: numb
 }
 
 function loadAppearance(): Appearance {
-  const fallback: Appearance = { backdrop: "aurora", dim: 55, blur: 0, image: null };
+  const fallback: Appearance = { backdrop: "morning", dim: 55, blur: 0, image: null, theme: "auto", reduce: false };
   try {
     const raw = localStorage.getItem(APPEARANCE_KEY);
     if (!raw) return fallback;
@@ -57,9 +66,10 @@ function loadAppearance(): Appearance {
       const body = comma > 0 ? parsed.image.slice(comma + 1) : "";
       if (/^data:image\/(?:png|jpeg|webp|gif|avif);base64$/i.test(head) && body && /^[a-z0-9+/=]+$/i.test(body)) image = parsed.image;
     }
-    const id = parsed.backdrop;
-    const backdrop: Backdrop = id === "custom" && image ? "custom" : BACKDROPS.some((b) => b.id === id) ? (id as Backdrop) : "aurora";
-    return { backdrop, dim: appearanceNumber(parsed.dim, 0, 90, 55), blur: appearanceNumber(parsed.blur, 0, 24, 0), image };
+    const chosen = typeof parsed.backdrop === "string" ? (LEGACY_BACKDROPS[parsed.backdrop] ?? parsed.backdrop) : "";
+    const backdrop: Backdrop = chosen === "custom" && image ? "custom" : BACKDROPS.some((b) => b.id === chosen) ? (chosen as Backdrop) : "morning";
+    const theme: Theme = parsed.theme === "light" || parsed.theme === "dark" ? parsed.theme : "auto";
+    return { backdrop, dim: appearanceNumber(parsed.dim, 0, 90, 55), blur: appearanceNumber(parsed.blur, 0, 24, 0), image, theme, reduce: parsed.reduce === true };
   } catch {
     return fallback;
   }
@@ -97,6 +107,10 @@ export function initAppearance(els: AppearanceElements, h: MakeElement): void {
   function applyAppearance(): void {
     const root = document.documentElement;
     root.dataset.backdrop = appearance.backdrop;
+    if (appearance.theme === "auto") delete root.dataset.theme;
+    else root.dataset.theme = appearance.theme;
+    if (appearance.reduce) root.dataset.reduceTransparency = "1";
+    else delete root.dataset.reduceTransparency;
     root.style.setProperty("--backdrop-dim", String(appearance.dim / 100));
     root.style.setProperty("--backdrop-blur", `${appearance.blur}px`);
     root.style.setProperty("--custom-bg-image", appearance.image ? `url("${appearance.image}")` : "none");
@@ -129,6 +143,28 @@ export function initAppearance(els: AppearanceElements, h: MakeElement): void {
   }
 
   function syncAppearance(): void {
+    const langSeg = document.getElementById("lang-seg");
+    const curLang = getLang();
+    for (const b of langSeg?.querySelectorAll<HTMLButtonElement>("button[data-lang]") ?? []) {
+      const on = b.dataset.lang === curLang;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", String(on));
+    }
+    const modeSeg = document.getElementById("mode-seg");
+    const curMode = isDevMode() ? "dev" : "simple";
+    for (const b of modeSeg?.querySelectorAll<HTMLButtonElement>("button[data-mode]") ?? []) {
+      const on = b.dataset.mode === curMode;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", String(on));
+    }
+    const themeSeg = document.getElementById("theme-seg");
+    for (const b of themeSeg?.querySelectorAll<HTMLButtonElement>("button[data-theme]") ?? []) {
+      const on = (b.dataset.theme || "auto") === appearance.theme;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-checked", String(on));
+    }
+    const reduce = document.getElementById("appearance-reduce") as HTMLInputElement | null;
+    if (reduce) reduce.checked = appearance.reduce;
     const options = BACKDROPS.map((b) => backdropOption(b.id, b.name, b.hint));
     if (appearance.image) options.push(backdropOption("custom", "Your image", "Stored on this device"));
     els.appearancePresets.replaceChildren(...options);
@@ -168,6 +204,43 @@ export function initAppearance(els: AppearanceElements, h: MakeElement): void {
     els.appearance.showModal();
   };
   els.appearanceClose.onclick = () => els.appearance.close();
+  const langSeg = document.getElementById("lang-seg");
+  langSeg?.addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-lang]");
+    if (!btn) return;
+    const lang = btn.dataset.lang === "en" ? ("en" as Lang) : ("zh" as Lang);
+    setLang(lang);
+    applyStaticI18n();
+    syncAppearance();
+  });
+  const modeSeg = document.getElementById("mode-seg");
+  modeSeg?.addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-mode]");
+    if (!btn) return;
+    setDevMode(btn.dataset.mode === "dev");
+    applyStaticI18n();
+    syncAppearance();
+  });
+  const themeSeg = document.getElementById("theme-seg");
+  themeSeg?.addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-theme]");
+    if (!btn) return;
+    const theme = (btn.dataset.theme || "auto") as Theme;
+    appearance = { ...appearance, theme };
+    applyAppearance();
+    const saved = persistAppearance();
+    syncAppearance();
+    els.appearanceMsg.textContent = saved ? "" : "This browser could not save the choice; it applies to this tab only.";
+  });
+  const reduce = document.getElementById("appearance-reduce") as HTMLInputElement | null;
+  if (reduce) {
+    reduce.onchange = () => {
+      appearance = { ...appearance, reduce: reduce.checked };
+      applyAppearance();
+      syncAppearance();
+      els.appearanceMsg.textContent = persistAppearance() ? "" : "This browser could not save the choice; it applies to this tab only.";
+    };
+  }
   els.appearanceDim.oninput = () => readAppearanceRanges(false);
   els.appearanceDim.onchange = () => readAppearanceRanges(true);
   els.appearanceBlur.oninput = () => readAppearanceRanges(false);
@@ -181,7 +254,7 @@ export function initAppearance(els: AppearanceElements, h: MakeElement): void {
   };
   els.appearanceReset.onclick = () => {
     if (appearance.image && !window.confirm("Reset the appearance and remove the custom image from this browser?")) return;
-    appearance = { backdrop: "aurora", dim: 55, blur: 0, image: null };
+    appearance = { backdrop: "morning", dim: 55, blur: 0, image: null, theme: "auto", reduce: false };
     applyAppearance();
     persistAppearance();
     syncAppearance();

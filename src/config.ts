@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import type { Budget, Effort, Route, Trust } from "./types";
 
 /** Keep in sync with package.json; tests/units.test.ts asserts it. */
-export const VERSION = "1.0.0";
+export const VERSION = "1.1.0";
 
 export const ROOT = resolve(import.meta.dir, "..");
 /** True inside a `bun build --compile` executable, whose bundle paths are not real directories. */

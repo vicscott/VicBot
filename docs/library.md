@@ -22,8 +22,10 @@ locally and only then decides whether to call a catalog.
 | `https://example.org/paper` | A direct URL candidate. No catalog request; it resolves locally and can be saved on a standard device. |
 | `Array programming with NumPy` | A title search. Free text searches titles, which is also a good interpretation of topic keywords. |
 | `"Attention Is All You Need" by Vaswani` or `Attention Is All You Need by Vaswani` | A title plus author search. |
+| `FOLFIRINOX pancreatic cancer Conroy NEJM` | A PubMed-style keyword search. The trailing author and journal abbreviation are separated, and `NEJM` is expanded to its full title. |
 | `Vaswani` | Works by that author, with a year filter if you add one. |
 | `topic:single-cell RNA-seq clustering` | OpenAlex's broader title/abstract search. The prefix is optional; without it, free text searches titles. |
+| `keywords: FOLFIRINOX pancreatic cancer Conroy NEJM` | Forces the keyword interpretation and accepts the same trailing author/journal fields. |
 
 `title:` and `author:` prefixes are also accepted when the automatic interpretation is not what you
 meant. A trailing or leading four-digit year is treated as a search hint (and as a publication-year
@@ -38,7 +40,7 @@ guess.
 - **Only a DOI or a direct URL is an exact identifier.** A DOI lookup returns one record only when
   the catalog's DOI matches the requested DOI; otherwise it reports no record rather than a
   lookalike.
-- **A title, author or topic is a search.** It returns at most **three** candidates, deduplicated by
+- **A title, author, keyword phrase or topic is a search.** It returns at most **three** candidates, deduplicated by
   DOI and ranked locally by title overlap, author overlap, year and record type. Datasets and
   paratext are dropped; reviews, editorials and corrections are demoted. When one title match is
   clearly stronger than the rest, only that best match is shown rather than padding the list with
@@ -55,12 +57,13 @@ guess.
 | Field | Meaning |
 |---|---|
 | `url` | The normalized public URL. Lowercase scheme and host, no fragment or credentials, query preserved, `/` added to an empty path. One dedupe key. |
+| `articleUrl` | Optional canonical WeChat article URL that led to this paper. `chksm`, `scene` and other share parameters are removed; this lets a later `/read` upgrade the same card row. |
 | `title`, `note`, `tags` | Yours. Tags are lowercase, at most 8, each at most 32 characters. Notes are at most 4,000 characters. |
 | `origin` | `manual`, `observed`, `reported` or `cited`. A lookup save is `manual` with an origin detail naming the catalog. |
 | `originDetail` | A short free-text explanation, for example “Found via OpenAlex lookup” or “reported by omp; via web_search”. |
 | `taskId`, `rootId` | The conversation that supplied the source, copied at save time. A provenance pointer, not a live join. |
 | `authors`, `year`, `venue`, `doi` | Optional catalog metadata. Absent on older and manually saved rows. `doi` is canonical, lowercased and used for exact dedupe. |
-| `metadataSource` | `openalex` or `crossref`, or `null` when the row has no catalog metadata. It labels where the metadata came from; it is not evidence for a claim. |
+| `metadataSource` | `openalex`, `pubmed` or `crossref`, or `null` when the row has no catalog metadata. It labels where the metadata came from; it is not evidence for a claim. |
 | `metadataFetchedAt` | When the metadata was accepted. Not the publication date. |
 | `createdAt`, `updatedAt` | When the saved row was created and last changed. |
 | `status`, `checkedAt`, `httpStatus`, `contentType`, `bytes`, `checkError` | The last explicit check. `bytes` is how much of the body was read; unreadable bodies are not downloaded. |
@@ -72,6 +75,9 @@ labeled **unverified**.
 ## Saving and merging
 
 - The same normalized URL is the same source. Saving it again does not create a second row.
+- WeChat article URLs are canonicalized before dedupe: different `chksm`, `scene` and share
+  parameters for the same article resolve to one row. If a card was saved as an article and a later
+  read finds its paper, the row is upgraded in place and keeps the card's note and tags.
 - **An exact DOI is also a dedupe key.** Saving a DOI record whose URL differs from an existing row
   fills that row's blank metadata instead of creating a duplicate. Similar titles never merge, and a
   second DOI never overwrites the first.
@@ -103,23 +109,26 @@ normalized and checked before it is shown or saved.
 
 ## Catalogs, privacy and scope
 
-- **OpenAlex is the discovery catalog.** It handles DOI records, title searches, author filters and
-  the optional `topic:` search. **Crossref is a DOI fallback** when OpenAlex has no record for a DOI;
-  Crossref title search is not used because its relevance is not reliable enough to present as an
-  answer.
-- The daemon contacts only `https://api.openalex.org` and `https://api.crossref.org`. Redirects are
-  refused, the response is capped at 512 KB and eight seconds, and the client uses a generic
-  `VicBot/1.0 (library lookup)` User-Agent. No fabricated contact email or `mailto` parameter is sent.
-- The query text leaves the host only when you choose **Find paper** for a DOI, title, author or
-  topic. Typing in the box is local: it filters saved sources and makes no request. The raw query is
-  not written to the conversation ledger, the library or logs. Successful results are cached in
-  memory for five minutes under a SHA-256 hash of the query (at most 50 entries), and identical
-  in-flight requests coalesce.
+- **OpenAlex is the discovery catalog.** It handles DOI records, title searches, author filters,
+  keyword searches and the optional `topic:` search. **PubMed is the search fallback** when OpenAlex
+  returns no usable candidate or is unavailable; its E-utilities receive the keyword phrase plus
+  `[Author]` and `[Journal]` fields. **Crossref is a DOI record fallback**. Crossref title search is
+  not used because its relevance is not reliable enough to present as an answer.
+- The daemon contacts only `https://api.openalex.org`, `https://api.crossref.org` and the NCBI
+  E-utilities hosts `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi` and
+  `https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi`. Redirects are refused, each response
+  is capped at 512 KB and eight seconds, and the client uses a generic `VicBot/1.0 (library lookup)`
+  User-Agent. No fabricated contact email or `mailto` parameter is sent.
+- The query text leaves the host only when you choose **Find paper** for a DOI, title, author,
+  keyword phrase or topic. Typing in the box is local: it filters saved sources and makes no request.
+  The raw query is not written to the conversation ledger, the library or logs. Successful results
+  are cached in memory for five minutes under a SHA-256 hash of the query (at most 50 entries), and
+  identical in-flight requests coalesce.
 - OpenAlex's anonymous budget is shared and small. `VICBOT_OPENALEX_KEY` adds a free key when set;
   it is sent only to OpenAlex. A rate-limited or unavailable catalog produces an explicit message,
   not fabricated results.
-- **Full scope is required for a DOI, arXiv link, title, author or topic lookup**, because it is
-  network egress from the host. A **standard** device can paste an ordinary public URL (not a
+- **Full scope is required for a DOI, arXiv link, title, author, keyword or topic lookup**, because
+  it is network egress from the host. A **standard** device can paste an ordinary public URL (not a
   `doi.org` or arXiv link, which parse as DOI lookups): that path is local and can be saved. A
   **notify-only** device reads and exports but cannot look up or save. The server parses the query
   before allowing the call, so a standard device cannot turn the lookup route into a catalog search.
@@ -156,7 +165,7 @@ If a source task is later removed, the saved pointer remains as a historical id.
 
 Any paired device can read the library and export it. A **standard** device can save, edit and remove
 and can resolve a pasted ordinary public URL. Only a **full-scope** device can look up a DOI (including
-`doi.org` and arXiv links), title, author or topic, or check a URL, because both are network egress
+`doi.org` and arXiv links), title, author, keyword phrase or topic, or check a URL, because both are network egress
 from the host.
 
 ```
@@ -219,7 +228,7 @@ full-scope token; a URL works with a standard token.
 
 **Library** in the header has a single box. Typing filters your saved sources locally; **Find paper**
 performs the explicit lookup. An ordinary pasted URL works on a standard device; a DOI, arXiv link,
-title, author or topic needs a full-scope device, and the button reads **Find link** otherwise. Notify-only devices see no
+title, author, keyword phrase or topic needs a full-scope device, and the button reads **Find link** otherwise. Notify-only devices see no
 lookup button. Candidate cards show the provider, authors, year, venue, DOI, an **exact identifier**
 badge when applicable, and **Save to library**. A saved candidate says **Saved** and cannot be saved
 twice. The **Edit** panel holds the person's title, note and tags plus the catalog fields, so a wrong
@@ -242,7 +251,7 @@ library.
 - **A 200-row render cap.** The dialog draws at most 200 matching rows; the API and export are complete
   up to the 2,000-source cap.
 - **Catalog availability is not guaranteed.** OpenAlex's anonymous budget is shared; a missing key or
-  rate limit produces an explicit message. Crossref is used only for a DOI record, not as a
+  rate limit produces an explicit message and a PubMed search fallback. Crossref is used only for a DOI record, not as a
   title-search substitute.
 - **Best-effort export.** BibTeX escapes `\ { } % & # _ $ ~ ^` (braces via
   `\textbraceleft{}`/`\textbraceright{}`) and puts the URL in `\url{...}`; both formats replace line
@@ -258,7 +267,7 @@ library.
 
 ## Files and tests
 
-- `src/lookup.ts` — one-box parsing, OpenAlex/Crossref clients, sanitization, ranking and cache.
+- `src/lookup.ts` — one-box parsing, OpenAlex/PubMed/Crossref clients, sanitization, ranking and cache.
 - `src/library.ts` — validation, save/merge, DOI dedupe, edit, remove, guarded check, search and export.
 - `src/types.ts` — `PaperLookupResult`, `PaperCandidate` and the optional metadata fields.
 - `src/store.ts` — the `library` table (`id`, `url` unique, JSON `data`, timestamps).

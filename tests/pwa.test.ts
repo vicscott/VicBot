@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { routes } from "../src/server";
+import { isAllowedCrossOrigin, routes } from "../src/server";
+import { timeBucketKey } from "../ui/i18n";
 
 type Handler = () => Response;
 
@@ -103,4 +104,22 @@ test("the page declares the manifest, theme and Apple install metadata", async (
   expect(html).toContain('id="outbox"');
   expect(html).toContain('id="outbox-list"');
   expect(html).toContain('id="outbox-note"');
+  expect(html).toContain('id="host-connect"');
+  expect(html).toContain('id="lang-seg"');
+  expect(html).toContain('id="mode-seg"');
+});
+
+test("CORS allowlist admits Capacitor mobile shells and refuses arbitrary web origins", () => {
+  expect(isAllowedCrossOrigin("capacitor://localhost")).toBe(true);
+  expect(isAllowedCrossOrigin("ionic://localhost")).toBe(true);
+  expect(isAllowedCrossOrigin("http://localhost")).toBe(true);
+  expect(isAllowedCrossOrigin("https://localhost")).toBe(true);
+  expect(isAllowedCrossOrigin("https://evil.example")).toBe(false);
+  expect(isAllowedCrossOrigin(null)).toBe(false);
+
+  const now = new Date("2026-12-01T15:00:00").getTime();
+  expect(timeBucketKey(now - 3600_000, now)).toBe("today");
+  expect(timeBucketKey(now - 24 * 3600_000, now)).toBe("yesterday");
+  expect(timeBucketKey(now - 4 * 86_400_000, now)).toBe("last7Days");
+  expect(timeBucketKey(now - 20 * 86_400_000, now)).toBe("earlier");
 });

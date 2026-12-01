@@ -84,10 +84,10 @@ function hash(term: string): number {
   return Math.abs(h) % DIMENSIONS;
 }
 
-/** L2-normalized hashed term vector. The empty text yields all zeros. */
-export function vectorize(text: string): Float32Array {
+/** L2-normalized hashed vector from terms a caller has already tokenized or filtered. */
+export function vectorizeTerms(tokens: Iterable<string>): Float32Array {
   const vec = new Float32Array(DIMENSIONS);
-  for (const term of terms(text)) {
+  for (const term of tokens) {
     const at = hash(term);
     vec[at] = (vec[at] ?? 0) + 1;
   }
@@ -97,6 +97,11 @@ export function vectorize(text: string): Float32Array {
   if (!norm) return vec;
   for (let i = 0; i < vec.length; i++) vec[i] = (vec[i] ?? 0) / norm;
   return vec;
+}
+
+/** L2-normalized hashed term vector. The empty text yields all zeros. */
+export function vectorize(text: string): Float32Array {
+  return vectorizeTerms(terms(text));
 }
 
 export function cosine(a: Float32Array, b: Float32Array): number {

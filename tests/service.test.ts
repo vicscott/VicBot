@@ -103,6 +103,40 @@ test("the service bakes in WeChat callback settings and warns about their creden
   }
 });
 
+test("the service preserves speech and Outlook configuration", () => {
+  const keys = [
+    "VICBOT_ASR_URL",
+    "VICBOT_ASR_API_KEY",
+    "VICBOT_ASR_MODEL",
+    "VICBOT_ASR_LANGUAGE",
+    "VICBOT_OUTLOOK_CLIENT_ID",
+    "VICBOT_OUTLOOK_TENANT",
+    "VICBOT_OUTLOOK_TOKEN_FILE",
+  ] as const;
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const asrKey = ["asr", "service", "key"].join("-");
+  try {
+    process.env.VICBOT_ASR_URL = "http://127.0.0.1:8080/v1/audio/transcriptions";
+    process.env.VICBOT_ASR_API_KEY = asrKey;
+    process.env.VICBOT_ASR_MODEL = "whisper-1";
+    process.env.VICBOT_ASR_LANGUAGE = "zh";
+    process.env.VICBOT_OUTLOOK_CLIENT_ID = "00000000-0000-0000-0000-000000000000";
+    process.env.VICBOT_OUTLOOK_TENANT = "contoso.example";
+    process.env.VICBOT_OUTLOOK_TOKEN_FILE = "/tmp/outlook.json";
+    const cfg = serviceConfig("linux", { command: ["/usr/bin/bun", "/srv/vicbot/src/cli.ts", "serve"], outPath: "/tmp/vicbot.service" });
+    expect(cfg.content).toContain('Environment="VICBOT_ASR_URL=http://127.0.0.1:8080/v1/audio/transcriptions"');
+    expect(cfg.content).toContain(`Environment="VICBOT_ASR_API_KEY=${asrKey}"`);
+    expect(cfg.content).toContain('Environment="VICBOT_OUTLOOK_CLIENT_ID=00000000-0000-0000-0000-000000000000"');
+    expect(cfg.notes.some((n) => n.includes("speech-provider API key"))).toBe(true);
+  } finally {
+    for (const key of keys) {
+      const value = previous[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("the windows task carries the environment and a log file", () => {
   const cfg = serviceConfig("windows", {
     command: ["/tmp/bun.exe", "/tmp/vicbot/src/cli.ts", "serve"],

@@ -1,7 +1,8 @@
 import { stepOf, thought, type Step } from "../src/progress";
 import { digest } from "../src/digest";
 import { capSummary } from "../src/usage-format";
-import { inline, markdown } from "./markdown";
+import { copyToClipboard, inline, markdown } from "./markdown";
+import { applyStaticI18n, isDevMode, onUiPrefsChange, routeLabel, statusLabel, t, timeBucketKey } from "./i18n";
 import { boardProblem, liveTotals, normalizeTeam, sourceState, type LiveUsage } from "./board-model";
 import {
   checkOutboxIdentity,
@@ -20,11 +21,17 @@ import {
 import { openOutboxStore, type OutboxStore } from "./outbox-store";
 import { DRAFT_MAX_TEXT, DRAFT_STORAGE_KEY, draftKey, parseDrafts, serializeDrafts, storedDraftDevice, type ComposerDraft, type DraftFile } from "./draft";
 import { initAppearance } from "./appearance";
+import { initDecisions } from "./decisions";
 import { initFeedback } from "./feedback";
+import { initShell } from "./shell";
+import { initLibrary } from "./library";
 import { initMarket } from "./market";
+import { initPanelResize } from "./panel-resize";
+import { initSystem } from "./system";
+import { initThreadIndex } from "./thread-index";
 import { initWatches } from "./watches";
 import type { Board, Team } from "../src/engine/team";
-import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, Task, ThreadContextView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
+import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, Task, ThreadContextView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
 
 interface Detail {
   task: Task;
@@ -69,6 +76,7 @@ interface Meta {
     papers?: boolean;
     snapshots?: { enabled: boolean };
     browser?: { enabled: boolean; maxSessions: number; sessions: number };
+    transcription?: { enabled: boolean; maxBytes: number; model: string | null };
   };
 }
 
@@ -94,6 +102,11 @@ const els = {
   targetClear: $<HTMLButtonElement>("target-clear"),
   interruptWrap: $("interrupt-wrap"),
   interrupt: $<HTMLInputElement>("interrupt"),
+  related: $("related"),
+  relatedLead: $("related-lead"),
+  relatedHint: $("related-hint"),
+  relatedOptions: $("related-options"),
+  relatedDismiss: $<HTMLButtonElement>("related-dismiss"),
   routeSeg: $("route-seg"),
   effortSeg: $("effort-seg"),
   browserWrap: $("browser-wrap"),
@@ -159,6 +172,7 @@ const els = {
   paperFormEl: $<HTMLFormElement>("paper-form-el"),
   paperText: $<HTMLTextAreaElement>("paper-text"),
   paperEffort: $<HTMLSelectElement>("paper-effort"),
+  paperRead: $<HTMLInputElement>("paper-read"),
   paperBrief: $<HTMLButtonElement>("paper-brief"),
   paperSaveOnly: $<HTMLButtonElement>("paper-save-only"),
   paperClose: $<HTMLButtonElement>("paper-close"),
@@ -194,6 +208,12 @@ const els = {
   attachFile: $<HTMLInputElement>("attach-file"),
   attachPending: $("attach-pending"),
   attachMsg: $("attach-msg"),
+  voiceRow: $("voice-row"),
+  voiceDot: $("voice-dot"),
+  voiceMsg: $("voice-msg"),
+  voiceCancel: $<HTMLButtonElement>("voice-cancel"),
+  voiceBtn: $<HTMLButtonElement>("voice-btn"),
+  voiceLabel: $("voice-label"),
   filesBtn: $<HTMLButtonElement>("files-btn"),
   files: $<HTMLDialogElement>("files"),
   filesQ: $<HTMLInputElement>("files-q"),
@@ -251,7 +271,6 @@ const els = {
   searchBtn: $<HTMLButtonElement>("search-btn"),
   search: $<HTMLDialogElement>("search"),
   searchQ: $<HTMLInputElement>("search-q"),
-  searchGo: $<HTMLButtonElement>("search-go"),
   searchResults: $("search-results"),
   searchMsg: $("search-msg"),
   searchClose: $<HTMLButtonElement>("search-close"),
@@ -263,6 +282,16 @@ const els = {
   outboxTitle: $("outbox-title"),
   outboxList: $<HTMLUListElement>("outbox-list"),
   outboxNote: $("outbox-note"),
+  hostBtn: $<HTMLButtonElement>("host-btn"),
+  hostConnect: $<HTMLDialogElement>("host-connect"),
+  hostUrl: $<HTMLInputElement>("host-url"),
+  hostCode: $<HTMLInputElement>("host-code"),
+  hostDevice: $<HTMLInputElement>("host-device"),
+  hostConnectMsg: $("host-connect-msg"),
+  hostConnectGo: $<HTMLButtonElement>("host-connect-go"),
+  hostConnectClear: $<HTMLButtonElement>("host-connect-clear"),
+  hostConnectClose: $<HTMLButtonElement>("host-connect-close"),
+  libraryImportBtn: $<HTMLButtonElement>("library-import-btn"),
 };
 
 const FINAL = ["done", "blocked", "failed", "cancelled"];
@@ -327,6 +356,10 @@ const state = {
   goneFiles: new Set<string>(),
   /** Files chosen in the composer but not yet sent. */
   pendingFiles: [] as PendingFile[],
+  /** Conversations that look related to the Home draft; at most FRAMING.related. */
+  related: [] as RelatedConversationView[],
+  /** The exact text whose suggestions the person dismissed. Editing the draft brings them back. */
+  relatedDismissedText: "",
   attachBusy: 0,
   sending: false,
   /** Durable client-side messages awaiting an explicit retry. */
@@ -337,6 +370,8 @@ const state = {
   outboxError: "",
   attachEnabled: false,
   attachMax: 10,
+  voiceEnabled: false,
+  voiceMaxBytes: 20 * 1024 * 1024,
   route: "" as "" | Route,
   effort: "" as "" | Effort,
   meta: null as Meta | null,
@@ -346,9 +381,44 @@ const state = {
   libraryTag: null as string | null,
   libraryEditing: null as string | null,
   libraryLookup: null as PaperLookupResult | null,
+  /** Number of newest rows shown on Home before offering "Show older messages". */
+  homeLimit: 40,
 };
 
 // ── plumbing ─────────────────────────────────────────────────────────────
+
+const SERVER_URL_KEY = "vicbot.serverUrl";
+const isNativeShell = (): boolean =>
+  Boolean(document.querySelector('meta[name="vicbot-native"]')) ||
+  location.protocol === "capacitor:" ||
+  location.protocol === "ionic:" ||
+  location.protocol === "file:";
+
+function normalizeServerUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return "";
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  const u = new URL(withProto);
+  if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("Only http:// or https:// URLs are supported");
+  return u.origin;
+}
+
+function serverBase(): string {
+  try {
+    const saved = localStorage.getItem(SERVER_URL_KEY)?.trim().replace(/\/+$/, "") ?? "";
+    if (!saved) return "";
+    const u = new URL(saved);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : "";
+  } catch {
+    return "";
+  }
+}
+
+function apiUrl(path: string): string {
+  const base = serverBase();
+  if (!base || /^https?:\/\//i.test(path)) return path;
+  return `${base}${path.startsWith("/") ? path : `/${path}`}`;
+}
 
 const token = () => localStorage.getItem("vicbot.token");
 
@@ -368,7 +438,7 @@ async function authFetch(path: string, init: RequestInit = {}, usedToken?: strin
   const headers = new Headers(init.headers);
   const used = usedToken === undefined ? token() : usedToken;
   if (used) headers.set("authorization", `Bearer ${used}`);
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetch(apiUrl(path), { ...init, headers });
   if (res.status === 401) {
     try {
       await res.body?.cancel();
@@ -844,6 +914,216 @@ function renderFiles(): void {
 
 els.attachBtn.onclick = () => els.attachFile.click();
 els.attachFile.onchange = () => void addFiles(els.attachFile.files);
+
+// ── voice input ──────────────────────────────────────────────────────────
+
+interface VoiceTake {
+  recorder: MediaRecorder;
+  stream: MediaStream;
+  chunks: Blob[];
+  cancelled: boolean;
+  controller: AbortController | null;
+  startedAt: number;
+  tick: ReturnType<typeof setInterval> | null;
+  limit: ReturnType<typeof setTimeout> | null;
+}
+
+let voiceTake: VoiceTake | null = null;
+let voiceBusy = false;
+const VOICE_MAX_MS = 10 * 60_000;
+
+function voiceSupported(): boolean {
+  return !!state.voiceEnabled && window.isSecureContext && "MediaRecorder" in window && !!navigator.mediaDevices?.getUserMedia;
+}
+
+function preferredVoiceType(): string | null {
+  const types = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus", "audio/ogg"];
+  const supported = (MediaRecorder as unknown as { isTypeSupported?: (type: string) => boolean }).isTypeSupported;
+  if (typeof supported !== "function") return null;
+  return types.find((type) => supported.call(MediaRecorder, type)) ?? null;
+}
+
+function renderVoiceUi(): void {
+  const active = !!voiceTake;
+  els.voiceBtn.hidden = !voiceSupported();
+  els.voiceBtn.disabled = voiceBusy;
+  els.voiceBtn.classList.toggle("recording", active);
+  els.voiceBtn.setAttribute("aria-pressed", String(active));
+  els.voiceLabel.textContent = voiceBusy ? "Transcribing…" : active ? "Stop" : "Voice";
+  els.voiceCancel.hidden = !active;
+  els.voiceDot.classList.toggle("busy", active && !voiceBusy);
+  els.voiceDot.classList.toggle("waiting", active && voiceBusy);
+}
+
+function setVoiceMessage(text: string, visible = true): void {
+  els.voiceRow.hidden = !visible;
+  els.voiceMsg.textContent = text;
+}
+
+function stopVoiceStream(take: VoiceTake): void {
+  if (take.tick) clearInterval(take.tick);
+  if (take.limit) clearTimeout(take.limit);
+  take.tick = null;
+  take.limit = null;
+  for (const track of take.stream.getTracks()) track.stop();
+}
+
+function clearVoice(): void {
+  if (voiceTake) stopVoiceStream(voiceTake);
+  voiceTake = null;
+  voiceBusy = false;
+  setVoiceMessage("", false);
+  renderVoiceUi();
+}
+
+function insertTranscript(text: string): void {
+  const clean = text.trim();
+  if (!clean) return;
+  const start = els.input.selectionStart ?? els.input.value.length;
+  const end = els.input.selectionEnd ?? start;
+  const before = els.input.value.slice(0, start);
+  const after = els.input.value.slice(end);
+  const lead = before && !/\s$/.test(before) ? " " : "";
+  const tail = after && !/^\s/.test(after) ? " " : "";
+  els.input.value = `${before}${lead}${clean}${tail}${after}`;
+  const caret = before.length + lead.length + clean.length + tail.length;
+  els.input.setSelectionRange(caret, caret);
+  els.input.dispatchEvent(new Event("input", { bubbles: true }));
+  els.input.focus();
+}
+
+async function transcribeVoice(take: VoiceTake, blob: Blob): Promise<void> {
+  const media = blob.type.split(";")[0]!.trim().toLowerCase();
+  if (!media.startsWith("audio/")) {
+    clearVoice();
+    toast("This browser produced an audio format VicBot cannot upload. Try Chrome, Edge or Safari.");
+    return;
+  }
+  if (blob.size > state.voiceMaxBytes) {
+    clearVoice();
+    toast(`The recording is larger than ${fmtBytes(state.voiceMaxBytes)}. Keep voice messages shorter.`);
+    return;
+  }
+  const controller = new AbortController();
+  take.controller = controller;
+  voiceBusy = true;
+  setVoiceMessage("Transcribing with the configured speech service…");
+  renderVoiceUi();
+  try {
+    const res = await authFetch("/v1/transcribe", {
+      method: "POST",
+      headers: { "content-type": media },
+      body: blob,
+      signal: controller.signal,
+    });
+    const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
+    if (!res.ok) throw new Error(data.error ?? res.statusText);
+    if (take.cancelled) return;
+    if (!data.text?.trim()) throw new Error("the transcription service returned no text");
+    insertTranscript(data.text);
+    clearVoice();
+    toast("Voice text added to the composer. Review it before sending.");
+  } catch (err) {
+    if (take.cancelled || (err as Error).name === "AbortError") return;
+    clearVoice();
+    toast(`Voice input: ${(err as Error).message}`);
+  }
+}
+
+async function startVoice(): Promise<void> {
+  if (voiceBusy) return;
+  if (!voiceSupported()) {
+    toast("Voice input needs a secure connection, a paired standard device and transcription configured on the host.");
+    return;
+  }
+  let stream: MediaStream | null = null;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    const mimeType = preferredVoiceType();
+    const recorder = new MediaRecorder(stream, mimeType ? { mimeType, audioBitsPerSecond: 128_000 } : undefined);
+    const take: VoiceTake = {
+      recorder,
+      stream,
+      chunks: [],
+      cancelled: false,
+      controller: null,
+      startedAt: Date.now(),
+      tick: null,
+      limit: null,
+    };
+    voiceTake = take;
+    recorder.ondataavailable = (event) => {
+      if (!event.data.size || take.cancelled) return;
+      take.chunks.push(event.data);
+      const bytes = take.chunks.reduce((sum, chunk) => sum + chunk.size, 0);
+      if (bytes >= state.voiceMaxBytes && recorder.state === "recording") recorder.stop();
+    };
+    recorder.onerror = () => {
+      if (take.cancelled) return;
+      clearVoice();
+      toast("The browser stopped recording because of a microphone error.");
+    };
+    recorder.onstop = () => {
+      if (take.cancelled) {
+        if (voiceTake === take) clearVoice();
+        return;
+      }
+      const type = recorder.mimeType || take.chunks[0]?.type || "audio/webm";
+      const blob = new Blob(take.chunks, { type });
+      if (!blob.size) {
+        clearVoice();
+        toast("No audio was recorded.");
+        return;
+      }
+      voiceBusy = true;
+      renderVoiceUi();
+      setVoiceMessage("Uploading the recording…");
+      void transcribeVoice(take, blob);
+    };
+    recorder.start(1000);
+    take.tick = setInterval(() => {
+      if (voiceTake !== take || recorder.state !== "recording") return;
+      const seconds = Math.floor((Date.now() - take.startedAt) / 1000);
+      setVoiceMessage(`Listening… ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")} · tap Stop when finished.`);
+    }, 1000);
+    take.limit = setTimeout(() => {
+      if (recorder.state === "recording") recorder.stop();
+    }, VOICE_MAX_MS);
+    setVoiceMessage("Listening… 0:00 · tap Stop when finished.");
+    renderVoiceUi();
+  } catch (err) {
+    for (const track of stream?.getTracks() ?? []) track.stop();
+    clearVoice();
+    const message = (err as Error).name === "NotAllowedError" ? "Microphone permission was denied." : (err as Error).message;
+    toast(`Voice input: ${message}`);
+  }
+}
+
+function stopVoice(): void {
+  const take = voiceTake;
+  if (!take) return;
+  if (take.recorder.state === "recording") {
+    setVoiceMessage("Finishing the recording…");
+    take.recorder.stop();
+    renderVoiceUi();
+  }
+}
+
+els.voiceBtn.onclick = () => {
+  if (voiceTake?.recorder.state === "recording") stopVoice();
+  else void startVoice();
+};
+els.voiceCancel.onclick = () => {
+  const take = voiceTake;
+  if (!take) return;
+  take.cancelled = true;
+  take.controller?.abort();
+  if (take.recorder.state === "recording") take.recorder.stop();
+  clearVoice();
+};
+
 els.filesBtn.onclick = () => {
   if (!els.files.open) els.files.showModal();
   els.filesQ.value = "";
@@ -858,9 +1138,6 @@ els.filesQ.onkeydown = (e) => {
   }
 };
 els.filesClose.onclick = () => els.files.close();
-els.statusBtn.onclick = () => void openSystem();
-els.systemRefresh.onclick = () => void openSystem();
-els.systemClose.onclick = () => els.system.close();
 els.usageBtn.onclick = async () => {
   if (!els.usage.open) els.usage.showModal();
   els.usageBody.replaceChildren(h("p", "hint", "Loading…"));
@@ -873,43 +1150,6 @@ els.usageBtn.onclick = async () => {
   }
 };
 els.usageClose.onclick = () => els.usage.close();
-els.decisionsBtn.onclick = openDecisions;
-els.decisionsClose.onclick = () => els.decisions.close();
-// A refresh skipped while an input had focus is applied after focus leaves the list. The delay
-// lets activeElement settle; rendering rereads drafts and keeps the body's scroll position.
-els.decisionsList.addEventListener("focusout", () => {
-  setTimeout(() => {
-    if (!decisionsRenderPending || !els.decisions.open || decisionFocusInside()) return;
-    renderDecisions();
-  }, 0);
-});
-els.decisionAdd.onclick = async () => {
-  const title = els.decisionTitle.value.trim();
-  if (!title) {
-    els.decisionAddMsg.textContent = "Write what needs deciding.";
-    return;
-  }
-  const options = els.decisionOptions.value
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-  try {
-    applyDecisions(await send<DecisionView>({ type: "decision-add", title, detail: els.decisionDetail.value.trim(), options }));
-    els.decisionTitle.value = "";
-    els.decisionDetail.value = "";
-    els.decisionOptions.value = "";
-    els.decisionAddMsg.textContent = "Added to the bottom of your queue.";
-  } catch (err) {
-    els.decisionAddMsg.textContent = (err as Error).message;
-  }
-};
-els.decisionTitle.onkeydown = (e) => {
-  if (e.key === "Enter") {
-    e.preventDefault();
-    els.decisionAdd.click();
-  }
-};
-
 function toast(text: string): void {
   const li = h("li", "host status");
   li.append(h("span", "error", text));
@@ -1458,13 +1698,75 @@ function lastTouched(id: string): number {
   return Math.max(state.tasks.get(id)?.updatedAt ?? 0, state.touched.get(id) ?? 0);
 }
 
-function openConversation(id: string | null, opts: { flash?: boolean; keepDetail?: boolean; fresh?: boolean } = {}): void {
+function sameRelated(a: RelatedConversationView[], b: RelatedConversationView[]): boolean {
+  return a.length === b.length && a.every((x, i) => x.id === b[i]!.id && x.title === b[i]!.title && x.status === b[i]!.status && x.touched === b[i]!.touched && x.score === b[i]!.score && x.reason === b[i]!.reason);
+}
+
+function setRelated(items: RelatedConversationView[]): void {
+  const next = atHome() && !state.fresh ? items.slice(0, 3) : [];
+  if (sameRelated(state.related, next)) return;
+  state.related = next;
+  renderRelated();
+  renderList();
+}
+
+function relatedReason(item: RelatedConversationView): string {
+  if (item.reason === "followup") return "recent follow-up";
+  if (item.reason === "quote") return "quoted conversation";
+  if (item.reason === "mention") return "mentioned conversation";
+  return item.score > 0 ? `${Math.max(1, Math.round(item.score * 100))}% topic match` : "related";
+}
+
+function renderRelated(): void {
+  // Dismissal belongs to the draft text, not the conversation list: the sidebar can keep showing
+  // the match while the composer stays quiet until the person edits what they are saying.
+  const show = atHome() && !state.fresh && state.related.length > 0 && state.relatedDismissedText !== els.input.value.trim();
+  els.related.hidden = !show;
+  if (!show) {
+    els.relatedOptions.replaceChildren();
+    return;
+  }
+  const many = state.related.length > 1;
+  els.relatedLead.textContent = many ? "Possible conversations" : "Related conversation";
+  els.relatedHint.textContent = many ? "Open one to continue there, or send from Home." : "Open it to continue there, or send from Home.";
+  els.relatedOptions.replaceChildren(
+    ...state.related.map((item) => {
+      const b = h("button", "related-option");
+      b.type = "button";
+      b.title = `Open #${item.id} · ${item.title}. Your Home draft comes with you.`;
+      b.append(h("span", "related-title", item.title || `#${item.id}`), h("span", "related-meta", `#${item.id} · ${relatedReason(item)} · ${ago(item.touched)}`));
+      b.onclick = () => void openRelated(item.id);
+      return b;
+    }),
+  );
+}
+
+async function openRelated(id: string): Promise<void> {
+  if (!(await ensureTaskLoaded(id))) return;
+  openConversation(id, { keepDetail: true, carryDraft: true });
+}
+
+function openConversation(id: string | null, opts: { flash?: boolean; keepDetail?: boolean; fresh?: boolean; carryDraft?: boolean } = {}): void {
+  const priorDraftKey = activeDraftKey;
   if (draftOpened) saveDraftNow();
   // The window note belongs to the conversation that was opened from a search hit.
   if (state.contextNote && state.contextNote.conv !== id) state.contextNote = null;
   state.view = id;
   state.fresh = !id && !!opts.fresh;
   activeDraftKey = draftKey(state.view, state.fresh);
+  state.relatedDismissedText = "";
+  setRelated([]);
+  if (opts.carryDraft && draftReady && priorDraftKey !== activeDraftKey) {
+    const moving = drafts.get(priorDraftKey);
+    const existing = drafts.get(activeDraftKey);
+    if (moving && !existing) {
+      drafts.set(activeDraftKey, moving);
+      drafts.delete(priorDraftKey);
+      persistDrafts();
+    } else if (moving && existing) {
+      toast("This conversation already has an unsent draft. Your message is still saved on Home.");
+    }
+  }
   // Cleanup after a send must not touch a composer the person opened meanwhile.
   composerGeneration += 1;
   state.unread.delete(id ?? "");
@@ -1506,45 +1808,71 @@ function landed(conv: string | null): void {
 // ── sidebar ──────────────────────────────────────────────────────────────
 
 function renderList(): void {
+  const dev = isDevMode();
   const all = [...state.tasks.values()].filter(visible);
-  const shown = all.filter((t) => (state.filter === "all" ? true : state.filter === "done" ? FINAL.includes(t.status) : !FINAL.includes(t.status) || Date.now() - lastTouched(t.id) < 30 * 60_000 || t.id === state.view));
-  const roots = shown.filter((t) => !t.parentId || !state.tasks.has(t.parentId)).sort((a, b) => lastTouched(b.id) - lastTouched(a.id));
+  const relatedOrder = new Map(state.related.map((item, index) => [item.id, index]));
+  const shown = all.filter(
+    (t) =>
+      relatedOrder.has(t.id) ||
+      (state.filter === "all"
+        ? dev || t.status !== "cancelled" || t.id === state.view
+        : state.filter === "done"
+          ? FINAL.includes(t.status) && (dev || t.status !== "cancelled" || t.id === state.view)
+          : !FINAL.includes(t.status) || Date.now() - lastTouched(t.id) < 30 * 60_000 || t.id === state.view),
+  );
+  const roots = shown.filter((t) => !t.parentId || !state.tasks.has(t.parentId)).sort((a, b) => {
+    const ai = relatedOrder.get(a.id);
+    const bi = relatedOrder.get(b.id);
+    if (ai !== undefined || bi !== undefined) return ai === undefined ? 1 : bi === undefined ? -1 : ai - bi;
+    return lastTouched(b.id) - lastTouched(a.id);
+  });
   const home = h("li", `new-conv home ${atHome() ? "sel" : ""}`);
-  home.append(h("span", "plus", "⌂"), h("span", "t", "Home"));
+  home.append(h("span", "plus", "⌂"), h("span", "t", t("home")));
   const hostUnread = state.unread.get("") ?? 0;
   if (hostUnread) home.append(h("span", "unread", String(hostUnread)));
-  home.title = "Every message in one place. Type here and VicBot decides which conversation it belongs to.";
+  home.title = t("homeTarget");
   home.onclick = () => openConversation(null);
   const fresh = h("li", `new-conv ${state.fresh ? "sel" : ""}`);
-  fresh.append(h("span", "plus", "＋"), h("span", "t", "New conversation"));
-  fresh.title = "Start a conversation of your own: the next message always becomes a new task.";
+  fresh.append(h("span", "plus", "＋"), h("span", "t", t("newConv")));
+  fresh.title = t("freshPlaceholder");
   fresh.onclick = startFresh;
   const items: HTMLElement[] = [home, fresh];
-  const add = (t: Task, depth: number) => {
+  const add = (task: Task, depth: number) => {
     const conv = depth === 0;
-    const li = h("li", `${conv && t.id === state.view ? "sel" : ""} ${depth ? "child" : ""} ${state.flash === t.id ? "flash" : ""} ${!depth && state.detail?.task.id === t.id ? "" : ""}`);
+    const relation = conv ? state.related.find((item) => item.id === task.id) : undefined;
+    const li = h("li", `${conv && task.id === state.view ? "sel" : ""} ${depth ? "child" : ""} ${relation ? "related" : ""} ${state.flash === task.id ? "flash" : ""}`);
+    if (relation) li.title = `Matches the draft on Home (${relatedReason(relation)}). Open this conversation to continue there.`;
     li.onclick = () => {
-      if (conv) openConversation(t.id);
+      if (conv) openConversation(task.id);
       else {
-        openConversation(rootId(t.id), { keepDetail: true });
-        void select(t.id);
+        openConversation(rootId(task.id), { keepDetail: true });
+        void select(task.id);
       }
     };
     const sub = h("div", "sub");
-    if (t.route) sub.append(h("span", `badge r-${t.route}`, t.route));
-    sub.append(h("span", "", t.status.replace(/_/g, " ")));
-    if (t.harness) sub.append(h("span", "", t.harness));
-    if (t.shape !== "single") sub.append(h("span", "", t.shape));
-    const when = h("span", "when", ago(lastTouched(t.id)));
-    const unread = conv ? (state.unread.get(t.id) ?? 0) : 0;
-    li.append(h("span", `dot ${t.status}`), h("span", "t", t.title), unread ? h("span", "unread", String(unread)) : when, sub);
-    const last = !FINAL.includes(t.status) ? activity.get(rootId(t.id))?.steps.at(-1) : undefined;
+    if (relation) sub.append(h("span", "match", relation.reason === "followup" ? "follow-up" : "related"));
+    if (task.route && (dev || task.role !== "triage")) sub.append(h("span", `badge r-${task.route}`, routeLabel(task.route)));
+    if (dev || task.status !== "done") sub.append(h("span", "", statusLabel(task.status)));
+    if (dev && task.harness) sub.append(h("span", "", task.harness));
+    if (dev && task.shape !== "single") sub.append(h("span", "", task.shape));
+    const when = h("span", "when", ago(lastTouched(task.id)));
+    const unread = conv ? (state.unread.get(task.id) ?? 0) : 0;
+    li.append(h("span", `dot ${task.status}`), h("span", "t", task.title), unread ? h("span", "unread", String(unread)) : when, sub);
+    const last = !FINAL.includes(task.status) ? activity.get(rootId(task.id))?.steps.at(-1) : undefined;
     if (last && conv) li.append(h("span", "now", last.text));
     items.push(li);
-    for (const c of all.filter((x) => x.parentId === t.id).sort((a, b) => a.createdAt - b.createdAt)) if (depth < 3) add(c, depth + 1);
+    for (const c of all.filter((x) => x.parentId === task.id).sort((a, b) => a.createdAt - b.createdAt)) if (depth < 3) add(c, depth + 1);
   };
-  for (const t of roots) add(t, 0);
-  if (items.length === 2) items.push(h("li", "sub empty", state.filter === "active" ? "Nothing running." : "No conversations yet."));
+  let lastBucket: string | null = null;
+  for (const task of roots) {
+    const bucket = relatedOrder.has(task.id) ? "related" : timeBucketKey(lastTouched(task.id));
+    if (bucket !== "related" && bucket !== lastBucket) {
+      items.push(h("li", "list-group", t(bucket)));
+      lastBucket = bucket;
+    }
+    add(task, 0);
+  }
+  if (items.length === 2) items.push(h("li", "sub empty", state.filter === "active" ? t("nothingRunning") : t("noConvs")));
   els.list.replaceChildren(...items);
 }
 
@@ -1578,10 +1906,15 @@ function renderHarnesses(): void {
   els.marketBtn.hidden = !caps?.market;
   els.marketBtn.title = `${state.meta.market?.installed ?? 0} installed · ${state.meta.market?.enabled ?? 0} enabled`;
   els.libraryBtn.hidden = !caps?.library;
-  els.paperBtn.hidden = !caps?.papers || state.meta.you.scope === "notify";
+  // In Simple mode, Paper inbox is integrated right inside Library via the Import button; Developer mode also shows the standalone sidebar shortcut.
+  els.paperBtn.hidden = !isDevMode() || !caps?.papers || state.meta.you.scope === "notify";
+  els.libraryImportBtn.hidden = !caps?.papers || state.meta.you.scope === "notify";
   els.usageBtn.hidden = !caps?.usage;
   els.decisionsBtn.hidden = !caps?.decisions;
   els.searchBtn.hidden = !caps?.search;
+  state.voiceEnabled = !!caps?.transcription?.enabled && state.meta.you.scope !== "notify";
+  state.voiceMaxBytes = caps?.transcription?.maxBytes ?? 20 * 1024 * 1024;
+  renderVoiceUi();
   if (!snapshotChoiceInitialized && state.meta) {
     // The checkbox must show the daemon default once, then reflect the person's choice. Sending it
     // as an explicit boolean is what lets an unchecked box opt out when VICBOT_SNAPSHOT=1 is set.
@@ -1589,19 +1922,21 @@ function renderHarnesses(): void {
     snapshotChoiceInitialized = true;
   }
   els.stale.hidden = !!caps?.library && !!caps?.market && !!caps?.watches && !!caps?.sources;
-  renderDecisionsCount();
+  decisionsUi.renderCount();
   applyAttachMeta();
 }
 
 function renderHead(): void {
-  const t = state.view ? state.tasks.get(state.view) : null;
-  els.headTitle.textContent = t ? t.title : state.fresh ? "New conversation" : "Home";
-  els.headSub.textContent = t
-    ? `#${t.id} · ${t.status.replace(/_/g, " ")}${t.harness ? ` · ${t.harness}` : ""}`
-    : state.fresh
-      ? "Your next message starts its own conversation. Auto is fine."
-      : "Everything in one place. Follow-ups return to their conversation; new topics start their own.";
-  els.headDetails.hidden = !t;
+  const task = state.view ? state.tasks.get(state.view) : null;
+  els.headTitle.textContent = task ? task.title : state.fresh ? t("newConv") : t("home");
+  if (task) {
+    els.headSub.textContent = isDevMode()
+      ? `#${task.id} · ${statusLabel(task.status)}${task.harness ? ` · ${task.harness}` : ""}`
+      : `${statusLabel(task.status)}${task.route && task.role !== "triage" ? ` · ${routeLabel(task.route)}` : ""}`;
+  } else {
+    els.headSub.textContent = state.fresh ? t("freshPlaceholder").split("  ")[0]! : t("homeTarget");
+  }
+  els.headDetails.hidden = !task;
 }
 
 // ── thread ───────────────────────────────────────────────────────────────
@@ -1675,9 +2010,22 @@ function selectionIn(node: HTMLElement): string {
   return node.contains(range.commonAncestorContainer) ? sel.toString().trim() : "";
 }
 
-function quoteAction(row: ThreadRow, li: HTMLElement): HTMLElement {
+function quoteAction(row: ThreadRow, li: HTMLElement, copySource?: string): HTMLElement {
   const bar = h("div", "m-actions");
-  const b = h("button", "small ghost", "Quote");
+  const cp = h("button", "small ghost", t("copy")) as HTMLButtonElement;
+  cp.type = "button";
+  cp.onmousedown = (e) => e.preventDefault();
+  cp.onclick = async (e) => {
+    e.stopPropagation();
+    const ok = await copyToClipboard(copySource ?? plain(row));
+    if (!ok) return;
+    cp.textContent = t("copied");
+    setTimeout(() => {
+      cp.textContent = t("copy");
+    }, 1500);
+  };
+  const b = h("button", "small ghost", t("quote")) as HTMLButtonElement;
+  b.type = "button";
   b.title = "Quote this message. Select part of it first to quote only that part.";
   b.onmousedown = (e) => e.preventDefault();
   b.onclick = (e) => {
@@ -1686,13 +2034,15 @@ function quoteAction(row: ThreadRow, li: HTMLElement): HTMLElement {
     setQuote({ rowId: row.id, author: row.author, taskId: row.taskId, text: part || plain(row) });
     window.getSelection()?.removeAllRanges();
   };
-  bar.append(b);
+  bar.append(cp, b);
   return bar;
 }
 
+const REPORT_HEADER = /^(?:Done|Idea|Blocked|Failed|Self-review): #t[0-9a-f]{10}\b/;
+
 /** A row's text as the person reads it: a report without its "Done: #id title" line. */
 function plain(row: ThreadRow): string {
-  return row.kind === "report" ? row.text.slice(row.text.indexOf("\n") + 1) : row.text;
+  return row.kind === "report" && REPORT_HEADER.test(row.text) ? row.text.slice(row.text.indexOf("\n") + 1) : row.text;
 }
 
 function quoteBlock(q: Quote): HTMLElement {
@@ -1741,6 +2091,16 @@ function searchNode(title: string, meta: string, snippet: SearchSnippetPart[], o
   return li;
 }
 
+/** Reuse the Library button and its input event so its own filter/refresh path stays authoritative. */
+function openLibraryFromSearch(query: string): void {
+  els.search.close();
+  els.libraryBtn.click();
+  state.libraryTag = null;
+  els.libraryQ.value = query;
+  els.libraryQ.dispatchEvent(new Event("input", { bubbles: true }));
+  els.libraryQ.focus();
+}
+
 function renderSearch(view: SearchView): void {
   const groups: HTMLElement[] = [];
   if (view.conversations.length) {
@@ -1748,6 +2108,26 @@ function renderSearch(view: SearchView): void {
     const ul = h("ul", "search-list");
     for (const c of view.conversations) {
       ul.append(searchNode(`#${c.id} · ${c.title}`, `${c.status.replace(/_/g, " ")} · updated ${ago(c.updatedAt)}`, c.snippet, () => void openSearchHit(null, c.id, c.latestRowId)));
+    }
+    groups.push(ul);
+  }
+  if (view.library.length) {
+    groups.push(h("h4", "", "Library"));
+    const ul = h("ul", "search-list");
+    for (const item of view.library) {
+      let host = item.url;
+      try {
+        host = new URL(item.url).hostname;
+      } catch {}
+      const tags = item.tags.length ? ` · ${item.tags.map((tag) => `#${tag}`).join(" ")}` : "";
+      ul.append(
+        searchNode(
+          item.title,
+          `${host} · ${item.status.replace(/_/g, " ")}${tags}`,
+          item.snippet,
+          () => openLibraryFromSearch(item.title),
+        ),
+      );
     }
     groups.push(ul);
   }
@@ -1763,8 +2143,10 @@ function renderSearch(view: SearchView): void {
   if (!groups.length) groups.push(h("p", "hint", "No matches."));
   els.searchResults.replaceChildren(...groups);
   const bits: string[] = [];
-  if (view.conversations.length || view.messages.length) {
-    bits.push(`${view.conversations.length} conversation${view.conversations.length === 1 ? "" : "s"} · ${view.messages.length} message${view.messages.length === 1 ? "" : "s"}`);
+  if (view.conversations.length || view.messages.length || view.library.length) {
+    bits.push(
+      `${view.conversations.length} conversation${view.conversations.length === 1 ? "" : "s"} · ${view.messages.length} message${view.messages.length === 1 ? "" : "s"} · ${view.library.length} Library source${view.library.length === 1 ? "" : "s"}`,
+    );
   }
   if (view.truncated) bits.push(`showing up to ${view.limit} per group`);
   if (view.note) bits.push(view.note);
@@ -1859,12 +2241,10 @@ async function openSearchHit(rowId: number | null, conversationId: string | null
   }
 }
 
+els.searchBtn.title = "Search conversations, messages and Library (⌘K / Ctrl-K)";
+els.searchQ.placeholder = "Search conversations, messages and Library";
 els.searchBtn.onclick = openSearchDialog;
 els.searchClose.onclick = () => els.search.close();
-els.searchGo.onclick = () => {
-  if (state.searchTimer) clearTimeout(state.searchTimer);
-  void runSearch();
-};
 els.searchQ.oninput = () => {
   if (state.searchTimer) clearTimeout(state.searchTimer);
   state.searchTimer = setTimeout(() => void runSearch(), 220);
@@ -1968,13 +2348,28 @@ function threadNode(row: ThreadRow): HTMLElement | null {
     wrap.append(holder, chip);
     return wrap;
   }
-  const kind = row.kind === "report" ? `report ${/^Done/.test(row.text) ? "done" : /^Idea/.test(row.text) ? "done idea" : /^Blocked/.test(row.text) ? "blocked" : "failed"}` : row.kind;
+  const headedReport = row.kind === "report" && REPORT_HEADER.test(row.text);
+  const kind = headedReport ? `report ${/^Done|^Self-review/.test(row.text) ? "done" : /^Idea/.test(row.text) ? "done idea" : /^Blocked/.test(row.text) ? "blocked" : "failed"}` : row.kind === "report" ? "say" : row.kind;
   const li = h("li", `host ${kind}`);
   li.dataset.row = String(row.id);
-  if (row.kind !== "report") {
+  if (!headedReport) {
     const body = h("div", "h-text");
     body.append(markdown(row.text, onTask));
-    li.append(body, h("span", "ts", clock(row.ts)), quoteAction(row, li));
+    const full = row.kind === "report" && row.taskId ? state.tasks.get(row.taskId)?.result : null;
+    const fullText = full ? full.replace(/<verdict>[\s\S]*?<\/verdict>/g, "").trim() : "";
+    const bar = quoteAction(row, li, fullText || row.text);
+    if (fullText && fullText.length > row.text.replace(/…$/, "").length + 20) {
+      const toggle = h("button", "small ghost r-more", t("showFull"));
+      let open = false;
+      toggle.onclick = () => {
+        open = !open;
+        body.replaceChildren(markdown(open ? fullText : row.text, onTask));
+        toggle.textContent = open ? t("showLess") : t("showFull");
+        if (!open) li.scrollIntoView({ block: "nearest" });
+      };
+      bar.prepend(toggle);
+    }
+    li.append(body, h("span", "ts", clock(row.ts)), bar);
     return li;
   }
   const nl = row.text.indexOf("\n");
@@ -1988,16 +2383,16 @@ function threadNode(row: ThreadRow): HTMLElement | null {
   li.append(head, body);
   const full = row.taskId ? state.tasks.get(row.taskId)?.result : null;
   const fullText = full ? full.replace(/<verdict>[\s\S]*?<\/verdict>/g, "").trim() : "";
-  const bar = quoteAction(row, li);
+  const bar = quoteAction(row, li, fullText || summary);
   const glance = fullText ? digestNode(fullText) : null;
   if (glance) body.replaceChildren(glance);
   if (fullText && (glance || fullText.length > summary.replace(/…$/, "").length + 20)) {
-    const toggle = h("button", "small ghost r-more", "Show full answer");
+    const toggle = h("button", "small ghost r-more", t("showFull"));
     let open = false;
     toggle.onclick = () => {
       open = !open;
       body.replaceChildren(open ? markdown(fullText, onTask) : (glance ?? markdown(summary, onTask)));
-      toggle.textContent = open ? (glance ? "Show summary" : "Show less") : "Show full answer";
+      toggle.textContent = open ? (glance ? t("showSummary") : t("showLess")) : t("showFull");
       if (!open) li.scrollIntoView({ block: "nearest" });
     };
     bar.prepend(toggle);
@@ -2013,11 +2408,11 @@ function digestNode(full: string): HTMLElement | null {
   const box = h("div", "digest");
   if (d.conclusion) {
     const c = h("div", "dg-conc");
-    c.append(h("span", "dg-label", "Conclusion"), inline(d.conclusion, onTask));
+    c.append(h("span", "dg-label", t("conclusion")), inline(d.conclusion, onTask));
     box.append(c);
   }
   if (d.parts.length) {
-    box.append(h("div", "dg-count", `${d.parts.length} part${d.parts.length > 1 ? "s" : ""} in the full answer`));
+    box.append(h("div", "dg-count", d.parts.length === 1 ? t("partSingle") : t("partsCount", { n: d.parts.length })));
     const ol = h("ol", "dg-parts");
     for (const p of d.parts.slice(0, 6)) {
       const li = h("li");
@@ -2025,7 +2420,7 @@ function digestNode(full: string): HTMLElement | null {
       if (p.lead) li.append(inline(p.lead, onTask));
       ol.append(li);
     }
-    if (d.parts.length > 6) ol.append(h("li", "dg-more", `+${d.parts.length - 6} more in the full answer`));
+    if (d.parts.length > 6) ol.append(h("li", "dg-more", t("moreParts", { n: d.parts.length - 6 })));
     box.append(ol);
   }
   return box;
@@ -2069,9 +2464,9 @@ let lastTag: string | null = null;
 function welcomeNode(): HTMLElement {
   const li = h("li", "host status welcome");
   const starts: [string, string][] = [
-    ["Explore a question", "Explore this question and give me a short, cited answer: "],
-    ["Plan a build", "Plan and build "],
-    ["Check status", "status"],
+    [t("startExplore"), t("startExplorePrompt")],
+    [t("startBuild"), t("startBuildPrompt")],
+    [t("startStatus"), "/status"],
   ];
   const buttons = starts.map(([label, prompt]) => {
     const b = h("button", "welcome-start", label) as HTMLButtonElement;
@@ -2088,21 +2483,45 @@ function welcomeNode(): HTMLElement {
   startRow.append(...buttons);
   li.append(
     h("span", "welcome-mark", "V"),
-    h("h2", "welcome-title", "What should we take off your plate?"),
-    h("p", "welcome-sub", "Follow-ups stay in their conversation; a new topic gets its own. Quick work goes to pi, exploration to codex, heavy work to omp — and you can keep talking while it runs."),
+    h("h2", "welcome-title", t("welcomeTitle")),
+    h("p", "welcome-sub", isDevMode() ? t("welcomeSubDev") : t("welcomeSubSimple")),
     startRow,
   );
   return li;
 }
 
+/** Hide redundant `Started #t...` status chatter once that task has finished and delivered its report. */
+function isRedundantStartedRow(row: ThreadRow): boolean {
+  if (row.author !== "host" || row.kind !== "status" || !/^Started #t[0-9a-f]{10}\b/.test(row.text)) return false;
+  if (isDevMode()) return false;
+  const task = row.taskId ? state.tasks.get(row.taskId) : null;
+  return Boolean(task && FINAL.includes(task.status));
+}
+
 function renderThread(toBottom = false): void {
   const stick = toBottom || els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 200;
-  const rows = viewRows();
+  const allRows = viewRows().filter((r) => !isRedundantStartedRow(r));
+  const hiddenCount = atHome() && allRows.length > state.homeLimit ? allRows.length - state.homeLimit : 0;
+  const rows = hiddenCount > 0 ? allRows.slice(hiddenCount) : allRows;
   const nodes: HTMLElement[] = [];
-  const t = state.view ? state.tasks.get(state.view) : null;
-  if (t && !rows.some((r) => r.author === "person")) {
+  if (hiddenCount > 0) {
+    const moreLi = h("li", "load-more");
+    const moreBtn = h("button", "small ghost", t("showOlder", { n: hiddenCount })) as HTMLButtonElement;
+    moreBtn.type = "button";
+    moreBtn.onclick = () => {
+      const prevHeight = els.thread.scrollHeight;
+      const prevTop = els.thread.scrollTop;
+      state.homeLimit += 60;
+      renderThread(false);
+      els.thread.scrollTop = prevTop + (els.thread.scrollHeight - prevHeight);
+    };
+    moreLi.append(moreBtn);
+    nodes.push(moreLi);
+  }
+  const taskView = state.view ? state.tasks.get(state.view) : null;
+  if (taskView && !rows.some((r) => r.author === "person")) {
     const li = h("li", "person");
-    li.append(h("div", "p-text", t.goal));
+    li.append(h("div", "p-text", taskView.goal));
     nodes.push(li);
   }
   const live: { a: Activity; turn: ThreadRow | null }[] = [];
@@ -2115,7 +2534,7 @@ function renderThread(toBottom = false): void {
     if (anchor !== undefined) after.set(anchor, a);
     else pending.push(a);
   };
-  if (t) place(t, rows);
+  if (taskView) place(taskView, rows);
   else if (atHome())
     for (const c of state.tasks.values()) {
       if (c.rootId !== c.id || !visible(c) || FINAL.includes(c.status)) continue;
@@ -2141,16 +2560,17 @@ function renderThread(toBottom = false): void {
       nodes.push(h("li", "context-note", "… messages between this window and the newest loaded ones are not loaded; the latest appear below."));
     }
   }
-  if (t) nodes.splice(Math.min(1, nodes.length), 0, ...pending.map((a) => a.el));
+  if (taskView) nodes.splice(Math.min(1, nodes.length), 0, ...pending.map((a) => a.el));
   else nodes.push(...pending.map((a) => a.el));
   if (atHome() && !rows.length) nodes.push(welcomeNode());
-  if (state.fresh) nodes.push(h("li", "host status", "A new conversation. Your next message starts its own task, whatever it says. Quoting a message brings it along as context."));
+  if (state.fresh) nodes.push(welcomeNode());
   els.thread.replaceChildren(...nodes);
   for (const { a, turn } of live) {
     a.turnAt = turn?.ts ?? 0;
     renderActivity(a);
   }
   if (stick) els.thread.scrollTop = els.thread.scrollHeight;
+  threadIndexUi.refresh();
 }
 
 /** A 2xx body must look like a real thread row before we treat the send as resolved. */
@@ -2193,6 +2613,7 @@ function addThread(row: ThreadRow): void {
   if (atHome()) lastTag = conv;
   els.thread.append(node);
   if (stick) els.thread.scrollTop = els.thread.scrollHeight;
+  threadIndexUi.refresh();
   renderListSoon();
 }
 
@@ -2549,21 +2970,27 @@ function setQuote(q: Quote | null): void {
 }
 
 function updateComposer(): void {
-  const t = state.view ? state.tasks.get(state.view) : null;
-  els.form.classList.toggle("to-task", !!t);
+  const task = state.view ? state.tasks.get(state.view) : null;
+  els.form.classList.toggle("to-task", !!task);
   els.form.classList.toggle("fresh", state.fresh);
-  els.target.textContent = t ? `In #${t.id} · ${t.title}` : state.fresh ? "New conversation" : "Home · VicBot decides where this goes";
+  els.target.textContent = task
+    ? isDevMode()
+      ? `In #${task.id} · ${task.title}`
+      : task.title
+    : state.fresh
+      ? t("newConv")
+      : t("homeTarget");
   els.targetClear.hidden = state.fresh;
   for (const el of [els.routeSeg, els.effortSeg, els.browserWrap, els.snapshotWrap, els.cwd]) el.hidden = !state.fresh;
-  els.interruptWrap.hidden = !t || !["working", "verifying"].includes(t.status);
-  if (!t) els.interrupt.checked = false;
-  els.input.placeholder = t
-    ? ["working", "verifying"].includes(t.status)
-      ? "It is working; your message reaches it on its next turn. Tick the box to stop the current run and redirect."
-      : "Follow up here. It continues this task with what it already knows."
+  els.interruptWrap.hidden = !task || !["working", "verifying"].includes(task.status);
+  if (!task) els.interrupt.checked = false;
+  els.input.placeholder = task
+    ? ["working", "verifying"].includes(task.status)
+      ? t("workingPlaceholder")
+      : t("followUpPlaceholder")
     : state.fresh
-      ? "Describe the new task…  Enter sends · Shift+Enter for a new line"
-      : "Ask anything, follow up, or say “status”…  Enter sends · Shift+Enter for a new line";
+      ? t("freshPlaceholder")
+      : t("homePlaceholder");
   preview();
 }
 
@@ -2590,7 +3017,9 @@ interface Preview {
   designated: string | null;
   confidence: number;
   frame: { decision: string; taskId: string; reason: string } | null;
+  related?: RelatedConversationView[];
   idea: boolean;
+  triage?: boolean;
   /** Absent on an older daemon; null means this daemon has no harness for the plan. */
   harness?: string | null;
   packs?: { id: string; name: string; version: string; skills: string[] }[];
@@ -2603,11 +3032,16 @@ function preview(): void {
   clearTimeout(previewTimer);
   const seq = ++previewSeq;
   const text = els.input.value.trim();
-  if (!text) return void (els.guess.textContent = "");
+  if (!text) {
+    setRelated([]);
+    els.guess.textContent = "";
+    return;
+  }
   previewTimer = setTimeout(async () => {
     try {
       const d = await api<Preview>("/v1/events", { type: "preview", text, context: state.view ?? undefined, fresh: state.fresh || undefined, route: (state.fresh && state.route) || undefined, effort: (state.fresh && state.effort) || undefined, quote: state.quote ? { rowId: state.quote.rowId, text: state.quote.text } : undefined, attachments: fileIds().length ? fileIds() : undefined });
       if (seq !== previewSeq) return;
+      setRelated(d.related ?? []);
       const f = d.frame;
       if (f && f.decision !== "new") {
         const t = state.tasks.get(f.taskId);
@@ -2625,9 +3059,20 @@ function preview(): void {
       const harness = d.harness !== undefined ? d.harness : route ? state.meta?.mapping[`${route}/${effort}`] ?? null : null;
       const missing = d.harness === null && route ? " · no harness" : "";
       const lead = state.fresh ? "→ " : "→ new conversation · ";
-      els.guess.textContent = route ? `${lead}${route} · ${effort}${d.designated ? ` · @${d.designated}` : harness ? ` · ${harness}` : ""}${missing}${lens}${picked ? "" : ` (${Math.round(d.confidence * 100)}%)`}` : `${lead}will ask you${lens}`;
+      if (d.triage && !picked && !d.designated) {
+        els.guess.textContent = isDevMode() ? `${lead}triage${harness ? ` · ${harness}` : ""}${missing}${lens}` : lens ? lens.slice(3) : "";
+      } else {
+        els.guess.textContent = route
+          ? isDevMode()
+            ? `${lead}${route} · ${effort}${d.designated ? ` · @${d.designated}` : harness ? ` · ${harness}` : ""}${missing}${lens}${picked ? "" : ` (${Math.round(d.confidence * 100)}%)`}`
+            : `${routeLabel(route)}${lens}`
+          : `${lead}will ask you${lens}`;
+      }
     } catch {
-      if (seq === previewSeq) els.guess.textContent = "";
+      if (seq === previewSeq) {
+        setRelated([]);
+        els.guess.textContent = "";
+      }
     }
   }, 250);
 }
@@ -2895,25 +3340,31 @@ async function select(id: string | null): Promise<void> {
 function renderDetailMeta(): void {
   const d = state.detail;
   if (!d) return;
-  const t = d.task;
-  const totals = liveTotals(t, d.live);
-  els.dDot.className = `dot ${t.status}`;
-  els.dTitle.textContent = `#${t.id} ${t.title}`;
-  const meta: (string | Node)[] = [t.status.replace(/_/g, " ")];
-  if (t.route) meta.push(`${t.route} · ${t.effort} · ${t.shape}`);
-  if (t.harness) meta.push(`on ${t.harness}`);
-  meta.push(`trust ${t.trust}`);
-  meta.push(`${totals.toolCalls}/${t.budget.toolCalls} calls · ${totals.minutes.toFixed(1)}/${t.budget.minutes} min`);
-  if (totals.inputTokens) meta.push(`${k(totals.tokens)} tokens · ${pct(totals.cacheRead, totals.inputTokens)} cache hit`);
-  if (totals.cost) meta.push(`$${totals.cost.toFixed(3)}`);
+  const dev = isDevMode();
+  const task = d.task;
+  const totals = liveTotals(task, d.live);
+  els.dDot.className = `dot ${task.status}`;
+  els.dTitle.textContent = dev ? `#${task.id} ${task.title}` : task.title;
+  const meta: (string | Node)[] = [statusLabel(task.status)];
+  if (dev) {
+    if (task.route) meta.push(`${task.route} · ${task.effort} · ${task.shape}`);
+    if (task.harness) meta.push(`on ${task.harness}`);
+    meta.push(`trust ${task.trust}`);
+    meta.push(`${totals.toolCalls}/${task.budget.toolCalls} calls · ${totals.minutes.toFixed(1)}/${task.budget.minutes} min`);
+    if (totals.inputTokens) meta.push(`${k(totals.tokens)} tokens · ${pct(totals.cacheRead, totals.inputTokens)} cache hit`);
+    if (totals.cost) meta.push(`$${totals.cost.toFixed(3)}`);
+  } else {
+    if (task.route && task.role !== "triage") meta.push(routeLabel(task.route));
+    if (totals.minutes > 0) meta.push(`${totals.minutes.toFixed(1)} min`);
+  }
   try {
-    const pinned = JSON.parse(t.meta.packs ?? "[]") as { id?: string; version?: string }[];
+    const pinned = JSON.parse(task.meta.packs ?? "[]") as { id?: string; version?: string }[];
     const names = pinned.map((p) => (p.id ? `${p.id}${p.version ? `@${p.version}` : ""}` : null)).filter((x): x is string => !!x);
     if (names.length) meta.push(`pack ${names.join(" + ")}`);
   } catch {}
-  if (t.meta.browser === "1") meta.push("browser on");
-  if (t.snapshot) meta.push("workspace snapshots on");
-  meta.push(t.cwd);
+  if (task.meta.browser === "1") meta.push("browser on");
+  if (dev && task.snapshot) meta.push("workspace snapshots on");
+  if (dev) meta.push(task.cwd);
   if (d.parent) {
     const a = h("a", "", `↑ #${d.parent.id}`);
     a.onclick = () => select(d.parent!.id);
@@ -2923,24 +3374,24 @@ function renderDetailMeta(): void {
   const banners: HTMLElement[] = [];
   const lost = [...d.events].reverse().find((e) => e.event.kind === "session");
   if (lost?.event.kind === "session" && lost.event.state === "lost") banners.push(h("div", "banner lost", `Session restarted: ${lost.event.note ?? "the previous session was lost"}. The task continued from its recovery block, so earlier tool output is not in context.`));
-  if (t.status === "blocked" || t.status === "failed") banners.push(h("div", `banner ${t.status}`, `${t.status}: ${t.statusReason ?? ""}`));
-  else if (t.statusReason && !FINAL.includes(t.status) && !d.cards.some((c) => c.status === "open" && (c.kind === "question" || c.kind === "approval"))) {
+  if (task.status === "blocked" || task.status === "failed") banners.push(h("div", `banner ${task.status}`, `${statusLabel(task.status)}: ${task.statusReason ?? ""}`));
+  else if (task.statusReason && !FINAL.includes(task.status) && !d.cards.some((c) => c.status === "open" && (c.kind === "question" || c.kind === "approval"))) {
     // The open question card below already carries the ask; repeating it in the banner makes the
     // same long question appear three times in one drawer.
-    banners.push(h("div", "banner", t.statusReason));
+    banners.push(h("div", "banner", task.statusReason));
   }
   els.dBanners.replaceChildren(...banners);
   const scope = state.meta?.you.scope ?? "notify";
   const writable = scope !== "notify";
-  const nextTrust = t.trust === "read" ? "workspace" : "full";
+  const nextTrust = task.trust === "read" ? "workspace" : "full";
   const canGrant = scope === "full" || (scope === "standard" && nextTrust === "workspace");
   const browserOff = state.meta?.capabilities?.browser?.enabled === false;
-  els.dStop.hidden = FINAL.includes(t.status) || !writable;
-  els.dStop.textContent = t.status === "waiting_input" || t.status === "blocked" || t.status === "queued" ? "Cancel task" : "Stop";
-  els.dTrust.hidden = t.trust === "full" || !canGrant || (FINAL.includes(t.status) && t.status !== "done");
-  els.dBrowser.hidden = t.status === "cancelled" || !writable || browserOff;
-  els.dBrowser.textContent = t.meta.browser === "1" ? "Browser on" : "Browser off";
-  els.dBrowser.classList.toggle("on", t.meta.browser === "1");
+  els.dStop.hidden = FINAL.includes(task.status) || !writable;
+  els.dStop.textContent = task.status === "waiting_input" || task.status === "blocked" || task.status === "queued" ? t("cancelTask") : t("stop");
+  els.dTrust.hidden = !dev || task.trust === "full" || !canGrant || (FINAL.includes(task.status) && task.status !== "done");
+  els.dBrowser.hidden = !dev || task.status === "cancelled" || !writable || browserOff;
+  els.dBrowser.textContent = task.meta.browser === "1" ? "Browser on" : "Browser off";
+  els.dBrowser.classList.toggle("on", task.meta.browser === "1");
 }
 
 function renderDetail(): void {
@@ -2952,12 +3403,18 @@ function renderDetail(): void {
 }
 
 function renderTabs(): void {
+  const dev = isDevMode();
+  if (!dev && state.raw) {
+    state.raw = false;
+    if (!TEAM_TABS.includes(state.tab)) state.tab = "discussion";
+  }
   for (const b of els.tabs.querySelectorAll<HTMLButtonElement>("button[data-tab]")) {
     b.classList.toggle("on", b.dataset.tab === state.tab);
-    if (b.classList.contains("raw")) b.hidden = !state.raw;
+    if (b.classList.contains("raw")) b.hidden = !dev || !state.raw;
   }
+  els.rawToggle.hidden = !dev;
   els.rawToggle.classList.toggle("on", state.raw);
-  els.rawToggle.textContent = state.raw ? "Hide raw log" : "Raw log";
+  els.rawToggle.textContent = state.raw ? t("hideRawLog") : t("rawLog");
 }
 
 const TEAM_TABS = ["discussion", "board"];
@@ -3192,99 +3649,7 @@ function renderUsageDialog(v: UsageView): void {
   els.usageMsg.textContent = v.basis;
 }
 
-function bytesText(n: number | null): string {
-  if (n === null) return "unknown";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} kB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function systemHarnessNode(x: SystemView["harness"][number]): HTMLElement {
-  const li = h("li", "lib-item");
-  const head = h("div", "lib-head");
-  head.append(h("span", "lib-title", x.name || x.id), h("span", "lib-meta", x.available ? x.state : `${x.state} · unavailable`));
-  li.append(head);
-  const bits = [x.id];
-  if (x.retryAt) bits.push(`retry ${new Date(x.retryAt).toLocaleTimeString()}`);
-  if (x.problem) bits.push(x.problem);
-  li.append(h("div", "lib-meta", bits.join(" · ")));
-  return li;
-}
-
-function systemLogNode(e: SystemLogView["entries"][number]): HTMLElement {
-  const li = h("li", "lib-item");
-  const head = h("div", "lib-head");
-  head.append(h("span", "lib-title", e.event), h("span", "lib-meta", `${e.level} · ${new Date(e.ts).toLocaleString()}`));
-  li.append(head);
-  const details = Object.entries(e.details).map(([key, value]) => `${key}=${value}`).join(" · ");
-  if (details) li.append(h("div", "lib-meta", details));
-  return li;
-}
-
-function renderSystem(v: SystemView, logs: SystemLogView | null, logError: string | null): void {
-  const parts: HTMLElement[] = [];
-  const up = v.uptimeSec < 60 ? `${v.uptimeSec}s` : v.uptimeSec < 3600 ? `${Math.floor(v.uptimeSec / 60)}m` : `${Math.floor(v.uptimeSec / 3600)}h ${Math.floor((v.uptimeSec % 3600) / 60)}m`;
-  parts.push(h("p", "", `VicBot ${v.version} · ${v.mode} · ${v.platform}/${v.arch} · pid ${v.pid} · up ${up}`));
-  parts.push(h("p", "hint", `Bun ${v.bun} · RSS ${bytesText(v.memory.rss)} · JS heap used ${bytesText(v.memory.heapUsed)}`));
-  const c = v.counts;
-  parts.push(
-    section(
-      "Storage",
-      h("p", "", `Database ${bytesText(v.storage.databaseBytes)} · WAL ${bytesText(v.storage.walBytes)} · event log ${bytesText(v.storage.logBytes)} (${v.storage.logFiles} file(s))`),
-    ),
-    section(
-      "Records",
-      h("p", "", `${c.tasks} task(s) · ${c.openTasks} open · ${c.conversations} conversation(s) · ${c.messages} visible message(s)`),
-      h("p", "", `${c.runs} run(s) · ${c.runningRuns} running · ${c.openCards} open card(s)`),
-      h("p", "", `${c.watchesArmed} armed watch(es) · ${c.watchesDue} due · ${c.watchDeliveriesPending} pending deliver(ies)`),
-      h("p", "", `${c.attachments} attachment(s) (${bytesText(c.attachmentBytes)}) · ${c.library} saved source(s)`),
-    ),
-    section("Harness", v.harness.length ? list(v.harness.map(systemHarnessNode), "lib-list") : h("p", "hint", "No harness is installed or loaded.")),
-  );
-  const cap = v.dailyCap;
-  const spend =
-    cap.limitUsd === null
-      ? cap.problem ?? "The daily cap is off. Recorded spend is reported, never estimated."
-      : `${usd(cap.spentUsd)} of ${usd(cap.limitUsd)} recorded today · ${cap.reached ? "the guard is reached" : `${usd(Math.max(0, cap.remainingUsd ?? 0))} left`} · resets ${new Date(cap.resetsAt).toLocaleString()}`;
-  const capParts = [h("p", cap.reached ? "error" : "", spend)];
-  if (cap.costUnknownRuns) capParts.push(h("p", "hint", `${cap.costUnknownRuns} run(s) without a dollar cost hold a conservative ceiling, not an estimate.`));
-  if (cap.truncated) capParts.push(h("p", "hint", "The day scan was truncated, so the remaining allowance cannot be verified."));
-  parts.push(section("Spend today", ...capParts));
-  if (logs) {
-    parts.push(
-      section(
-        logs.exists ? "Recent events" : "Recent events (log file not created yet)",
-        ...(logs.entries.length ? [list(logs.entries.map(systemLogNode), "lib-list")] : [h("p", "hint", "No records yet.")]),
-        logs.malformed ? h("p", "hint", `${logs.malformed} malformed line(s) were skipped.`) : null,
-        logs.truncated ? h("p", "hint", "Older records are not shown.") : null,
-      ),
-    );
-  } else if (logError) parts.push(section("Recent events", h("p", "hint", logError)));
-  els.systemBody.replaceChildren(...parts);
-  els.systemMsg.textContent = "";
-}
-
-async function openSystem(): Promise<void> {
-  if (!els.system.open) els.system.showModal();
-  els.systemBody.replaceChildren(h("p", "hint", "Loading…"));
-  els.systemMsg.textContent = "";
-  try {
-    const view = await api<SystemView>("/v1/system");
-    let logs: SystemLogView | null = null;
-    let logError: string | null = null;
-    if (state.meta?.you.scope === "full") {
-      try {
-        logs = await api<SystemLogView>("/v1/system/logs?limit=30");
-      } catch (err) {
-        logError = (err as Error).message;
-      }
-    }
-    renderSystem(view, logs, logError);
-  } catch (err) {
-    els.systemBody.replaceChildren();
-    els.systemMsg.textContent = panelErrorText(err);
-  }
-}
+initSystem({ els, state, api, h, panelErrorText, section, list, usd });
 
 function rosterNode(r: Board["roster"][number]): HTMLElement {
   const li = h("li", "bd-bot-row");
@@ -3322,281 +3687,6 @@ function needNode(n: Board["needs"][number]): HTMLElement {
   return li;
 }
 
-// ── decision queue ───────────────────────────────────────────────────────
-// The queue is the person's order over open cards and waiting tasks, plus their own decisions.
-// It is supervision metadata: nothing here is ever sent to a model, a check, or an evidence bundle.
-
-const canWriteDecisions = () => state.meta?.you.scope !== "notify";
-const decisionLabel = (item: DecisionItem) => (item.kind === "manual" ? "your decision" : item.kind === "card" ? `${item.source} card` : item.source.replace(/_/g, " "));
-const decisionWhen = (ts: number) => `${new Date(ts).toLocaleDateString()} ${clock(ts)}`;
-
-function renderDecisionsCount(): void {
-  const n = state.decisions?.items.length ?? 0;
-  els.decisionsBtn.textContent = "Decisions";
-  if (n) els.decisionsBtn.dataset.count = String(n);
-  else delete els.decisionsBtn.dataset.count;
-  els.decisionsBtn.title = n ? `${n} decision${n === 1 ? "" : "s"} waiting for you` : "Your decision queue";
-}
-
-let decisionSeq = 0;
-let decisionsRetry: Timer | undefined;
-/** A refresh skipped to protect a focused input is rendered once focus leaves the list. */
-let decisionsRenderPending = false;
-function applyDecisions(view: DecisionView): void {
-  decisionSeq++;
-  state.decisions = view;
-  renderDecisionsCount();
-  if (els.decisions.open) renderDecisions();
-}
-
-async function loadDecisionsNow(): Promise<void> {
-  if (!state.meta?.capabilities?.decisions) return;
-  const seq = ++decisionSeq;
-  try {
-    const fresh = await api<DecisionView>("/v1/decisions");
-    if (seq !== decisionSeq) return;
-    if (decisionsRetry) clearTimeout(decisionsRetry), (decisionsRetry = undefined);
-    state.decisions = fresh;
-    renderDecisionsCount();
-    if (els.decisions.open) {
-      if (decisionFocusInside()) decisionsRenderPending = true;
-      else renderDecisions();
-    }
-  } catch (err) {
-    if (seq !== decisionSeq) return;
-    if (els.decisions.open) els.decisionsMsg.textContent = (err as Error).message;
-    // A reconnect can succeed at the main catch-up while this fetch fails; retry while the stream
-    // is up instead of leaving a stale count until the next card or task event.
-    if (!decisionsRetry && source?.readyState === EventSource.OPEN) {
-      decisionsRetry = setTimeout(() => {
-        decisionsRetry = undefined;
-        refreshDecisions();
-      }, 2000);
-    }
-  }
-}
-
-let decisionsTimer: Timer | undefined;
-let decisionsDirty = false;
-/** Coalesce the burst of card/task events; never reset the timer, or a busy run starves the fetch. */
-function refreshDecisions(): void {
-  if (!state.meta?.capabilities?.decisions) return;
-  decisionsDirty = true;
-  if (decisionsTimer) return;
-  decisionsTimer = setTimeout(async () => {
-    decisionsTimer = undefined;
-    decisionsDirty = false;
-    await loadDecisionsNow();
-    if (decisionsDirty) refreshDecisions();
-  }, 400);
-}
-
-function openDecisions(): void {
-  if (!state.meta?.capabilities?.decisions) {
-    toast("This daemon does not expose the decision queue yet. Restart VicBot after upgrading.");
-    return;
-  }
-  if (!els.decisions.open) els.decisions.showModal();
-  els.decisionsMsg.textContent = "";
-  if (state.decisions) renderDecisions();
-  else els.decisionsList.replaceChildren(h("li", "hint", "Loading…"));
-  void loadDecisionsNow();
-}
-
-async function decisionChange(payload: Record<string, unknown>, done: string): Promise<void> {
-  try {
-    applyDecisions(await send<DecisionView>(payload));
-    refreshTeam();
-    els.decisionsMsg.textContent = done;
-  } catch (err) {
-    els.decisionsMsg.textContent = (err as Error).message;
-  }
-}
-
-async function decideFromQueue(item: DecisionItem, decision: string): Promise<void> {
-  await decisionChange({ type: "decision-decide", key: item.key, decision }, "Decision recorded.");
-}
-
-async function answerFromQueue(item: DecisionItem, option: string | null, text: string): Promise<void> {
-  if (!item.ref) return;
-  try {
-    const card = await send<Card>({ type: "answer", cardId: item.ref, option, text });
-    upsertCard(card);
-    await loadDecisionsNow();
-    refreshTeam();
-    els.decisionsMsg.textContent = "Answered.";
-  } catch (err) {
-    els.decisionsMsg.textContent = (err as Error).message;
-  }
-}
-
-function decisionAnswerControls(item: DecisionItem): HTMLElement {
-  // A notify device may answer only questions and approvals, matching the server's rules.
-  if (!canWriteDecisions() && item.source !== "question" && item.source !== "approval") {
-    return h("p", "hint", "Only a standard or full-scope device can answer this card.");
-  }
-  const box = h("div", "dq-answer");
-  let input: HTMLInputElement | null = null;
-  if (item.allowText) {
-    input = h("input");
-    input.placeholder = "Your answer…";
-    input.dataset.dqKey = item.key;
-    input.setAttribute("aria-label", `Answer: ${item.title}`);
-    input.onkeydown = (e) => {
-      if (e.key !== "Enter") return;
-      e.preventDefault();
-      void answerFromQueue(item, null, input!.value);
-    };
-    box.append(input);
-  }
-  for (const option of item.options) {
-    const b = h("button", `small ${option.irreversible ? "irr" : ""}`, option.label) as HTMLButtonElement;
-    b.type = "button";
-    b.title = option.irreversible ? "Irreversible: this answer cannot be undone" : "";
-    b.onclick = () => void answerFromQueue(item, option.id, input?.value ?? "");
-    box.append(b);
-  }
-  if (item.allowText && !item.options.length) {
-    const b = h("button", "small primary", "Answer") as HTMLButtonElement;
-    b.type = "button";
-    b.onclick = () => void answerFromQueue(item, null, input!.value);
-    box.append(b);
-  }
-  return box;
-}
-
-function decisionManualControls(item: DecisionItem): HTMLElement {
-  const box = h("div", "dq-answer");
-  let input: HTMLInputElement | null = null;
-  if (item.allowText) {
-    input = h("input");
-    input.placeholder = "Your decision…";
-    input.dataset.dqKey = item.key;
-    input.setAttribute("aria-label", `Record a decision: ${item.title}`);
-    input.onkeydown = (e) => {
-      if (e.key !== "Enter") return;
-      e.preventDefault();
-      void decideFromQueue(item, input!.value);
-    };
-    box.append(input);
-  }
-  for (const option of item.options) {
-    const b = h("button", "small", option.label) as HTMLButtonElement;
-    b.type = "button";
-    b.onclick = () => void decideFromQueue(item, option.id);
-    box.append(b);
-  }
-  const record = h("button", "small primary", "Record decision") as HTMLButtonElement;
-  record.type = "button";
-  record.onclick = () => void decideFromQueue(item, input?.value ?? "");
-  box.append(record);
-  const dismiss = h("button", "small ghost", "Dismiss") as HTMLButtonElement;
-  dismiss.type = "button";
-  dismiss.onclick = () => void decisionChange({ type: "decision-dismiss", key: item.key }, "Dismissed. It stays in Recent.");
-  box.append(dismiss);
-  return box;
-}
-
-function decisionItemNode(item: DecisionItem, items: DecisionItem[]): HTMLElement {
-  const index = items.indexOf(item);
-  const readOnly = !canWriteDecisions();
-  const li = h("li", `dq-item${item.important ? " important" : ""}`);
-  const head = h("div", "dq-head");
-  const star = h("button", `dq-star${item.important ? " on" : ""}`, item.important ? "★" : "☆") as HTMLButtonElement;
-  star.type = "button";
-  star.title = item.important ? "Important: stays at the top. Unstar to return it to your order." : "Mark important; it moves to the top of the queue.";
-  star.setAttribute("aria-label", item.important ? `Unstar ${item.title}` : `Mark ${item.title} important`);
-  star.setAttribute("aria-pressed", String(item.important));
-  star.disabled = readOnly;
-  star.onclick = () => void decisionChange({ type: "decision-important", key: item.key, important: !item.important }, item.important ? "No longer important." : "Marked important.");
-  head.append(star, h("b", "dq-title", item.title), h("span", "dq-label", decisionLabel(item)));
-  li.append(head);
-  if (item.detail) li.append(h("p", "dq-detail", item.detail));
-  const where = item.taskId ? `#${item.taskId}` : item.kind === "manual" ? "added by you" : "no conversation";
-  const bits = [item.rootTitle, where, `since ${decisionWhen(item.createdAt)}`].filter((s): s is string => !!s);
-  li.append(h("div", "dq-meta", bits.join(" · ")));
-
-  const actions = h("div", "dq-actions");
-  const up = h("button", "small ghost", "↑") as HTMLButtonElement;
-  up.type = "button";
-  up.title = "Move up";
-  up.setAttribute("aria-label", `Move ${item.title} up`);
-  up.disabled = readOnly || index <= 0 || items[index - 1]!.important !== item.important;
-  up.onclick = () => void decisionChange({ type: "decision-move", key: item.key, dir: "up" }, "Order saved.");
-  const down = h("button", "small ghost", "↓") as HTMLButtonElement;
-  down.type = "button";
-  down.title = "Move down";
-  down.setAttribute("aria-label", `Move ${item.title} down`);
-  down.disabled = readOnly || index < 0 || index >= items.length - 1 || items[index + 1]!.important !== item.important;
-  down.onclick = () => void decisionChange({ type: "decision-move", key: item.key, dir: "down" }, "Order saved.");
-  if (item.taskId) {
-    const open = h("button", "small ghost", "Open") as HTMLButtonElement;
-    open.type = "button";
-    open.onclick = () => {
-      els.decisions.close();
-      void select(item.taskId!);
-    };
-    actions.append(open);
-  }
-  actions.append(up, down);
-  if (item.kind === "card") actions.append(decisionAnswerControls(item));
-  if (item.kind === "manual" && !readOnly) actions.append(decisionManualControls(item));
-  li.append(actions);
-  return li;
-}
-
-function decisionRecentNode(item: DecisionItem): HTMLElement {
-  const li = h("li", "dq-item dq-closed");
-  const head = h("div", "dq-head");
-  head.append(h("b", "dq-title", item.title), h("span", "dq-label", item.decision ? "decided" : "dismissed"));
-  li.append(head);
-  if (item.decision) li.append(h("p", "dq-detail", `You decided: ${item.decision}`));
-  else li.append(h("p", "dq-detail", "Dismissed without a recorded decision."));
-  li.append(h("div", "dq-meta", decisionWhen(item.updatedAt)));
-  return li;
-}
-
-/** Unsent answer/decision text survives a repaint keyed by queue item. */
-function decisionDrafts(): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const input of els.decisionsList.querySelectorAll<HTMLInputElement>("input[data-dq-key]")) {
-    const key = input.dataset.dqKey;
-    if (key && input.value) out.set(key, input.value);
-  }
-  return out;
-}
-
-function restoreDecisionDrafts(drafts: Map<string, string>): void {
-  if (!drafts.size) return;
-  for (const input of els.decisionsList.querySelectorAll<HTMLInputElement>("input[data-dq-key]")) {
-    const value = input.dataset.dqKey ? drafts.get(input.dataset.dqKey) : undefined;
-    if (value !== undefined) input.value = value;
-  }
-}
-
-/** An unsolicited refresh must not remove a focused input or steal focus from a button. */
-function decisionFocusInside(): boolean {
-  const active = document.activeElement;
-  return !!active && els.decisionsList.contains(active);
-}
-
-function renderDecisions(): void {
-  const view = state.decisions;
-  if (!view) return;
-  decisionsRenderPending = false;
-  const drafts = decisionDrafts();
-  const keep = els.decisionsBody.scrollTop;
-  els.decisionsList.replaceChildren(...(view.items.length ? view.items.map((item) => decisionItemNode(item, view.items)) : [h("li", "hint", "Nothing is waiting for you.")]));
-  restoreDecisionDrafts(drafts);
-  els.decisionsBody.scrollTop = keep;
-  els.decisionsRecentWrap.hidden = !view.recent.length;
-  els.decisionsRecent.replaceChildren(...view.recent.map(decisionRecentNode));
-  const readOnly = !canWriteDecisions();
-  els.decisionAddWrap.hidden = readOnly;
-  const notes = [view.truncated ? "The queue scan is capped (200 open cards, 300 waiting tasks, 500 open manual decisions); some older items are not shown here." : null, readOnly ? "This device can read the queue and answer questions or approvals, but cannot reorder, add, or close decisions." : null].filter((s): s is string => !!s);
-  els.decisionsMsg.textContent = notes.join(" ");
-}
-
 function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | null, usage: UsageView | null, sourcesUnavailable = false): HTMLElement[] {
   const sources: SourceRef[] = view?.sources ?? [];
   const srcState = sourceState(view, sourcesUnavailable);
@@ -3613,7 +3703,7 @@ function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | n
   if (b.needs.length) {
     const queue = h("button", "small ghost", "Open decision queue") as HTMLButtonElement;
     queue.type = "button";
-    queue.onclick = openDecisions;
+    queue.onclick = decisionsUi.open;
     out.push(section(`Needs you (${b.needs.length})`, list(b.needs.map(needNode), "bd-needs"), h("p", "hint", "The queue order and stars are yours; they are never sent to a model or counted as evidence."), state.meta?.capabilities?.decisions ? queue : null));
   }
   const result = root?.result?.replace(/<verdict>[\s\S]*?<\/verdict>/g, "").trim();
@@ -3632,7 +3722,19 @@ function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | n
     }
     out.push(section("Answer", body, more));
   }
-  if (cites) out.push(renderCitations(cites));
+  const citationsRelevant = Boolean(
+    root?.web ||
+      root?.meta?.research === "1" ||
+      root?.contract?.acceptance?.some((c) => c.kind === "citations" || c.kind === "retrieval" || c.kind === "support") ||
+      (cites && cites.cited > 0),
+  );
+  if (cites && citationsRelevant) {
+    out.push(renderCitations(cites));
+  } else if (cites && isDevMode()) {
+    const det = h("details", "bd-collapse");
+    det.append(h("summary", "", t("citationsCollapsed")), renderCitations(cites));
+    out.push(det);
+  }
   const src = h("div", "bd-src");
   if (sources.length) {
     src.append(list(sources.slice(0, 100).map(sourceNode), "src-list"));
@@ -3800,6 +3902,8 @@ function eventNode(se: StoredEvent): HTMLElement | null {
       li.append(h("b", "", ev.decision), document.createTextNode(` ${ev.reason}${ev.source !== "file" ? `  · from ${ev.source}` : ""}`));
       return li;
     }
+    case "keywords":
+      return h("li", "ev-meta", `${ev.source === "chair" ? "Chair" : "Worker"} indexed topic terms: ${ev.terms.join(", ")}`);
     case "check":
       return h("li", `ev-check ${ev.ok ? "ok" : "bad"}`, `${ev.ok ? "✓" : "✗"} check ${ev.checkId} (${ev.check}): ${ev.detail}`);
     case "handoff": {
@@ -4069,7 +4173,7 @@ function onMessage(m: BusMessage): void {
       // A status or child-lifecycle change can alter the roster, the needs queue and the parts.
       if (state.detail && rootId(m.task.id) === rootId(state.detail.task.id)) refreshTeam();
       // A task entering or leaving a waiting state changes the conversation-wide queue.
-      refreshDecisions();
+      decisionsUi.refresh();
       return;
     case "event": {
       track(m.taskId, m.event);
@@ -4100,10 +4204,10 @@ function onMessage(m: BusMessage): void {
     case "card":
       upsertCard(m.card);
       if (state.detail && m.card.taskId && rootId(m.card.taskId) === rootId(state.detail.task.id)) refreshTeam();
-      refreshDecisions();
+      decisionsUi.refresh();
       return;
     case "decisions":
-      refreshDecisions();
+      decisionsUi.refresh();
       if (state.detail) refreshTeam();
       return;
     case "note":
@@ -4197,6 +4301,19 @@ function refreshDetail(): Promise<void> {
 }
 
 let source: EventSource | null = null;
+const decisionsUi = initDecisions({
+  els,
+  state,
+  h,
+  api,
+  send,
+  clock,
+  toast,
+  isStreamOpen: () => source?.readyState === EventSource.OPEN,
+  refreshTeam,
+  upsertCard,
+  select,
+});
 let missedWhileDown = false;
 let reconnectTimer: Timer | undefined;
 let rechecking = false;
@@ -4296,7 +4413,7 @@ async function resync(): Promise<boolean> {
     }
     renderList();
     renderThread();
-    refreshDecisions();
+    decisionsUi.refresh();
     if (state.selected) {
       renderHead();
       updateComposer();
@@ -4338,8 +4455,8 @@ function connect(): void {
     clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
   }
-  const t = token();
-  const es = new EventSource(`/v1/stream?cursor=${state.lastThread}${t ? `&token=${encodeURIComponent(t)}` : ""}`);
+  const tok = token();
+  const es = new EventSource(apiUrl(`/v1/stream?cursor=${state.lastThread}${tok ? `&token=${encodeURIComponent(tok)}` : ""}`));
   source = es;
   es.onopen = () => {
     if (source !== es) return;
@@ -4423,599 +4540,88 @@ async function renderDevices(): Promise<void> {
 
 initWatches({ els, state, h, api, safeHttpUrl, setPanelError, openConversation });
 
-// ── saved sources ────────────────────────────────────────────────────────
+initLibrary({ els, state, h, api, authFetch, setPanelError, safeHttpUrl, k, openConversation, rootId });
+els.libraryImportBtn.onclick = () => {
+  els.library.close();
+  els.paperBtn.click();
+};
 
-let libraryFilterTimer: ReturnType<typeof setTimeout> | undefined;
-let libraryRenderSeq = 0;
-let libraryLookupSeq = 0;
+// ── remote host connection (mobile / standalone desktop) ─────────────────
 
-function libraryStatusText(item: SavedSource): string {
-  switch (item.status) {
-    case "reachable":
-      return item.httpStatus !== null ? `reachable ${item.httpStatus}` : "reachable";
-    case "unreadable":
-      return "reachable · no readable text";
-    case "blocked":
-      return "blocked by policy";
-    case "failed":
-      return item.httpStatus !== null ? `failed ${item.httpStatus}` : "failed";
-    default:
-      return "not checked";
-  }
+function showHostConnect(): void {
+  els.hostUrl.value = serverBase();
+  els.hostCode.value = "";
+  if (!els.hostDevice.value) els.hostDevice.value = isNativeShell() ? "VicBot Mobile" : navigator.platform || "Browser";
+  els.hostConnectMsg.textContent = "";
+  els.hostConnectClear.hidden = isNativeShell() || !serverBase();
+  if (!els.hostConnect.open) els.hostConnect.showModal();
 }
 
-function libraryOriginText(item: SavedSource): string {
-  const how =
-    item.origin === "cited"
-      ? "cited in an answer"
-      : item.origin === "reported"
-        ? "reported fetch (unverified)"
-        : item.origin === "observed"
-          ? "seen in the source ledger"
-          : "saved manually";
-  const detail = item.originDetail && item.originDetail.toLowerCase() !== how.toLowerCase() ? item.originDetail : null;
-  return [how, item.rootId ? `from #${item.rootId}` : null, detail].filter(Boolean).join(" · ");
-}
-
-function libraryProviderLabel(provider: PaperCandidate["provider"]): string {
-  return provider === "openalex" ? "OpenAlex" : provider === "crossref" ? "Crossref" : "Direct URL";
-}
-
-function libraryInterpretation(parsed: PaperLookupParsed): string {
-  switch (parsed.kind) {
-    case "doi":
-      return `DOI ${parsed.doi}`;
-    case "url":
-      return "A public URL; no catalog request was made";
-    case "title":
-      return parsed.author ? `Title search: “${parsed.title}” by ${parsed.author}` : `Title search: “${parsed.title}”`;
-    case "author":
-      return `Works by ${parsed.author}${parsed.year ? ` in ${parsed.year}` : ""}`;
-    default:
-      return `Topic search: “${parsed.topic ?? ""}”${parsed.year ? ` (${parsed.year})` : ""}`;
-  }
-}
-
-function resetLibraryFindButton(): void {
-  const scope = state.meta?.you.scope ?? "notify";
-  els.librarySearch.disabled = false;
-  els.librarySearch.textContent = scope === "full" ? "Find paper" : "Find link";
-  els.librarySearch.title =
-    scope === "full" ? "Look up a DOI, title, author, topic or URL" : "A pasted URL resolves locally; DOI and text lookup need a full-scope device.";
-}
-
-function clearLibraryLookup(): void {
-  libraryLookupSeq += 1;
-  state.libraryLookup = null;
-  els.libraryCandidates.replaceChildren();
-  els.libraryInterpret.hidden = true;
-  els.libraryInterpret.textContent = "";
-}
-
-function libraryCandidateNode(candidate: PaperCandidate, result: PaperLookupResult): HTMLElement {
-  const card = h("article", "lib-candidate");
-  const head = h("div", "lib-cand-head");
-  const href = safeHttpUrl(candidate.url);
-  if (href) {
-    const a = h("a", "lib-cand-title", candidate.title);
-    a.href = href;
-    a.target = "_blank";
-    a.rel = "noreferrer noopener";
-    head.append(a);
-  } else head.append(h("span", "lib-cand-title", candidate.title));
-  if (result.exact) head.append(h("span", "lib-cand-badge exact", candidate.match === "doi" ? "Exact DOI" : "Direct link"));
-  head.append(h("span", "lib-cand-badge", libraryProviderLabel(candidate.provider)));
-  if (candidate.savedId) head.append(h("span", "lib-cand-badge saved", "Saved"));
-  card.append(head);
-
-  const citation = [
-    candidate.authors.length
-      ? `${candidate.authors.slice(0, 3).join(", ")}${candidate.authors.length > 3 ? " et al." : ""}`
-      : null,
-    candidate.year ? String(candidate.year) : null,
-    candidate.venue,
-  ].filter((x): x is string => !!x);
-  if (citation.length) card.append(h("p", "lib-cand-meta", citation.join(" · ")));
-  if (candidate.doi) card.append(h("code", "lib-cand-doi", `doi:${candidate.doi}`));
-
-  const actions = h("div", "lib-btns");
-  const scope = state.meta?.you.scope ?? "notify";
-  if (scope !== "notify" && !candidate.savedId) {
-    const save = h("button", "small primary", "Save to library");
-    save.type = "button";
-    save.onclick = () => void saveCandidate(candidate);
-    actions.append(save);
-  }
-  if (candidate.savedId) actions.append(h("span", "hint", "Already in your library."));
-  else if (scope === "notify") actions.append(h("span", "hint", "Read-only device."));
-  if (actions.childElementCount) card.append(actions);
-  return card;
-}
-
-function renderLibraryLookup(result: PaperLookupResult): void {
-  state.libraryLookup = result;
-  els.libraryInterpret.hidden = false;
-  const kind = result.exact
-    ? result.parsed.kind === "url"
-      ? "direct link"
-      : "exact identifier"
-    : result.candidates.length === 1
-      ? "best match — confirm before saving"
-      : "candidate matches — confirm before saving";
-  els.libraryInterpret.textContent = `${libraryInterpretation(result.parsed)} · ${kind}`;
-  const nodes = result.candidates.map((candidate) => libraryCandidateNode(candidate, result));
-  if (result.note) nodes.push(h("p", "hint lib-cand-note", result.note));
-  if (!result.candidates.length && !result.note) nodes.push(h("p", "hint lib-cand-note", "No matching paper was found."));
-  els.libraryCandidates.replaceChildren(...nodes);
-}
-
-async function findLibrary(): Promise<void> {
-  const query = els.libraryQ.value.trim();
-  if (!query) {
-    els.libraryMsg.textContent = "Enter a DOI, title, author, topic or public URL.";
-    els.libraryQ.focus();
+els.hostBtn.onclick = showHostConnect;
+els.hostConnectClose.onclick = () => els.hostConnect.close();
+els.hostConnectClear.onclick = async () => {
+  localStorage.removeItem(SERVER_URL_KEY);
+  els.hostConnect.close();
+  await boot();
+};
+els.hostConnectGo.onclick = async () => {
+  els.hostConnectMsg.textContent = t("hostStatusTesting");
+  let base: string;
+  try {
+    base = normalizeServerUrl(els.hostUrl.value);
+    if (!base) throw new Error(t("hostUrlPlaceholder"));
+  } catch (err) {
+    els.hostConnectMsg.textContent = (err as Error).message;
     return;
   }
-  const seq = ++libraryLookupSeq;
-  els.librarySearch.disabled = true;
-  els.librarySearch.textContent = "Finding…";
-  els.libraryMsg.textContent = "Looking up the paper…";
+  const code = els.hostCode.value.trim();
+  const deviceName = els.hostDevice.value.trim() || "VicBot Client";
   try {
-    const result = await api<PaperLookupResult>("/v1/library/lookup", { query });
-    if (seq !== libraryLookupSeq) return;
-    renderLibraryLookup(result);
-    const allSaved = result.candidates.length > 0 && result.candidates.every((candidate) => candidate.savedId);
-    els.libraryMsg.textContent = result.candidates.length
-      ? allSaved
-        ? "Already in your library."
-        : result.exact
-          ? "Exact identifier found. Save it to the library."
-          : "Confirm this is the paper you meant before saving."
-      : result.note ?? "No matching paper was found.";
-  } catch (err) {
-    if (seq !== libraryLookupSeq) return;
-    state.libraryLookup = null;
-    els.libraryCandidates.replaceChildren();
-    els.libraryInterpret.hidden = true;
-    setPanelError(els.libraryMsg, err);
-  } finally {
-    if (seq === libraryLookupSeq) resetLibraryFindButton();
-  }
-}
-
-async function saveCandidate(candidate: PaperCandidate): Promise<void> {
-  if ((state.meta?.you.scope ?? "notify") === "notify") return;
-  els.libraryMsg.textContent = "Saving…";
-  try {
-    const r = await api<{ item: SavedSource; created: boolean; mergedBy?: "url" | "doi" }>("/v1/library", {
-      url: candidate.url,
-      ...(candidate.provider === "url" ? {} : { title: candidate.title, metadataSource: candidate.provider }),
-      authors: candidate.authors,
-      year: candidate.year,
-      venue: candidate.venue,
-      doi: candidate.doi,
-      origin: "manual",
-      originDetail: candidate.provider === "url" ? "Saved from a pasted URL" : `Found via ${libraryProviderLabel(candidate.provider)} lookup`,
-    });
-    if (state.libraryLookup) {
-      const current = state.libraryLookup;
-      const candidates = current.candidates.map((c) =>
-        c.url === candidate.url || (candidate.doi && c.doi === candidate.doi) ? { ...c, savedId: r.item.id } : c,
-      );
-      renderLibraryLookup({ ...current, candidates });
+    if (code) {
+      const pairRes = await fetch(`${base}/v1/devices/pair`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ code, name: deviceName }),
+      });
+      const pairData = (await pairRes.json().catch(() => ({}))) as { token?: string; error?: string };
+      if (!pairRes.ok || !pairData.token) throw new Error(pairData.error ?? pairRes.statusText);
+      localStorage.setItem("vicbot.token", pairData.token);
+      localStorage.setItem(SERVER_URL_KEY, base);
+      els.hostConnectMsg.textContent = t("hostStatusOk");
+      els.hostConnect.close();
+      await boot();
+      return;
     }
-    await renderLibrary();
-    els.libraryMsg.textContent = r.created
-      ? `Saved “${r.item.title ?? r.item.url}”.`
-      : r.mergedBy === "doi"
-        ? `Already saved under the same DOI: “${r.item.title ?? r.item.url}”.`
-        : "Already saved; merged the fields.";
-  } catch (err) {
-    setPanelError(els.libraryMsg, err);
-  }
-}
-
-function resetLibraryForm(): void {
-  state.libraryEditing = null;
-  els.libraryUrl.value = "";
-  els.libraryTitle.value = "";
-  els.libraryNote.value = "";
-  els.libraryTagsInput.value = "";
-  els.libraryAuthors.value = "";
-  els.libraryYear.value = "";
-  els.libraryVenue.value = "";
-  els.libraryDoi.value = "";
-  els.libraryForm.hidden = true;
-  els.librarySave.textContent = "Save changes";
-  els.libraryCancelEdit.hidden = true;
-}
-
-function editLibrary(item: SavedSource): void {
-  state.libraryEditing = item.id;
-  els.libraryUrl.value = item.url;
-  els.libraryTitle.value = item.title ?? "";
-  els.libraryNote.value = item.note;
-  els.libraryTagsInput.value = item.tags.join(", ");
-  els.libraryAuthors.value = (item.authors ?? []).join("; ");
-  els.libraryYear.value = item.year ? String(item.year) : "";
-  els.libraryVenue.value = item.venue ?? "";
-  els.libraryDoi.value = item.doi ?? "";
-  els.libraryForm.hidden = false;
-  els.librarySave.textContent = "Save changes";
-  els.libraryCancelEdit.hidden = false;
-  els.libraryTitle.focus();
-  els.libraryForm.scrollIntoView({ block: "nearest" });
-}
-
-function libraryNode(item: SavedSource): HTMLElement {
-  const li = h("li", "lib-item");
-  const head = h("div", "lib-head");
-  const href = safeHttpUrl(item.url);
-  const title = item.title?.trim() || item.url;
-  if (href) {
-    const a = h("a", "lib-title", title);
-    a.href = href;
-    a.target = "_blank";
-    a.rel = "noreferrer noopener";
-    head.append(a);
-  } else head.append(h("span", "lib-title", title));
-  head.append(h("span", `lib-status ${item.status}`, libraryStatusText(item)));
-  li.append(head);
-
-  const citation = [
-    item.authors?.length
-      ? `${item.authors.slice(0, 3).join(", ")}${item.authors.length > 3 ? " et al." : ""}`
-      : null,
-    item.year ? String(item.year) : null,
-    item.venue,
-  ].filter((x): x is string => !!x);
-  if (citation.length) li.append(h("p", "lib-cite", citation.join(" · ")));
-
-  const meta = h("div", "lib-meta");
-  meta.append(h("span", "lib-host", new URL(item.url).hostname));
-  for (const tag of item.tags) {
-    const b = h("button", "tag", `#${tag}`);
-    b.type = "button";
-    b.onclick = () => {
-      state.libraryTag = tag;
-      void refreshLibrary();
-    };
-    meta.append(b);
-  }
-  meta.append(h("span", "lib-prov", libraryOriginText(item)));
-  li.append(meta);
-  if (item.note) li.append(h("p", "lib-note", item.note));
-
-  const detail = h("div", "lib-detail");
-  if (item.doi) detail.append(h("code", "lib-doi", `doi:${item.doi}`));
-  detail.append(h("code", "lib-url", item.url));
-  if (item.checkedAt) {
-    const bits = [
-      `checked ${new Date(item.checkedAt).toLocaleString()}`,
-      item.httpStatus !== null ? `HTTP ${item.httpStatus}` : null,
-      item.contentType,
-      item.bytes ? `${k(item.bytes)} B` : null,
-    ].filter(Boolean);
-    detail.append(h("span", "", bits.join(" · ")));
-  }
-  const httpError = item.httpStatus !== null ? `HTTP ${item.httpStatus}` : "";
-  if (item.checkError && item.checkError !== httpError) detail.append(h("span", "lib-err", item.checkError));
-  li.append(detail);
-
-  const scope = state.meta?.you.scope ?? "notify";
-  const actions = h("div", "lib-btns");
-  if (scope !== "notify") {
-    const edit = h("button", "ghost small", "Edit");
-    edit.type = "button";
-    edit.onclick = () => editLibrary(item);
-    const remove = h("button", "ghost small danger", "Remove");
-    remove.type = "button";
-    remove.onclick = () => void removeLibrary(item);
-    actions.append(edit, remove);
-  }
-  if (scope === "full") {
-    const check = h("button", "small", item.status === "unchecked" ? "Check link" : "Check again");
-    check.type = "button";
-    check.title = "Fetch once with the guarded fetcher; stores the result, not the page.";
-    check.onclick = () => void checkSaved(item, check);
-    actions.append(check);
-  }
-  if (actions.childElementCount) li.append(actions);
-  return li;
-}
-
-async function renderLibrary(): Promise<void> {
-  const seq = ++libraryRenderSeq;
-  const params = new URLSearchParams();
-  const q = els.libraryQ.value.trim();
-  if (q) params.set("q", q);
-  if (state.libraryTag) params.set("tag", state.libraryTag);
-  const view = await api<LibraryView>(`/v1/library?${params.toString()}`);
-  if (seq !== libraryRenderSeq) return;
-  state.library = view;
-  const scope = state.meta?.you.scope ?? "notify";
-  els.librarySearch.hidden = scope === "notify";
-  els.libraryQ.placeholder =
-    scope === "full" ? "DOI, title, author, topic or public URL" : "Paste a public URL, or search saved sources";
-  resetLibraryFindButton();
-  if (scope === "notify" || !state.libraryEditing) els.libraryForm.hidden = true;
-
-  const chips: HTMLElement[] = [];
-  if (state.libraryTag) {
-    const clear = h("button", "tag on", `#${state.libraryTag} ✕`);
-    clear.type = "button";
-    clear.title = "Clear the tag filter";
-    clear.onclick = () => {
-      state.libraryTag = null;
-      void refreshLibrary();
-    };
-    chips.push(clear);
-  }
-  for (const t of view.tags) {
-    if (t.tag === state.libraryTag) continue;
-    const b = h("button", "tag", `#${t.tag} · ${t.count}`);
-    b.type = "button";
-    b.onclick = () => {
-      state.libraryTag = t.tag;
-      void refreshLibrary();
-    };
-    chips.push(b);
-  }
-  els.libraryTags.replaceChildren(...chips);
-
-  if (view.items.length) {
-    const shown = view.items.slice(0, 200);
-    els.libraryList.replaceChildren(...shown.map(libraryNode));
-    if (view.items.length > shown.length)
-      els.libraryList.append(h("li", "lib-empty", `Showing the first ${shown.length} of ${view.items.length} matches. Search or pick a tag to narrow; export carries the whole library.`));
-  } else
-    els.libraryList.replaceChildren(
-      h(
-        "li",
-        "lib-empty",
-        view.total
-          ? "No saved sources match this search."
-          : "No saved sources yet. Paste a URL or enter a DOI, title, author or topic above and choose Find paper.",
-      ),
-    );
-
-  const filtered = Boolean(q || state.libraryTag);
-  const count = filtered ? `${view.matched} of ${view.total} saved` : `${view.total} saved`;
-  els.libraryMsg.textContent = `${count}${view.total >= view.cap ? ` · full at ${view.cap}` : ""}`;
-}
-
-async function refreshLibrary(): Promise<void> {
-  try {
-    await renderLibrary();
-  } catch (err) {
-    setPanelError(els.libraryMsg, err);
-  }
-}
-
-async function checkSaved(item: SavedSource, button: HTMLButtonElement): Promise<void> {
-  button.disabled = true;
-  button.textContent = "Checking…";
-  els.libraryMsg.textContent = "Fetching once with the guarded fetcher. Only the result is stored.";
-  try {
-    const r = await api<SavedSource>(`/v1/library/${item.id}/check`, {});
-    await renderLibrary();
-    const httpError = r.httpStatus !== null ? `HTTP ${r.httpStatus}` : "";
-    els.libraryMsg.textContent = `${libraryStatusText(r)}${r.checkError && r.checkError !== httpError ? ` · ${r.checkError}` : ""}. Reachability is not support.`;
-  } catch (err) {
-    setPanelError(els.libraryMsg, err);
-    button.disabled = false;
-    button.textContent = item.status === "unchecked" ? "Check link" : "Check again";
-  }
-}
-
-async function removeLibrary(item: SavedSource): Promise<void> {
-  if (!window.confirm(`Remove “${item.title ?? item.url}” from the saved library?`)) return;
-  try {
-    await api(`/v1/library/${item.id}/delete`, {});
-    if (state.libraryEditing === item.id) resetLibraryForm();
-    await renderLibrary();
-    els.libraryMsg.textContent = "Removed from the library.";
-  } catch (err) {
-    setPanelError(els.libraryMsg, err);
-  }
-}
-
-async function saveLibraryForm(): Promise<void> {
-  if ((state.meta?.you.scope ?? "notify") === "notify" || !state.libraryEditing) return;
-  const tags = els.libraryTagsInput.value
-    .split(",")
-    .map((t) => t.trim())
-    .filter(Boolean);
-  const authors = els.libraryAuthors.value
-    .split(";")
-    .map((a) => a.trim())
-    .filter(Boolean);
-  const year = els.libraryYear.value.trim();
-  const venue = els.libraryVenue.value.trim();
-  const doi = els.libraryDoi.value.trim();
-  els.libraryMsg.textContent = "Saving…";
-  try {
-    await api<SavedSource>(`/v1/library/${state.libraryEditing}/update`, {
-      title: els.libraryTitle.value,
-      note: els.libraryNote.value,
-      tags,
-      authors,
-      year: year || null,
-      venue: venue || null,
-      doi: doi || null,
-    });
-    resetLibraryForm();
-    await renderLibrary();
-    els.libraryMsg.textContent = "Saved changes.";
-  } catch (err) {
-    setPanelError(els.libraryMsg, err);
-  }
-}
-
-async function downloadLibrary(format: "bibtex" | "ris"): Promise<void> {
-  try {
-    const res = await authFetch(`/v1/library/export?format=${format}`);
-    const body = await res.text();
-    if (!res.ok) {
-      let message = res.statusText;
-      try {
-        message = (JSON.parse(body) as { error?: string }).error ?? message;
-      } catch {}
-      throw new Error(message);
+    const headers: Record<string, string> = {};
+    const existing = token();
+    if (existing) headers.authorization = `Bearer ${existing}`;
+    const probe = await fetch(`${base}/v1/meta`, { headers });
+    if (probe.status === 401) {
+      localStorage.setItem(SERVER_URL_KEY, base);
+      els.hostConnectMsg.textContent = t("hostStatusNeedPair");
+      els.hostCode.focus();
+      return;
     }
-    const ext = format === "ris" ? "ris" : "bib";
-    const url = URL.createObjectURL(new Blob([body], { type: format === "ris" ? "application/x-research-info-systems" : "application/x-bibtex" }));
-    const a = h("a");
-    a.href = url;
-    a.download = `vicbot-library.${ext}`;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    els.libraryMsg.textContent = `Exported .${ext}.`;
+    if (!probe.ok) throw new Error(`HTTP ${probe.status}`);
+    localStorage.setItem(SERVER_URL_KEY, base);
+    els.hostConnectMsg.textContent = t("hostStatusOk");
+    els.hostConnect.close();
+    await boot();
   } catch (err) {
-    setPanelError(els.libraryMsg, err);
-  }
-}
-
-els.libraryBtn.onclick = () => {
-  resetLibraryForm();
-  clearLibraryLookup();
-  els.libraryQ.value = "";
-  state.libraryTag = null;
-  els.libraryMsg.textContent = "";
-  els.library.showModal();
-  void refreshLibrary();
-};
-els.libraryFormEl.onsubmit = (e) => e.preventDefault();
-els.librarySearch.onclick = () => void findLibrary();
-els.libraryQ.oninput = () => {
-  clearLibraryLookup();
-  resetLibraryFindButton();
-  els.libraryMsg.textContent = "";
-  clearTimeout(libraryFilterTimer);
-  libraryFilterTimer = setTimeout(() => void refreshLibrary(), 220);
-};
-els.libraryQ.onkeydown = (e) => {
-  if (e.key === "Enter") {
-    e.preventDefault();
-    void findLibrary();
-  }
-};
-els.librarySave.onclick = () => void saveLibraryForm();
-els.libraryCancelEdit.onclick = resetLibraryForm;
-els.libraryExportBib.onclick = () => void downloadLibrary("bibtex");
-els.libraryExportRis.onclick = () => void downloadLibrary("ris");
-els.libraryClose.onclick = () => els.library.close();
-
-interface PaperIntakeView {
-  item: SavedSource;
-  created: boolean;
-  alreadySaved: boolean;
-  lookupNote: string | null;
-  matches: { item: SavedSource; why: string[]; excerpt: string }[];
-  notes: { note: { key: string; subject: string; text: string }; why: string[]; excerpt: string; ord: number; chunks: number }[];
-  task: Task | null;
-  article?: { url: string; title: string | null; excerpt: string; paperUrl: string | null; fetched: boolean; note: string | null } | null;
-  paperFound?: boolean;
-}
-
-function renderPaperIntake(r: PaperIntakeView): void {
-  const nodes: HTMLElement[] = [];
-  const head = h("div", "paper-saved");
-  head.append(h("strong", "", r.item.title ?? r.item.url));
-  head.append(h("div", "hint", `${r.created ? "saved as a new record" : "already saved; existing note kept"} · ${r.item.id} · ${r.item.url}`));
-  if (r.article) {
-    head.append(h("div", "hint", `WeChat article: ${r.article.url}`));
-    if (!r.article.fetched) head.append(h("div", "hint", `Article read: ${r.article.note ?? "could not read the article"}`));
-    if (r.paperFound === false) head.append(h("div", "hint", "No paper link found in the article; the article was saved without a briefing."));
-  }
-  if (r.lookupNote) head.append(h("div", "hint", r.lookupNote));
-  nodes.push(head);
-
-  nodes.push(h("h4", "", r.matches.length ? `${r.matches.length} related saved record${r.matches.length === 1 ? "" : "s"}` : "No related saved records"));
-  if (r.matches.length) {
-    for (const m of r.matches) {
-      const row = h("div", "paper-match");
-      row.append(h("div", "paper-match-title", m.item.title ?? m.item.url));
-      row.append(h("div", "hint", `Why recalled: ${m.why.join("; ")}`));
-      if (m.excerpt) row.append(h("blockquote", "paper-excerpt", m.excerpt));
-      nodes.push(row);
-    }
-  } else nodes.push(h("p", "hint", "No saved record shares a title, author, tag, venue or distinctive term with this paper. The library only holds what you saved."));
-
-  if (r.notes.length) {
-    nodes.push(h("h4", "", `${r.notes.length} related memory note${r.notes.length === 1 ? "" : "s"}`));
-    for (const n of r.notes) {
-      const row = h("div", "paper-match");
-      const position = n.chunks > 0 ? ` · chunk ${n.ord + 1}/${n.chunks}` : "";
-      row.append(h("div", "paper-match-title", `${n.note.key} [${n.note.subject}]${position}`));
-      row.append(h("div", "hint", `Why recalled: ${n.why.join("; ")}`));
-      row.append(h("blockquote", "paper-excerpt", n.excerpt));
-      nodes.push(row);
-    }
-  }
-
-  if (r.task) {
-    const row = h("div", "row paper-task");
-    row.append(h("span", "hint", `Briefing ${r.task.id} started.`));
-    const open = h("button", "small primary", "Open briefing");
-    open.type = "button";
-    open.onclick = () => {
-      els.paper.close();
-      openConversation(rootId(r.task!.id));
-    };
-    row.append(open);
-    nodes.push(row);
-  }
-  els.paperResult.replaceChildren(...nodes);
-}
-
-async function runPaperInbox(brief: boolean): Promise<void> {
-  const text = els.paperText.value.trim();
-  if (!text) {
-    els.paperMsg.textContent = "Paste the forwarded post first.";
-    els.paperText.focus();
-    return;
-  }
-  if (els.paperBrief.disabled || els.paperSaveOnly.disabled) return;
-  els.paperBrief.disabled = true;
-  els.paperSaveOnly.disabled = true;
-  els.paperMsg.textContent = brief ? "Saving, recalling related records, and starting a briefing…" : "Saving and recalling related records…";
-  els.paperResult.replaceChildren();
-  try {
-    const r = await api<PaperIntakeView>("/v1/papers", { text, effort: els.paperEffort.value, brief });
-    els.paperMsg.textContent = r.created
-      ? "Saved as a new record."
-      : `Already saved; its existing note was kept. Your post was used for recall${r.task ? " and the briefing" : ""}.`;
-    els.paperText.value = "";
-    renderPaperIntake(r);
-    void refreshLibrary();
-  } catch (err) {
-    setPanelError(els.paperMsg, err);
-  } finally {
-    els.paperBrief.disabled = false;
-    els.paperSaveOnly.disabled = false;
-  }
-}
-
-els.paperBtn.onclick = () => {
-  els.paperMsg.textContent = "";
-  els.paperResult.replaceChildren();
-  els.paper.showModal();
-  els.paperText.focus();
-};
-els.paperFormEl.onsubmit = (e) => e.preventDefault();
-els.paperClose.onclick = () => els.paper.close();
-els.paperBrief.onclick = () => void runPaperInbox(true);
-els.paperSaveOnly.onclick = () => void runPaperInbox(false);
-els.paperText.onkeydown = (e) => {
-  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-    e.preventDefault();
-    void runPaperInbox(true);
+    els.hostConnectMsg.textContent = `${t("hostStatusErr")} (${(err as Error).message})`;
   }
 };
 
+onUiPrefsChange(() => {
+  applyStaticI18n();
+  renderHarnesses();
+  renderList();
+  renderHead();
+  renderThread(false);
+  updateComposer();
+  if (state.detail) renderDetail();
+});
+applyStaticI18n();
 els.devicesBtn.onclick = async () => {
   els.codeOut.textContent = "";
   els.devices.showModal();
@@ -5074,6 +4680,11 @@ els.input.oninput = () => {
   scheduleDraftSave();
 };
 els.targetClear.onclick = startFresh;
+els.relatedDismiss.onclick = () => {
+  state.relatedDismissedText = els.input.value.trim();
+  renderRelated();
+  els.input.focus();
+};
 els.quoteClear.onclick = () => setQuote(null);
 els.headDetails.onclick = () => state.view && select(state.view);
 seg(els.routeSeg, "route", (v) => ((state.route = v as Route | ""), preview(), scheduleDraftSave()));
@@ -5181,6 +4792,10 @@ setInterval(() => {
 }, 1000);
 
 async function boot(): Promise<void> {
+  if (isNativeShell() && !serverBase()) {
+    showHostConnect();
+    return;
+  }
   try {
     const [meta, tasks, thread, cards] = await Promise.all([api<Meta>("/v1/meta"), api<Task[]>("/v1/tasks"), api<ThreadRow[]>("/v1/thread"), api<Card[]>("/v1/cards")]);
     state.meta = meta;
@@ -5195,7 +4810,7 @@ async function boot(): Promise<void> {
       if (conv) state.touched.set(conv, Math.max(state.touched.get(conv) ?? 0, row.ts));
     }
     renderHarnesses();
-    if (meta.capabilities?.decisions) void loadDecisionsNow();
+    if (meta.capabilities?.decisions) void decisionsUi.load();
     loadDrafts(meta.you.device);
     const params = new URLSearchParams(location.search);
     const linkedTask = /^#(t[0-9a-f]{10})$/.exec(location.hash)?.[1] ?? params.get("task");
@@ -5216,6 +4831,20 @@ async function boot(): Promise<void> {
 }
 
 initMarket({ els, state, h, api, safeHttpUrl, setPanelError, preview, refreshTeam });
+const threadIndexUi = initThreadIndex({
+  thread: els.thread,
+  row: (id) => state.rows.get(id),
+  clock,
+  conversationLabel: (row) => {
+    if (!atHome()) return "";
+    const conv = convOf(row);
+    if (!conv) return "";
+    const title = state.tasks.get(conv)?.title;
+    return `#${conv}${title ? ` · ${title}` : ""}`;
+  },
+  jumpTo,
+});
+initPanelResize();
 
 // ── installable app ──────────────────────────────────────────────────────
 
@@ -5299,3 +4928,5 @@ void initOutbox();
 initFeedback({ $, h, api, panelErrorText });
 void registerShell();
 void boot();
+
+initShell();

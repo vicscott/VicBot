@@ -5,8 +5,11 @@ colleague, a link you saved to read later. Forward the post in one piece. VicBot
 as a durable library row, recalls what it already has that relates, and can start a briefing that
 works from those exact records. A forwarded WeChat article is not fetched by default: its card text
 is parsed for a DOI, arXiv id or publisher link, and an article with none is saved as a post without
-a paper briefing. `/read` or `VICBOT_WECHAT_READ_ARTICLES=1` opts into a best-effort page read; a
-paper link inside then becomes the paper.
+a paper briefing. The card's Chinese title, description, commentary and `#tags` are preserved even
+when the same text also contains the article URL. `/read`, `vic paper --read`, the Paper inbox's
+**Read WeChat page** checkbox, `read: true` on `POST /v1/papers`, or
+`VICBOT_WECHAT_READ_ARTICLES=1` opts into a best-effort page read; a paper link inside then becomes
+the paper.
 
 The point is not a summary. It is memory: the library and the long-term notes are the part a person
 cannot keep straight after a few hundred papers. Every recall here names why it matched and quotes
@@ -37,21 +40,20 @@ One action does three things:
 
 | The post contains | What happens |
 |---|---|
-| `https://arxiv.org/abs/2401.12345`, `arXiv:2401.12345` | The arXiv id is resolved through the catalog (full scope); the record keeps the arXiv id and the catalog identifier URL (usually `doi.org/10.48550/arxiv.…`). Without full scope the canonical `arxiv.org/abs/…` URL and the arXiv DOI are saved. |
+| `https://arxiv.org/abs/2401.12345`, `arXiv:2401.12345` | The arXiv id is resolved through the public catalog during this explicit paper intake; the record keeps the forwarded `arxiv.org/abs/…` URL and fills authors, year and venue when available. The stable arXiv DOI is stored for dedupe. |
 | `10.1038/s41586-020-2649-2`, `https://doi.org/…` | The DOI is looked up; the DOI URL is saved and the DOI is kept on the record. |
 | A publisher URL such as `https://www.nature.com/articles/…` | Saved directly from the URL, with the post's `Title:` line or a quoted title as the title hint. Works on a standard device. No catalog call. |
-| A public WeChat article card or `https://mp.weixin.qq.com/s/…` | The forwarded card text is parsed without fetching. With `/read` or `VICBOT_WECHAT_READ_ARTICLES=1`, the page is fetched best-effort (only that host); a DOI, arXiv id or publisher link found in it becomes the paper and the page excerpt is supplied as labeled, unverified context. With no paper link, the article itself is saved as a post and no paper briefing starts. |
+| A public WeChat article card or `https://mp.weixin.qq.com/s/…` | The forwarded card title, description, commentary and tags are parsed without fetching. With an explicit read opt-in, one page is fetched best-effort (only that host); a DOI, arXiv id or publisher link found in the HTML or `msg_source_url` becomes the paper, and the page excerpt is supplied as labeled, unverified context. The canonical article identity ignores `chksm`, `scene` and other share parameters, and a later read upgrades the existing card row rather than adding a second record. With no paper link, the article is saved as a post and no paper briefing starts. |
 | A post with a social link **and** a paper link | The paper link wins; the social link is ignored for identification. |
 | Only a social link (`x.com`, `bsky.app`, …) | Refused: it does not identify a paper. Paste the DOI, arXiv id or publisher URL. |
 | `#RAG #retrieval` | Saved as tags on the record and used as a recall signal. |
 
-The parser does no network call for an ordinary post. The one exception is an explicitly opted-in
-`mp.weixin.qq.com` page read (`/read` or `VICBOT_WECHAT_READ_ARTICLES=1`); redirects away from that
-host are refused. The opt-in matters: Tencent's `robots.txt` disallows crawlers. A catalog lookup
-happens only for a DOI or arXiv id, and only from a full-scope device; without full scope the
-identifier URL is still saved and the response says the lookup was skipped. A failed lookup never
-fails the intake: the record is saved with the identifier URL and the failure is reported as a
-lookup note.
+The parser does no page fetch for an ordinary post. The one body-fetch exception is an explicitly
+opted-in `mp.weixin.qq.com` page read; redirects away from that host are refused. The opt-in
+matters: Tencent's `robots.txt` disallows crawlers. A DOI or arXiv identifier is looked up in the
+public metadata catalogs as part of explicit paper intake, including a standard-scope WeChat,
+Telegram or `POST /v1/papers` request. A failed lookup never fails the intake: the record is saved
+with the identifier URL and the failure is reported as a lookup note.
 
 ## How recall decides
 
@@ -106,10 +108,10 @@ does not fetch the publisher page on save.
 
 ## Surfaces
 
-- **UI.** **Paper inbox** in the header. Paste the post, choose the briefing effort, then
-  **Save & brief** or **Save only**. The dialog shows the saved record, every recall reason and its
-  quoted note, and a link to the started briefing.
-- **CLI.** `vic paper "<post>" [--cwd dir] [--effort e] [--save-only]`.
+- **UI.** **Paper inbox** in the header. Paste the post, optionally check **Read WeChat page**,
+  choose the briefing effort, then **Save & brief** or **Save only**. The dialog shows the saved
+  record, every recall reason and its quoted note, and a link to the started briefing.
+- **CLI.** `vic paper "<post>" [--cwd dir] [--effort e] [--save-only] [--read]`.
 - **Telegram.** `/paper <post>` in an allowlisted private chat saves and briefs; reply `/paper` to a
   forwarded post, or use `/paper save <post>` for no briefing. The report arrives in that chat.
 - **WeChat.** An allowlisted OpenID can forward an article card, send `/read <article link>` to fetch
@@ -118,9 +120,9 @@ does not fetch the publisher page on save.
   and recall reasons; a final briefing report returns in chat only on a verified enterprise account
   with AppSecret and customer-service permission. A personal-subject account gets the passive reply
   and the report stays in VicBot. See [`docs/wechat.md`](wechat.md).
-- **API.** `POST /v1/papers` with `{ text, cwd?, effort?, brief? }`. Requires standard scope; a DOI
-  or arXiv catalog lookup additionally requires full scope, and without it the identifier URL is
-  saved with a lookup-skipped note. The response omits the internal prompt blocks. See
+- **API.** `POST /v1/papers` with `{ text, cwd?, effort?, brief?, read? }`. Requires standard
+  scope. `read: true` opts a WeChat URL into one page fetch; DOI and arXiv metadata lookup is part
+  of paper intake. The response omits the internal prompt blocks. See
   [`docs/api.md`](docs/api.md).
 
 Each intake writes a `paper.intake` ledger entry with the record id, whether it was new, the post

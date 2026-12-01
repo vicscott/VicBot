@@ -38,3 +38,24 @@ bunx wrangler d1 execute vicbot-telemetry --remote --command "SELECT * FROM runs
 ```
 
 The free Workers and D1 tiers cover this comfortably: one small request per install per day.
+
+## Self-hosting on a small Linux host
+
+`tencent.ts` is a Bun listener for a host without Cloudflare. It uses `bun:sqlite` and reuses
+`src/index.ts`, so the Worker and the self-hosted collector accept the same validated reports.
+
+```sh
+VICBOT_TELEMETRY_DB=/var/lib/vicbot-telemetry/telemetry.db \
+VICBOT_TELEMETRY_HOST=127.0.0.1 \
+VICBOT_TELEMETRY_PORT=8787 \
+ADMIN_TOKEN='a long random token' \
+bun telemetry/tencent.ts
+```
+
+Put Caddy or nginx in front of it and expose only `POST /v1/report`; keep `GET /v1/summary` behind
+the admin token and preferably reachable only over SSH or a private network. The provided
+`deploy/tencent/` files use this layout.
+
+The collector does not store client IP addresses. Reverse-proxy access logs may still contain them;
+disable or shorten those logs if that matters for your privacy policy. Without a public hostname,
+plain HTTP is a temporary deployment; add TLS before treating the endpoint as production.

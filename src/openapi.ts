@@ -91,7 +91,8 @@ const enums = {
   Shape: { type: "string", enum: ["single", "orchestrated", "designated"] },
   Trust: { type: "string", enum: ["read", "workspace", "full"] },
   Mode: { type: "string", enum: ["interactive", "unattended"] },
-  Role: { type: "string", enum: ["explore", "build", "operate", "verify", "chair", "tune"] },
+  Role: { type: "string", enum: ["explore", "build", "operate", "chat", "triage", "verify", "chair", "tune"] },
+  HarnessRole: { type: "string", enum: ["worker", "verify", "chair", "tune"] },
   Status: {
     type: "string",
     enum: ["needs_route", "queued", "working", "waiting_approval", "waiting_input", "waiting_child", "waiting_timer", "verifying", "done", "blocked", "failed", "cancelled"],
@@ -102,10 +103,10 @@ const enums = {
   VerdictSource: { type: "string", enum: ["file", "tag", "missing"] },
   SavedSourceStatus: { type: "string", enum: ["unchecked", "reachable", "unreadable", "blocked", "failed"] },
   SavedSourceOrigin: { type: "string", enum: ["manual", "observed", "reported", "cited"] },
-  PaperProvider: { type: "string", enum: ["openalex", "crossref"] },
-  PaperLookupKind: { type: "string", enum: ["doi", "url", "title", "author", "topic"] },
+  PaperProvider: { type: "string", enum: ["openalex", "crossref", "pubmed"] },
+  PaperLookupKind: { type: "string", enum: ["doi", "url", "title", "author", "topic", "keywords"] },
   AttachmentStatus: { type: "string", enum: ["pending", "ready", "empty", "failed"] },
-  MarketOrigin: { type: "string", enum: ["bundled", "local"] },
+  MarketOrigin: { type: "string", enum: ["bundled", "local", "remote"] },
   MarketToolKind: { type: "string", enum: ["library", "cli", "service", "dataset", "other"] },
   WatchCadence: { type: "string", enum: ["daily", "weekly"] },
   WatchDelivery: { type: "string", enum: ["none", "telegram"] },
@@ -156,7 +157,7 @@ const schemas: Record<string, unknown> = {
       problem: nullable({ type: "string" }),
       health: ref("HarnessHealth"),
       routes: arr(ref("Route")),
-      roles: arr(ref("Role")),
+      roles: arr(ref("HarnessRole")),
       capabilities: { type: "object", additionalProperties: true, description: "Declared by the harness manifest; for example whether it serves the web." },
       serves: arr({ type: "object", additionalProperties: true }),
     },
@@ -180,6 +181,14 @@ const schemas: Record<string, unknown> = {
           ),
           usage: boolean(),
           decisions: boolean(),
+          transcription: closedObject(
+            {
+              enabled: boolean("A transcription endpoint is configured; the microphone control should be shown."),
+              maxBytes: integer("Largest accepted recording."),
+              model: nullable({ type: "string", description: "Provider model name, or null when transcription is off." }),
+            },
+            ["enabled", "maxBytes", "model"],
+          ),
           snapshots: closedObject({ enabled: boolean("The daemon-wide default for newly created tasks; a task can still opt in or out.") }, ["enabled"]),
         },
         ["attachments", "usage", "decisions"],
@@ -424,6 +433,7 @@ const schemas: Record<string, unknown> = {
       route: ref("Route"),
       findings: arr(closedObject({ title: string(), severity: string(), evidence: string() }, ["title", "severity", "evidence"])),
       plan: arr(object({ key: string(), goal: string(), route: ref("Route"), effort: ref("Effort") }, ["key", "goal", "route", "effort"])),
+      keywords: arr(string("Bounded local topic terms for conversation framing; not instructions.")),
       policy: string(),
     },
     ["decision", "reason"],
@@ -516,6 +526,7 @@ const schemas: Record<string, unknown> = {
       closedObject({ kind: { const: "error" }, text: string() }, ["kind", "text"]),
       closedObject({ kind: { const: "limit" }, reason: { type: "string", enum: ["budget", "cost", "loop", "time", "usage", "auth"] }, text: string() }, ["kind", "reason", "text"]),
       closedObject({ kind: { const: "verdict" }, decision: ref("Decision"), reason: string(), source: ref("VerdictSource") }, ["kind", "decision", "reason", "source"]),
+      closedObject({ kind: { const: "keywords" }, terms: arr(string()), source: { type: "string", enum: ["worker", "chair"] } }, ["kind", "terms", "source"]),
       closedObject({ kind: { const: "check" }, checkId: string(), check: { type: "string", enum: ["cmd", "test", "file", "citations", "retrieval", "support", "judge", "human"] }, ok: boolean(), detail: string() }, ["kind", "checkId", "check", "ok", "detail"]),
       closedObject({ kind: { const: "handoff" }, phase: { type: "string", enum: ["asked", "accepted", "failed"] }, route: ref("Route"), taskId: string(), reason: string() }, ["kind", "phase", "reason"]),
       closedObject({ kind: { const: "steer" }, noteId: string(), text: string(), phase: { type: "string", enum: ["queued", "read", "withdrawn"] } }, ["kind", "noteId", "text", "phase"]),
@@ -552,6 +563,17 @@ const schemas: Record<string, unknown> = {
   Frame: closedObject(
     { decision: { type: "string", enum: ["continue", "new", "ack"] }, taskId: string(), reason: ref("FrameReason"), confidence: number(), alt: nullable({ type: "string" }), noteId: nullable({ type: "string" }) },
     ["decision", "taskId", "reason", "confidence", "alt", "noteId"],
+  ),
+  RelatedConversation: closedObject(
+    {
+      id: string("The conversation (root task) id."),
+      title: string(),
+      status: ref("Status"),
+      touched: integer("When the conversation last had a message in either direction."),
+      score: number("Relative topic-match strength from lexical overlap and the conversation's learned topic terms; not a literal term share. It is 1 for an explicit quote or mention and 0 for a recent follow-up."),
+      reason: { type: "string", enum: ["similar", "followup", "quote", "mention"] },
+    },
+    ["id", "title", "status", "touched", "score", "reason"],
   ),
   AttachmentRef: closedObject(
     {
@@ -609,16 +631,30 @@ const schemas: Record<string, unknown> = {
     },
     ["rowId", "ts", "author", "kind", "conversationId", "conversationTitle", "conversationStatus", "snippet"],
   ),
+  SearchLibraryHit: closedObject(
+    {
+      id: string(),
+      title: string(),
+      url: string(),
+      status: ref("SavedSourceStatus"),
+      tags: arr(string()),
+      updatedAt: integer(),
+      snippet: arr(ref("SearchSnippetPart")),
+    },
+    ["id", "title", "url", "status", "tags", "updatedAt", "snippet"],
+    "A matching saved source from the local Library. The snippet comes from saved metadata; page bodies are never stored or searched.",
+  ),
   SearchView: closedObject(
     {
       query: string(),
       limit: integer("The per-group result bound that was applied."),
       conversations: arr(ref("SearchConversationHit")),
       messages: arr(ref("SearchMessageHit")),
-      truncated: boolean("True when either group has more matches than the limit."),
+      library: arr(ref("SearchLibraryHit")),
+      truncated: boolean("True when any group has more matches than the limit."),
       note: nullable({ type: "string" }),
     },
-    ["query", "limit", "conversations", "messages", "truncated", "note"],
+    ["query", "limit", "conversations", "messages", "library", "truncated", "note"],
   ),
   ThreadContextView: closedObject(
     {
@@ -852,6 +888,7 @@ const schemas: Record<string, unknown> = {
     {
       id: string(),
       url: string(),
+      articleUrl: nullable({ type: "string", description: "Normalized WeChat article URL that led to this paper, when applicable." }),
       title: nullable({ type: "string" }),
       note: string(),
       tags: arr(string()),
@@ -884,6 +921,7 @@ const schemas: Record<string, unknown> = {
   SaveSourceInput: object(
     {
       url: string("Public http(s) URL. Normalized and used as a dedupe key."),
+      articleUrl: string("Optional normalized WeChat article URL that led to this source."),
       title: string(),
       note: string(),
       tags: arr(string()),
@@ -899,9 +937,9 @@ const schemas: Record<string, unknown> = {
     ["url"],
   ),
   SaveSourceResult: closedObject(
-    { item: ref("SavedSource"), created: boolean(), mergedBy: { type: "string", enum: ["url", "doi"] } },
+    { item: ref("SavedSource"), created: boolean(), mergedBy: { type: "string", enum: ["url", "doi", "article"] } },
     ["item", "created"],
-    "mergedBy is present only when an existing row was filled: url for a normalized-URL match, doi for an exact-DOI match.",
+    "mergedBy is present only when an existing row was filled: url for a normalized-URL match, doi for an exact-DOI match, article for the same forwarded WeChat article.",
   ),
   PaperIntakeInput: object(
     {
@@ -909,6 +947,7 @@ const schemas: Record<string, unknown> = {
       cwd: string("Working directory for the briefing task."),
       effort: { type: "string", enum: ["quick", "standard", "deep"] },
       brief: { type: "boolean", description: "Default true. false saves and recalls without starting a task." },
+      read: { type: "boolean", description: "Fetch one public mp.weixin.qq.com article page and look for a paper link. Default false; the account-wide VICBOT_WECHAT_READ_ARTICLES opt-in also applies." },
     },
     ["text"],
   ),
@@ -976,6 +1015,8 @@ const schemas: Record<string, unknown> = {
       title: string(),
       author: string(),
       topic: string(),
+      keywords: string(),
+      venue: string(),
       year: integer(),
     },
     ["kind"],
@@ -989,7 +1030,7 @@ const schemas: Record<string, unknown> = {
       venue: nullable({ type: "string" }),
       doi: nullable({ type: "string" }),
       kind: nullable({ type: "string" }),
-      provider: { type: "string", enum: ["openalex", "crossref", "url"] },
+      provider: { type: "string", enum: ["openalex", "crossref", "pubmed", "url"] },
       match: ref("PaperLookupKind"),
       savedId: nullable({ type: "string" }),
     },
@@ -998,15 +1039,15 @@ const schemas: Record<string, unknown> = {
   PaperLookupResult: closedObject(
     {
       parsed: ref("PaperLookupParsed"),
-      exact: boolean("True only for a DOI or direct URL. A title, author or topic is a search."),
+      exact: boolean("True only for a DOI or direct URL. A title, author, keyword phrase or topic is a search."),
       candidates: arr(ref("PaperCandidate")),
-      providers: arr({ type: "string", enum: ["openalex", "crossref", "url"] }),
+      providers: arr({ type: "string", enum: ["openalex", "crossref", "pubmed", "url"] }),
       fetchedAt: integer(),
       note: nullable({ type: "string" }),
     },
     ["parsed", "exact", "candidates", "providers", "fetchedAt", "note"],
   ),
-  LookupInput: closedObject({ query: string("DOI, arXiv id/URL, public URL, title, “title by author”, author, or topic:…") }, ["query"]),
+  LookupInput: closedObject({ query: string("DOI, arXiv id/URL, public URL, title, “title by author”, author, topic:…, or a PubMed-style keyword phrase with an optional trailing author and journal") }, ["query"]),
   UsageTotals: closedObject(
     {
       input: number(),
@@ -1391,13 +1432,16 @@ const schemas: Record<string, unknown> = {
       text: string(),
       research: boolean(),
       idea: boolean(),
+      triage: boolean(),
       /** The harness intake would select for this route, effort, shape and web need; null when none serves it. */
       harness: nullable(string()),
       frame: closedObject({ decision: { type: "string", enum: ["continue", "new", "ack"] }, taskId: string(), reason: ref("FrameReason"), confidence: number(), alt: nullable({ type: "string" }) }, ["decision", "taskId", "reason", "confidence", "alt"]),
+      /** Up to three conversations the Home composer can offer; the send target is first. */
+      related: arr(ref("RelatedConversation")),
       packs: arr(closedObject({ id: string(), name: string(), version: string(), skills: arr(string()) }, ["id", "name", "version", "skills"])),
       attachments: { oneOf: [closedObject({ count: integer(), names: arr(string()) }, ["count", "names"]), { type: "null" }] },
     },
-    ["route", "effort", "shape", "designated", "confidence", "reason", "web", "text", "research", "idea", "harness", "frame", "packs", "attachments"],
+    ["route", "effort", "shape", "designated", "confidence", "reason", "web", "text", "research", "idea", "harness", "frame", "related", "packs", "attachments"],
   ),
   Say: closedObject({ ts: integer(), from: string(), to: string(), text: string(), tone: { type: "string", enum: ["plain", "ok", "bad", "ask"] }, taskId: string() }, ["ts", "from", "to", "text", "tone", "taskId"]),
   RosterEntry: object(
@@ -1601,6 +1645,15 @@ const schemas: Record<string, unknown> = {
   ),
   MemorySearch: closedObject({ query: string(), hits: arr(ref("MemoryHit")), index: ref("MemoryIndex") }, ["query", "hits", "index"]),
   Removed: closedObject({ removed: boolean() }, ["removed"]),
+  Transcription: closedObject(
+    {
+      text: string("The recognized text. VicBot does not persist it; the client decides where to put it."),
+      model: string("The configured provider model."),
+      provider: string("The transcription endpoint host. No URL credentials or API key are returned."),
+    },
+    ["text", "model", "provider"],
+    "One speech-to-text result.",
+  ),
 };
 
 // WatchView is Watch plus change. Express the inheritance without relying on allOf in generated clients.
@@ -1789,9 +1842,9 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     response: { schema: arr(ref("ThreadRow")), description: "An array of ThreadRow." },
   },
   "GET /v1/search": {
-    summary: "Search conversations and messages locally",
+    summary: "Search conversations, messages and the Library locally",
     description:
-      "SQLite FTS5 with the trigram tokenizer over root conversations (title and goal) and message text. Every whitespace-separated term must match; up to 8 terms are used and the query is 2–200 characters. Terms of three or more characters match substrings through the index, including Chinese, Japanese and Korean character runs. A query containing a shorter term uses a bounded local substring scan instead, because the trigram index cannot match it; the `note` says so. Suppressed thread rows are excluded. Snippets are plain parts with a `hit` flag, never HTML. Read-only and open to paired devices.",
+      "SQLite FTS5 with the trigram tokenizer over root conversations (title and goal) and message text, plus a bounded local scan of saved Library metadata. Every whitespace-separated term must match each group; up to 8 terms are used and the query is 2–200 characters. Terms of three or more characters match substrings through the word index, including Chinese, Japanese and Korean character runs. A query containing a shorter term uses a bounded local substring scan instead, because the trigram index cannot match it; the `note` says so. Suppressed thread rows are excluded. Library results contain saved URLs and metadata only, never page bodies, and are bounded by the same `limit` as each other group. Snippets are plain parts with a `hit` flag, never HTML. Read-only and open to paired devices.",
     tag: "thread",
     query: [
       { name: "q", schema: { type: "string", minLength: 2, maxLength: 200 }, required: true, description: "Search terms." },
@@ -2034,7 +2087,7 @@ export const OPERATIONS: Record<string, OperationSpec> = {
   },
   "POST /v1/library/lookup": {
     summary: "Find a paper from one box",
-    description: "Parses a DOI, arXiv id/URL, public URL, title, “title by author”, author or `topic:` query. A DOI or direct URL is exact; everything else returns at most three ranked candidates. Nothing is saved. A pasted public URL that is not a DOI or arXiv link is resolved locally and works at standard scope; a DOI (including `doi.org` and arXiv URLs), title, author or topic queries OpenAlex (and Crossref for a DOI fallback) and needs full scope.",
+    description: "Parses a DOI, arXiv id/URL, public URL, title, “title by author”, author, `topic:`, or a PubMed-style keyword phrase such as `FOLFIRINOX pancreatic cancer Conroy NEJM` (trailing author/journal are separated into fields). A DOI or direct URL is exact; everything else returns at most three ranked candidates. Nothing is saved. Search tries OpenAlex, then PubMed when OpenAlex has no usable result; Crossref confirms a DOI fallback. A pasted public URL that is not a DOI or arXiv link is resolved locally and works at standard scope; every provider query needs full scope.",
     tag: "library",
     scopeNote: "The route accepts standard scope only for an ordinary public URL; a DOI, arXiv link or any provider query additionally requires full scope and returns 403 otherwise.",
     body: { schema: "LookupInput", example: { query: "Array programming with NumPy" } },
@@ -2054,10 +2107,10 @@ export const OPERATIONS: Record<string, OperationSpec> = {
   },
   "POST /v1/papers": {
     summary: "Forward a post about a paper",
-    description: "Parses the post locally, saves one durable library record, and recalls related saved records and long-term memory notes by exact title/author/tag/DOI mention and term overlap. Memory notes come from the derived FTS5 chunk index; a note is scored on its whole text and its closest chunk, and the excerpt is that exact chunk with `ord`/`chunks` giving its position. With `brief` (the default) it also starts an explore task whose context blocks are the paper, the recalled rows and the recalled notes, under a judge contract that requires exact quotation and labels speculation. A public `mp.weixin.qq.com` article link is not fetched by default; its card text is parsed, and only a DOI, arXiv id or publisher link makes it a paper. Set `VICBOT_WECHAT_READ_ARTICLES=1` (or use the WeChat `/read` command) to fetch the page; a page that exposes a paper link is saved and briefed with the excerpt labeled as unverified article text. An article without a paper link is saved as a post without a briefing. Any post with a DOI, arXiv id or publisher URL saves at standard scope; only the catalog lookup needs full scope, and below full the identifier URL is saved with a note that the lookup was skipped. Social-only links are refused because they do not identify a paper.",
+    description: "Parses the post locally, saves one durable library record, and recalls related saved records and long-term memory notes by exact title/author/tag/DOI mention and term overlap. Memory notes come from the derived FTS5 chunk index; a note is scored on its whole text and its closest chunk, and the excerpt is that exact chunk with `ord`/`chunks` giving its position. With `brief` (the default) it also starts an explore task whose context blocks are the paper, the recalled rows and the recalled notes, under a judge contract that requires exact quotation and labels speculation. A public `mp.weixin.qq.com` article link is not fetched by default; its card title, description, commentary and tags are still saved, and only a DOI, arXiv id or publisher link makes it a paper. Set `read: true` (or the account-wide `VICBOT_WECHAT_READ_ARTICLES=1`) to fetch one page; a page that exposes a paper link is merged into the same record and briefed with the excerpt labeled as unverified article text. The same article under different `chksm`/`scene` share parameters resolves to one record, and a later paper link upgrades that row instead of creating a second. An article without a paper link is saved as a post without a briefing. A DOI or arXiv identifier is resolved through the public catalog for metadata during this explicit paper intake. Social-only links are refused because they do not identify a paper.",
     tag: "library",
-    scopeNote: "Requires standard scope. A DOI or arXiv catalog lookup runs only at full scope; at standard scope the identifier URL is saved without a lookup.",
-    body: { schema: "PaperIntakeInput", example: { text: "New paper on retrieval: https://arxiv.org/abs/2401.12345 #RAG", effort: "standard" } },
+    scopeNote: "Requires standard scope. The explicit paper intake may query a public metadata catalog; page fetching for WeChat still requires read: true or the account-wide opt-in.",
+    body: { schema: "PaperIntakeInput", example: { text: "New paper on retrieval: https://arxiv.org/abs/2401.12345 #RAG", effort: "standard", read: false } },
     response: ok("PaperIntakeResult"),
     errors: [400],
   },
@@ -2118,6 +2171,20 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     tag: "attachments",
     query: [{ name: "q", schema: { type: "string", minLength: 2, maxLength: 200 }, required: true, description: "Search terms." }],
     response: ok("AttachmentSearchView"),
+  },
+  "POST /v1/transcribe": {
+    summary: "Transcribe one recording",
+    description:
+      "Sends one raw audio body to the OpenAI-compatible endpoint configured with VICBOT_ASR_URL (or OpenAI when OPENAI_API_KEY is set). VicBot validates the declared audio type, caps the body, applies a timeout and returns only text; it does not store the recording or transcript. The provider sees the audio. `language` overrides VICBOT_ASR_LANGUAGE for this request. Standard scope.",
+    tag: "attachments",
+    query: [{ name: "language", schema: { type: "string" }, description: "Optional ISO language such as zh, en or zh-CN." }],
+    header: [{ name: "content-type", required: true, schema: { type: "string" }, description: "One of audio/webm, audio/ogg, audio/mp4, audio/mpeg, audio/wav or audio/flac, optionally with codec parameters." }],
+    body: {
+      contentType: "audio/webm",
+      description: "Raw recorded audio. The default cap is 20 MiB; the daemon refuses to buffer past VICBOT_ASR_MAX_BYTES.",
+    },
+    response: ok("Transcription", "The recognized text and provider labels.", { text: "Write a summary of the attached paper.", model: "whisper-1", provider: "api.openai.com" }),
+    errors: [400, 413, 415, 502, 503],
   },
   "GET /v1/attachments/{id}": {
     summary: "Download a file",
@@ -2249,7 +2316,7 @@ export const OPERATIONS: Record<string, OperationSpec> = {
   "POST /v1/events": {
     summary: "The one write endpoint",
     description:
-      "Says or reframes a message, routes, cancels, withdraws, edits a contract, grants trust, toggles workspace snapshots, answers a card, manages decisions, previews routing, sets the profile or runs the keeper. Every variant accepts an optional `id` for idempotent retries. Notify devices may only answer question/approval cards; preview is read-only. The profile and keeper types, full trust, irreversible options and cmd/test/retrieval/support checks need full scope. A say with attachments returns 404 for an unknown upload and 409 when a file was already claimed, is still uploading, belongs to another device, or its conversation is cancelled.",
+      "Says or reframes a message, routes, cancels, withdraws, edits a contract, grants trust, toggles workspace snapshots, answers a card, manages decisions, previews routing and up to three related conversations, sets the profile or runs the keeper. Every variant accepts an optional `id` for idempotent retries. Notify devices may only answer question/approval cards; preview is read-only. The profile and keeper types, full trust, irreversible options and cmd/test/retrieval/support checks need full scope. A say with attachments returns 404 for an unknown upload and 409 when a file was already claimed, is still uploading, belongs to another device, or its conversation is cancelled.",
     tag: "events",
     body: { schema: "EventRequest", example: { type: "say", text: "Summarize the latest single-cell clustering benchmarks", id: "3f1c0a1e-2b3c-4d5e-8f90-123456789abc" } },
     response: ok("EventResponse", "The action result. Shape depends on the variant."),

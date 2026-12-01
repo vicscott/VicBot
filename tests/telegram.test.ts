@@ -71,6 +71,20 @@ function documentUpdate(
   };
 }
 
+function voiceUpdate(file: { file_id?: string; mime_type?: string; file_size?: number }, opts: { chat?: number; type?: string } = {}): TelegramUpdate {
+  const chat = opts.chat ?? 42;
+  return {
+    update_id: ++seq,
+    message: {
+      message_id: ++msgId,
+      date: Date.now(),
+      chat: { id: chat, type: opts.type ?? "private" },
+      from: { id: chat, first_name: "Test" },
+      voice: { file_id: file.file_id ?? "", duration: 2, ...file },
+    },
+  };
+}
+
 function task(over: Partial<Task> = {}): Task {
   return {
     id: "t_root",
@@ -205,6 +219,49 @@ test("an allowlisted Telegram document goes through the attachment store into a 
     expect(downloads).toBe(1);
     const person = db().thread(0, 20).find((r) => r.author === "person" && r.text.includes("What does this say?"));
     expect(person).toBeTruthy();
+  } finally {
+    api.stop(true);
+  }
+});
+
+test("an allowlisted Telegram voice note is transcribed and framed as text", async () => {
+  const state = newTelegramState();
+  const { sent, send } = capture();
+  const audio = new Uint8Array([79, 103, 103, 83]);
+  let downloaded = 0;
+  let gotMime = "";
+  const api = Bun.serve({
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/botTEST/getFile") return Response.json({ ok: true, result: { file_path: "voice/file_1.oga", file_size: audio.length } });
+      if (url.pathname === "/file/botTEST/voice/file_1.oga") {
+        downloaded += 1;
+        return new Response(audio, { headers: { "content-type": "audio/ogg", "content-length": String(audio.length) } });
+      }
+      return Response.json({ ok: false, description: "unexpected method" }, { status: 404 });
+    },
+  });
+  const localCfg: TelegramConfig = { token: "TEST", chats: new Set(["42"]), api: api.url.origin, pollSec: 0 };
+  try {
+    await handleTelegramUpdate(
+      localCfg,
+      state,
+      voiceUpdate({ file_id: "v1", mime_type: "audio/ogg", file_size: audio.length }),
+      send,
+      {
+        transcribe: async (bytes, mime) => {
+          expect(bytes).toEqual(audio);
+          gotMime = mime;
+          return "What is today's plan?";
+        },
+      },
+    );
+    expect(downloaded).toBe(1);
+    expect(gotMime).toBe("audio/ogg");
+    expect(sent[0]!.text).toBe("Heard: What is today's plan?");
+    expect(sent.slice(1).map((x) => x.text).join("\n")).not.toContain("not supported");
+    expect(db().thread(0, 20).some((r) => r.author === "person" && r.text.includes("today's plan"))).toBe(true);
   } finally {
     api.stop(true);
   }
@@ -552,7 +609,7 @@ test("Bot API failures redact the token", async () => {
   }
 });
 
-test("voice notes and photos are refused clearly", async () => {
+test("voice notes without a configured endpoint and photos are refused clearly", async () => {
   const state = newTelegramState();
   const { sent, send } = capture();
   const voice: TelegramUpdate = {
@@ -560,7 +617,7 @@ test("voice notes and photos are refused clearly", async () => {
     message: { message_id: ++msgId, date: Date.now(), chat: { id: 42, type: "private" }, voice: { file_id: "v1" } },
   };
   await handleTelegramUpdate(cfg, state, voice, send);
-  expect(sent.at(-1)!.text).toContain("Voice notes are not supported");
+  expect(sent.at(-1)!.text).toContain("Voice transcription is not configured");
   const photo: TelegramUpdate = {
     update_id: ++seq,
     message: { message_id: ++msgId, date: Date.now(), chat: { id: 42, type: "private" }, photo: [{}] },

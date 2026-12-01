@@ -11,8 +11,7 @@ import { bus, deferBus } from "./bus";
 import { BOUNDS, dailyCapUsd, HOST, LIMITS, PORT, ROUTE_THRESHOLD, SNAPSHOT, VERSION } from "./config";
 import { acquireLock } from "./daemon/lock";
 import { installLifecycle, restartDaemon, shutdownSignal, stopping } from "./daemon/lifecycle";
-import { conversationOf, decideFrame } from "./engine/frame";
-import { ideaGoal, isIdea } from "./engine/intent";
+import { analyzeFrame, conversationOf } from "./engine/frame";
 import { openCard, withQuote } from "./engine/host";
 import { citationsFor } from "./citations";
 import { addDecision, decideManual, decisionsView, dismissManual, moveDecision, setDecisionImportant } from "./engine/decisions";
@@ -21,8 +20,9 @@ import { lookupPapers, parseLookupQuery } from "./lookup";
 import { wechatInbox } from "./wechat-intake";
 import { wechatConfigured } from "./wechat-config";
 import { startWechat } from "./wechat";
+import { TRANSCRIPTION, TranscriptionError, transcribeRequest, transcriptionConfig } from "./transcribe";
 import { evidenceBibTeX, evidenceRIS } from "./bibliography";
-import { catalogEntry, installPack, marketView, previewPacks, removePack, setPackEnabled } from "./market";
+import { catalogEntry, installPack, marketView, previewPacks, refreshRemoteMarket, removePack, setPackEnabled } from "./market";
 import { evidence, evidenceMarkdown, sourcesFor } from "./evidence";
 import { evidenceReadingCopy } from "./reading-copy";
 import { selectHarness } from "./engine/policy";
@@ -67,34 +67,93 @@ class HttpError extends Error {
 
 type Handler = (req: Request & { params: Record<string, string> }, actor: Actor) => unknown | Promise<unknown>;
 
+/** Native mobile shell origins (Capacitor iOS/Android) allowed to talk to a paired VicBot host over CORS. */
+const NATIVE_ORIGINS = new Set([
+  "capacitor://localhost",
+  "ionic://localhost",
+  "http://localhost",
+  "https://localhost",
+]);
+
+function extraAllowedOrigins(): Set<string> {
+  const raw = process.env.VICBOT_ALLOW_ORIGIN ?? "";
+  const out = new Set<string>();
+  for (const part of raw.split(",")) {
+    const clean = part.trim().replace(/\/+$/, "");
+    if (clean) out.add(clean);
+  }
+  return out;
+}
+
+export function isAllowedCrossOrigin(origin: string | null): boolean {
+  if (!origin) return false;
+  return NATIVE_ORIGINS.has(origin) || extraAllowedOrigins().has(origin);
+}
+
+function withCors(req: Request, res: Response): Response {
+  const origin = req.headers.get("origin");
+  if (!origin || !isAllowedCrossOrigin(origin)) return res;
+  const headers = new Headers(res.headers);
+  headers.set("access-control-allow-origin", origin);
+  headers.set("vary", "Origin");
+  headers.set("access-control-allow-headers", "Authorization, Content-Type, X-Filename");
+  headers.set("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
+function corsPreflight(req: Request): Response {
+  const host = req.headers.get("host") ?? "";
+  if (!allowedHosts().includes(host)) return new Response("Bad host", { status: 403 });
+  const origin = req.headers.get("origin");
+  if (!origin || (!isAllowedCrossOrigin(origin) && origin !== `http://${host}` && origin !== `https://${host}`)) {
+    return new Response("Bad origin", { status: 403 });
+  }
+  return new Response(null, {
+    status: 204,
+    headers: {
+      "access-control-allow-origin": origin,
+      vary: "Origin",
+      "access-control-allow-headers": "Authorization, Content-Type, X-Filename",
+      "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+      "access-control-max-age": "600",
+    },
+  });
+}
+
 /**
  * Host pins against DNS rebinding, Origin against CSRF, and every call needs an actor: the local
- * machine, or a paired device token.
+ * machine, or a paired device token. Mobile native shells (Capacitor) are permitted over CORS
+ * while still requiring valid device-token authentication on non-loopback hosts.
  */
 function guard(req: Request, server: Server<unknown>, open = false): Actor | Response {
   const host = req.headers.get("host") ?? "";
   if (!allowedHosts().includes(host)) return new Response("Bad host", { status: 403 });
   const origin = req.headers.get("origin");
-  if (req.method !== "GET" && origin !== null && origin !== `http://${host}` && origin !== `https://${host}`) return new Response("Bad origin", { status: 403 });
+  if (req.method !== "GET" && origin !== null && origin !== `http://${host}` && origin !== `https://${host}` && !isAllowedCrossOrigin(origin)) {
+    return new Response("Bad origin", { status: 403 });
+  }
   const actor = authenticate(req, server.requestIP(req)?.address ?? null);
-  if (!actor && !open) return Response.json({ error: "pair this device first" }, { status: 401 });
+  if (!actor && !open) return withCors(req, Response.json({ error: "pair this device first" }, { status: 401 }));
   return actor ?? { device: "anonymous", scope: "notify" };
 }
 
 function api(fn: Handler, opts: { scope?: Scope; open?: boolean } = {}) {
   const handler = async (req: Request & { params: Record<string, string> }, server: Server<unknown>): Promise<Response> => {
     const actor = guard(req, server, opts.open);
-    if (actor instanceof Response) return actor;
-    if (opts.scope === "full" && actor.scope !== "full") return Response.json({ error: "needs a full-scope device" }, { status: 403 });
-    if (opts.scope === "standard" && actor.scope === "notify") return Response.json({ error: "needs a standard or full device" }, { status: 403 });
-    if (stopping() && req.method !== "GET") return Response.json({ error: "VicBot is shutting down" }, { status: 503 });
+    if (actor instanceof Response) return withCors(req, actor);
+    if (opts.scope === "full" && actor.scope !== "full") return withCors(req, Response.json({ error: "needs a full-scope device" }, { status: 403 }));
+    if (opts.scope === "standard" && actor.scope === "notify") return withCors(req, Response.json({ error: "needs a standard or full device" }, { status: 403 }));
+    if (stopping() && req.method !== "GET") return withCors(req, Response.json({ error: "VicBot is shutting down" }, { status: 503 }));
     try {
       const result = await fn(req, actor);
       // A handler may need its own content type (the Markdown evidence export); everything else is JSON.
-      return result instanceof Response ? result : Response.json(result);
+      return withCors(req, result instanceof Response ? result : Response.json(result));
     } catch (err) {
-      const status = err instanceof HttpError || err instanceof AttachmentError || err instanceof SearchError || err instanceof SystemLogError ? err.status : 400;
-      return Response.json({ error: (err as Error).message }, { status });
+      const status =
+        err instanceof HttpError || err instanceof AttachmentError || err instanceof SearchError || err instanceof SystemLogError || err instanceof TranscriptionError
+          ? err.status
+          : 400;
+      return withCors(req, Response.json({ error: (err as Error).message }, { status }));
     }
   };
   // The OpenAPI document reads this metadata, so the contract cannot disagree with the served scope.
@@ -284,6 +343,10 @@ function meta(actor: Actor) {
         const view = browserView();
         return { enabled: view.enabled, maxSessions: view.maxSessions, sessions: view.sessions.length };
       })(),
+      transcription: (() => {
+        const cfg = transcriptionConfig();
+        return { enabled: !!cfg, maxBytes: cfg?.maxBytes ?? TRANSCRIPTION.defaultBytes, model: cfg?.model ?? null };
+      })(),
     },
     telegram: telegramReady(),
     wechat: wechatConfigured(),
@@ -436,31 +499,43 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
       const decided = decide(text);
       const pinnedRoute = opt<Route>(b.route, ROUTES, "route");
       const pinnedEffort = opt<Effort>(b.effort, EFFORTS, "effort");
-      const idea = !pinnedRoute && !pinnedEffort && isIdea(text);
       const context = typeof b.context === "string" && b.context ? b.context : null;
-      // Match the task intake: pinned route/effort win, a low-confidence router answer asks instead
-      // of picking, and an unresolved quote inherits its conversation's route. A preview that named
-      // a different harness than the run would use was worse than no preview.
       const quoted = quote?.taskId ? conversationOf(quote.taskId) : null;
-      const route = idea ? "explore" : pinnedRoute ?? (decided.confidence >= ROUTE_THRESHOLD ? decided.route : null) ?? quoted?.route ?? null;
-      const effort = idea ? "quick" : pinnedEffort ?? (quoted && !decided.route ? quoted.effort : decided.effort);
-      const research = decided.research && pinnedEffort !== "quick" && (!pinnedRoute || pinnedRoute === "explore");
-      const web = !idea && (decided.web || (!decided.route && !!quoted?.web));
+      const isIdeaCmd = /^\s*\/idea\s+\S/i.test(text);
+      const isSlash = /^\s*\/(?:status|save|library|idea)\b/i.test(text) || /^\s*status\s*$/i.test(text);
+      const triage = !pinnedRoute && !pinnedEffort && decided.triage && !quoted && !context && !isSlash;
+      const route = triage ? "explore" : (pinnedRoute ?? decided.route ?? quoted?.route ?? "explore");
+      const effort = triage ? "quick" : (pinnedEffort ?? (quoted && !decided.designated ? quoted.effort : decided.effort));
+      const web = !triage && (decided.web || (!pinnedRoute && !decided.designated && !!quoted?.web));
       const harness = route
-        ? selectHarness({ route, effort, role: decided.shape === "orchestrated" && !research ? "chair" : "worker", designated: decided.designated, web })?.manifest.id ?? null
+        ? selectHarness({ route, effort, role: "worker", designated: decided.designated, web })?.manifest.id ?? null
         : null;
-      // Match the text the task will actually be created with, including any quoted message and the
-      // idea wrapper, so the preview and the pins cannot disagree.
-      const goal = withQuote(idea ? ideaGoal(text.trim()) : decided.text.trim() || text, quote);
+      const goal = withQuote(decided.text.trim() || text, quote);
       const attachments = attachmentIdsOf(b.attachments);
+      const analysis = analyzeFrame({
+        text,
+        quoteTask: quote?.taskId ?? null,
+        context,
+        fresh: b.fresh === true,
+        configured: !!(pinnedRoute || pinnedEffort),
+      });
       result = {
         ...decided,
         route,
         effort,
         web,
-        idea,
+        idea: isIdeaCmd,
+        triage,
         harness,
-        frame: decideFrame({ text, quoteTask: quote?.taskId ?? null, context, fresh: b.fresh === true, configured: !!(pinnedRoute || pinnedEffort) }),
+        frame: analysis.decision,
+        related: analysis.related.map(({ task, touched, score, reason }) => ({
+          id: task.id,
+          title: task.title,
+          status: task.status,
+          touched,
+          score: Math.round(score * 100) / 100,
+          reason,
+        })),
         packs: previewPacks(goal),
         attachments: attachments ? previewAttachments(attachments, actor) : null,
       };
@@ -532,7 +607,7 @@ function stream(req: Request, server: Server<unknown>): Response {
       close();
     },
   });
-  return new Response(out, { headers: { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" } });
+  return withCors(req, new Response(out, { headers: { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" } }));
 }
 
 function watchId(raw: string): number {
@@ -759,6 +834,7 @@ export function routes(): Record<string, unknown> {
           return saveSource(
             {
               url: b.url,
+              articleUrl: b.articleUrl,
               title: b.title,
               note: b.note,
               tags: b.tags,
@@ -779,7 +855,7 @@ export function routes(): Record<string, unknown> {
     },
     /**
      * One-box paper lookup. A URL resolves locally and can be saved by a standard device; a title,
-     * author, topic or DOI is network egress from the host and needs full scope. The handler parses
+     * author, keyword phrase, topic or DOI is network egress from the host and needs full scope. The handler parses
      * first so a standard device cannot turn this route into a provider search.
      */
     "/v1/library/lookup": {
@@ -789,7 +865,7 @@ export function routes(): Record<string, unknown> {
           const query = str(b.query, "query");
           const parsed = parseLookupQuery(query);
           if (parsed.kind !== "url" && actor.scope !== "full") {
-            throw new HttpError(403, "finding a paper by title, author, topic, DOI or arXiv link needs a full-scope device; paste an ordinary public URL to save it directly");
+            throw new HttpError(403, "finding a paper by title, author, keywords, topic, DOI or arXiv link needs a full-scope device; paste an ordinary public URL to save it directly");
           }
           const result = await lookupPapers(query);
           return { ...result, candidates: annotateSaved(result.candidates) };
@@ -812,10 +888,13 @@ export function routes(): Record<string, unknown> {
             {
               cwd: typeof b.cwd === "string" && b.cwd.trim() ? b.cwd.trim() : undefined,
               effort: opt<Effort>(b.effort, EFFORTS, "effort"),
-              allowCatalog: actor.scope === "full",
+              // Paper intake is itself the explicit request to resolve this identifier. The copy is
+              // saved either way; a catalog failure only leaves the identifier row without metadata.
+              allowCatalog: true,
               brief: b.brief !== false,
             },
             actor,
+            { readArticle: b.read === true },
           );
           const { blocks: _blocks, ...rest } = result;
           return rest;
@@ -870,6 +949,13 @@ export function routes(): Record<string, unknown> {
       POST: api(async (req, actor) => ({ attachment: await uploadAttachment(req, actor) }), { scope: "standard" }),
     },
     "/v1/attachments/search": api((req) => searchAttachments(new URL(req.url).searchParams.get("q") ?? "")),
+    /**
+     * One recording in, text out. The raw audio body is capped and transcribed by the configured
+     * OpenAI-compatible service; VicBot stores neither the recording nor the transcript.
+     */
+    "/v1/transcribe": {
+      POST: api((req) => transcribeRequest(req), { scope: "standard" }),
+    },
     "/v1/attachments/:id": {
       GET: api(async (req) => {
         const a = db().storedAttachment(req.params.id!);
@@ -896,13 +982,15 @@ export function routes(): Record<string, unknown> {
      * devices; installing, enabling and removing need a standard device. No pack executes code, fetches
      * a URL or changes trust, budget or checks. Executable harness plugins stay on /v1/harness/reload.
      */
-    "/v1/market": api((req) => {
+    "/v1/market": api(async (req) => {
+      await refreshRemoteMarket();
       const params = new URL(req.url).searchParams;
       return marketView(params.get("q") ?? "", params.get("discipline") ?? "");
     }),
     "/v1/market/:id/install": {
       POST: api(
-        (req, actor) => {
+        async (req, actor) => {
+          await refreshRemoteMarket();
           const id = packId(req.params.id!);
           if (!catalogEntry(id)) throw new HttpError(404, "no such pack");
           const install = installPack(id);
@@ -1040,6 +1128,26 @@ async function acquireLockWaiting() {
   }
 }
 
+/** Wraps API routes with CORS preflight OPTIONS handlers without altering `routes()` for OpenAPI. */
+function servedRoutes(): Record<string, unknown> {
+  const base = routes() as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [path, entry] of Object.entries(base)) {
+    if (path !== "/healthz" && !path.startsWith("/v1/")) {
+      out[path] = entry;
+      continue;
+    }
+    if (typeof entry === "function") {
+      out[path] = { GET: entry, OPTIONS: corsPreflight };
+    } else if (entry && typeof entry === "object") {
+      out[path] = { ...(entry as Record<string, unknown>), OPTIONS: corsPreflight };
+    } else {
+      out[path] = entry;
+    }
+  }
+  return out;
+}
+
 export async function serve() {
   // Refuse a bad guard value instead of starting without the limit the operator asked for.
   const cap = dailyCapUsd();
@@ -1085,9 +1193,9 @@ export async function serve() {
       hostname: HOST,
       port: PORT,
       idleTimeout: 0,
-      maxRequestBodySize: ATTACHMENTS.maxRequestBytes + 1024,
-      routes: routes() as never,
-      fetch: () => new Response("Not found", { status: 404 }),
+      maxRequestBodySize: Math.max(ATTACHMENTS.maxRequestBytes, transcriptionConfig()?.maxBytes ?? 0) + 1024,
+      routes: servedRoutes() as never,
+      fetch: (req) => (req.method === "OPTIONS" ? corsPreflight(req) : new Response("Not found", { status: 404 })),
       // Explicit: Bun defaults `development` to true when NODE_ENV is unset, which turns on the dev
       // server and its error pages. Production is the default here; VICBOT_DEV=1 opts in.
       development: process.env.VICBOT_DEV === "1" ? { hmr: true } : false,

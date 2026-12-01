@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { bus } from "./bus";
 import { DB_PATH } from "./config";
+import { humanizeSourcePaths, presentTask, presentThreadRow } from "./references";
 import { FINAL } from "./types";
 import type {
   Attachment,
@@ -124,6 +125,10 @@ export function newId(prefix = ""): string {
 
 type Row = Record<string, unknown>;
 const parse = <T>(row: Row | null | undefined): T | null => (row ? (JSON.parse(row.data as string) as T) : null);
+const toTask = (row: Row | null | undefined): Task | null => {
+  const task = parse<Task>(row);
+  return task ? presentTask(task) : null;
+};
 
 function toDecision(r: Row): DecisionRow {
   return {
@@ -171,7 +176,7 @@ function toLedger(r: Row): LedgerRow {
 }
 
 function toThread(r: Row): ThreadRow {
-  return {
+  return presentThreadRow({
     id: r.id as number,
     ts: r.ts as number,
     author: r.author as ThreadRow["author"],
@@ -184,7 +189,7 @@ function toThread(r: Row): ThreadRow {
     quote: r.quote ? (JSON.parse(r.quote as string) as ThreadRow["quote"]) : null,
     frame: r.frame ? (JSON.parse(r.frame as string) as ThreadRow["frame"]) : null,
     attachments: r.attachments ? (JSON.parse(r.attachments as string) as ThreadRow["attachments"]) : null,
-  };
+  });
 }
 
 /** A message search row: the stored row, its conversation, and the matcher's plain snippet markup. */
@@ -200,7 +205,7 @@ export interface ThreadHitRow {
 function toThreadHit(r: Row): ThreadHitRow {
   return {
     row: toThread(r),
-    snippetRaw: (r.snippet_raw as string) ?? "",
+    snippetRaw: humanizeSourcePaths((r.snippet_raw as string) ?? ""),
     rank: Number(r.rank ?? 0),
     conversationId: (r.conv_id as string | null) ?? null,
     conversationTitle: (r.conv_title as string | null) ?? null,
@@ -328,11 +333,11 @@ export class Store {
   }
 
   task(id: string): Task | null {
-    return parse<Task>(this.db.query("SELECT data FROM tasks WHERE id = ?").get(id) as Row | null);
+    return toTask(this.db.query("SELECT data FROM tasks WHERE id = ?").get(id) as Row | null);
   }
 
   tasks(limit = 300): Task[] {
-    return (this.db.query("SELECT data FROM tasks ORDER BY updated_at DESC LIMIT ?").all(limit) as Row[]).map((r) => parse<Task>(r)!);
+    return (this.db.query("SELECT data FROM tasks ORDER BY updated_at DESC LIMIT ?").all(limit) as Row[]).map((r) => toTask(r)!);
   }
 
   /** Tasks carrying `meta.kind`, newest creation first. The keeper uses this to avoid duplicate work. */
@@ -341,7 +346,7 @@ export class Store {
       this.db
         .query("SELECT data FROM tasks WHERE json_extract(data, '$.meta.kind') = ? ORDER BY json_extract(data, '$.createdAt') DESC, rowid DESC LIMIT ?")
         .all(kind, limit) as Row[]
-    ).map((r) => parse<Task>(r)!);
+    ).map((r) => toTask(r)!);
   }
 
   /**
@@ -353,7 +358,7 @@ export class Store {
     const row = this.db
       .query("SELECT data FROM tasks WHERE json_extract(data, '$.meta.kind') = 'self-improvement' AND json_extract(data, '$.meta.proposalFrom') = ? ORDER BY rowid LIMIT 1")
       .get(reviewId) as Row | null;
-    return row ? (parse<Task>(row) ?? null) : null;
+    return toTask(row);
   }
 
   /**
@@ -365,7 +370,7 @@ export class Store {
       this.db
         .query("SELECT data FROM tasks WHERE json_extract(data, '$.meta.watch') = ? ORDER BY json_extract(data, '$.createdAt') DESC, rowid DESC LIMIT ?")
         .all(String(watchId), limit) as Row[]
-    ).map((r) => parse<Task>(r)!);
+    ).map((r) => toTask(r)!);
   }
 
   /**
@@ -379,16 +384,16 @@ export class Store {
           "SELECT data FROM tasks WHERE json_extract(data, '$.meta.watch') = ? AND status = 'done' AND length(trim(coalesce(json_extract(data, '$.result'), ''))) > 0 ORDER BY json_extract(data, '$.createdAt') DESC, rowid DESC LIMIT ?",
         )
         .all(String(watchId), limit) as Row[]
-    ).map((r) => parse<Task>(r)!);
+    ).map((r) => toTask(r)!);
   }
 
   children(parentId: string): Task[] {
-    return (this.db.query("SELECT data FROM tasks WHERE parent_id = ? ORDER BY rowid").all(parentId) as Row[]).map((r) => parse<Task>(r)!);
+    return (this.db.query("SELECT data FROM tasks WHERE parent_id = ? ORDER BY rowid").all(parentId) as Row[]).map((r) => toTask(r)!);
   }
 
   tasksIn(statuses: Status[]): Task[] {
     const marks = statuses.map(() => "?").join(",");
-    return (this.db.query(`SELECT data FROM tasks WHERE status IN (${marks})`).all(...statuses) as Row[]).map((r) => parse<Task>(r)!);
+    return (this.db.query(`SELECT data FROM tasks WHERE status IN (${marks})`).all(...statuses) as Row[]).map((r) => toTask(r)!);
   }
 
   /**
@@ -892,7 +897,7 @@ export class Store {
   tasksByIds(ids: string[]): Task[] {
     if (!ids.length) return [];
     const marks = ids.map(() => "?").join(", ");
-    return (this.db.query(`SELECT data FROM tasks WHERE id IN (${marks})`).all(...ids) as Row[]).map((r) => parse<Task>(r)!);
+    return (this.db.query(`SELECT data FROM tasks WHERE id IN (${marks})`).all(...ids) as Row[]).map((r) => toTask(r)!);
   }
 
   /** The newest visible message in a conversation, or null when it has none. */

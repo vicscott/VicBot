@@ -277,7 +277,7 @@ test("finish routes a support check to the support reviewer and never reports an
     effort: "standard",
     contract: { acceptance: [check()], constraints: [], artifacts: [] },
   });
-  await finish(t, null, "");
+  await finish(t, null, "Thanks!");
   const after = db().task(t.id)!;
   expect(after.status).toBe("queued");
   const recorded = db().checks(t.id)[0]!;

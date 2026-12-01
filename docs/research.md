@@ -12,10 +12,11 @@ The router recognizes explicit phrases only (`src/router.ts`):
   `research report`, `survey the literature`, `review the literature`
 - 深度研究, 文献综述, 系统综述, 研究综述, 证据综述
 
-A normal research question ("research the options for a message queue") stays a single task. A
-designated turn (`@codex deep research …`) keeps its designated shape. A request about this repo or
-another local path is not research. Quoting or framing does not matter: the decision reads the task
-goal.
+A normal research question ("research the options for a message queue") stays a single task. Question
+punctuation and interrogative forms across scripts route it to `explore`, while a stronger build or
+operate action still wins. A designated turn (`@codex deep research …`) keeps its designated shape. A
+request about this repo or another local path is not research. Quoting or framing does not matter:
+the decision reads the task goal.
 
 When the phrase matches:
 

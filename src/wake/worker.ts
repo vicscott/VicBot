@@ -5,16 +5,42 @@ import { dailyCapReason, dailyCapSnapshot, releaseAdmissionsFor } from "../engin
 import { db } from "../store";
 import { consumeShutdownAbort, resetScanGate } from "../engine/live";
 import { logEvent } from "../log";
+import type { Task } from "../types";
 import { setKicker } from "./kick";
 
 const WORKER = `w-${process.pid}`;
-const running = new Set<string>();
+export type Lane = "quick" | "heavy";
+export interface LaneCounts {
+  quick: number;
+  heavy: number;
+}
+
+const running = new Map<string, Lane>();
 let timer: Timer | null = null;
 let scheduled = false;
 let stopped = false;
 
 let capNoticeDay = "";
 const capNoticed = new Set<string>();
+
+/** Quick user work keeps a reserved slot; reviewers, chairs and self-review are engine work. */
+export function laneOf(task: Pick<Task, "effort" | "role" | "meta">): Lane {
+  if (task.role === "triage") return "quick";
+  const userWork = task.role === "explore" || task.role === "build" || task.role === "operate" || task.role === "chat";
+  return task.effort === "quick" && userWork && task.meta.kind !== "self-review" ? "quick" : "heavy";
+}
+
+/** Heavy work leaves at least one slot for a future quick task whenever concurrency allows it. */
+export function canStartLane(counts: Readonly<LaneCounts>, lane: Lane, concurrency = LIMITS.concurrency): boolean {
+  if (counts.quick + counts.heavy >= concurrency) return false;
+  return lane === "quick" || counts.heavy < Math.max(1, concurrency - 1);
+}
+
+function runningByLane(): LaneCounts {
+  const counts: LaneCounts = { quick: 0, heavy: 0 };
+  for (const lane of running.values()) counts[lane]++;
+  return counts;
+}
 
 /** A queued task learns why it is waiting at most once per local day, not once per one-second tick. */
 function deferredByDailyCap(store: ReturnType<typeof db>): boolean {
@@ -40,21 +66,27 @@ export function tick(): void {
   if (stopped) return;
   const store = db();
   if (deferredByDailyCap(store)) return;
+  const pending: { task: Task; lane: Lane }[] = [];
   for (const taskId of store.pendingTasks()) {
-    if (running.size >= LIMITS.concurrency) return;
     if (running.has(taskId)) continue;
     const task = store.task(taskId);
     if (!task) {
       store.finishInbox(store.claimInbox(taskId).map((e) => e.id));
       continue;
     }
+    pending.push({ task, lane: laneOf(task) });
+  }
+  const ordered = [...pending.filter((p) => p.lane === "quick"), ...pending.filter((p) => p.lane === "heavy")];
+  for (const { task, lane } of ordered) {
+    if (!canStartLane(runningByLane(), lane)) continue;
+    const taskId = task.id;
     if (!store.claimJob(taskId, WORKER, LEASE_MS, task.cwd)) continue;
     const batch = store.claimInbox(taskId);
     if (!batch.length) {
       store.releaseJob(taskId);
       continue;
     }
-    running.add(taskId);
+    running.set(taskId, lane);
     // The lease covers the whole claimed job, not just the harness. Capture, rescan, context building
     // and other awaits can all take time before execute() starts renewing it.
     const lease = setInterval(() => {

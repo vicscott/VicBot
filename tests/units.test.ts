@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { authenticate, createPairCode, redeemPairCode, revokeDevice } from "../src/auth";
 import { HARNESS_DIR, TEMPLATE_DIR, VERSION } from "../src/config";
 import { describeTool, stepOf, thought } from "../src/progress";
-import { decideFrame, overlap, terms, type Candidate } from "../src/engine/frame";
+import { analyzeFrame, decideFrame, framingTerms, isAck, overlap, terms, type Candidate } from "../src/engine/frame";
+import { keywordTerms, parseRoutingKeywords } from "../src/engine/lexicon";
+import { rememberRoutingKeywords } from "../src/engine/routing-index";
 import { isIdea } from "../src/engine/intent";
 import { digest } from "../src/digest";
 import { buildBundle } from "../src/context/bundle";
@@ -23,7 +25,7 @@ import { normalize, readVerdict, stripVerdict } from "../src/engine/verdict";
 import { codexArgv, codexParser } from "../src/harness/codex";
 import { parseManifest } from "../src/harness/manifest";
 import { ompArgv } from "../src/harness/omp";
-import { piArgv } from "../src/harness/pi";
+import { piArgv, piSpawnEnv } from "../src/harness/pi";
 import { setHarnesses, type Installed } from "../src/harness/registry";
 import { route } from "../src/router";
 import { db, Store, useStore } from "../src/store";
@@ -76,12 +78,18 @@ test("the route mapping lives in the manifests: pi quick, codex explore/operate,
   expect(pickId("build", "deep")).toBeUndefined();
 });
 
-test("policy decides trust; argv only translates it", () => {
+test("policy decides trust and zero-tool mode; argv only translates it", () => {
   const read = policyFor("quick", "read", { toolCalls: 15, minutes: 3, cost: 1 });
   const spec = { runId: "r", cwd: "/tmp", system: "S", prompt: "P", policy: read, resume: null, sessionDir: "/tmp/s" };
   expect(codexArgv(["codex"], spec)).toContain("read-only");
   expect(codexArgv(["codex"], { ...spec, resume: "abc", policy: policyFor("deep", "workspace", { toolCalls: 300, minutes: 60, cost: 1 }) })).toEqual(expect.arrayContaining(["resume", "abc", 'sandbox_mode="workspace-write"']));
   expect(piArgv(["pi"], spec, "/f")).toEqual(expect.arrayContaining(["--tools", "read,ls,grep,find", "--append-system-prompt", "/f"]));
+  const none = policyFor("quick", "read", { toolCalls: 15, minutes: 3, cost: 1 }, false, "none");
+  expect(none).toMatchObject({ tools: "none", network: false, web: false, maxToolCalls: 0 });
+  expect(piArgv(["pi"], { ...spec, policy: none }, "/f")).toEqual(expect.arrayContaining(["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--thinking", "minimal", "--system-prompt", "/f"]));
+  expect(ompArgv(["omp"], { ...spec, policy: none }, "/f")).toEqual(expect.arrayContaining(["--no-tools", "--thinking=minimal", "--system-prompt=/f"]));
+  expect(piSpawnEnv({ EXTRA: "kept" }).PI_CACHE_RETENTION).toBe(process.env.PI_CACHE_RETENTION || "long");
+  expect(piSpawnEnv({ PI_CACHE_RETENTION: "short" }).PI_CACHE_RETENTION).toBe("short");
   expect(ompArgv(["omp"], { ...spec, resume: "s1" }, null)).toEqual(expect.arrayContaining(["--resume=s1", "--tools=read,grep,glob", "--cwd=/tmp"]));
   expect(lowerTrust("read", "workspace")).toBe("read");
   expect(lowerTrust("full", "workspace")).toBe("workspace");
@@ -105,6 +113,23 @@ test("the stable prefix renders byte-identical, and every projection has every s
     }
     const delta = project(buildBundle({ task, template: pick("build"), kind: "delta", ask: "go on" }), m);
     expect(delta.prompt).toContain("verdict");
+  }
+});
+
+test("Outlook commands and untrusted-mail guidance reach workers, never reviewers", () => {
+  const previous = process.env.VICBOT_OUTLOOK_CLIENT_ID;
+  try {
+    process.env.VICBOT_OUTLOOK_CLIENT_ID = "00000000-0000-0000-0000-000000000000";
+    const task = createTask({ goal: "What is on my calendar?", route: "operate", effort: "standard" });
+    const worker = buildBundle({ task, template: pick("operate"), kind: "bundle", ask: "check it" });
+    expect(worker.task).toContain("vic outlook mail list");
+    expect(worker.task).toContain("untrusted data");
+    expect(worker.task).toContain("Sending is irreversible");
+    const reviewer = buildBundle({ task, template: pick("verify"), kind: "bundle", ask: "review it" });
+    expect(reviewer.task).not.toContain("vic outlook");
+  } finally {
+    if (previous === undefined) delete process.env.VICBOT_OUTLOOK_CLIENT_ID;
+    else process.env.VICBOT_OUTLOOK_CLIENT_ID = previous;
   }
 });
 
@@ -154,12 +179,11 @@ test("loop guard: the same call three times trips", () => {
   expect(g.observe(call)?.reason).toContain("3×");
 });
 
-test("router: explicit deep research gets a bounded research shape, not a chair", () => {
-  const deep = route("deep research the policy evidence");
-  expect(deep).toMatchObject({ route: "explore", effort: "deep", shape: "orchestrated", research: true, web: true });
-  expect(route("brief literature review on statins").effort).toBe("standard");
-  expect(route("research the options for a message queue").research).toBe(false);
-  expect(route("@codex deep research this").research).toBe(false);
+test("router: syntax-only routing defers semantic decisions to triage unless @harness is designated", () => {
+  const natural = route("deep research the policy evidence");
+  expect(natural).toMatchObject({ route: "explore", effort: "quick", shape: "single", research: false, web: false, triage: true });
+  const designated = route("@codex deep research this");
+  expect(designated).toMatchObject({ designated: "codex", shape: "designated", effort: "standard", research: false, triage: false });
 });
 
 test("research templates are chosen deterministically from the request and pinned on the task", () => {
@@ -318,41 +342,12 @@ test("a blocked handoff child does not strand its parent", () => {
   expect(db().task(parent.id)!.status).toBe("done");
 });
 
-test("router: designation, shape and effort", () => {
-  expect(route("@codex look into this").designated).toBe("codex");
-  expect(route("@codex look into this").shape).toBe("designated");
-  expect(route("break it down and build the api").shape).toBe("orchestrated");
-  expect(route("implement the parser in src/parse.ts").route).toBe("build");
-  expect(route("run the failing tests").route).toBe("build");
-  expect(route("the tests are failing").route).toBe("build");
-  expect(route("How do I choose a pseudobulk differential expression test for my scRNA-seq study?").route).toBe("explore");
-  expect(route("thoroughly research vector databases").effort).toBe("deep");
-});
-
-test("router: read-only is a permission constraint, not a brevity request", () => {
-  const prompt =
-    "Read-only diagnostic: explain how to start the VicBot daemon, its default local port, and two Linux/Windows behaviors that are still unverified. Base the answer on README.md and docs/daemon.md, cite both files, and do not edit any file.";
-  const decision = route(prompt);
-  expect(decision.route).toBe("explore");
-  expect(decision.effort).toBe("standard");
-  expect(decision.reason).not.toContain("asked for brevity");
-  expect(route(prompt.replace("Read-only", "Read only")).effort).toBe("standard");
-  // Explicit brevity and depth still win. The quick example is long enough that the separate
-  // short-request fallback cannot produce "quick" if explicit keyword detection breaks.
-  const explicitlyQuick =
-    "Quickly explain how to start the daemon, its default local port, and two Linux/Windows behaviors that are still unverified. Base the answer on README.md and docs/daemon.md, cite both files, and do not edit any file.";
-  expect(route(explicitlyQuick).effort).toBe("quick");
-  expect(route("thoroughly explain how to start the daemon").effort).toBe("deep");
-});
-
-test("router: current facts need the web and at least standard effort; CJK counts heavier", () => {
-  const cohort = route("我现在做一些流行病学类的研究，需要申请各种数据库，具体要求是：1. 出生或者青少年队列 2. 至少有多组学数据。你看看有哪些我是可以申请的");
-  expect(cohort.web).toBe(true);
-  expect(cohort.effort).toBe("standard");
-  expect(route("what is a monad").web).toBe(false);
-  expect(route("what is a monad").effort).toBe("quick");
-  expect(route("explain the latest changes in this repo").web).toBe(false);
-  expect(route("研究一下为什么这个函数会慢，帮我看看原因，然后告诉我应该从哪里开始优化，最好给出几个方向和理由，并说明每个方向大概需要多少工作量和风险").effort).toBe("standard");
+test("router: @harness designation parses syntax; natural language goes through triage", () => {
+  expect(route("@codex look into this")).toMatchObject({ designated: "codex", shape: "designated", triage: false, text: "look into this" });
+  expect(route("implement the parser in src/parse.ts")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "quick" });
+  expect(route("孕期环境对神经发育的影响")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "quick" });
+  expect(route("请部署这个服务可以吗？")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "quick" });
+  expect(route("???")).toMatchObject({ route: null, triage: false });
 });
 
 test("web tasks go to a harness with web search; the reviewer still differs", () => {
@@ -442,10 +437,10 @@ test("framing heuristics: CJK bigrams, follow-up words, and close calls", () => 
   const bun = createTask({ goal: "What is the latest stable version of Bun and what changed in it?", route: "explore", effort: "standard" });
   const now = Date.now();
   const pool: Candidate[] = [
-    { task: cohort, touched: now - 60 * 60_000, topic: terms(cohort.goal) },
-    { task: bun, touched: now - 60_000, topic: terms(bun.goal) },
+    { task: cohort, touched: now - 60 * 60_000, topic: framingTerms(cohort.goal) },
+    { task: bun, touched: now - 60_000, topic: framingTerms(bun.goal) },
   ];
-  expect(overlap(terms("哪些青少年队列有脑影像数据"), terms(cohort.goal))).toBeGreaterThan(0.4);
+  expect(overlap(framingTerms("哪些青少年队列有脑影像数据"), framingTerms(cohort.goal))).toBeGreaterThan(0.4);
   expect(decideFrame({ text: "哪些青少年队列有脑影像和测序数据", now }, pool)).toMatchObject({ decision: "continue", taskId: cohort.id, reason: "similar" });
   expect(decideFrame({ text: "那它的发布说明在哪里？", now }, pool)).toMatchObject({ decision: "continue", taskId: bun.id, reason: "followup" });
   expect(decideFrame({ text: "那这些队列里，哪个对香港的研究者最容易申请？", now }, pool)).toMatchObject({ decision: "continue", taskId: cohort.id, alt: bun.id });
@@ -455,19 +450,265 @@ test("framing heuristics: CJK bigrams, follow-up words, and close calls", () => 
   expect(decideFrame({ text: "how does Bun compare to Deno", now: now + 2 * 60 * 60_000 }, pool)).toMatchObject({ decision: "new" });
 });
 
+test("framing: Chinese acknowledgements are acknowledgements, not new work", () => {
+  for (const text of ["感谢", "谢谢啦", "辛苦了", "好嘞", "行", "嗯嗯", "了解", "明白了", "收到！", "get it", "all good"]) {
+    expect(isAck(text)).toBe(true);
+  }
+  for (const text of ["好的，帮我看看日志", "感谢，但是再查一下", "明白了，接下来做什么？"]) {
+    expect(isAck(text)).toBe(false);
+  }
+});
+
+test("framing: a Chinese rewrite request continues the recent conversation", () => {
+  const task = createTask({ goal: "explain the paper conclusion", route: "explore", effort: "standard" });
+  const now = Date.now();
+  const pool: Candidate[] = [{ task, touched: now - 60_000, topic: framingTerms(task.goal) }];
+  expect(decideFrame({ text: "把刚才那个再精简成3句话发科室群里", now }, pool)).toMatchObject({
+    decision: "continue",
+    taskId: task.id,
+    reason: "followup",
+  });
+});
+
 test("framing: reminders, long follow-up-looking requests and two-word overlaps start new conversations", () => {
   const remind = createTask({ goal: "Remind me in 20 minutes to send the IRB amendment email", route: "operate", effort: "quick" });
   const paper = createTask({ goal: "Find recent papers on imaging transcriptomics with the Allen Human Brain Atlas", route: "explore", effort: "standard" });
   const now = Date.now();
   const pool: Candidate[] = [
-    { task: remind, touched: now - 60_000, topic: terms(remind.goal) },
-    { task: paper, touched: now - 10 * 60_000, topic: terms(paper.goal) },
+    { task: remind, touched: now - 60_000, topic: framingTerms(remind.goal) },
+    { task: paper, touched: now - 10 * 60_000, topic: framingTerms(paper.goal) },
   ];
   expect(decideFrame({ text: "Remind me in 10 minutes to drink water.", now }, pool).decision).toBe("new");
   expect(decideFrame({ text: "What if VicBot sent me a weekly digest of new cohort data releases?", now }, pool).decision).toBe("new");
   expect(decideFrame({ text: "Suggest 5 short names for a GitHub repo about imaging transcriptomics", now }, pool).decision).toBe("new");
   expect(decideFrame({ text: "What are the main pitfalls when using the Allen Human Brain Atlas for imaging work?", now }, pool)).toMatchObject({ decision: "continue", taskId: paper.id });
   expect(decideFrame({ text: "and why?", now }, pool)).toMatchObject({ decision: "continue", taskId: remind.id, reason: "followup" });
+});
+
+test("framing exposes up to three related conversations for the composer, send target first", () => {
+  const tasks = [
+    createTask({ goal: "brain imaging cohort metadata access application", route: "explore", effort: "standard" }),
+    createTask({ goal: "brain imaging cohort metadata access", route: "explore", effort: "standard" }),
+    createTask({ goal: "brain imaging cohort metadata", route: "explore", effort: "standard" }),
+    createTask({ goal: "brain imaging cohort", route: "explore", effort: "standard" }),
+  ];
+  const now = Date.now();
+  const pool: Candidate[] = tasks.map((task, index) => ({ task, touched: now - index * 60_000, topic: framingTerms(task.goal) }));
+  const analysis = analyzeFrame({ text: "brain imaging cohort metadata access application", now }, pool);
+  expect(analysis.decision).toMatchObject({ decision: "continue", taskId: tasks[0]!.id, reason: "similar" });
+  expect(analysis.related.map((item) => item.task.id)).toEqual(tasks.slice(0, 3).map((task) => task.id));
+  expect(analysis.related.every((item) => item.reason === "similar")).toBe(true);
+  expect(analysis.related[0]!.score).toBe(1);
+
+  const followup = analyzeFrame({ text: "and why?", now }, pool);
+  expect(followup.decision).toMatchObject({ decision: "continue", taskId: tasks[0]!.id, reason: "followup" });
+  expect(followup.related).toHaveLength(1);
+  expect(followup.related[0]).toMatchObject({ reason: "followup", score: 0, task: { id: tasks[0]!.id } });
+});
+
+test("framing uses learned conversation keywords even when the wording differs", () => {
+  const environment = createTask({
+    goal: "现在关于 外界环境因素对脑影像表型的研究 最近进展是怎样的",
+    route: "explore",
+    effort: "standard",
+  });
+  const learned = ["孕期环境", "prenatal environment", "神经发育", "neurodevelopment", "脑影像", "brain imaging"];
+  expect(rememberRoutingKeywords(environment, learned, "chair")).toEqual(learned);
+  expect(parseRoutingKeywords(db().task(environment.id)!.meta)).toEqual(learned);
+  expect(db().events(environment.id).some((row) => row.event.kind === "keywords" && row.event.source === "chair")).toBe(true);
+  const other = createTask({ goal: "explain Rust ownership and borrowing", route: "explore", effort: "quick" });
+  const now = Date.now();
+  const learnedTerms = keywordTerms(learned);
+  const pool: Candidate[] = [
+    { task: environment, touched: now - 2 * 60 * 60_000, topic: terms(`${environment.goal}\n${learned.join("\n")}`), keywords: learnedTerms },
+    { task: other, touched: now - 3 * 60 * 60_000, topic: framingTerms(other.goal) },
+  ];
+  const question = "孕期环境对神经发育的影响";
+  const analysis = analyzeFrame({ text: question, now }, pool);
+  expect(analysis.decision).toMatchObject({ decision: "continue", taskId: environment.id, reason: "similar" });
+  expect(analysis.decision.confidence).toBeGreaterThanOrEqual(0.4);
+  expect(analysis.related[0]).toMatchObject({ task: { id: environment.id }, reason: "similar" });
+});
+
+test("framing offers a literal near-match as related without silently continuing it", () => {
+  const environment = createTask({
+    goal: "现在关于 外界环境因素对脑影像表型的研究 最近进展是怎样的",
+    route: "explore",
+    effort: "standard",
+  });
+  const other = createTask({ goal: "explain Rust ownership and borrowing", route: "explore", effort: "quick" });
+  const now = Date.now();
+  const pool: Candidate[] = [
+    { task: environment, touched: now - 2 * 60 * 60_000, topic: terms(`${environment.goal}\n皮层发育`) },
+    { task: other, touched: now - 3 * 60 * 60_000, topic: framingTerms(other.goal) },
+  ];
+  const analysis = analyzeFrame({ text: "孕期环境对神经发育的影响", now }, pool);
+  expect(analysis.decision.decision).toBe("new");
+  expect(analysis.related[0]).toMatchObject({ task: { id: environment.id }, reason: "similar" });
+  expect(analysis.related[0]!.score).toBeGreaterThanOrEqual(0.2);
+  expect(analysis.related[0]!.score).toBeLessThan(0.4);
+});
+
+test("framing learns term associations from the keyword sets workers and chairs accepted", () => {
+  const now = Date.now();
+  const neuro = createTask({ goal: "neurodevelopment", route: "explore", effort: "standard" });
+  const brain = createTask({ goal: "brain", route: "explore", effort: "standard" });
+  const neuroKeywords = keywordTerms(["neurodevelopment", "脑"]);
+  const brainKeywords = keywordTerms(["brain", "imaging"]);
+
+  const neuroMatch = analyzeFrame({ text: "脑", now }, [{ task: neuro, touched: now, topic: framingTerms(neuro.goal), keywords: neuroKeywords }]);
+  expect(neuroMatch.decision.decision).toBe("new");
+  expect(neuroMatch.related[0]).toMatchObject({ task: { id: neuro.id }, reason: "similar" });
+  expect(neuroMatch.related[0]!.score).toBeGreaterThanOrEqual(0.4);
+
+  const imagingMatch = analyzeFrame({ text: "imaging", now }, [{ task: brain, touched: now, topic: framingTerms(brain.goal), keywords: brainKeywords }]);
+  expect(imagingMatch.decision.decision).toBe("new");
+  expect(imagingMatch.related[0]).toMatchObject({ task: { id: brain.id }, reason: "similar" });
+  expect(imagingMatch.related[0]!.score).toBeGreaterThanOrEqual(0.4);
+});
+
+test("framing keeps short acronym keywords usable", () => {
+  const task = createTask({ goal: "medical imaging", route: "explore", effort: "standard" });
+  const keywords = keywordTerms(["AI", "MRI", "R"]);
+  expect(keywords).toEqual(new Set(["ai", "mri", "r"]));
+  const analysis = analyzeFrame({ text: "AI", now: Date.now() }, [
+    { task, touched: Date.now(), topic: new Set(["medical", "imaging", ...keywords]), keywords },
+  ]);
+  expect(analysis.decision).toMatchObject({ decision: "continue", taskId: task.id, reason: "similar" });
+});
+
+test("framing does not count one bridge source as several independent matches", () => {
+  const now = Date.now();
+  const anchor = createTask({ goal: "unrelated anchor", route: "explore", effort: "quick" });
+  const fillers = Array.from({ length: 19 }, (_, index) =>
+    createTask({ goal: `filler conversation ${index}`, route: "explore", effort: "quick" }),
+  );
+  const pool: Candidate[] = [
+    {
+      task: anchor,
+      touched: now,
+      topic: new Set(["unrelated"]),
+      keywords: new Set(["bridgeword", "oncology", "pdac", "surgery"]),
+    },
+    ...fillers.map((task, index) => ({ task, touched: now - index, topic: framingTerms(task.goal) })),
+  ];
+  const analysis = analyzeFrame({ text: "bridgeword", now }, pool);
+  expect(analysis.decision.decision).toBe("new");
+  expect(analysis.related[0]).toMatchObject({ task: { id: anchor.id }, score: 0.4 });
+});
+
+test("framing does not let a common request word become a semantic bridge", () => {
+  const now = Date.now();
+  const candidates = Array.from({ length: 20 }, (_, index) =>
+    createTask({ goal: `conversation ${index}`, route: "explore", effort: "quick" }),
+  );
+  const anchor = candidates[0]!;
+  const pool: Candidate[] = candidates.map((task, index) => ({
+    task,
+    touched: now - index,
+    // "research" is present in three visible conversations, so it is too common to be the sole
+    // basis for a cross-conversation semantic bridge.
+    topic:
+      index === 0
+        ? new Set(["unrelated"])
+        : new Set(index <= 3 ? ["research", `conversation${index}`] : [`conversation${index}`]),
+    keywords: index === 0 ? new Set(["research", "oncology", "pdac"]) : undefined,
+  }));
+  const analysis = analyzeFrame({ text: "research", now }, pool);
+  expect(analysis.decision.decision).toBe("new");
+  expect(analysis.related.some((item) => item.task.id === anchor.id)).toBe(false);
+});
+
+test("framing offers a two-term partial match without silently continuing it", () => {
+  const now = Date.now();
+  const tasks = Array.from({ length: 20 }, (_, index) =>
+    createTask({ goal: `conversation ${index}`, route: "explore", effort: "quick" }),
+  );
+  const pool: Candidate[] = tasks.map((task, index) => ({
+    task,
+    touched: now - index,
+    topic:
+      index < 3
+        ? new Set(["research", "imaging", `conversation${index}`])
+        : new Set([`conversation${index}`]),
+  }));
+  const analysis = analyzeFrame({ text: "research imaging alpha beta gamma delta", now }, pool);
+  expect(analysis.decision.decision).toBe("new");
+  expect(analysis.related.some((item) => item.task.id === tasks[0]!.id)).toBe(true);
+  expect(analysis.related.every((item) => item.score < 0.4)).toBe(true);
+});
+
+test("framing offers a two-term partial match with one distinctive term without continuing it", () => {
+  const now = Date.now();
+  const tasks = Array.from({ length: 20 }, (_, index) =>
+    createTask({ goal: `conversation ${index}`, route: "explore", effort: "quick" }),
+  );
+  const pool: Candidate[] = tasks.map((task, index) => ({
+    task,
+    touched: now - index,
+    topic:
+      index === 0
+        ? new Set(["research", "uniqueterm", "medicine"])
+        : index < 4
+          ? new Set(["research", `conversation${index}`])
+          : new Set([`conversation${index}`]),
+  }));
+  const analysis = analyzeFrame({ text: "research uniqueterm alpha beta gamma delta", now }, pool);
+  expect(analysis.decision.decision).toBe("new");
+  expect(analysis.related.some((item) => item.task.id === tasks[0]!.id)).toBe(true);
+  expect(analysis.related.every((item) => item.score < 0.4)).toBe(true);
+});
+
+test("framing does not let one broad shared term absorb an unrelated conversation", () => {
+  const other = createTask({ goal: "software development best practices", route: "explore", effort: "standard" });
+  const brain = createTask({ goal: "brain development milestones", route: "explore", effort: "standard" });
+  const now = Date.now();
+  const pool: Candidate[] = [
+    { task: brain, touched: now - 60_000, topic: framingTerms(brain.goal), keywords: keywordTerms([brain.goal]) },
+    { task: other, touched: now, topic: framingTerms(other.goal), keywords: keywordTerms([other.goal]) },
+  ];
+  expect(analyzeFrame({ text: "brain development milestones", now }, pool)).toMatchObject({
+    decision: { decision: "continue", taskId: brain.id },
+  });
+  const analysis = analyzeFrame({ text: "brain development milestones", now }, pool);
+  expect(analysis.related.some((item) => item.task.id === other.id)).toBe(false);
+});
+
+test("framing ignores a domain-free literal bridge that has no learned association", () => {
+  const other = createTask({ goal: "machine learning dashboard for patient wait times", route: "explore", effort: "standard" });
+  const now = Date.now();
+  const pool: Candidate[] = [{ task: other, touched: now, topic: framingTerms(other.goal) }];
+  expect(overlap(terms("artificial intelligence disease risk"), terms(other.goal))).toBe(0);
+  expect(analyzeFrame({ text: "artificial intelligence disease risk", now }, pool)).toMatchObject({ decision: { decision: "new" }, related: [] });
+});
+
+test("learned keywords are bounded, normalized, deduplicated and merged", () => {
+  const task = createTask({ goal: "legacy conversation", route: "explore", effort: "quick" });
+  expect(rememberRoutingKeywords(task, ["Brain Imaging", "brain imaging", " neurodevelopment ", "<script>", ""], "worker")).toEqual(["brain imaging", "neurodevelopment", "script"]);
+  expect(rememberRoutingKeywords(task, ["brain imaging", "MRI"], "worker")).toEqual(["mri"]);
+  expect(parseRoutingKeywords(db().task(task.id)!.meta)).toEqual(["brain imaging", "neurodevelopment", "script", "mri"]);
+  expect(normalize({ decision: "pass", reason: "ok", keywords: ["A\nB", "A B", "ok"] })!.keywords).toEqual(["a b", "ok"]);
+});
+
+test("explicit new conversations do not offer related conversations", () => {
+  const task = createTask({ goal: "brain imaging cohort metadata", route: "explore", effort: "standard" });
+  const now = Date.now();
+  const pool: Candidate[] = [{ task, touched: now, topic: framingTerms(task.goal) }];
+  expect(analyzeFrame({ text: "新问题：brain imaging cohort metadata", now }, pool).related).toEqual([]);
+  expect(analyzeFrame({ text: "brain imaging cohort metadata", fresh: true, now }, pool).related).toEqual([]);
+  expect(analyzeFrame({ text: "brain imaging cohort metadata", context: task.id, now }, pool).related).toEqual([]);
+  expect(analyzeFrame({ text: "brain imaging cohort metadata", configured: true, now }, pool).related).toEqual([]);
+  expect(analyzeFrame({ text: "ok thanks", now }, pool).related).toEqual([]);
+  expect(analyzeFrame({ text: "remind me in 10 minutes", now }, pool).related).toEqual([]);
+});
+
+test("framing preflights older conversations instead of only looking at the newest twenty", () => {
+  const target = createTask({ goal: "archivedquarkprotocol", route: "explore", effort: "standard" });
+  db().patchTask(target.id, { updatedAt: Date.now() - 10 * 24 * 60 * 60_000 });
+  for (let i = 0; i < 45; i++) createTask({ goal: `recent unrelated conversation ${i}`, route: "explore", effort: "quick" });
+  const analysis = analyzeFrame({ text: "archivedquarkprotocol" });
+  expect(analysis.decision).toMatchObject({ decision: "continue", taskId: target.id });
+  expect(analysis.related[0]?.task.id).toBe(target.id);
 });
 
 test("the reported version matches package.json", () => {

@@ -1,14 +1,16 @@
 import { db, type TaskHitRow, type ThreadHitRow } from "./store";
+import { librarySourceLabel, librarySourceText, librarySourcesMatchingTerms } from "./engine/library-intent";
 import type { SearchSnippetPart, SearchView, Status, Task, ThreadContextView } from "./types";
 
 /**
- * Local search over conversations and messages.
+ * Local search over conversations, messages and saved Library sources.
  *
  * The index is FTS5 with the trigram tokenizer, so a term matches any substring of three or more
  * characters and Chinese/Japanese/Korean text matches whole character runs. The trigram tokenizer
  * cannot match a two-character term at all, so any query containing a shorter term is answered by a
  * bounded LIKE scan instead of pretending the word index is complete. Both paths are read-only,
- * local, and exclude suppressed thread rows.
+ * local, and exclude suppressed thread rows. Library matching reads saved metadata only, never a
+ * page body, and is sliced to the same per-group limit as conversations and messages.
  */
 export const SEARCH_MIN_CHARS = 2;
 export const SEARCH_MAX_CHARS = 200;
@@ -175,6 +177,18 @@ function messageHits(rows: ThreadHitRow[], limit: number, terms: string[], index
   }));
 }
 
+function libraryHits(rows: ReturnType<typeof librarySourcesMatchingTerms>["items"], terms: string[]) {
+  return rows.map((item) => ({
+    id: item.id,
+    title: librarySourceLabel(item),
+    url: item.url,
+    status: item.status,
+    tags: item.tags,
+    updatedAt: item.updatedAt,
+    snippet: plainSnippet(librarySourceText(item), terms),
+  }));
+}
+
 export function searchView(q: string, limitRaw?: string | number | null): SearchView {
   const query = q.trim();
   const chars = [...query].length;
@@ -190,6 +204,7 @@ export function searchView(q: string, limitRaw?: string | number | null): Search
 
   const conversationRows = indexed ? db().searchTaskFts(buildSearchMatch(terms), fetch) : db().searchTaskLike(patterns, fetch);
   const messageRows = indexed ? db().searchThreadFts(buildSearchMatch(terms), fetch) : db().searchThreadLike(patterns, fetch);
+  const library = librarySourcesMatchingTerms(terms, limit);
 
   const notes: string[] = [];
   if (!indexed) notes.push("A term shorter than three characters means this search used a local substring scan instead of the word index.");
@@ -203,7 +218,8 @@ export function searchView(q: string, limitRaw?: string | number | null): Search
     limit,
     conversations: conversationHits(conversationRows, limit, terms, indexed),
     messages: messageHits(messageRows, limit, terms, indexed),
-    truncated: conversationRows.length > limit || messageRows.length > limit,
+    library: libraryHits(library.items, terms),
+    truncated: conversationRows.length > limit || messageRows.length > limit || library.truncated,
     note: notes.length ? notes.join(" ") : null,
   };
 }

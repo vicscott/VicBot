@@ -13,7 +13,7 @@ const MAX_BODY = 6000;
 const MAX_EXCERPT = 1200;
 const MAX_LINKS = 400;
 
-const DOI_IN_TEXT = /\b10\.\d{4,9}\/[^\s"'<>()\[\]{}]+/g;
+const DOI_IN_TEXT = /\b10\.\d{4,9}\/[^\s"'<>()\[\]{}。，；：！？、（）【】「」《》〈〉“”‘’]+/g;
 const ARXIV_IN_TEXT = /\barxiv(?:\.org)?(?:[:\s]*(?:abs|pdf)\/|[:\s]+)([a-z-]+(?:\.[A-Z]{2})?\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?/i;
 const ARXIV_ID = /^([a-z-]+(?:\.[A-Z]{2})?\/\d{7}|\d{4}\.\d{4,5})$/i;
 
@@ -87,6 +87,9 @@ const SOCIAL_HOSTS = [
 
 const LINK_SIGNAL = /(阅读原文|原文|论文|paper|doi|arxiv|研究|source|full\s*text)/i;
 const BAD_ASSET = /\.(?:jpg|jpeg|png|gif|webp|svg|ico|css|js|woff2?|ttf|mp4|mov|mp3)(?:$|[?#])/i;
+// WeChat puts the 阅读原文 target in a script variable instead of (or as well as) a visible link.
+const JS_SOURCE_URL =
+  /\b(?:msg_?)?source_?url\b\s*(?:=|:)\s*(?:decodeURIComponent\s*\(\s*)?(["'])((?:\\.|(?!\1)[\s\S]){1,4000})\1/gi;
 
 export interface WechatArticle {
   url: string;
@@ -231,7 +234,10 @@ const isPaperHost = (host: string): boolean => PAPER_HOSTS.some((h) => host === 
 const isSocialHost = (host: string): boolean => SOCIAL_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
 
 function cleanDoi(raw: string): string | null {
-  const doi = raw.replace(/[.,;:)\]}"'”’]+$/g, "").toLowerCase();
+  // Chinese pages often append UI text directly after the DOI (`…08.005（点击收藏）`). A DOI never
+  // contains CJK punctuation, so stop there before trimming ordinary sentence punctuation.
+  const cut = raw.search(/[。，；：！？、（）【】「」《》〈〉“”‘’]/u);
+  const doi = (cut >= 0 ? raw.slice(0, cut) : raw).trim().replace(/[.,;:)\]}"'”’]+$/g, "").toLowerCase();
   return /^10\.\d{4,9}\/\S+$/.test(doi) ? doi : null;
 }
 
@@ -266,6 +272,105 @@ function paperFromUrl(raw: string): string | null {
     }
   }
   return isPaperHost(host) ? raw : null;
+}
+
+const JS_SIMPLE_ESCAPES: Record<string, string> = {
+  b: "\b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  "0": "\0",
+  "\\": "\\",
+  "'": "'",
+  '"': '"',
+  "/": "/",
+};
+
+/** Decode a JavaScript string literal without eval; malformed escapes stay literal. */
+function decodeJsString(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    const next = raw[i + 1];
+    if (next === undefined) break;
+    if (next === "x") {
+      const hex = raw.slice(i + 2, i + 4);
+      if (/^[0-9a-f]{2}$/i.test(hex)) {
+        out += String.fromCharCode(Number.parseInt(hex, 16));
+        i += 3;
+        continue;
+      }
+    } else if (next === "u") {
+      if (raw[i + 2] === "{") {
+        const end = raw.indexOf("}", i + 3);
+        const hex = end > 0 ? raw.slice(i + 3, end) : "";
+        const codePoint = /^[0-9a-f]{1,6}$/i.test(hex) ? Number.parseInt(hex, 16) : Number.NaN;
+        if (Number.isFinite(codePoint) && codePoint <= 0x10ffff) {
+          out += String.fromCodePoint(codePoint);
+          i = end;
+          continue;
+        }
+      } else {
+        const hex = raw.slice(i + 2, i + 6);
+        if (/^[0-9a-f]{4}$/i.test(hex)) {
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+          i += 5;
+          continue;
+        }
+      }
+    } else if (next >= "0" && next <= "7") {
+      let digits = next;
+      for (let k = i + 2; k < raw.length && k < i + 4 && raw[k]! >= "0" && raw[k]! <= "7"; k++) digits += raw[k];
+      out += String.fromCharCode(Number.parseInt(digits, 8));
+      i += digits.length;
+      continue;
+    } else if (next === "\r" || next === "\n") {
+      if (next === "\r" && raw[i + 2] === "\n") i += 1;
+      i += 1;
+      continue;
+    }
+    out += JS_SIMPLE_ESCAPES[next] ?? next;
+    i += 1;
+  }
+  return out;
+}
+
+function decodeIfUrlEncoded(raw: string): string | null {
+  if (!/%[0-9a-f]{2}/i.test(raw)) return null;
+  try {
+    const decoded = decodeURIComponent(raw);
+    return decoded === raw ? null : decoded;
+  } catch {
+    return null;
+  }
+}
+
+/** The 阅读原文 target from `msg_source_url` / `source_url`, when it resolves to a paper. */
+function sourcePaperFromHtml(html: string, base: string): string | null {
+  for (const m of html.matchAll(JS_SOURCE_URL)) {
+    const decoded = decodeHtml(decodeJsString(m[2] ?? "")).trim();
+    if (!decoded) continue;
+    const encoded = decodeIfUrlEncoded(decoded);
+    for (const candidate of encoded ? [decoded, encoded] : [decoded]) {
+      let resolved: string;
+      try {
+        resolved = new URL(candidate, base).toString();
+      } catch {
+        continue;
+      }
+      const url = normalizeUrl(resolved);
+      if (!url || isWechatArticleUrl(url) || BAD_ASSET.test(url)) continue;
+      const paper = paperFromUrl(url);
+      if (paper) return paper;
+    }
+  }
+  return null;
 }
 
 /** Choose the first real paper link; a WeChat-internal or social link is never a paper. */
@@ -337,13 +442,24 @@ export async function readWechatArticle(url: string, deps: ArticleFetchDeps = {}
   const body = bodyHtml(html);
   const text = bodyText(body);
   const title = pageTitle(html);
+  const stubPattern = /^(?:参数错误|提示|访问过于频繁|环境异常|该内容已被发布者删除|此内容因违规无法查看|该公众号已迁移|微信公众平台)$/u;
+  const chromeOnly = /^(?:参数错误|视频\s+小程序\s+赞|在看|分享|收藏|喜欢此内容的人还喜欢|轻点两下取消赞|\s)+$/u;
+  const looksStub =
+    (title != null && stubPattern.test(title.trim())) ||
+    (!title && chromeOnly.test(text.trim())) ||
+    (text.includes("参数错误") && text.length < 160);
+  if (looksStub) {
+    return empty("WeChat returned an error or unavailable stub page");
+  }
   const description = metaContent(html, "og:description") ?? metaContent(html, "description");
-  const excerpt = clip(oneLine(description || text), MAX_EXCERPT);
-  const paperUrl = findPaperLink(linksIn(body, current), text);
+  const cleanExcerpt = chromeOnly.test(oneLine(description || text)) ? "" : clip(oneLine(description || text), MAX_EXCERPT);
+  const source = sourcePaperFromHtml(html, current);
+  const links = linksIn(body, current);
+  const paperUrl = findPaperLink(source ? [{ url: source, label: "阅读原文" }, ...links] : links, text);
   return {
     url: current,
     title: title ? clip(title, 200) : null,
-    excerpt,
+    excerpt: cleanExcerpt,
     paperUrl,
     fetched: true,
     note: null,

@@ -43,11 +43,24 @@
         <div class="foot-actions">
           <button id="status-btn" class="ghost small" type="button" hidden>Status</button>
           <button id="devices-btn" class="ghost small" hidden>Devices</button>
+          <button id="host-btn" class="ghost small" type="button">Host</button>
           <button id="install-btn" class="ghost small" type="button" hidden>Install app</button>
           <button id="fb-side" class="ghost small" type="button">Feedback</button>
         </div>
       </footer>
     </aside>
+
+    <div
+      id="resizer-sidebar"
+      class="panel-resizer"
+      role="separator"
+      aria-label="Resize conversation list"
+      aria-orientation="vertical"
+      aria-valuemin="200"
+      aria-valuemax="460"
+      tabindex="0"
+      title="Drag to resize. Double-click to reset."
+    ></div>
 
     <main id="host">
       <div id="auth-banner" class="offline-banner" role="status" hidden>
@@ -79,9 +92,40 @@
             <circle cx="15" cy="9" r=".9" fill="currentColor" stroke="none" />
           </svg>
         </button>
-        <button id="profile-btn" class="ghost small" type="button">About you</button>
+        <button id="profile-btn" class="ghost small icon-btn" type="button" title="About you" aria-label="About you">About you</button>
       </header>
       <ol id="thread"></ol>
+      <div id="thread-index-tools" class="thread-index-tools" hidden>
+        <button
+          id="thread-index-btn"
+          class="thread-index-btn"
+          type="button"
+          aria-expanded="false"
+          aria-controls="thread-index"
+          title="Jump to the current message or one of the 10 before it"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 7h14M5 12h9M5 17h12" />
+            <circle cx="19" cy="12" r="1.5" />
+            <circle cx="17" cy="17" r="1.5" />
+          </svg>
+          <span>Index</span>
+        </button>
+        <aside id="thread-index" class="thread-index" aria-label="Message index" hidden>
+          <header class="thread-index-head">
+            <div>
+              <b>Message index</b>
+              <span id="thread-index-note" class="hint"></span>
+            </div>
+            <button id="thread-index-close" class="ghost small thread-index-close" type="button" aria-label="Close message index">×</button>
+          </header>
+          <ol id="thread-index-list"></ol>
+          <footer class="thread-index-foot">
+            <button id="thread-index-top" class="small ghost" type="button">Top</button>
+            <button id="thread-index-latest" class="small ghost" type="button">Latest</button>
+          </footer>
+        </aside>
+      </div>
       <section id="outbox" class="outbox" aria-label="Saved messages" hidden>
         <div class="outbox-head">
           <b id="outbox-title">Saved messages</b>
@@ -96,6 +140,14 @@
           <button type="button" id="target-clear" class="ghost small" hidden>＋ New conversation</button>
           <label id="interrupt-wrap" class="interrupt" hidden><input type="checkbox" id="interrupt" /> stop the current run and redirect</label>
         </div>
+        <div id="related" class="related-panel" aria-label="Related conversations" hidden>
+          <div class="related-copy">
+            <span id="related-lead" class="related-lead">Related conversation</span>
+            <span id="related-hint" class="related-hint">Open it to continue there, or send from Home.</span>
+          </div>
+          <div id="related-options" class="related-options"></div>
+          <button type="button" id="related-dismiss" class="ghost small related-dismiss" aria-label="Hide related conversations" title="Keep composing on Home">×</button>
+        </div>
         <div id="quote" class="quote-chip" hidden>
           <div class="qc-body"><span id="quote-who" class="qc-who"></span><span id="quote-text" class="qc-text"></span></div>
           <button type="button" id="quote-clear" class="ghost small" title="Remove quote">✕</button>
@@ -107,7 +159,17 @@
           <span id="attach-msg" class="hint" role="status"></span>
         </div>
         <textarea id="input" rows="2" placeholder="Ask, delegate, or say “status”…  Enter sends · Shift+Enter for a new line"></textarea>
+        <div id="voice-row" class="voice-row" hidden>
+          <span id="voice-dot" class="voice-dot" aria-hidden="true"></span>
+          <span id="voice-msg" class="voice-msg" role="status">Listening… tap Stop when finished.</span>
+          <button type="button" id="voice-cancel" class="ghost small voice-cancel">Cancel</button>
+        </div>
         <div class="controls" id="new-controls">
+          <button type="button" id="params-btn" class="params-btn" aria-expanded="false" aria-controls="params">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2"/><circle cx="9" cy="16" r="2"/></svg>
+            <span id="params-sum">Auto</span>
+          </button>
+          <div id="params" class="params">
           <div class="seg" id="route-seg" role="radiogroup" aria-label="Route">
             <button type="button" data-route="" class="on">Auto</button>
             <button type="button" data-route="explore">Explore</button>
@@ -123,11 +185,28 @@
           <label id="browser-wrap" class="browser-toggle" title="Give this conversation a real browser: it can open pages, click and type, and stays signed in for this task."><input type="checkbox" id="browser" /> Browser</label>
           <label id="snapshot-wrap" class="browser-toggle" title="Capture the working folder before each worker run and show what changed afterwards. Large folders or an incomplete capture stop the run instead of running unprotected."><input type="checkbox" id="snapshot" /> Snapshot</label>
           <span id="guess" class="guess"></span>
-          <input id="cwd" placeholder="Working dir (default: a scratch dir)" spellcheck="false" />
-          <button type="submit" id="send" class="primary">Send</button>
+          <input id="cwd" placeholder="Working dir (optional)" spellcheck="false" />
+          </div>
+          <button type="button" id="voice-btn" class="ghost small voice-btn" hidden aria-pressed="false" title="Record a voice message and put its text in the composer">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="3" width="7" height="12" rx="3.5" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" /></svg>
+            <span id="voice-label">Voice</span>
+          </button>
+          <button type="submit" id="send" class="primary" title="Send" aria-label="Send"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5.5 11.5 6.5-6.5 6.5 6.5"/></svg></button>
         </div>
       </form>
     </main>
+
+    <div
+      id="resizer-detail"
+      class="panel-resizer"
+      role="separator"
+      aria-label="Resize conversation and detail panels"
+      aria-orientation="vertical"
+      aria-valuemin="320"
+      aria-valuemax="820"
+      tabindex="0"
+      title="Drag to resize. Double-click to reset."
+    ></div>
 
     <section id="detail" hidden>
       <header class="detail-head">
@@ -222,10 +301,10 @@
         <p class="hint">A durable library, separate from any conversation. A lookup is not evidence and does not fetch the page; checking a link fetches it once and stores only the result. Reachable does not mean the page supports a claim.</p>
         <div class="lib-find">
           <div class="lib-search">
-            <input id="library-q" type="search" placeholder="DOI, title, author, topic or public URL" maxlength="500" autocomplete="off" spellcheck="false" />
+            <input id="library-q" type="search" placeholder="DOI, title, author, keywords or public URL" maxlength="500" autocomplete="off" spellcheck="false" />
             <button type="button" id="library-search" class="small primary">Find paper</button>
           </div>
-          <p class="hint lib-find-hint">Typing filters your saved sources. <strong>Find paper</strong> sends a DOI, title, author or topic to OpenAlex (and a DOI record to Crossref if needed); a pasted URL resolves locally. Saved notes stay on this host. Finding by DOI or text needs a full-scope device.</p>
+          <p class="hint lib-find-hint">Typing filters your saved sources. <strong>Find paper</strong> sends a DOI, title, author or keyword phrase to OpenAlex (then PubMed when it has no usable result); a DOI record falls back to Crossref. A pasted URL resolves locally. Saved notes stay on this host. Finding by DOI or text needs a full-scope device.</p>
           <p id="library-interpret" class="lib-interpret" hidden></p>
           <div id="library-candidates" class="lib-candidates"></div>
         </div>
@@ -250,6 +329,7 @@
           </div>
         </div>
         <div class="row lib-actions">
+          <button type="button" id="library-import-btn" class="small primary">Import link / WeChat / Paper</button>
           <button type="button" id="library-export-bib" class="small">Export .bib</button>
           <button type="button" id="library-export-ris" class="small">Export .ris</button>
           <button type="button" id="library-close" class="small">Close</button>
@@ -260,7 +340,7 @@
     <dialog id="paper">
       <form method="dialog" id="paper-form-el">
         <h3>Paper inbox</h3>
-        <p class="hint">Forward a post that links a paper. VicBot saves it as one durable library record, recalls related saved records and long-term memory notes with the exact reason for each match, and can start a briefing that quotes those records. A post with a DOI, arXiv link or publisher URL saves from a standard device; only the catalog metadata lookup needs a full-trust device.</p>
+        <p class="hint">Forward a post that links a paper. VicBot saves one durable library record, recalls related saved records and memory notes with the exact reason for each match, and can start a briefing that quotes those records. WeChat article pages stay unfetched unless “Read WeChat page” is checked.</p>
         <textarea id="paper-text" rows="4" maxlength="8000" placeholder="Paste the post, e.g. “New paper on retrieval: https://arxiv.org/abs/2401.12345 #RAG”"></textarea>
         <div class="row">
           <select id="paper-effort" aria-label="Briefing effort">
@@ -268,6 +348,7 @@
             <option value="standard" selected>Standard</option>
             <option value="deep">Deep</option>
           </select>
+          <label class="hint" title="Fetch one public mp.weixin.qq.com page and look for 阅读原文 / DOI links. Article pages are not crawled otherwise."><input type="checkbox" id="paper-read"> Read WeChat page</label>
           <button type="button" id="paper-brief" class="small primary">Save &amp; brief</button>
           <button type="button" id="paper-save-only" class="small">Save only</button>
           <button type="button" id="paper-close" class="small">Close</button>
@@ -319,18 +400,14 @@
       </form>
     </dialog>
 
-    <dialog id="search">
-      <h3>Search</h3>
-      <p class="hint">Searches this host's conversations and messages locally. Nothing is sent to a model or the web.</p>
-      <div class="lib-search">
-        <input id="search-q" type="search" placeholder="Search conversations and messages…" autocomplete="off" maxlength="200" aria-label="Search conversations and messages" />
-        <button type="button" id="search-go" class="small primary">Search</button>
+    <dialog id="search" aria-label="Search">
+      <div class="spot">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></svg>
+        <input id="search-q" type="search" placeholder="Search conversations and messages" autocomplete="off" maxlength="200" aria-label="Search conversations and messages" />
+        <button type="button" id="search-close" class="spot-esc" aria-label="Close search">Esc</button>
       </div>
-      <div id="search-results" class="search-results"></div>
+      <div id="search-results" class="search-results" role="listbox" aria-label="Results"></div>
       <p id="search-msg" class="hint" role="status"></p>
-      <div class="row">
-        <button type="button" id="search-close" class="small">Close</button>
-      </div>
     </dialog>
 
     <dialog id="decisions">
@@ -363,7 +440,30 @@
     <dialog id="appearance">
       <form method="dialog">
         <h3>Appearance</h3>
-        <p class="hint">Choose a backdrop for this browser. A custom image is resized on this device and stored only in this browser; it is never uploaded.</p>
+        <p class="hint">Choose language, interface complexity and backdrop for this device. Custom images stay only on this device.</p>
+        <div class="theme-row">
+          <span class="lbl" id="appearance-lang-lbl">Language</span>
+          <div class="seg theme-seg" id="lang-seg" role="radiogroup" aria-label="Language">
+            <button type="button" data-lang="zh">中文</button>
+            <button type="button" data-lang="en">English</button>
+          </div>
+        </div>
+        <div class="theme-row">
+          <span class="lbl" id="appearance-mode-lbl">Interface mode</span>
+          <div class="seg theme-seg" id="mode-seg" role="radiogroup" aria-label="Interface mode">
+            <button type="button" data-mode="simple" class="on">Simple</button>
+            <button type="button" data-mode="dev">Developer</button>
+          </div>
+        </div>
+        <p id="appearance-mode-hint" class="hint"></p>
+        <div class="theme-row">
+          <span class="lbl" id="appearance-theme-lbl">Theme</span>
+          <div class="seg theme-seg" id="theme-seg" role="radiogroup" aria-label="Theme">
+            <button type="button" data-theme="" class="on">Auto</button>
+            <button type="button" data-theme="light">Light</button>
+            <button type="button" data-theme="dark">Dark</button>
+          </div>
+        </div>
         <div id="appearance-presets" class="appearance-presets" role="radiogroup" aria-label="Backdrop"></div>
         <div class="appearance-image-row">
           <label class="file-button">
@@ -382,6 +482,10 @@
           <span>Blur</span>
           <input id="appearance-blur" type="range" min="0" max="24" step="2" value="0" />
           <output id="appearance-blur-out">0 px</output>
+        </label>
+        <label class="toggle-row">
+          <span>Reduce transparency<br /><span class="hint">Solid panels instead of glass, for readability or performance.</span></span>
+          <input id="appearance-reduce" type="checkbox" />
         </label>
         <p id="appearance-msg" class="hint"></p>
         <div class="row appearance-actions">
@@ -404,6 +508,22 @@
         <p id="market-msg" class="hint"></p>
         <div class="row">
           <button class="small" value="close">Close</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="host-connect">
+      <form method="dialog" id="host-connect-form">
+        <h3 id="host-dialog-title">Connect to VicBot Host</h3>
+        <p id="host-dialog-desc" class="hint">Enter the LAN or Tailscale URL where your VicBot host is running, plus a pairing code from <code>vic pair</code>.</p>
+        <input id="host-url" type="url" inputmode="url" placeholder="e.g. http://192.168.1.10:7420" autocomplete="url" spellcheck="false" />
+        <input id="host-code" placeholder="Pairing code (leave blank if already paired)" autocomplete="one-time-code" spellcheck="false" />
+        <input id="host-device" placeholder="Device name (e.g. My Phone)" maxlength="60" />
+        <p id="host-connect-msg" class="hint" role="status"></p>
+        <div class="row">
+          <button type="button" id="host-connect-go" class="small primary">Test &amp; Connect</button>
+          <button type="button" id="host-connect-clear" class="small ghost">Use current origin</button>
+          <button type="button" id="host-connect-close" class="small">Close</button>
         </div>
       </form>
     </dialog>

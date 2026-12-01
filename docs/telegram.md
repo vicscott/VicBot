@@ -40,6 +40,11 @@ bakes them in. The file then contains the bot token — keep it readable only by
   file.” Files larger than the existing 20 MiB PDF or 2 MiB text limit, unsupported types and unusable
   Telegram file paths are refused before the task is created. A file whose text cannot be extracted is
   rejected; an empty or scanned file is attached with a visible warning.
+- Send a **voice note**. VicBot downloads it from Telegram, sends it to the configured
+  OpenAI-compatible transcription endpoint, replies `Heard: …`, and then frames the recognized text
+  as the message body. Spoken commands work, and the transcript is not stored separately from the
+  resulting message. Voice needs `VICBOT_ASR_URL` (or `OPENAI_API_KEY`) and a configured
+  transcription model; see [voice.md](voice.md).
 - Watch reports opted into Telegram delivery are sent to every allowlisted private chat, including
   done, blocked and failed runs. Once a watch has two completed runs and at least one cited source,
   the message also carries its bounded source-memory summary. Delivery is queued durably and retried; see
@@ -58,6 +63,7 @@ bakes them in. The file then contains the bot token — keep it readable only by
 | Long polling | No webhook URL, no public listener, no TLS certificate to manage. |
 | Offset persisted | `$VICBOT_HOME/telegram-offset.json` prevents replaying old messages after a restart. |
 | Bounded document download | Bot API calls and file downloads use only the configured origin and refuse redirects; returned paths may not escape it, and bytes are capped before the existing attachment store sees them. |
+| Bounded voice download | A voice note is capped by the transcription byte limit and the same origin/path checks. The provider sees the audio; VicBot keeps no recording. |
 | No token in errors | Download and Bot API failures pass through the same token redaction as messages; file contents and URLs are not logged. |
 
 Telegram is a third party: every message, report and card sent through it goes to Telegram's servers.
@@ -68,12 +74,12 @@ VicBot's own record stays local. Do not bridge a chat you would not trust Telegr
 - Watch delivery is opt-in per watch and only to allowlisted private chats. There is no per-watch
   chat picker, and delivery is at-least-once: a crash in the narrow window after Telegram accepts a
   message but before the outbox row is marked sent can duplicate that one report.
-- PDF and UTF-8 text documents in. Voice notes, photos, audio, video, animations, stickers and
-  outbound evidence files are not supported; they are refused with a short message rather than
-  ignored. OCR is not run, so a scanned PDF may attach with no text. A document must fit the existing
-  file-store limits and the bounded download; this does not add a separate Telegram quota. `/paper`
-  still needs the paper link in the message text (or in the message it replies to); it does not read
-  link previews or a document's contents.
+- PDF and UTF-8 text documents in, plus voice notes when speech-to-text is configured. Photos, audio
+  files, video, animations, stickers and outbound evidence files are not supported; they are refused
+  with a short message rather than ignored. OCR is not run, so a scanned PDF may attach with no text.
+  A document must fit the existing file-store limits and the bounded download; this does not add a
+  separate Telegram quota. `/paper` still needs the paper link in the message text (or in the message
+  it replies to); it does not read link previews or a document's contents.
 - The bridge is tested against a mocked Bot API, not a live bot token; real delivery, rate limits,
   large-document downloads and restart replay still need a smoke test.
 - No live progress cards, typing indicator, or evidence-file upload; reports link back to the web UI.

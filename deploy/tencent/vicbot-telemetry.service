@@ -1,0 +1,26 @@
+[Unit]
+Description=VicBot telemetry collector
+Documentation=https://github.com/vicscott/VicBot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vicbot
+Group=vicbot
+WorkingDirectory=/opt/vicbot-hub/telemetry
+EnvironmentFile=/etc/vicbot-hub/telemetry.env
+ExecStart=/usr/local/bin/bun /opt/vicbot-hub/telemetry/tencent.ts
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vicbot-telemetry
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,8 @@
 
 VicBot can receive a paper post from WeChat through an official WeChat Official Account (公众号).
 A forwarded article card, a pasted link, or `/paper save …` becomes the same durable library row,
-explainable recall and optional briefing as the web, CLI and Telegram surfaces.
+explainable recall and optional briefing as the web, CLI and Telegram surfaces. With an explicit
+opt-in, the same account also works as a general chat bot for allowlisted OpenIDs.
 
 This is an **official callback adapter**, not a personal-WeChat hook. It does not log in as you, does
 not use an unofficial protocol, and never asks for your WeChat password or session. A personal
@@ -18,7 +19,8 @@ context bundle and durable task engine ([product-roadmap.md](product-roadmap.md#
 > this build. The listener has also been exercised over loopback with a signed GET verification and
 > an encrypted POST message: one record and one briefing were created, and a duplicate `MsgId`
 > returned the stored reply without a second task. With `VICBOT_WECHAT_REQUIRE_SAFE=1`, a plaintext
-> POST was refused before intake. A live Official Account connection has not been
+> POST was refused before intake. General-chat framing, `/new`, `/status` and the plain-link split
+> are covered by mocked callback tests. A live Official Account connection has not been
 > exercised in this repository: that needs an account, a public callback on port 80/443 and Tencent's
 > server configuration. Treat the setup below as the remaining operator step, not as a verified
 > deployment.
@@ -92,6 +94,7 @@ contains them):
 | `VICBOT_WECHAT_REQUIRE_SAFE` | no | Set to `1` to require an AES key/AppID and reject plaintext POSTs. The initial GET handshake still uses `signature`. |
 | `VICBOT_WECHAT_ALLOW_PUBLIC_BIND` | no | Set to `1` only when the listener must bind a public interface. The default fails closed. |
 | `VICBOT_WECHAT_READ_ARTICLES` | no | Set to `1` to fetch `mp.weixin.qq.com` article pages automatically. Off by default because Tencent's `robots.txt` disallows crawlers; `/read <link>` opts in for one message. |
+| `VICBOT_WECHAT_CHAT` | no | Set to `1` to treat allowlisted text and link cards as ordinary conversation. Off by default: the account is a paper inbox only. Explicit `/paper` and `/read` still use paper intake. |
 
 Example:
 
@@ -102,6 +105,7 @@ VICBOT_WECHAT_APP_ID='wx1234567890abcdef' \
 VICBOT_WECHAT_PUBLIC_HOST='vic.example.com' \
 VICBOT_WECHAT_OPENIDS='oABC...' \
 VICBOT_WECHAT_APP_SECRET='the-app-secret' \
+VICBOT_WECHAT_CHAT=1 \
 bun start
 ```
 
@@ -138,17 +142,32 @@ message the person outside the account's rules.
 ## What you can send
 
 - **Forward an article card.** WeChat's `link` message supplies a title, description and URL. By
-  default the card text is parsed without fetching the page: a paper link in the forwarded text is
-  saved and briefed, and an article with no such link is saved as a post without a briefing. Set
+  default the full title, description, commentary and `#tags` are parsed without fetching the page:
+  a paper link in the forwarded text is saved and briefed, and an article with no such link is
+  saved as a post without a briefing. Canonical article identity ignores `chksm`, `scene` and share
+  parameters, and a later read upgrades the existing card row instead of creating a duplicate. Set
   `VICBOT_WECHAT_READ_ARTICLES=1` to fetch article pages automatically, or use `/read` for one
-  message. When a page is read, a DOI, arXiv id or publisher link inside it becomes the paper, and
-  the page excerpt is supplied to the briefing as labeled, unverified text.
+  message. When a page is read, a DOI, arXiv id, `msg_source_url` or publisher link inside it becomes
+  the paper, and the page excerpt is supplied to the briefing as labeled, unverified text. Explicit
+  paper intake resolves DOI/arXiv metadata from public catalogs even though the WeChat sender is
+  standard scope.
 - **`/read <article link>`.** Fetches one `mp.weixin.qq.com` article and looks for a paper link. It
   is the explicit opt-in for the page read; `/paper save` never fetches.
 - **Send a text with a paper link.** A DOI, arXiv id/URL or ordinary publisher URL works exactly
   like the Paper inbox.
 - **`/paper save <link>`.** Saves and recalls without starting a briefing.
-- **Anything else.** Gets a short help reply.
+- **`/status`.** Shows the active conversation's state, or a host-wide summary when there is no
+  active conversation.
+- **`/new <message>`.** With `VICBOT_WECHAT_CHAT=1`, starts a separate conversation instead of
+  continuing the current one.
+- **Anything else.** In paper-inbox mode this gets a short help reply. In chat mode it is framed
+  like the web composer: a follow-up becomes a note on the current conversation, an unrelated
+  message starts a new task, and a plain URL or forwarded link card is conversation input, not an
+  implicit paper save.
+
+Chat mode is a deliberate widening of what the callback can do. It is still standard scope and
+cannot pair devices, grant full trust or answer full-only card options. Turn it off when the
+account should only accept papers.
 
 Tencent's receive docs list a `link` message with `Title`, `Description`, `Url` and, when it comes
 from an article, `MsgDataId`/`Idx`; they do not show a forwarding example. Test the actual WeChat
@@ -175,8 +194,10 @@ report is split into several messages, so a report can use most of the window. I
 and restricted to verified enterprise subjects: a personal-subject 公众号 has no documented
 asynchronous channel at all. On such an account, expect the immediate passive reply and read the
 report in VicBot. Template messages and subscription notifications are not general reply channels;
-this bridge does not use them. The OpenID mapping is in memory, like the Telegram bridge; a daemon
-restart can lose the destination for an in-flight conversation, while the report remains in VicBot.
+this bridge does not use them. The root task records its originating OpenID, so report forwarding
+can still find the destination after a daemon restart. The OpenID's currently active conversation
+is in memory: a message after a restart may start a new conversation, while an already-running
+report still goes to the right OpenID. Without AppSecret, reports remain in VicBot as before.
 
 ## Security and privacy
 
@@ -190,6 +211,7 @@ restart can lose the destination for an in-flight conversation, while the report
 | DTD/entity rejection | WeChat XML is flat; a declaration or entity is rejected before fields are read. |
 | OpenID allowlist | A public account can be followed by anyone. Unknown senders get their id, not a task. |
 | Standard scope | The bridge can save, recall and start a standard briefing; it cannot pair devices, grant full trust or answer full-only card options. |
+| Chat is opt-in | Without `VICBOT_WECHAT_CHAT=1`, arbitrary text cannot create model work and receives help. Explicit `/paper` and `/read` remain available. |
 | Bounded article fetch | Article pages are not fetched unless `VICBOT_WECHAT_READ_ARTICLES=1` or `/read` asks. Only `mp.weixin.qq.com` is fetched; redirects that leave that host are refused; the body is capped. |
 | Message-id dedupe | WeChat retries; the same `MsgId` returns the stored reply instead of starting a second task. |
 | Size caps | The callback body is capped at 1,000,000 UTF-8 bytes and replies are clipped under the customer-service byte limit. |
@@ -206,8 +228,9 @@ see.
   break frequently, violate WeChat's terms, and hand a third party your account.
 - No WeCom path in this adapter. WeCom's self-built app and 微信客服 APIs need an enterprise and
   their own callback/credential setup; they are a separate adapter, not a personal substitute.
-- No general chat, card answering, attachments, voice notes, images or group messages. The bridge is
-  a paper inbox; use the web UI for everything else.
+- No card answering, attachments, voice notes, images or group messages. General text chat is opt-in
+  with `VICBOT_WECHAT_CHAT=1`; without it the bridge is a paper inbox. WeChat voice messages are not
+  transcribed (Telegram voice notes and the web composer are).
 - Article reading is opt-in and best-effort. `mp.weixin.qq.com/robots.txt` disallows crawlers and
   Tencent's acceptable-use policy bans automated collection; VicBot does not fetch a page unless
   `VICBOT_WECHAT_READ_ARTICLES=1` or `/read` asks. A page that is JavaScript-rendered, paywalled,
@@ -236,7 +259,8 @@ see.
 - `src/wechat-article.ts` — restricted `mp.weixin.qq.com` fetch and paper-link extraction.
 - `src/wechat-intake.ts` — article-aware paper intake shared with the API and Telegram.
 - `tests/wechat.test.ts` — signature/AES round trips, safe-mode callback, allowlist, dedupe,
-  article link/no-link behavior, redirect refusal, splitting and the mocked customer-service API.
+  article link/no-link behavior, opt-in chat framing and `/new`, the plain-link split, redirect
+  refusal, splitting and the mocked customer-service API.
 - `scripts/wechat-paper-probe.ts` — a local probe that posts signed `/paper` messages through the
   real callback handler against a fresh temporary home and an in-memory store. It never contacts
   WeChat, fetches nothing and runs no model.

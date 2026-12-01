@@ -7,10 +7,11 @@ const READ_TOOLS = "read,grep,glob";
 const EDIT_TOOLS = "read,bash,edit,write,grep,glob";
 
 export function ompArgv(cmd: string[], spec: RunSpec, file: string | null): string[] {
-  const argv = [...cmd, "-p", "--mode=json", "--no-title", "--approval-mode=yolo", `--thinking=${spec.policy.thinking}`, `--cwd=${spec.cwd}`, `--session-dir=${spec.sessionDir}`];
-  if (spec.policy.tools !== "all") argv.push(`--tools=${spec.policy.tools === "read" ? READ_TOOLS : EDIT_TOOLS}${spec.policy.web ? ",web_search" : ""}`);
+  const argv = [...cmd, "-p", "--mode=json", "--no-title", "--approval-mode=yolo", `--thinking=${spec.policy.tools === "none" ? "minimal" : spec.policy.thinking}`, `--cwd=${spec.cwd}`, `--session-dir=${spec.sessionDir}`];
+  if (spec.policy.tools === "none") argv.push("--no-tools");
+  else if (spec.policy.tools !== "all") argv.push(`--tools=${spec.policy.tools === "read" ? READ_TOOLS : EDIT_TOOLS}${spec.policy.web ? ",web_search" : ""}`);
   if (spec.resume) argv.push(`--resume=${spec.resume}`);
-  if (file) argv.push(`--append-system-prompt=${file}`);
+  if (file) argv.push(spec.policy.tools === "none" ? `--system-prompt=${file}` : `--append-system-prompt=${file}`);
   argv.push(`--max-time=${spec.policy.maxMinutes * 60}`);
   argv.push(spec.prompt);
   return argv;

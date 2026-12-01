@@ -25,8 +25,9 @@ export function create(manifest: Manifest): Adapter {
         if (killed) return void (yield { kind: "exit", code: null });
         const isVerify = /^ROLE: verify$/m.test(text);
         const isChair = /^ROLE: chair$/m.test(text);
+        const isTriage = /^ROLE: triage$/m.test(text);
         const write = /#null:write=([\w./-]+)/.exec(text)?.[1];
-        if (write && !isVerify && !isChair && spec.policy.tools !== "read") {
+        if (write && !isVerify && !isChair && !isTriage && spec.policy.tools !== "read" && spec.policy.tools !== "none") {
           const target = resolve(spec.cwd, write);
           if (target.startsWith(resolve(spec.cwd))) {
             yield { kind: "tool", id: "w1", name: "write", input: write, phase: "start" };
@@ -45,8 +46,61 @@ export function create(manifest: Manifest): Adapter {
           }
         }
         let verdict: Record<string, unknown> = { decision: "pass", reason: "null harness: fixed reply" };
+        const personBlocks = isTriage
+          ? [...text.matchAll(/<external source="person"[^>]*>([\s\S]*?)<\/external>/g)].map((m) => m[1]!).join("\n")
+          : "";
+        const triageText = personBlocks || text;
         if (isVerify) verdict = { decision: /#null:review-fail/.test(text) ? "fail" : "pass", reason: "null reviewer" };
-        else if (isChair) {
+        else if (isTriage) {
+          const frameM = /#null:triage-frame=([^\s<]+)/.exec(triageText)?.[1];
+          const saveM = /#null:triage-save=(https?:\/\/[^\s<]+)/.exec(triageText)?.[1];
+          const listM = /#null:triage-list(?:=([^\n<#]+))?/.exec(triageText);
+          const lib = saveM
+            ? { action: "save", url: saveM, readWechat: /#null:triage-read-wechat\b/.test(triageText) }
+            : listM
+              ? { action: "list", query: (listM[1] ?? "").trim() }
+              : undefined;
+          const dispatchM = /#null:triage=dispatch:([a-z]+)(?::([a-z]+))?((?::[a-z]+)*)/.exec(triageText);
+          if (/#null:triage=empty\b/.test(triageText)) {
+            verdict = {};
+          } else if (dispatchM) {
+            const flags = new Set((dispatchM[3] ?? "").split(":").filter(Boolean));
+            verdict = {
+              decision: "pass",
+              reason: "null triage dispatch",
+              triage: {
+                mode: "dispatch",
+                route: dispatchM[1],
+                ...(dispatchM[2] ? { effort: dispatchM[2] } : {}),
+                ...(flags.has("web") ? { web: true } : {}),
+                ...(flags.has("research") ? { research: true } : {}),
+                ...(flags.has("orchestrate") ? { orchestrate: true } : {}),
+                ...(flags.has("confirm") ? { confirm: "External irreversible action requires confirmation" } : {}),
+                ...(frameM ? { frameTarget: frameM } : {}),
+                ...(lib ? { library: lib } : {}),
+              },
+            };
+          } else if (/#null:triage=idea\b/.test(triageText)) {
+            verdict = { decision: "pass", reason: "null triage idea", triage: { mode: "idea", ...(frameM ? { frameTarget: frameM } : {}) } };
+          } else if (/#null:triage=ack\b/.test(triageText)) {
+            verdict = { decision: "pass", reason: "null triage ack", triage: { mode: "ack", ...(frameM ? { frameTarget: frameM } : {}) } };
+          } else if (/#null:triage=status\b/.test(triageText)) {
+            verdict = { decision: "pass", reason: "null triage status", triage: { mode: "status" } };
+          } else if (lib) {
+            verdict = { decision: "pass", reason: "null triage library", triage: { mode: "reply", library: lib } };
+          } else if (/#null:fail\b/.test(triageText)) {
+            verdict = { decision: "fail", reason: "null triage fail", triage: { mode: "reply" } };
+          } else if (/#null:human\b/.test(triageText)) {
+            verdict = { decision: "human", reason: "need a choice", ask: "Pick A or B?", triage: { mode: "reply" } };
+          } else {
+            verdict = {
+              decision: "pass",
+              reason: "null triage reply",
+              triage: { mode: "reply" },
+              ...( /#null:remember\b/.test(triageText) ? { remember: [{ key: "null-fact", text: "remembered after the gate", scope: "short" }] } : {}),
+            };
+          }
+        } else if (isChair) {
           verdict = {
             decision: "pass",
             reason: "null chair plan",
@@ -71,16 +125,22 @@ export function create(manifest: Manifest): Adapter {
             verdict = { ...verdict, remember: [{ key: "null-fact", text: "remembered after the gate", scope: "short" }] };
           }
         }
+        const keywordMarker = /#null:keywords=([^\n]+)/.exec(text)?.[1];
+        if (keywordMarker && !isVerify) verdict = { ...verdict, keywords: keywordMarker.split(",").map((keyword) => keyword.trim()).filter(Boolean) };
         yield { kind: "session", id: `null-${spec.runId}`, state: "live" };
         const body = Object.keys(verdict).length ? `\n<verdict>${JSON.stringify(verdict)}</verdict>` : "";
         const reply =
-          /#null:long/.test(text) && !isVerify && !isChair
-            ? LONG
-            : /#null:cite\b/.test(text) && !isVerify && !isChair
-              ? CITED
-              : settled && /#null:cited-rework\b/.test(text) && !isVerify && !isChair
-                ? CITED
-                : "null harness reply.";
+          isTriage && /#null:triage=(?:empty|ack|status|dispatch:)/.test(triageText)
+            ? ""
+            : isTriage && /#null:triage=idea\b/.test(triageText)
+              ? "null idea reaction."
+              : /#null:long/.test(text) && !isVerify && !isChair
+                ? LONG
+                : /#null:cite\b/.test(text) && !isVerify && !isChair
+                  ? CITED
+                  : settled && /#null:cited-rework\b/.test(text) && !isVerify && !isChair
+                    ? CITED
+                    : "null harness reply.";
         yield { kind: "text", text: `${reply}${body}` };
         yield { kind: "usage", input: 100, output: 10, cacheRead: 80, cost: 0, costReported: true };
         yield { kind: "exit", code: 0 };
