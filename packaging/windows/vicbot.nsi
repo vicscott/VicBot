@@ -25,7 +25,7 @@ SetCompressor /SOLID lzma
 !define MUI_UNICON "${STAGE_DIR}\AppIcon.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$WINDIR\System32\wscript.exe"
-!define MUI_FINISHPAGE_RUN_PARAMETERS '"$INSTDIR\VicBot.vbs"'
+!define MUI_FINISHPAGE_RUN_PARAMETERS "$\"$INSTDIR\VicBot.vbs$\""
 !define MUI_FINISHPAGE_RUN_TEXT "启动 VicBot"
 
 !insertmacro MUI_PAGE_WELCOME
