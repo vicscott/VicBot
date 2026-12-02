@@ -41,19 +41,55 @@ function capture(): Captured {
   ].join(",");
   const clean = (value: string | null | undefined, max = 120): string => (value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
   const labelOf = (el: Element): string => {
-    const aria = el.getAttribute("aria-label");
-    if (aria) return clean(aria);
+    const isChoice = el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio");
+    const ownLabel = (): string => {
+      if (el.id) {
+        const labelled = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (labelled) return clean(labelled.textContent);
+      }
+      const wrapped = el.closest("label");
+      if (wrapped) return clean(wrapped.textContent);
+      if (isChoice) {
+        const next = el.nextElementSibling;
+        if (next) {
+          const t = clean(next.textContent);
+          if (t) return t;
+        }
+        const parent = el.parentElement;
+        if (parent) {
+          const t = clean(parent.textContent);
+          if (t && t.length <= 100) return t;
+        }
+      }
+      return "";
+    };
+    const aria = clean(el.getAttribute("aria-label"));
     const by = el.getAttribute("aria-labelledby");
-    if (by) {
-      const text = clean(by.split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? "").join(" "));
-      if (text) return text;
+    const byText = by
+      ? clean(
+          by
+            .split(/\s+/)
+            .map((id) => document.getElementById(id)?.textContent ?? "")
+            .join(" "),
+        )
+      : "";
+    if (isChoice) {
+      // On survey/DUA platforms like REDCap, aria-labelledby often points to the shared question header
+      // while the actual option text ("First application", "Renewal") lives in <label> or next sibling.
+      // Put the option label first so truncation never hides which checkbox/radio is which.
+      const choiceText = ownLabel();
+      if (choiceText && byText && !byText.toLowerCase().includes(choiceText.toLowerCase())) {
+        return clean(`${choiceText} — ${byText}`);
+      }
+      if (choiceText) return choiceText;
+      if (aria) return aria;
+      if (byText) return byText;
+      return clean(el.getAttribute("value") || el.getAttribute("name") || "");
     }
-    if (el.id) {
-      const labelled = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (labelled) return clean(labelled.textContent);
-    }
-    const wrapped = el.closest("label");
-    if (wrapped) return clean(wrapped.textContent);
+    if (aria) return aria;
+    if (byText) return byText;
+    const explicit = ownLabel();
+    if (explicit) return explicit;
     const own = clean((el as HTMLElement).innerText || el.textContent);
     if (own) return own;
     return clean(el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "");
@@ -77,10 +113,34 @@ function capture(): Captured {
   const found = Array.from(document.querySelectorAll(SELECTOR)).filter(
     (el): el is HTMLElement => el instanceof HTMLElement && visible(el) && !(el instanceof HTMLInputElement && el.type === "hidden"),
   );
-  found.forEach((el, index) => el.setAttribute("data-vicbot-ref", `e${index}`));
-  const elements: RawElement[] = found.slice(0, 120).map((el, index) => {
+  // Prioritize form controls and buttons over navigation links when a portal page has >120 controls
+  // so submit buttons and required inputs at the bottom of long DUA/registration forms are never cut off.
+  const isFormControl = (el: HTMLElement): boolean => {
+    const tag = el.tagName.toLowerCase();
+    if (tag === "input" || tag === "select" || tag === "textarea" || tag === "button") return true;
+    const role = el.getAttribute("role");
+    return role === "button" || role === "checkbox" || role === "radio" || role === "switch";
+  };
+  let kept = found;
+  if (found.length > 120) {
+    const controls = found.filter(isFormControl);
+    const others = found.filter((el) => !isFormControl(el));
+    const budget = Math.max(0, 120 - controls.length);
+    const picked = new Set<HTMLElement>([...controls.slice(0, 120), ...others.slice(0, budget)]);
+    kept = found.filter((el) => picked.has(el));
+  }
+  kept.forEach((el, index) => el.setAttribute("data-vicbot-ref", `e${index}`));
+  const elements: RawElement[] = kept.map((el, index) => {
     const field = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement ? el : null;
     const input = el instanceof HTMLInputElement ? el : null;
+    const isChoice = input !== null && (input.type === "checkbox" || input.type === "radio");
+    const select = el instanceof HTMLSelectElement ? el : null;
+    const selectOptions = select
+      ? Array.from(select.options)
+          .map((o) => clean(o.textContent || o.label || o.value, 48))
+          .filter(Boolean)
+      : undefined;
+    const selectedOption = select && select.selectedIndex >= 0 ? clean(select.options[select.selectedIndex]?.textContent || select.value, 60) || null : null;
     return {
       index,
       tag: el.tagName.toLowerCase(),
@@ -89,10 +149,12 @@ function capture(): Captured {
       text: clean(el.innerText || el.textContent, 160),
       href: el instanceof HTMLAnchorElement ? el.getAttribute("href") : null,
       placeholder: field ? el.getAttribute("placeholder") : null,
-      filled: field ? field.value.length > 0 : false,
+      filled: field && !isChoice ? field.value.length > 0 : false,
       sensitive: sensitiveOf(el, input),
       disabled: (el as HTMLButtonElement).disabled === true || el.getAttribute("aria-disabled") === "true",
-      checked: input ? input.checked : null,
+      checked: isChoice ? input.checked : null,
+      required: field ? field.required || el.getAttribute("aria-required") === "true" : false,
+      ...(select ? { selected: selectedOption, options: selectOptions?.slice(0, 12), optionCount: select.options.length } : {}),
     };
   });
   const bodyText = (document.body?.innerText || document.documentElement?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
@@ -248,7 +310,23 @@ export async function createPlaywrightDriver(opts: { profileDir: string; headful
       try {
         await locator.selectOption(value, { timeout: BROWSER.actionMs });
       } catch {
-        await locator.selectOption({ label: value }, { timeout: BROWSER.actionMs });
+        try {
+          await locator.selectOption({ label: value }, { timeout: BROWSER.actionMs });
+        } catch {
+          // Case-insensitive exact or unique partial match on value/label (helps on country/institution lists).
+          const matched = await locator.evaluate((el, raw) => {
+            if (!(el instanceof HTMLSelectElement)) return null;
+            const needle = raw.trim().toLowerCase();
+            if (!needle) return null;
+            const opts = Array.from(el.options).map((o) => ({ value: o.value, label: (o.textContent ?? o.label ?? "").trim() }));
+            const exact = opts.find((o) => o.value.toLowerCase() === needle || o.label.toLowerCase() === needle);
+            if (exact) return exact.value;
+            const partial = opts.filter((o) => o.label.toLowerCase().includes(needle) || o.value.toLowerCase().includes(needle));
+            return partial.length === 1 ? partial[0]!.value : null;
+          }, value);
+          if (matched === null) throw new BrowserError(`no option matching "${value}" in select ${ref.label}`);
+          await locator.selectOption(matched, { timeout: BROWSER.actionMs });
+        }
       }
       await settle(200);
     },

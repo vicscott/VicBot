@@ -1,3 +1,4 @@
+import { browserAvailable } from "../browser";
 import { LIMITS } from "../config";
 import { db } from "../store";
 import { FINAL, type PlanItem, type Task } from "../types";
@@ -47,10 +48,15 @@ export function createChildren(parent: Task, plan: PlanItem[]): string | null {
       effort: item.effort,
       parent,
       cwd: parent.cwd,
+      web: item.web ?? parent.web,
       trust: lowerTrust(parent.ceiling, defaultTrust(item.route)),
       planKey: prefix + item.key,
       dependsOn: item.dependsOn.map((d) => prefix + d),
-      contract: item.contract ?? { acceptance: [], constraints: parent.contract.constraints, artifacts: item.artifacts },
+      // Read-only explore parts cannot write workspace files; keep their contract artifact-free so
+      // they return findings in their answer (which coordinate() passes to downstream dependsOn parts).
+      contract: item.contract ?? { acceptance: [], constraints: parent.contract.constraints, artifacts: item.route === "explore" ? [] : item.artifacts },
+      // Chair parts declare browser needs explicitly; do not leak parent browser onto read-only explore parts.
+      meta: item.browser && browserAvailable() ? { browser: "1" } : item.route === "explore" ? { browser: "0" } : undefined,
     });
     if (!item.dependsOn.length) store.enqueue(child.id, "start", {}, `start:${child.id}`);
     else store.patchTask(child.id, { statusReason: `waits for ${item.dependsOn.join(", ")}` });
@@ -112,7 +118,21 @@ export function coordinate(parent: Task): void {
     return;
   }
   const ready = current.filter((k) => k.status === "queued" && k.dependsOn.every((d) => byKey.get(d)?.status === "done"));
-  for (const k of ready) store.enqueue(k.id, "start", {}, `start:${k.id}`);
+  for (const k of ready) {
+    const context = k.dependsOn
+      .map((depKey) => {
+        const dep = byKey.get(depKey);
+        if (!dep?.result?.trim()) return null;
+        const label = partName(dep);
+        return {
+          name: `upstream-${label}`.slice(0, 40),
+          text: `## Completed upstream part ${label}: ${dep.title}\n${dep.result.trim().slice(0, 3800)}`,
+          source: "engine",
+        };
+      })
+      .filter((x): x is { name: string; text: string; source: string } => x !== null);
+    store.enqueue(k.id, "start", context.length ? { context } : {}, `start:${k.id}`);
+  }
   if (ready.length) kick();
   if (current.length && current.every((k) => k.status === "done")) {
     // A research plan is not a pile of parts: the parent writes one cited answer from all of them.

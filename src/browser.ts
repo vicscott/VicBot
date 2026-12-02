@@ -38,6 +38,14 @@ export interface RawElement {
   sensitive: "password" | "payment" | null;
   disabled: boolean;
   checked: boolean | null;
+  /** Whether the form control is marked required / aria-required. */
+  required?: boolean;
+  /** Currently selected option label for a `<select>` element (never used for sensitive inputs). */
+  selected?: string | null;
+  /** Bounded preview of visible `<select>` option labels so workers do not have to guess values. */
+  options?: string[];
+  /** Total number of options in a `<select>` element. */
+  optionCount?: number;
 }
 
 export interface RawFrame {
@@ -222,7 +230,14 @@ function elementLine(ref: string, el: RawElement, frame: number | null): string 
   const bits = [`- ${ref} [${kind}${frame ? ` · frame ${frame}` : ""}] "${oneLine(el.label || el.tag, 80)}"`];
   if (el.href) bits.push(`→ ${oneLine(el.href, 120)}`);
   if (el.placeholder) bits.push(`placeholder="${oneLine(el.placeholder, 60)}"`);
+  if (el.required) bits.push("required");
   if (el.filled) bits.push("filled");
+  if (el.selected) bits.push(`selected="${oneLine(el.selected, 50)}"`);
+  if (el.options?.length) {
+    const shown = el.options.slice(0, 10).map((o) => oneLine(o, 36)).join(" | ");
+    const more = (el.optionCount ?? el.options.length) > el.options.length ? ` (+${(el.optionCount ?? el.options.length) - el.options.length} more)` : "";
+    bits.push(`options=[${shown}${more}]`);
+  }
   if (el.sensitive) bits.push(el.sensitive === "payment" ? "PAYMENT — do not enter card data" : "password — do not enter a password");
   if (el.checked !== null) bits.push(el.checked ? "checked" : "unchecked");
   if (el.disabled) bits.push("disabled");
@@ -288,11 +303,18 @@ function armIdle(session: Session): void {
 }
 
 async function sessionFor(task: Task): Promise<Session> {
+  const wantHeadful = task.meta.browserMode === "headful" || BROWSER.headful;
   const existing = sessions.get(task.id);
+  let resumeUrl: string | null = null;
   if (existing) {
-    existing.lastUsed = Date.now();
-    armIdle(existing);
-    return existing;
+    if (existing.headful === wantHeadful) {
+      existing.lastUsed = Date.now();
+      armIdle(existing);
+      return existing;
+    }
+    if (existing.busy) throw new BrowserError("the browser is busy; wait before switching headless/headful mode");
+    resumeUrl = existing.lastUrl;
+    await closeSession(task.id, false);
   }
   if (sessions.size >= BROWSER.maxSessions) {
     const idle = [...sessions.values()].filter((s) => !s.busy).sort((a, b) => a.lastUsed - b.lastUsed)[0];
@@ -300,7 +322,7 @@ async function sessionFor(task: Task): Promise<Session> {
     await closeSession(idle.taskId, false);
   }
   mkdirSync(profileDir(task.id), { recursive: true, mode: 0o700 });
-  const headful = task.meta.browserMode === "headful" || BROWSER.headful;
+  const headful = wantHeadful;
   let driver: Driver;
   try {
     driver = await driverFactory({ profileDir: profileDir(task.id), headful });
@@ -308,7 +330,12 @@ async function sessionFor(task: Task): Promise<Session> {
     if (err instanceof BrowserError) throw err;
     throw new BrowserError(`could not start a browser: ${(err as Error).message}`);
   }
-  const session: Session = { taskId: task.id, driver, headful, createdAt: Date.now(), lastUsed: Date.now(), refs: new Map(), lastUrl: null, lastSource: null, idle: null, busy: false, actionSeq: 0 };
+  if (resumeUrl && /^https?:/i.test(resumeUrl)) {
+    try {
+      await driver.goto(resumeUrl);
+    } catch {}
+  }
+  const session: Session = { taskId: task.id, driver, headful, createdAt: Date.now(), lastUsed: Date.now(), refs: new Map(), lastUrl: resumeUrl, lastSource: null, idle: null, busy: false, actionSeq: 0 };
   sessions.set(task.id, session);
   armIdle(session);
   return session;
@@ -571,6 +598,12 @@ export function setTaskBrowser(taskId: string, enabled: boolean, mode?: BrowserM
   if (!enabled) {
     revokeBrowserTask(taskId);
     void closeSession(taskId, false);
+  } else if (mode) {
+    const existing = sessions.get(taskId);
+    const wantHeadful = mode === "headful" || BROWSER.headful;
+    if (existing && !existing.busy && existing.headful !== wantHeadful) {
+      void closeSession(taskId, false);
+    }
   }
   store.event(taskId, null, { kind: "notice", text: enabled ? `Browser enabled for this task (${mode ?? (BROWSER.headful ? "headful" : "headless")}). Its profile is kept per task.` : "Browser disabled for this task." });
   return next;
@@ -606,7 +639,7 @@ export function browserPrompt(task: Task): string {
       ? "This run may click and type. Refs come from the latest snapshot; take a new snapshot after the page changes."
       : "This run is read-only for the browser: open, snapshot, wait, back, reload, screenshot, status and close work; click, fill, select, press and switch are refused.",
     "Public http(s) pages only; local and private addresses are blocked. The profile keeps cookies for this task only, never for another conversation.",
-    "Stop and report instead of acting if a page asks for a card, payment details, a password you were not given, or a one-time code you do not have. Never claim a click or a page you did not actually observe. Every action is recorded in this task.",
+    "Stop and report instead of acting if a page asks for a card, payment details, a password you were not given, a CAPTCHA, a legal signature, or a one-time code you do not have. When pausing for the person on a portal, keep the browser profile intact and tell them they can switch visible (`vic browser <task> headful`) or supply the verification code/missing fields to continue. Never claim a click or a page you did not actually observe. Every action is recorded in this task.",
   ];
   return lines.join("\n").slice(0, 1800);
 }

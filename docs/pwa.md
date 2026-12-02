@@ -154,9 +154,17 @@ devices, closed-tab recovery is not guaranteed, and the outbox's manual-retry ru
   Every authenticated request, upload and export uses the same path. **Retry** probes `/v1/meta`
   before reconnecting, so a revoked token cannot cause an endless stream-reconnect loop.
 - The live stream reconnects every two seconds after an ordinary network failure; **Retry** forces an
-  immediate attempt.
+  immediate attempt. Returning to the page also discards a possibly stale `EventSource` even when the
+  mobile WebView still reports it open, then replays from the last thread id and fetches any newer
+  rows. The daemon subscribes before replaying, buffers live messages until replay finishes, and
+  de-duplicates rows to close the former gap between history and live delivery.
 - Brief network loss does not lose a running task: the task lives on the daemon, and the thread
   catches up when the stream reconnects.
+- The thread answers **Send** immediately with a bouncing **Sending…** row while the request is in
+  flight, then an animated progress card once the daemon accepts the message. A root waiting on a
+  child still animates while any part runs, so delegated work never looks like an idle conversation.
+- Every dialog has a sticky top-right close control. A long panel can be dismissed without scrolling
+  to its footer; the existing footer actions remain in place.
 
 ## Deliberately not included
 
@@ -192,7 +200,9 @@ devices, closed-tab recovery is not guaranteed, and the outbox's manual-retry ru
   reachability/probe state, the visible outbox, pinned-credential manual retry, the send/discard lock,
   the explicit one-off direct-send consent path and draft capture/restore/reconciliation.
 - `ui/style.css` — offline banner, safe-area padding, touch-sized controls, actions visible without
-  hover.
+  hover, and the sticky dialog close control.
+- `tests/stream.test.ts` — the replay/live subscription boundary, buffered delivery and duplicate-row
+  suppression when a thread row races the replay query.
 - `tests/pwa.test.ts` — manifest fields and icon resolution, PNG signatures and dimensions, worker
   cache exclusions (`/v1`, SSE, credentials, localStorage), the development worker, and the HTML
   install metadata.
@@ -285,6 +295,6 @@ A later loopback browser check with `VICBOT_LOCAL_TRUST=0` confirmed the auth-lo
 standard device persisted across reload; after the token was revoked, the page removed it, hid the
 unreachable banner, opened Pair and stopped creating new stream attempts; with the daemon stopped
 instead, the offline banner appeared and the token was kept; after restart the page reconnected and
-reported a live connection. The current shell cache revision is 3; activation removes older `vicbot-shell-*` caches. That
+reported a live connection. The current shell cache revision is 5; activation removes older `vicbot-shell-*` caches. That
 check used the Paseo browser on macOS; it did not exercise iOS/Android installation or Web Push,
 which is not implemented.

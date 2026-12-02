@@ -1,7 +1,9 @@
 import { db } from "../store";
+import { basename } from "node:path";
 import { FINAL, type Frame, type FrameReason, type Task } from "../types";
 import { isIdea } from "./intent";
 import { keywordTerms, parseRoutingKeywords, terms } from "./lexicon";
+import { CUSTOM_CWD_META, strongIdentifiers, taskWorkspaceFiles } from "./workspace-index";
 
 export { terms } from "./lexicon";
 
@@ -206,20 +208,27 @@ export function candidates(now = Date.now(), message = ""): Candidate[] {
     .tasks(200)
     .filter((t) => !t.parentId && t.status !== "cancelled" && !t.meta.mergedInto && now - t.updatedAt < FRAMING.horizonMs);
   const words = framingTerms(message);
+  const messageIds = new Set(strongIdentifiers(message));
   const recentCount = Math.ceil(FRAMING.candidates / 2);
   const selected = roots.slice(0, recentCount);
   const seen = new Set(selected.map((task) => task.id));
-  if (words.size) {
+  if (words.size || messageIds.size) {
     // Fetching every thread is the expensive part of a keystroke preview. Score title, goal, a
-    // bounded result excerpt and accepted keywords first, then fetch threads only for the best
-    // lexical candidates as well as the most recent conversations.
+    // bounded result excerpt, workspace files and accepted keywords first, then fetch threads only
+    // for the best lexical or identifier candidates as well as the most recent conversations.
     const lexical = roots
       .slice(recentCount)
       .flatMap((task) => {
         const stored = parseRoutingKeywords(task.meta);
-        const raw = [task.title, task.goal, (task.result ?? "").slice(0, 600), ...stored].join("\n");
+        const files = taskWorkspaceFiles(task);
+        const dirHint = task.meta[CUSTOM_CWD_META] === "1" ? basename(task.cwd) : "";
+        const raw = [task.title, task.goal, dirHint, ...files, (task.result ?? "").slice(0, 600), ...stored].join("\n");
         const topic = new Set([...terms(raw, { short: true }), ...(stored.length ? keywordTerms(stored) : [])]);
-        return { task, topic, score: overlap(words, topic) };
+        const idHit =
+          messageIds.size > 0 &&
+          strongIdentifiers([task.title, task.goal, dirHint, ...files, ...stored].join("\n")).some((id) => messageIds.has(id));
+        const score = Math.max(overlap(words, topic), idHit ? FRAMING.similar : 0);
+        return { task, topic, score };
       })
       .filter((item) => item.score >= FRAMING.maybe)
       .sort((a, b) => b.score - a.score || b.task.updatedAt - a.task.updatedAt);
@@ -240,7 +249,9 @@ export function candidates(now = Date.now(), message = ""): Candidate[] {
     const rows = store.threadFor([task.id], 20);
     const said = rows.filter((r) => r.author === "person").map((r) => r.text);
     const stored = parseRoutingKeywords(task.meta);
-    const text = [task.title, task.goal, ...said, (task.result ?? "").slice(0, 600)].join("\n");
+    const files = taskWorkspaceFiles(task);
+    const dirHint = task.meta[CUSTOM_CWD_META] === "1" ? basename(task.cwd) : "";
+    const text = [task.title, task.goal, dirHint, ...files, ...said, (task.result ?? "").slice(0, 600)].join("\n");
     const keywords = stored.length ? keywordTerms(stored) : undefined;
     return {
       task,

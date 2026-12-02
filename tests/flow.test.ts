@@ -800,11 +800,27 @@ test("safety gate: operate dispatches and explicit confirm flags pause behind an
   const cancelCard = db().cards({ taskId: opCancel.id, open: true }).find((c) => c.kind === "approval")!;
   expect(cancelCard.data?.triageConfirm).toBe("1");
   expect(cancelCard.options.find((o) => o.id === "approve")?.irreversible).toBe(true);
-  // A standard-scope device cannot approve an irreversible operate action.
-  expect(() => answerCard(cancelCard.id, "approve", null, { device: "phone", scope: "standard" })).toThrow(/full-scope/);
-  answerCard(cancelCard.id, "cancel", "do not send", me);
-  expect(get(opCancel.id).status).toBe("cancelled");
-  expect(db().runs(opCancel.id).map((r) => r.templateRole)).toEqual(["triage"]);
+  // A paired phone may approve a task's operate action; a notify-only device may not.
+  expect(() => answerCard(cancelCard.id, "approve", null, { device: "phone", scope: "notify" })).toThrow(/notify/);
+  answerCard(cancelCard.id, "approve", "run it", { device: "phone", scope: "standard" });
+  await idle(15_000);
+  expect(get(opCancel.id).status).toBe("done");
+  expect(db().runs(opCancel.id).map((r) => r.templateRole)).toContain("operate");
+  // System-level irreversible cards remain full-scope only.
+  const systemCard = db().putCard({
+    id: "c_system_gate",
+    taskId: null,
+    kind: "plugin",
+    title: "Load a plugin",
+    body: "",
+    options: [{ id: "enable", label: "Load it", irreversible: true }],
+    allowText: false,
+    status: "open",
+    answer: null,
+    createdAt: Date.now(),
+    answeredAt: null,
+  });
+  expect(() => answerCard(systemCard.id, "enable", null, { device: "phone", scope: "standard" })).toThrow(/full-scope/);
 
   // 2. Explicit confirm flag on explore/build pauses and runs cleanly after explicit approval.
   const confirmed = say("删除并重写线上配置 #null:triage=dispatch:build:quick:confirm");

@@ -12,7 +12,7 @@ import { conversationOf } from "./frame";
 import { developGoal, ideaGoal } from "./intent";
 import { hostSay, openCard, personSaid, started, statusSummary, taskStatus, withQuote } from "./host";
 import { killRun, live, scanActive, takeReservedNotes } from "./live";
-import { dispatchTriagePlan, rememberAccepted, reworkBlock } from "./loop";
+import { attachTriageToTarget, dispatchTriagePlan, rememberAccepted, reworkBlock } from "./loop";
 import { defaultTrust, lowerTrust, selectHarness } from "./policy";
 import { createProposalTask, parseProposal, proposalFromData, proposalText } from "./proposal";
 import { researchContract, researchSubquestions, researchTemplate } from "./research";
@@ -100,6 +100,7 @@ export function submit(
     ...(research
       ? {
           research: "1",
+          researchTurnActive: "1",
           ...(template ? { researchPlan: template.key } : {}),
           ...(fanout ? { researchFanout: JSON.stringify(fanout) } : {}),
         }
@@ -591,7 +592,11 @@ export function setSnapshot(taskId: string, enabled: boolean, actor: Actor): Tas
   return db().patchTask(taskId, { snapshot: enabled })!;
 }
 
-/** First answer wins, from any device. Irreversible options need a full-scope device. */
+/**
+ * First answer wins, from any device. A task approval may be answered from a standard phone;
+ * system-level irreversible cards (plugins, updates) still need full scope, and notify devices
+ * cannot answer either kind.
+ */
 export function answerCard(cardId: string, option: string | null, text: string | null, actor: Actor): Card {
   const store = db();
   const card = store.card(cardId);
@@ -600,7 +605,11 @@ export function answerCard(cardId: string, option: string | null, text: string |
   const opt = option ? card.options.find((o) => o.id === option) : null;
   if (option && !opt) throw new Error(`unknown option ${option}`);
   if (!opt && !(card.allowText && text?.trim())) throw new Error("pick an option or write an answer");
-  if (opt?.irreversible && actor.scope !== "full") throw new Error("this option needs a full-scope device");
+  const taskApproval = card.kind === "approval" && card.taskId !== null;
+  if (opt?.irreversible && actor.scope === "notify") throw new Error("a notify device cannot answer an irreversible option");
+  if (opt?.irreversible && actor.scope !== "full" && !(actor.scope === "standard" && taskApproval)) {
+    throw new Error("this option needs a full-scope device");
+  }
   if (actor.scope === "notify" && card.kind !== "question" && card.kind !== "approval") throw new Error("a notify device can only answer questions");
   if (card.kind === "idea" && opt && ROUTES.includes(opt.id as Route)) {
     const t = card.taskId ? store.task(card.taskId) : null;
@@ -689,6 +698,55 @@ export function answerCard(cardId: string, option: string | null, text: string |
       break;
     case "approval":
       if (!taskId) break;
+      if (card.data?.triageWorkspacePick === "1") {
+        const task = need(taskId);
+        let pending: {
+          plan: Parameters<typeof dispatchTriagePlan>[1];
+          reason: string;
+          origin?: "work" | "continue";
+          latestAsk?: string;
+          libraryReply?: string | null;
+          matches?: string[];
+        } | null = null;
+        try {
+          pending = task.meta.pendingTriagePlan ? JSON.parse(task.meta.pendingTriagePlan) : null;
+        } catch {
+          pending = null;
+        }
+        if (opt?.id.startsWith("use:")) {
+          const targetId = opt.id.slice(4);
+          const allowed = pending?.matches ?? [];
+          const target = allowed.includes(targetId) ? conversationOf(targetId) : null;
+          if (!pending?.plan || !target || target.status === "cancelled" || target.meta.mergedInto) {
+            settle(taskId, "failed", "selected workspace conversation is no longer available");
+          } else {
+            const personRowId = task.meta.personRowId ? Number(task.meta.personRowId) : null;
+            attachTriageToTarget(task, target, pending.plan, actor, {
+              personRowId,
+              latestAsk: pending.latestAsk ?? task.goal,
+              libraryReply: pending.libraryReply,
+              note: text,
+            });
+          }
+        } else if (opt?.id === "fresh") {
+          if (!pending?.plan) {
+            settle(taskId, "failed", "workspace card had no pending dispatch plan");
+          } else {
+            const patched = store.patchTask(task.id, { meta: { ...task.meta, workspaceApproved: "1" } }) ?? task;
+            dispatchTriagePlan(patched, pending.plan, pending.reason || "fresh workspace chosen by person", actor, {
+              origin: pending.origin,
+              latestAsk: pending.latestAsk,
+              libraryReply: pending.libraryReply,
+              note: text,
+            });
+          }
+        } else {
+          const nextMeta = { ...task.meta };
+          delete nextMeta.pendingTriagePlan;
+          settle(taskId, "cancelled", text ? `cancelled by you: ${text}` : "cancelled at workspace selection", { meta: nextMeta });
+        }
+        break;
+      }
       if (card.data?.triageConfirm === "1") {
         const task = need(taskId);
         if (opt?.id === "approve") {
@@ -747,18 +805,24 @@ export function answerCard(cardId: string, option: string | null, text: string |
         // A capture failure offers this explicit escape hatch. It is scoped to the task the card
         // belongs to, so a person cannot accidentally turn snapshots off for other conversations.
         if (opt?.id === "no-snapshot") store.patchTask(taskId, { snapshot: false });
+        const current = store.task(taskId);
+        const retryFreshTriage = current?.role === "triage" && current.meta.triageDone !== "1" && !text?.trim();
         store.transition(taskId, ["blocked", "failed"], "queued", { loopTrips: 0 }, "retry asked by you");
-        store.putNote({
-          id: newId("n_"),
-          taskId,
-          text: text?.trim() || (opt?.id === "no-snapshot" ? "Try again without a workspace snapshot." : "Try again, taking the reason you were blocked into account."),
-          mode: "push",
-          status: "queued",
-          device: actor.device,
-          createdAt: Date.now(),
-          readAt: null,
-        });
-        store.enqueue(taskId, "note", { initiator: "person" });
+        if (retryFreshTriage) {
+          store.enqueue(taskId, "start", { initiator: "person" });
+        } else {
+          store.putNote({
+            id: newId("n_"),
+            taskId,
+            text: text?.trim() || (opt?.id === "no-snapshot" ? "Try again without a workspace snapshot." : "Try again, taking the reason you were blocked into account."),
+            mode: "push",
+            status: "queued",
+            device: actor.device,
+            createdAt: Date.now(),
+            readAt: null,
+          });
+          store.enqueue(taskId, "note", { initiator: "person" });
+        }
         kick();
       }
       break;

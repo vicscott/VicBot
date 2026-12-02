@@ -27,6 +27,9 @@ const MARKER = /\[(\^?\d{1,3}(?:\s*[,，]\s*\^?\d{1,3})*)\]/g;
 const MARKDOWN_LINK = /\[[^\]\n]{1,300}\]\(\s*https?:\/\/[^\s)]+\s*\)/g;
 const BARE_URL = /https?:\/\/[^\s<>"'`\]。，；：！？、（）【】「」]+/g;
 const ABBREV = /(?:\b(?:e\.g|i\.e|et\s+al|vs|Dr|Mr|Mrs|Ms|No|Fig|Eq)\.|(?:\b[A-Za-z]\.){2,})$/i;
+/** Structural signposts and draft introductions are meta-discourse, not world claims. */
+const META_SIGNPOST =
+  /^(?:(?:below|here)\s+(?:is|are)\s+(?:a|an|the)\s+(?:ready-to-paste\s+|copy-ready\s+|draft\s+|concise\s+|short\s+|structured\s+|summary\s+)?(?:draft|reply|response|letter|template|sop|table|summary|checklist|list|outline|comparison|rebuttal)\b|the\s+following\s+(?:table|list|section|draft|summary|rules|steps)\s+(?:summarizes?|lists?|shows?|outlines?|presents?)\b|(?:以下|下面)(?:是|为)(?:一版|一份|为您整理的|可直接(?:粘贴|使用|复用)的|精简后的|浓缩后的)?[^。！？\n]{0,48}(?:草稿|回复|模板|清单|表格|对比|规则|SOP|要点|总结|摘要))/i;
 
 /**
  * Fenced code is not a claim and a URL or `[n]` marker inside inline code is not a citation.
@@ -143,6 +146,9 @@ function toClaim(text: string, taskId: string, defs: Map<string, string>, n: num
   const direct = scanUrls(t).map((c) => normalizeUrl(c.url)).filter((u): u is string => u !== null);
   const marker = markersIn(t, defs);
   const sources = [...new Set([...direct, ...marker.urls])];
+  if (!sources.length && !marker.markers.length && (META_SIGNPOST.test(t) || (/[:：]\s*$/.test(t) && t.length <= 120 && !/\d+(?:\.\d+)?%/.test(t)))) {
+    return null;
+  }
   const hasLink = /\[[^\]\n]{1,300}\]\(\s*https?:\/\//.test(t);
   const via = sources.length ? (hasLink ? "link" : direct.length ? "url" : "marker") : null;
   const reason = sources.length

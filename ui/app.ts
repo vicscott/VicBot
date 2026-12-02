@@ -3,6 +3,23 @@ import { digest } from "../src/digest";
 import { capSummary } from "../src/usage-format";
 import { copyToClipboard, inline, markdown } from "./markdown";
 import { applyStaticI18n, isDevMode, onUiPrefsChange, routeLabel, statusLabel, t, timeBucketKey } from "./i18n";
+import {
+  applyEditionAttr,
+  collectProjects,
+  getActiveProject,
+  getEdition,
+  getSavedProjects,
+  isWorkEdition,
+  isWorkTask,
+  normalizeDirPath,
+  onEditionChange,
+  projectLabel,
+  removeSavedProject,
+  setActiveProject,
+  setEdition,
+  taskMatchesEdition,
+  type Edition,
+} from "./edition";
 import { boardProblem, liveTotals, normalizeTeam, sourceState, type LiveUsage } from "./board-model";
 import {
   checkOutboxIdentity,
@@ -30,6 +47,7 @@ import { initPanelResize } from "./panel-resize";
 import { initSystem } from "./system";
 import { initThreadIndex } from "./thread-index";
 import { initWatches } from "./watches";
+import { workState } from "./work-state";
 import type { Board, Team } from "../src/engine/team";
 import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, Task, ThreadContextView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
 
@@ -91,6 +109,20 @@ interface PendingFile {
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const els = {
+  editionSeg: $("edition-seg"),
+  workProjects: $("work-projects"),
+  workCwdForm: $<HTMLFormElement>("work-cwd-form"),
+  workCwdInput: $<HTMLInputElement>("work-cwd-input"),
+  workProjectList: $<HTMLUListElement>("work-project-list"),
+  workBar: $("work-bar"),
+  workBarActive: $("work-bar-active"),
+  workBarName: $("work-bar-name"),
+  workBarPath: $("work-bar-path"),
+  workBarSwitch: $<HTMLButtonElement>("work-bar-switch"),
+  workBarEmpty: $<HTMLFormElement>("work-bar-empty"),
+  workBarNeedTitle: $("work-bar-need-title"),
+  workBarNeedHint: $("work-bar-need-hint"),
+  workBarInput: $<HTMLInputElement>("work-bar-input"),
   list: $<HTMLUListElement>("task-list"),
   filters: $("filters"),
   harness: $("harness-status"),
@@ -143,6 +175,13 @@ const els = {
   offlineRetry: $<HTMLButtonElement>("offline-retry"),
   stale: $("stale-banner"),
   staleReload: $<HTMLButtonElement>("stale-reload"),
+  updateBanner: $("update-banner"),
+  updateBannerText: $("update-banner-text"),
+  updateBannerNotes: $("update-banner-notes"),
+  updateApplyBtn: $<HTMLButtonElement>("update-apply-btn"),
+  updateDownloadLink: $<HTMLAnchorElement>("update-download-link"),
+  updateLaterBtn: $<HTMLButtonElement>("update-later-btn"),
+  updateCheckBtn: $<HTMLButtonElement>("update-check-btn"),
   devices: $<HTMLDialogElement>("devices"),
   deviceList: $<HTMLUListElement>("device-list"),
   codeScope: $<HTMLSelectElement>("code-scope"),
@@ -658,6 +697,19 @@ const canWriteFiles = () => state.meta?.you.scope !== "notify";
 
 function updateSendState(): void {
   els.send.disabled = state.attachBusy > 0 || state.sending;
+}
+
+function beginSend(): void {
+  if (state.sending) return;
+  state.sending = true;
+  updateSendState();
+  renderThread(true);
+}
+
+function finishSend(): void {
+  state.sending = false;
+  updateSendState();
+  document.getElementById("sending-indicator")?.remove();
 }
 
 function applyAttachMeta(): void {
@@ -1418,6 +1470,9 @@ function renderOutbox(): void {
       return li;
     }),
   );
+  if (state.sending && els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 400) {
+    els.thread.scrollTop = els.thread.scrollHeight;
+  }
 }
 
 async function initOutbox(): Promise<void> {
@@ -1597,7 +1652,7 @@ async function retryOutboxItem(id: string, canNavigate: () => boolean = () => tr
       });
 
       try {
-        const result = await sendWithId<{ row?: unknown }>(active.payload, active.id, outboxTimeout(), credential);
+        const result = await sendWithId<{ task?: Task; note?: Note; row?: unknown }>(active.payload, active.id, outboxTimeout(), credential);
         if (!validThreadRow(result?.row)) {
           // A 2xx with a body we cannot read does not prove what the daemon did. Keep the saved
           // request and its id so a later Retry resolves the same idempotency id.
@@ -1633,7 +1688,7 @@ async function retryOutboxItem(id: string, canNavigate: () => boolean = () => tr
             updatedAt: Date.now(),
           });
         }
-        addThread(result.row);
+        rememberAccepted({ task: result?.task, note: result?.note, row: result?.row });
         if (canNavigate()) landed(convOf(result.row));
         return true;
       } catch (err) {
@@ -1692,7 +1747,15 @@ const convOf = (row: ThreadRow): string | null => (row.taskId ? rootId(row.taskI
 const visible = (t: Task) => !t.meta?.mergedInto;
 const atHome = () => state.view === null && !state.fresh;
 /** Whether a message belongs on screen in the current view. */
-const shows = (row: ThreadRow) => (state.fresh ? false : state.view === null || convOf(row) === state.view);
+const shows = (row: ThreadRow) => {
+  if (state.fresh) return false;
+  const conv = convOf(row);
+  if (state.view !== null) return conv === state.view;
+  if (!conv) return !isWorkEdition();
+  const root = state.tasks.get(conv);
+  if (!root) return !isWorkEdition();
+  return taskMatchesEdition(root, getEdition(), getActiveProject());
+};
 
 function lastTouched(id: string): number {
   return Math.max(state.tasks.get(id)?.updatedAt ?? 0, state.touched.get(id) ?? 0);
@@ -1750,6 +1813,19 @@ function openConversation(id: string | null, opts: { flash?: boolean; keepDetail
   const priorDraftKey = activeDraftKey;
   if (draftOpened) saveDraftNow();
   // The window note belongs to the conversation that was opened from a search hit.
+  if (id) {
+    const targetTask = state.tasks.get(id);
+    if (targetTask) {
+      if (isWorkTask(targetTask)) {
+        if (!isWorkEdition()) setEdition("work");
+        if (targetTask.cwd && normalizeDirPath(getActiveProject()) !== normalizeDirPath(targetTask.cwd)) {
+          setActiveProject(targetTask.cwd, { save: false });
+        }
+      } else if (isWorkEdition()) {
+        setEdition("daily");
+      }
+    }
+  }
   if (state.contextNote && state.contextNote.conv !== id) state.contextNote = null;
   state.view = id;
   state.fresh = !id && !!opts.fresh;
@@ -1805,10 +1881,88 @@ function landed(conv: string | null): void {
   } else if (conv !== state.view) openConversation(conv, { flash: true });
 }
 
+// ── edition & work project workspace ─────────────────────────────────────
+
+function renderEditionUi(): void {
+  const edition = getEdition();
+  const work = edition === "work";
+  const activeDir = getActiveProject();
+  applyEditionAttr();
+  for (const b of els.editionSeg.querySelectorAll<HTMLButtonElement>("button[data-edition]")) {
+    const on = b.dataset.edition === edition;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", String(on));
+  }
+  els.workProjects.hidden = !work;
+  els.workBar.hidden = !work;
+  if (!work) return;
+
+  const projects = collectProjects(state.tasks.values(), getSavedProjects());
+  const listItems: HTMLElement[] = [];
+  if (projects.length > 0) {
+    const allLi = h("li", `work-project-item${!activeDir ? " sel" : ""}`);
+    const totalTasks = projects.reduce((sum, p) => sum + p.taskCount, 0);
+    allLi.append(h("span", "wp-name", t("workAllProjects")), h("span", "wp-count", String(totalTasks)));
+    allLi.onclick = () => {
+      setActiveProject("", { save: false });
+      openConversation(null);
+    };
+    listItems.push(allLi);
+  }
+  for (const proj of projects) {
+    const selected = normalizeDirPath(activeDir) === proj.path;
+    const li = h("li", `work-project-item${selected ? " sel" : ""}`);
+    li.title = proj.path;
+    li.append(h("span", "wp-name", `📁 ${proj.label}`), h("span", "wp-count", String(proj.taskCount)));
+    if (proj.saved && proj.taskCount === 0) {
+      const rm = h("button", "wp-rm", "×") as HTMLButtonElement;
+      rm.type = "button";
+      rm.title = "Remove saved folder";
+      rm.onclick = (e) => {
+        e.stopPropagation();
+        removeSavedProject(proj.path);
+      };
+      li.append(rm);
+    }
+    li.onclick = () => {
+      setActiveProject(proj.path, { save: true });
+      els.cwd.value = proj.path;
+      const cur = state.view ? state.tasks.get(state.view) : null;
+      if (cur && normalizeDirPath(cur.cwd) !== proj.path) openConversation(null);
+      else {
+        renderList();
+        renderHead();
+        renderThread(false);
+        updateComposer();
+      }
+    };
+    listItems.push(li);
+  }
+  if (!listItems.length) listItems.push(h("li", "work-project-empty", t("workNoProjects")));
+  els.workProjectList.replaceChildren(...listItems);
+
+  els.workBarNeedTitle.textContent = t("workNeedDirTitle");
+  els.workBarNeedHint.textContent = t("workNeedDirHint");
+  els.workBarSwitch.textContent = t("workSwitchDir");
+  if (activeDir) {
+    els.workBarActive.hidden = false;
+    els.workBarEmpty.hidden = true;
+    els.workBarName.textContent = projectLabel(activeDir);
+    els.workBarPath.textContent = activeDir;
+    els.workBarPath.title = activeDir;
+  } else {
+    els.workBarActive.hidden = true;
+    els.workBarEmpty.hidden = false;
+  }
+}
+
 // ── sidebar ──────────────────────────────────────────────────────────────
 
 function renderList(): void {
+  renderEditionUi();
   const dev = isDevMode();
+  const edition = getEdition();
+  const activeDir = getActiveProject();
   const all = [...state.tasks.values()].filter(visible);
   const relatedOrder = new Map(state.related.map((item, index) => [item.id, index]));
   const shown = all.filter(
@@ -1820,21 +1974,23 @@ function renderList(): void {
           ? FINAL.includes(t.status) && (dev || t.status !== "cancelled" || t.id === state.view)
           : !FINAL.includes(t.status) || Date.now() - lastTouched(t.id) < 30 * 60_000 || t.id === state.view),
   );
-  const roots = shown.filter((t) => !t.parentId || !state.tasks.has(t.parentId)).sort((a, b) => {
-    const ai = relatedOrder.get(a.id);
-    const bi = relatedOrder.get(b.id);
-    if (ai !== undefined || bi !== undefined) return ai === undefined ? 1 : bi === undefined ? -1 : ai - bi;
-    return lastTouched(b.id) - lastTouched(a.id);
-  });
+  const roots = shown
+    .filter((t) => (!t.parentId || !state.tasks.has(t.parentId)) && (t.id === state.view || taskMatchesEdition(t, edition, activeDir)))
+    .sort((a, b) => {
+      const ai = relatedOrder.get(a.id);
+      const bi = relatedOrder.get(b.id);
+      if (ai !== undefined || bi !== undefined) return ai === undefined ? 1 : bi === undefined ? -1 : ai - bi;
+      return lastTouched(b.id) - lastTouched(a.id);
+    });
   const home = h("li", `new-conv home ${atHome() ? "sel" : ""}`);
-  home.append(h("span", "plus", "⌂"), h("span", "t", t("home")));
+  home.append(h("span", "plus", edition === "work" ? "📁" : "⌂"), h("span", "t", edition === "work" ? (activeDir ? projectLabel(activeDir) : t("editionWork")) : t("home")));
   const hostUnread = state.unread.get("") ?? 0;
-  if (hostUnread) home.append(h("span", "unread", String(hostUnread)));
-  home.title = t("homeTarget");
+  if (hostUnread && edition === "daily") home.append(h("span", "unread", String(hostUnread)));
+  home.title = edition === "work" ? (activeDir || t("workNeedDirTitle")) : t("homeTarget");
   home.onclick = () => openConversation(null);
   const fresh = h("li", `new-conv ${state.fresh ? "sel" : ""}`);
-  fresh.append(h("span", "plus", "＋"), h("span", "t", t("newConv")));
-  fresh.title = t("freshPlaceholder");
+  fresh.append(h("span", "plus", "＋"), h("span", "t", edition === "work" ? t("workNewTask") : t("newConv")));
+  fresh.title = edition === "work" ? t("workPlaceholder") : t("freshPlaceholder");
   fresh.onclick = startFresh;
   const items: HTMLElement[] = [home, fresh];
   const add = (task: Task, depth: number) => {
@@ -1851,6 +2007,9 @@ function renderList(): void {
     };
     const sub = h("div", "sub");
     if (relation) sub.append(h("span", "match", relation.reason === "followup" ? "follow-up" : "related"));
+    if (conv && edition === "work" && !activeDir && isWorkTask(task)) {
+      sub.append(h("span", "badge proj-dir", projectLabel(task.cwd)));
+    }
     if (task.route && (dev || task.role !== "triage")) sub.append(h("span", `badge r-${task.route}`, routeLabel(task.route)));
     if (dev || task.status !== "done") sub.append(h("span", "", statusLabel(task.status)));
     if (dev && task.harness) sub.append(h("span", "", task.harness));
@@ -1872,7 +2031,7 @@ function renderList(): void {
     }
     add(task, 0);
   }
-  if (items.length === 2) items.push(h("li", "sub empty", state.filter === "active" ? t("nothingRunning") : t("noConvs")));
+  if (items.length === 2) items.push(h("li", "sub empty", state.filter === "active" ? t("nothingRunning") : edition === "work" ? t("workNoConvs") : t("noConvs")));
   els.list.replaceChildren(...items);
 }
 
@@ -1900,6 +2059,7 @@ function renderHarnesses(): void {
   );
   const caps = state.meta.capabilities;
   els.statusBtn.hidden = false;
+  els.updateCheckBtn.hidden = state.meta.you.scope !== "full";
   els.devicesBtn.hidden = state.meta.you.scope !== "full";
   els.profileBtn.hidden = state.meta.you.scope !== "full";
   els.watchesBtn.hidden = state.meta.you.scope !== "full" || !caps?.watches;
@@ -1928,11 +2088,25 @@ function renderHarnesses(): void {
 
 function renderHead(): void {
   const task = state.view ? state.tasks.get(state.view) : null;
-  els.headTitle.textContent = task ? task.title : state.fresh ? t("newConv") : t("home");
+  const work = isWorkEdition();
+  const activeDir = getActiveProject();
+  els.headTitle.textContent = task
+    ? task.title
+    : state.fresh
+      ? work
+        ? t("workNewTask")
+        : t("newConv")
+      : work
+        ? activeDir
+          ? projectLabel(activeDir)
+          : t("editionWork")
+        : t("home");
   if (task) {
     els.headSub.textContent = isDevMode()
       ? `#${task.id} · ${statusLabel(task.status)}${task.harness ? ` · ${task.harness}` : ""}`
-      : `${statusLabel(task.status)}${task.route && task.role !== "triage" ? ` · ${routeLabel(task.route)}` : ""}`;
+      : `${statusLabel(task.status)}${task.route && task.role !== "triage" ? ` · ${routeLabel(task.route)}` : ""}${isWorkTask(task) ? ` · 📁 ${projectLabel(task.cwd)}` : ""}`;
+  } else if (work) {
+    els.headSub.textContent = activeDir ? `${activeDir} · ${t("sharedMemory")}` : t("workNeedDirTitle");
   } else {
     els.headSub.textContent = state.fresh ? t("freshPlaceholder").split("  ")[0]! : t("homeTarget");
   }
@@ -1973,7 +2147,10 @@ function cardNode(card: Card): HTMLElement {
   }
   for (const o of card.options) {
     const b = h("button", `small ${o.irreversible ? "irr" : ""}`, o.label);
-    b.onclick = () => answer(card, o.id, input?.value ?? "");
+    b.onclick = () => {
+      if (o.irreversible && !confirm(`“${o.label}” cannot be undone. Approve it from this device?`)) return;
+      void answer(card, o.id, input?.value ?? "");
+    };
     row.append(b);
   }
   if (card.allowText && !card.options.length) {
@@ -2479,12 +2656,13 @@ function welcomeNode(): HTMLElement {
     };
     return b;
   });
+  const work = isWorkEdition();
   const startRow = h("div", "welcome-starts");
   startRow.append(...buttons);
   li.append(
-    h("span", "welcome-mark", "V"),
-    h("h2", "welcome-title", t("welcomeTitle")),
-    h("p", "welcome-sub", isDevMode() ? t("welcomeSubDev") : t("welcomeSubSimple")),
+    h("span", "welcome-mark", work ? "📁" : "V"),
+    h("h2", "welcome-title", work ? t("workWelcomeTitle") : t("welcomeTitle")),
+    h("p", "welcome-sub", work ? t("workWelcomeSub") : isDevMode() ? t("welcomeSubDev") : t("welcomeSubSimple")),
     startRow,
   );
   return li;
@@ -2537,7 +2715,8 @@ function renderThread(toBottom = false): void {
   if (taskView) place(taskView, rows);
   else if (atHome())
     for (const c of state.tasks.values()) {
-      if (c.rootId !== c.id || !visible(c) || FINAL.includes(c.status)) continue;
+      const pending = activity.get(c.id)?.pendingAt ?? 0;
+      if (c.rootId !== c.id || !visible(c) || (FINAL.includes(c.status) && !pending)) continue;
       place(c, rows.filter((r) => convOf(r) === c.id));
     }
   lastTag = null;
@@ -2562,6 +2741,7 @@ function renderThread(toBottom = false): void {
   }
   if (taskView) nodes.splice(Math.min(1, nodes.length), 0, ...pending.map((a) => a.el));
   else nodes.push(...pending.map((a) => a.el));
+  if (state.sending) nodes.push(sendingNode());
   if (atHome() && !rows.length) nodes.push(welcomeNode());
   if (state.fresh) nodes.push(welcomeNode());
   els.thread.replaceChildren(...nodes);
@@ -2592,13 +2772,45 @@ function validThreadRow(value: unknown): value is ThreadRow {
   );
 }
 
-function addThread(row: ThreadRow): void {
+type SendResult = { task?: Task; note?: Note; row?: ThreadRow };
+
+/** Show accepted work immediately; the next stream event only has to correct this placeholder. */
+function rememberAccepted(result: SendResult): void {
+  if (result.task) state.tasks.set(result.task.id, result.task);
+  if (!result.row) return;
+  const conv = convOf(result.row) ?? (result.task ? rootId(result.task.id) : null);
+  const willWork = (!!result.note && result.note.mode !== "fold") || (!!result.task && !FINAL.includes(result.task.status));
+  if (conv && willWork) {
+    const task = state.tasks.get(conv);
+    if (task) {
+      const a = ensureActivity(task);
+      a.pendingAt = Date.now();
+      a.pendingAfterRow = result.row.id;
+      a.pendingFromUpdatedAt = task.updatedAt;
+    }
+  }
+  addThread(result.row, true);
+}
+
+function settlePending(a: Activity): void {
+  a.pendingAt = 0;
+  a.pendingAfterRow = 0;
+  a.pendingFromUpdatedAt = 0;
+}
+
+function addThread(row: ThreadRow, toBottom = false): void {
   const known = state.rows.has(row.id);
   state.rows.set(row.id, row);
   state.lastThread = Math.max(state.lastThread, row.id);
   const conv = convOf(row);
+  if (conv && row.author === "host" && (row.kind === "report" || row.kind === "say" || row.kind === "card")) {
+    const a = activity.get(conv);
+    if (a && row.id >= a.pendingAfterRow) {
+      settlePending(a);
+    }
+  }
   if (conv) state.touched.set(conv, Math.max(state.touched.get(conv) ?? 0, row.ts));
-  if (known) return renderThread();
+  if (known) return renderThread(toBottom);
   if (!shows(row)) {
     if (row.author === "host" && row.delivery !== "suppressed" && (row.kind === "report" || row.kind === "card" || row.kind === "say")) state.unread.set(conv ?? "", (state.unread.get(conv ?? "") ?? 0) + 1);
     renderListSoon();
@@ -2638,6 +2850,12 @@ interface Activity {
   lastAt: number;
   /** When the current turn started; only its steps are shown. */
   turnAt: number;
+  /** An accepted send awaiting its first task or host update. */
+  pendingAt: number;
+  /** The person's row that opened the pending turn. */
+  pendingAfterRow: number;
+  /** The host's task timestamp when the send was accepted, used only to compare host timestamps. */
+  pendingFromUpdatedAt: number;
   loaded: boolean;
 }
 
@@ -2671,11 +2889,30 @@ const PHASE: Partial<Record<Task["status"], string>> = {
 function ensureActivity(t: Task): Activity {
   let a = activity.get(t.id);
   if (!a) {
-    a = { taskId: t.id, el: h("li", "activity"), steps: [], thinking: "", lastAt: t.updatedAt, turnAt: 0, loaded: false };
+    a = { taskId: t.id, el: h("li", "activity"), steps: [], thinking: "", lastAt: t.updatedAt, turnAt: 0, pendingAt: 0, pendingAfterRow: 0, pendingFromUpdatedAt: 0, loaded: false };
     activity.set(t.id, a);
     void loadActivity(a);
   }
   return a;
+}
+
+function workDots(): HTMLElement {
+  const dots = h("span", "work-dots");
+  dots.setAttribute("aria-hidden", "true");
+  dots.append(h("i"), h("i"), h("i"));
+  return dots;
+}
+
+/** Immediate feedback while the request is still in flight, before a task row exists. */
+function sendingNode(): HTMLElement {
+  const li = h("li", "activity live sending");
+  li.id = "sending-indicator";
+  li.setAttribute("role", "status");
+  li.setAttribute("aria-live", "polite");
+  const head = h("div", "a-head");
+  head.append(workDots(), h("span", "a-phase", "Sending…"), h("span", "a-who", "to the daemon"));
+  li.append(head);
+  return li;
 }
 
 /** Adds one event to its conversation's progress. Child tasks report into their root's card. */
@@ -2701,40 +2938,52 @@ function renderActivity(a: Activity): void {
   const t = state.tasks.get(a.taskId);
   if (!t) return;
   const final = FINAL.includes(t.status);
-  // A task waiting on the person is not working. Stop the live clock so a paused task cannot look
-  // busy for 20 minutes; show when it paused and how long the turn took instead.
-  const paused = ["waiting_input", "waiting_approval", "waiting_child", "waiting_timer", "needs_route"].includes(t.status);
+  // A waiting root is still working while a child runs. A just-accepted message also stays live
+  // until the task stream confirms it, so a delayed event cannot make the phone look idle.
+  const work = workState(t, state.tasks.values(), a.pendingAt);
+  const { activeParts, pending, paused, busy } = work;
   // Rebuilding the card replaces its Details and Stop buttons. A one-second repaint must not steal
-  // keyboard focus from them, so leave a live card alone while focus is inside it.
-  if (!final && !paused && a.el.contains(document.activeElement)) return;
+  // keyboard focus from them, so leave a busy card alone while focus is inside it.
+  if (busy && a.el.contains(document.activeElement)) return;
   // Different tool calls can describe the same bookkeeping step ("Filing its verdict" twice).
   // Collapse only adjacent identical lines; the hidden-step count follows the compacted list.
   const steps = a.steps
     .filter((s) => s.ts >= a.turnAt)
     .filter((s) => !(paused && PAUSE_STEP.has(s.text)))
     .filter((s, i, all) => i === 0 || s.text !== all[i - 1]!.text || s.tone !== all[i - 1]!.tone);
-  if ((final && !steps.length && a.loaded) || t.status === "needs_route" || (t.status === "waiting_input" && !steps.length)) {
+  if (!busy && ((final && !steps.length && a.loaded) || t.status === "needs_route" || (t.status === "waiting_input" && !steps.length))) {
     a.el.className = "activity none";
     a.el.replaceChildren();
     return;
   }
-  a.el.className = `activity ${final || paused ? `ended ${t.status}` : "live"}`;
+  a.el.className = `activity ${busy ? "live" : `ended ${t.status}`}${pending ? " pending" : ""}`;
+  if (pending) a.el.setAttribute("aria-live", "polite");
+  else a.el.removeAttribute("aria-live");
   const head = h("div", "a-head");
-  head.append(h("span", `dot ${t.status}`));
-  const who = [t.harness, t.route && `${t.route} · ${t.effort}`, webOn(t) && "web search on"].filter(Boolean).join(" · ");
-  const since = a.turnAt || t.createdAt;
+  head.append(h("span", `dot ${busy ? "working" : t.status}`));
+  if (busy) head.append(workDots());
+  const activePart = activeParts[0];
+  const who = activeParts.length
+    ? [activePart?.harness, activePart?.route && `${activePart.route} · ${activePart.effort}`, activeParts.length > 1 ? `${activeParts.length} parts` : `part ${activePart?.id}`]
+        .filter(Boolean)
+        .join(" · ")
+    : [t.harness, t.route && `${t.route} · ${t.effort}`, webOn(t) && "web search on"].filter(Boolean).join(" · ");
+  const since = pending ? a.pendingAt : a.turnAt || activePart?.createdAt || t.createdAt;
   const took = dur(Math.max(t.updatedAt, a.lastAt) - since);
-  if (final) {
+  if (pending) {
+    head.append(h("span", "a-phase", "Daemon is working"), h("span", "a-who", "message accepted"), h("span", "a-clock", dur(Date.now() - since)));
+  } else if (final && !activeParts.length) {
     const verb = t.status === "done" ? "Finished" : t.status === "cancelled" ? "Stopped" : t.status === "blocked" ? "Blocked" : "Failed";
     head.append(h("span", "a-phase", `${verb} in ${took}`), h("span", "a-who", `${who} · ${steps.filter((s) => s.key).length} tool calls`));
   } else if (paused) {
     head.append(h("span", "a-phase", PHASE[t.status] ?? t.status.replace(/_/g, " ")), h("span", "a-who", `${who} · paused after ${took}`));
   } else {
-    head.append(h("span", "a-phase", PHASE[t.status] ?? t.status.replace(/_/g, " ")), h("span", "a-who", who), h("span", "a-clock", dur(Date.now() - since)));
+    const phase = activeParts.length ? (activeParts.length === 1 ? "Working on a part" : `${activeParts.length} parts working`) : PHASE[t.status] ?? t.status.replace(/_/g, " ");
+    head.append(h("span", "a-phase", phase), h("span", "a-who", who), h("span", "a-clock", dur(Date.now() - since)));
   }
   head.onclick = () => select(t.id);
   const nodes: HTMLElement[] = [head];
-  if (!final) {
+  if (!pending && (!final || activeParts.length)) {
     const list = h("ol", "a-steps");
     const hidden = steps.length - SHOWN_STEPS;
     if (hidden > 0) {
@@ -2748,9 +2997,17 @@ function renderActivity(a: Activity): void {
       list.append(li);
     }
     const quiet = Date.now() - a.lastAt;
-    if (t.status === "working" || t.status === "verifying") {
+    if (t.status === "working" || t.status === "verifying" || activeParts.length) {
       const now = h("li", "a-now");
-      now.textContent = a.thinking ? a.thinking : quiet > 45_000 ? `Quiet for ${dur(quiet)}; the run is still alive` : steps.length ? "Thinking…" : "Starting up…";
+      now.textContent = a.thinking
+        ? a.thinking
+        : quiet > 45_000
+          ? `Quiet for ${dur(quiet)}; the run is still alive`
+          : activeParts.length
+            ? "A part is still running"
+            : steps.length
+              ? "Thinking…"
+              : "Starting up…";
       list.append(now);
     }
     if (list.childElementCount) nodes.push(list);
@@ -2971,26 +3228,37 @@ function setQuote(q: Quote | null): void {
 
 function updateComposer(): void {
   const task = state.view ? state.tasks.get(state.view) : null;
+  const work = isWorkEdition();
+  const activeDir = getActiveProject();
   els.form.classList.toggle("to-task", !!task);
-  els.form.classList.toggle("fresh", state.fresh);
+  els.form.classList.toggle("fresh", state.fresh || (work && !task));
   els.target.textContent = task
     ? isDevMode()
       ? `In #${task.id} · ${task.title}`
       : task.title
-    : state.fresh
-      ? t("newConv")
-      : t("homeTarget");
+    : work
+      ? activeDir
+        ? t("workTarget", { dir: projectLabel(activeDir) })
+        : t("workTargetNone")
+      : state.fresh
+        ? t("newConv")
+        : t("homeTarget");
+  els.targetClear.textContent = work ? t("workNewTaskPlus") : t("newConvPlus");
   els.targetClear.hidden = state.fresh;
-  for (const el of [els.routeSeg, els.effortSeg, els.browserWrap, els.snapshotWrap, els.cwd]) el.hidden = !state.fresh;
+  const showNewControls = state.fresh || (work && !task);
+  for (const el of [els.routeSeg, els.effortSeg, els.browserWrap, els.snapshotWrap, els.cwd]) el.hidden = !showNewControls;
+  if (work && !task && activeDir && !els.cwd.value.trim()) els.cwd.value = activeDir;
   els.interruptWrap.hidden = !task || !["working", "verifying"].includes(task.status);
   if (!task) els.interrupt.checked = false;
   els.input.placeholder = task
     ? ["working", "verifying"].includes(task.status)
       ? t("workingPlaceholder")
       : t("followUpPlaceholder")
-    : state.fresh
-      ? t("freshPlaceholder")
-      : t("homePlaceholder");
+    : work
+      ? t("workPlaceholder")
+      : state.fresh
+        ? t("freshPlaceholder")
+        : t("homePlaceholder");
   preview();
 }
 
@@ -3135,18 +3403,27 @@ async function submit(): Promise<void> {
   const sentKeys = new Set(
     state.pendingFiles.filter((f) => f.state === "ready" && f.attachment && f.attachment.status !== "failed").map((f) => f.key),
   );
+  const work = isWorkEdition();
+  const workCwd = work && !state.view ? normalizeDirPath(els.cwd.value.trim() || getActiveProject()) : "";
+  if (work && !state.view && !workCwd) {
+    toast(t("workNeedDirToast"));
+    if (!els.workBarEmpty.hidden) els.workBarInput.focus();
+    else els.workCwdInput.focus();
+    return;
+  }
+  if (work && workCwd && workCwd !== getActiveProject()) setActiveProject(workCwd, { save: true });
   const q = quote ? { rowId: quote.rowId, text: quote.text } : undefined;
   const files = attachments.length ? attachments : undefined;
   const payload: OutboxPayload = state.view
     ? { type: "say", text, context: state.view, ...(interrupt ? { interrupt: true } : {}), ...(q ? { quote: q } : {}), ...(files ? { attachments: files } : {}) }
-    : state.fresh
+    : state.fresh || work
       ? {
           type: "say",
           text,
           fresh: true,
           route: state.route || undefined,
           effort: state.effort || undefined,
-          cwd: els.cwd.value.trim() || undefined,
+          cwd: (work ? workCwd : els.cwd.value.trim()) || undefined,
           browser: els.browser.checked || undefined,
           snapshot: snapshotChoiceInitialized ? els.snapshot.checked : undefined,
           ...(q ? { quote: q } : {}),
@@ -3161,15 +3438,13 @@ async function submit(): Promise<void> {
   const sameComposer = (): boolean => activeDraftKey === originKey && composerGeneration === originGeneration;
   const problem = interrupt ? null : outboxProblem(payload);
 
-  state.sending = true;
-  updateSendState();
+  beginSend();
   let queued: QueueResult | null = null;
   if (!interrupt && problem === null) {
     try {
       queued = await queueOutboxMessage(payload, { id: crypto.randomUUID(), target: outboxTarget(), attachmentNames, interrupt });
     } catch (err) {
-      state.sending = false;
-      updateSendState();
+      finishSend();
       toast(`Could not save this message for retry: ${(err as Error).message}. Your text is still in the box.`);
       return;
     }
@@ -3196,8 +3471,7 @@ async function submit(): Promise<void> {
       }
       sent = await retryOutboxItem(queued.item.id, sameComposer);
     } finally {
-      state.sending = false;
-      updateSendState();
+      finishSend();
     }
     if (!sent) {
       const kept = state.outbox.find((item) => item.id === queued.item.id);
@@ -3213,30 +3487,26 @@ async function submit(): Promise<void> {
   }
   if (queued && !queued.ok) {
     if (queued.kind === "full") {
-      state.sending = false;
-      updateSendState();
+      finishSend();
       toast(`${queued.reason} Your message was not sent; it is still in the box.`);
       return;
     }
     if (queued.kind === "problem") {
-      state.sending = false;
-      updateSendState();
+      finishSend();
       toast(`${queued.reason} Your message was not sent; it is still in the box.`);
       return;
     }
     // A failed durable write must not silently change the delivery contract. Sending without a
     // saved retry copy is a separate, explicit choice; declining leaves the composer untouched.
     if (!confirmOneOff(queued.reason)) {
-      state.sending = false;
-      updateSendState();
+      finishSend();
       toast("Your message was not sent; it is still in the box.");
       return;
     }
     toast("Sending once without a saved retry copy.");
   } else if (problem) {
     if (!confirmOneOff(problem)) {
-      state.sending = false;
-      updateSendState();
+      finishSend();
       toast("Your message was not sent; it is still in the box.");
       return;
     }
@@ -3249,7 +3519,7 @@ async function submit(): Promise<void> {
     preview();
   }
   try {
-    const r = await send<{ row?: ThreadRow }>(payload);
+    const r = await send<SendResult>(payload);
     if (sameComposer()) {
       // The composer stays editable during a send; do not clear a state the person changed since.
       if (els.interrupt.checked === interrupt) els.interrupt.checked = false;
@@ -3264,7 +3534,7 @@ async function submit(): Promise<void> {
       clearSentOriginDraft(originKey, draft, quote, attachments);
     }
     if (r.row) {
-      addThread(r.row);
+      rememberAccepted(r);
       if (sameComposer()) landed(convOf(r.row));
     }
   } catch (err) {
@@ -3279,8 +3549,7 @@ async function submit(): Promise<void> {
       toast("VicBot is unreachable; your message was not sent and is still in the box.");
     } else toast((err as Error).message);
   } finally {
-    state.sending = false;
-    updateSendState();
+    finishSend();
   }
 }
 
@@ -4154,6 +4423,10 @@ function onMessage(m: BusMessage): void {
   switch (m.type) {
     case "task":
       state.tasks.set(m.task.id, m.task);
+      {
+        const a = activity.get(m.task.rootId);
+        if (a && a.pendingAt > 0) settlePending(a);
+      }
       renderListSoon();
       renderActivitySoon(m.task.rootId);
       if (state.detail?.task.id === m.task.id) {
@@ -4177,6 +4450,10 @@ function onMessage(m: BusMessage): void {
       return;
     case "event": {
       track(m.taskId, m.event);
+      {
+        const a = activity.get(rootId(m.taskId));
+        if (a && a.pendingAt > 0) settlePending(a);
+      }
       const ev = m.event.event;
       // Tool and notice lines become the roster's "last step"; refresh when they settle, not on start.
       const teamChange = ["run", "check", "route", "handoff", "steer", "source", "verdict", "limit", "status", "user", "notice", "usage"].includes(ev.kind) || ev.kind === "tool";
@@ -4209,6 +4486,9 @@ function onMessage(m: BusMessage): void {
     case "decisions":
       decisionsUi.refresh();
       if (state.detail) refreshTeam();
+      return;
+    case "update":
+      renderUpdateBanner(m.status);
       return;
     case "note":
       if (state.detail?.task.id === m.note.taskId) {
@@ -4318,6 +4598,7 @@ let missedWhileDown = false;
 let reconnectTimer: Timer | undefined;
 let rechecking = false;
 let signedOutNotice = false;
+let lastResumeAt = 0;
 
 function setReachable(ok: boolean): void {
   els.conn.classList.toggle("on", ok);
@@ -4355,7 +4636,7 @@ function signedOut(expectedToken: string | null = token()): void {
 }
 
 /** Probe the API before reconnecting so a revoked token does not retry the stream forever. */
-async function recheckConnection(): Promise<void> {
+async function recheckConnection(forceReconnect = false): Promise<void> {
   if (rechecking) return;
   rechecking = true;
   try {
@@ -4371,7 +4652,7 @@ async function recheckConnection(): Promise<void> {
     // A successful probe is itself proof the daemon is reachable. If the stream object is still
     // open but stale (a browser offline event does not necessarily close it), clear the banner;
     // otherwise open a fresh stream so its onopen does.
-    if (source && source.readyState === EventSource.OPEN) setReachable(true);
+    if (source && source.readyState === EventSource.OPEN && !forceReconnect) setReachable(true);
     else connect();
   } finally {
     rechecking = false;
@@ -4387,6 +4668,18 @@ function scheduleReconnect(): void {
 }
 
 /**
+ * A phone WebView can suspend this page without closing its EventSource. On return, discard the
+ * possibly stale socket and replay from the last row id instead of trusting readyState === OPEN.
+ */
+function resumeConnection(): void {
+  if (!state.meta || document.visibilityState !== "visible") return;
+  const now = Date.now();
+  if (now - lastResumeAt < 750) return;
+  lastResumeAt = now;
+  void recheckConnection(true);
+}
+
+/**
  * The stream replays thread rows from its cursor, not task or card state. After a gap, refetch the
  * task list, cards and the open conversation, then let the roster and needs queue repaint.
  */
@@ -4395,7 +4688,12 @@ async function resync(): Promise<boolean> {
   if (resyncing) return false;
   resyncing = true;
   try {
-    const [meta, tasks, cards] = await Promise.all([loadMeta(), api<Task[]>("/v1/tasks"), api<Card[]>("/v1/cards")]);
+    const [meta, tasks, cards, thread] = await Promise.all([
+      loadMeta(),
+      api<Task[]>("/v1/tasks"),
+      api<Card[]>("/v1/cards"),
+      api<ThreadRow[]>(`/v1/thread?after=${state.lastThread}`),
+    ]);
     if (meta) {
       state.meta = meta;
       renderHarnesses();
@@ -4406,10 +4704,32 @@ async function resync(): Promise<boolean> {
       const have = state.tasks.get(t.id);
       if (!have || t.updatedAt >= have.updatedAt) state.tasks.set(t.id, t);
     }
+    for (const a of activity.values()) {
+      if (!a.pendingAt) continue;
+      const t = state.tasks.get(a.taskId);
+      if (t && (!FINAL.includes(t.status) || t.updatedAt > a.pendingFromUpdatedAt)) settlePending(a);
+    }
     const cardAt = (c: Card) => c.answeredAt ?? c.createdAt;
     for (const c of cards) {
       const have = state.cards.get(c.id);
       if (!have || cardAt(c) >= cardAt(have)) state.cards.set(c.id, c);
+    }
+    // A stream can stay "open" in a suspended mobile WebView while rows keep landing on the
+    // daemon. The stream replay covers most gaps, but this explicit row fetch makes a foreground
+    // resume correct even when the old socket never reported an error.
+    for (const row of thread) {
+      const known = state.rows.has(row.id);
+      state.rows.set(row.id, row);
+      state.lastThread = Math.max(state.lastThread, row.id);
+      const conv = convOf(row);
+      if (conv) state.touched.set(conv, Math.max(state.touched.get(conv) ?? 0, row.ts));
+      if (conv && row.author === "host" && (row.kind === "report" || row.kind === "say" || row.kind === "card")) {
+        const a = activity.get(conv);
+        if (a && row.id >= a.pendingAfterRow) settlePending(a);
+      }
+      if (!known && conv && !shows(row) && row.author === "host" && row.delivery !== "suppressed" && (row.kind === "report" || row.kind === "card" || row.kind === "say")) {
+        state.unread.set(conv, (state.unread.get(conv) ?? 0) + 1);
+      }
     }
     renderList();
     renderThread();
@@ -4450,6 +4770,9 @@ function catchUp(): void {
 }
 
 function connect(): void {
+  // Any reconnect is also a catch-up boundary: task, card and thread state may have moved while
+  // this page had no usable stream, even if EventSource never fired an error.
+  if (source) missedWhileDown = true;
   source?.close();
   if (reconnectTimer !== undefined) {
     clearTimeout(reconnectTimer);
@@ -4488,7 +4811,7 @@ els.offlineRetry.onclick = () => {
     clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
   }
-  void recheckConnection();
+  void recheckConnection(true);
   toast("Trying the daemon again…");
 };
 els.staleReload.onclick = () => location.reload();
@@ -4621,6 +4944,165 @@ onUiPrefsChange(() => {
   updateComposer();
   if (state.detail) renderDetail();
 });
+
+const applyWorkDir = (raw: string): void => {
+  const dir = setActiveProject(raw, { save: true });
+  if (!dir) return;
+  els.workCwdInput.value = "";
+  els.workBarInput.value = "";
+  els.cwd.value = dir;
+  const cur = state.view ? state.tasks.get(state.view) : null;
+  if (cur && normalizeDirPath(cur.cwd) !== dir) openConversation(null);
+  else {
+    renderList();
+    renderHead();
+    renderThread(false);
+    updateComposer();
+  }
+  els.input.focus();
+};
+
+els.editionSeg.onclick = (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-edition]");
+  if (!btn) return;
+  const next: Edition = btn.dataset.edition === "work" ? "work" : "daily";
+  if (next === getEdition()) return;
+  setEdition(next);
+  const cur = state.view ? state.tasks.get(state.view) : null;
+  if (cur && !taskMatchesEdition(cur, next, getActiveProject())) {
+    openConversation(null);
+  } else {
+    renderList();
+    renderHead();
+    renderThread(false);
+    updateComposer();
+  }
+};
+
+els.workCwdForm.onsubmit = (e) => {
+  e.preventDefault();
+  applyWorkDir(els.workCwdInput.value);
+};
+
+els.workBarEmpty.onsubmit = (e) => {
+  e.preventDefault();
+  applyWorkDir(els.workBarInput.value);
+};
+
+els.workBarSwitch.onclick = () => {
+  setActiveProject("", { save: false });
+  els.workBarInput.focus();
+};
+
+onEditionChange(() => {
+  renderList();
+  renderHead();
+  renderThread(false);
+  updateComposer();
+});
+applyEditionAttr();
+
+// ── real-time push update banner ─────────────────────────────────────────
+
+interface UpdateStatusView {
+  supported: boolean;
+  channel?: "git" | "release";
+  problem: string | null;
+  current: string | null;
+  latest: string | null;
+  behind: number;
+  ahead: number;
+  dirty: boolean;
+  commits: string[];
+  releaseUrl?: string | null;
+  assetUrl?: string | null;
+  releaseNotes?: string | null;
+}
+
+const UPDATE_DISMISS_KEY = "vicbot.update.dismissed";
+let currentUpdateStatus: UpdateStatusView | null = null;
+
+function dismissedUpdateVersion(): string {
+  try {
+    return localStorage.getItem(UPDATE_DISMISS_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function renderUpdateBanner(status: UpdateStatusView | null, forceShow = false): void {
+  currentUpdateStatus = status;
+  if (!status || !status.behind || !status.latest) {
+    els.updateBanner.hidden = true;
+    return;
+  }
+  if (!forceShow && dismissedUpdateVersion() === status.latest) {
+    els.updateBanner.hidden = true;
+    return;
+  }
+  const isRelease = status.channel === "release";
+  const canApply = !isRelease && !status.dirty && !status.ahead && state.meta?.you.scope === "full";
+  const dlUrl = status.assetUrl || status.releaseUrl || null;
+  els.updateBannerText.textContent = isRelease
+    ? t("updateAvailableRelease", { latest: status.latest, current: status.current ?? "" })
+    : t("updateAvailableGit", { n: status.behind, current: status.current ?? "", latest: status.latest });
+  const notes = status.releaseNotes || (status.commits.length ? status.commits.slice(0, 5).map((c) => `• ${c}`).join("\n") : "");
+  els.updateBannerNotes.textContent = notes;
+  els.updateBannerNotes.hidden = !notes;
+  els.updateApplyBtn.hidden = !canApply;
+  els.updateApplyBtn.disabled = false;
+  els.updateApplyBtn.textContent = t("updateApplyBtn");
+  if (dlUrl) {
+    els.updateDownloadLink.href = dlUrl;
+    els.updateDownloadLink.hidden = false;
+  } else {
+    els.updateDownloadLink.hidden = true;
+  }
+  els.updateBanner.hidden = false;
+}
+
+els.updateLaterBtn.onclick = () => {
+  if (currentUpdateStatus?.latest) {
+    try {
+      localStorage.setItem(UPDATE_DISMISS_KEY, currentUpdateStatus.latest);
+    } catch {}
+  }
+  els.updateBanner.hidden = true;
+};
+
+els.updateApplyBtn.onclick = async () => {
+  els.updateApplyBtn.disabled = true;
+  els.updateApplyBtn.textContent = t("updateApplying");
+  try {
+    const res = await api<{ ok: boolean; message: string }>("/v1/update/apply", { method: "POST", body: "{}" });
+    toast(res.message);
+    if (res.ok) els.updateBanner.hidden = true;
+    else {
+      els.updateApplyBtn.disabled = false;
+      els.updateApplyBtn.textContent = t("updateApplyBtn");
+    }
+  } catch (err) {
+    toast((err as Error).message);
+    els.updateApplyBtn.disabled = false;
+    els.updateApplyBtn.textContent = t("updateApplyBtn");
+  }
+};
+
+els.updateCheckBtn.onclick = async () => {
+  toast(t("updateChecking"));
+  try {
+    const res = await api<{ status: UpdateStatusView; blocked: string | null }>("/v1/update/check", { method: "POST", body: "{}" });
+    if (res.status.behind > 0) {
+      renderUpdateBanner(res.status, true);
+    } else if (res.status.problem) {
+      toast(res.status.problem);
+    } else {
+      toast(t("updateUpToDate"));
+    }
+  } catch (err) {
+    toast((err as Error).message);
+  }
+};
 applyStaticI18n();
 els.devicesBtn.onclick = async () => {
   els.codeOut.textContent = "";
@@ -4768,7 +5250,7 @@ setInterval(renderListSoon, 30_000);
 setInterval(() => {
   if (document.visibilityState === "visible") void refreshMeta();
 }, 60_000);
-addEventListener("focus", () => void refreshMeta());
+addEventListener("focus", resumeConnection);
 let metaSeq = 0;
 /** The newest meta request wins; an older response that resolves later is discarded. */
 async function loadMeta(): Promise<Meta | null> {
@@ -4788,7 +5270,10 @@ async function refreshMeta(): Promise<void> {
   renderHarnesses();
 }
 setInterval(() => {
-  for (const a of activity.values()) if (!FINAL.includes(state.tasks.get(a.taskId)?.status ?? "done")) renderActivity(a);
+  for (const a of activity.values()) {
+    const t = state.tasks.get(a.taskId);
+    if (a.pendingAt > 0 || !FINAL.includes(t?.status ?? "done")) renderActivity(a);
+  }
 }, 1000);
 
 async function boot(): Promise<void> {
@@ -4811,6 +5296,13 @@ async function boot(): Promise<void> {
     }
     renderHarnesses();
     if (meta.capabilities?.decisions) void decisionsUi.load();
+    if (meta.you.scope === "full") {
+      void api<{ status: UpdateStatusView | null }>("/v1/update")
+        .then((u) => {
+          if (u.status?.behind) renderUpdateBanner(u.status);
+        })
+        .catch(() => undefined);
+    }
     loadDrafts(meta.you.device);
     const params = new URLSearchParams(location.search);
     const linkedTask = /^#(t[0-9a-f]{10})$/.exec(location.hash)?.[1] ?? params.get("task");
@@ -4883,7 +5375,8 @@ els.installBtn.onclick = async () => {
 if (window.matchMedia("(display-mode: standalone)").matches) els.installBtn.hidden = true;
 
 window.addEventListener("offline", () => setReachable(false));
-window.addEventListener("online", () => void recheckConnection());
+window.addEventListener("online", () => void recheckConnection(true));
+window.addEventListener("pageshow", resumeConnection);
 
 /** Shell caching is an enhancement: unsupported, insecure or failed installs leave the app working. */
 async function registerShell(): Promise<void> {
@@ -4922,6 +5415,7 @@ if (!/Mac|iPhone|iPad/.test(navigator.platform)) els.searchBtn.querySelector("kb
 window.addEventListener("pagehide", saveDraftNow);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") saveDraftNow();
+  else resumeConnection();
 });
 
 void initOutbox();

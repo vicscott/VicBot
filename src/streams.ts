@@ -3,6 +3,8 @@
  * receiving updates immediately; otherwise a stolen token could keep reading the event stream until
  * the client happened to reconnect.
  */
+import type { BusMessage } from "./types";
+
 type CloseStream = () => void;
 
 const open = new Map<string, Set<CloseStream>>();
@@ -32,4 +34,43 @@ export function closeStreams(device: string): number {
     } catch {}
   }
   return count;
+}
+
+interface MessageSource {
+  on(listener: (message: BusMessage) => void): () => void;
+}
+
+/**
+ * Subscribe before reading the replay so a row written after the replay query is not lost in the
+ * gap. Live messages wait until the replay finishes, then only rows the replay already covered are
+ * skipped. Returns the subscription cleanup.
+ */
+export function replayThenFollow(
+  source: MessageSource,
+  cursor: number,
+  replay: () => Iterable<BusMessage>,
+  send: (message: BusMessage) => void,
+): () => void {
+  let live = false;
+  let lastThread = cursor;
+  const buffered: BusMessage[] = [];
+  const off = source.on((message) => {
+    if (live) send(message);
+    else buffered.push(message);
+  });
+  try {
+    for (const message of replay()) {
+      if (message.type === "thread") lastThread = Math.max(lastThread, message.row.id);
+      send(message);
+    }
+    live = true;
+    for (const message of buffered.splice(0)) {
+      if (message.type === "thread" && message.row.id <= lastThread) continue;
+      send(message);
+    }
+  } catch (err) {
+    off();
+    throw err;
+  }
+  return off;
 }

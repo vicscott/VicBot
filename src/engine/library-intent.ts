@@ -1,4 +1,5 @@
 import { libraryView, saveSource } from "../library";
+import { enrichSavedSource, type EnrichDeps } from "../library-enrich";
 import type { SavedSource, Scope, Task } from "../types";
 
 /**
@@ -353,6 +354,15 @@ function normalizeListQuery(raw: string): string {
   return GENERIC_LIST_QUERIES.has(clean.toLowerCase()) ? "" : clean;
 }
 
+function formatSavedReply(item: SavedSource, created: boolean, mergedBy?: "url" | "doi" | "article"): string {
+  const label = librarySourceLabel(item, 240);
+  const meta = [item.venue, item.year].filter((v) => v !== null && v !== undefined && String(v).trim() !== "").join(", ");
+  const withMeta = meta && item.title ? `${label} (${meta})` : label;
+  if (created) return `Saved to the Library: ${withMeta}.`;
+  if (mergedBy === "doi") return `Already in the Library under the same DOI: ${withMeta}. Its saved fields were merged.`;
+  return `Already in the Library: ${withMeta}. Its saved fields were merged.`;
+}
+
 /** Execute one parsed intent and return the short host reply. No task or worker is created. */
 export function runLibraryIntent(intent: LibraryIntent, actor: LibraryIntentActor): string {
   if (intent.kind === "save") {
@@ -362,10 +372,8 @@ export function runLibraryIntent(intent: LibraryIntent, actor: LibraryIntentActo
     if (actor.scope === "notify") return "This device is read-only, so the Library was not changed. Use a standard or full-scope device to save a public URL.";
     try {
       const result = saveSource({ url: intent.url, origin: "manual", originDetail: "Saved from Home chat" }, actor);
-      const label = librarySourceLabel(result.item, 240);
-      if (result.created) return `Saved to the Library: ${label}.`;
-      if (result.mergedBy === "doi") return `Already in the Library under the same DOI: ${label}. Its saved fields were merged.`;
-      return `Already in the Library: ${label}. Its saved fields were merged.`;
+      void enrichSavedSource(result.item.id);
+      return formatSavedReply(result.item, result.created, result.mergedBy);
     } catch (err) {
       return `I could not save that URL: ${(err as Error).message}`;
     }
@@ -388,6 +396,26 @@ export function runLibraryIntent(intent: LibraryIntent, actor: LibraryIntentActo
       ? `\nShowing the first ${shown.length} of ${view.items.length} matches; open Library for the full list.`
       : "";
   return `${heading}\n${lines.join("\n")}${more}`;
+}
+
+/**
+ * Async Library save used by front-desk triage: saves immediately and awaits bounded academic/HTML
+ * metadata enrichment (title, venue, year, DOI, auto-tags) before replying or briefing a worker.
+ */
+export async function runLibrarySaveAsync(
+  intent: Extract<LibraryIntent, { kind: "save" }>,
+  actor: LibraryIntentActor,
+  deps?: EnrichDeps,
+): Promise<string> {
+  if (intent.wechat) return runWechatLibraryIntent(intent, actor);
+  if (actor.scope === "notify") return "This device is read-only, so the Library was not changed. Use a standard or full-scope device to save a public URL.";
+  try {
+    const result = saveSource({ url: intent.url, origin: "manual", originDetail: "Saved from Home chat" }, actor);
+    const enriched = (await enrichSavedSource(result.item.id, deps)) ?? result.item;
+    return formatSavedReply(enriched, result.created, result.mergedBy);
+  } catch (err) {
+    return `I could not save that URL: ${(err as Error).message}`;
+  }
 }
 
 /**

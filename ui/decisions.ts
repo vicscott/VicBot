@@ -177,7 +177,10 @@ export function initDecisions({ els, state, h, api, send, clock, toast, isStream
       const b = h("button", `small ${option.irreversible ? "irr" : ""}`, option.label) as HTMLButtonElement;
       b.type = "button";
       b.title = option.irreversible ? "Irreversible: this answer cannot be undone" : "";
-      b.onclick = () => void answerFromQueue(item, option.id, input?.value ?? "");
+      b.onclick = () => {
+        if (option.irreversible && !confirm(`“${option.label}” cannot be undone. Approve it from this device?`)) return;
+        void answerFromQueue(item, option.id, input?.value ?? "");
+      };
       box.append(b);
     }
     if (item.allowText && !item.options.length) {

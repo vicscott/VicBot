@@ -74,9 +74,9 @@ legacy records whose completeness is unknown ([usage.md](usage.md)).
 
 | Scope | May | May not |
 |---|---|---|
-| `full` | Everything: pair devices, grant full trust, answer irreversible cards, set every check kind. | — |
-| `standard` | Frame messages, answer ordinary cards, edit contracts with `file`, `citations`, `judge` or `human` checks, read everything. | Pair devices, grant full trust, answer irreversible options, set `cmd`/`test`/`retrieval`/`support` checks. |
-| `notify` | Read tasks and evidence, answer question and approval cards. | Start or change work. |
+| `full` | Everything: pair devices, grant full trust, answer system-level irreversible cards, set every check kind. | — |
+| `standard` | Frame messages, answer task approvals (including the operate confirmation), edit contracts with `file`, `citations`, `judge` or `human` checks, read everything. | Pair devices, grant full trust, answer system cards that load plugins or update the host, set `cmd`/`test`/`retrieval`/`support` checks. |
+| `notify` | Read tasks and evidence, answer reversible question and approval cards. | Start or change work, answer an irreversible option. |
 
 `cmd` and `test` checks run through the platform shell as the daemon user. Setting one is therefore
 command execution with the daemon's authority, and only a full-scope device can do it. A `retrieval`

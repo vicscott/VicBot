@@ -1,3 +1,4 @@
+import { browserAvailable } from "../browser";
 import { LIMITS } from "../config";
 import { db } from "../store";
 import type { Brief, Task, Verdict } from "../types";
@@ -53,6 +54,7 @@ export function handoff(task: Task, v: Verdict): void {
     trust: lowerTrust(task.ceiling, defaultTrust(route)),
     visited: [...task.visited, route],
     contract: { acceptance: task.contract.acceptance, constraints: brief.constraints, artifacts: brief.artifacts.length ? brief.artifacts : task.contract.artifacts },
+    meta: brief.browser && browserAvailable() ? { browser: "1" } : undefined,
   });
   store.event(task.id, null, { kind: "handoff", phase: "accepted", route, taskId: child.id, reason: v.reason });
   store.transition(task.id, "any", "waiting_child", {}, `handed off to #${child.id} (${route})`);

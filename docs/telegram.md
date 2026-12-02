@@ -57,7 +57,7 @@ bakes them in. The file then contains the bot token — keep it readable only by
 |---|---|
 | Private chats only | In a group, any member would act as the owner. |
 | Numeric chat allowlist | A bot username is discoverable; the allowlist is the authorisation. |
-| Standard scope | The bridge cannot pair devices, grant full trust, or run irreversible card options. |
+| Standard scope | The bridge cannot pair devices or grant full trust. It may answer a task approval, including the operate confirmation; system cards that load plugins or update the host still need a full-scope device. |
 | Watch delivery uses the allowlist | A watch names a destination mode, never a chat id; reports go only to positive private-chat ids from `VICBOT_TELEGRAM_CHATS`. |
 | Token only in the environment | It is never written to the database, thread, logs or API responses; delivery errors are redacted. |
 | Long polling | No webhook URL, no public listener, no TLS certificate to manage. |

@@ -24,6 +24,21 @@
         <span class="name">VicBot</span>
         <span id="conn" class="conn" title="Live connection"></span>
       </header>
+      <div class="edition-switch" id="edition-seg" role="tablist" aria-label="Workspace edition">
+        <button type="button" role="tab" data-edition="daily" aria-selected="true" class="on">Daily</button>
+        <button type="button" role="tab" data-edition="work" aria-selected="false">Work</button>
+      </div>
+      <section id="work-projects" class="work-projects" aria-label="Project folders" hidden>
+        <div class="work-projects-head">
+          <span id="work-projects-title" class="work-projects-title">Project folders</span>
+          <span id="work-shared-mem" class="shared-mem-pill" title="Daily and Work share memory, profile and Library">Shared memory</span>
+        </div>
+        <form id="work-cwd-form" class="work-cwd-form" autocomplete="off">
+          <input id="work-cwd-input" type="text" placeholder="Working folder path, e.g. ~/Desktop/Project" spellcheck="false" />
+          <button type="submit" id="work-cwd-go" class="small ghost">Open</button>
+        </form>
+        <ul id="work-project-list" class="work-project-list"></ul>
+      </section>
       <div class="filters" id="filters">
         <button data-filter="all" class="on">All</button>
         <button data-filter="active">Active</button>
@@ -42,6 +57,7 @@
         <div id="harness-status"></div>
         <div class="foot-actions">
           <button id="status-btn" class="ghost small" type="button" hidden>Status</button>
+          <button id="update-check-btn" class="ghost small" type="button" hidden>Check update</button>
           <button id="devices-btn" class="ghost small" hidden>Devices</button>
           <button id="host-btn" class="ghost small" type="button">Host</button>
           <button id="install-btn" class="ghost small" type="button" hidden>Install app</button>
@@ -75,6 +91,17 @@
         <span>This page expects panels the running daemon does not serve. Restart VicBot, then reload.</span>
         <button type="button" id="stale-reload" class="small ghost">Reload</button>
       </div>
+      <div id="update-banner" class="update-banner" role="status" hidden>
+        <div class="update-banner-main">
+          <span id="update-banner-text"></span>
+          <div class="update-banner-actions">
+            <button type="button" id="update-apply-btn" class="primary small" hidden>Update &amp; restart</button>
+            <a id="update-download-link" class="small ghost update-dl" target="_blank" rel="noopener noreferrer" hidden>Download</a>
+            <button type="button" id="update-later-btn" class="small ghost">Later</button>
+          </div>
+        </div>
+        <div id="update-banner-notes" class="update-banner-notes" hidden></div>
+      </div>
       <header class="host-head">
         <button id="nav-btn" class="ghost icon-btn nav-btn" type="button" aria-label="Conversations and tools" aria-controls="sidebar" aria-expanded="false">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10" /></svg>
@@ -94,6 +121,27 @@
         </button>
         <button id="profile-btn" class="ghost small icon-btn" type="button" title="About you" aria-label="About you">About you</button>
       </header>
+      <section id="work-bar" class="work-bar" aria-label="Active project folder" hidden>
+        <div id="work-bar-active" class="work-bar-active" hidden>
+          <span class="work-bar-icon" aria-hidden="true">📁</span>
+          <div class="work-bar-meta">
+            <strong id="work-bar-name"></strong>
+            <code id="work-bar-path"></code>
+          </div>
+          <span id="work-bar-shared" class="shared-mem-pill">Shared memory</span>
+          <button type="button" id="work-bar-switch" class="ghost small">Switch</button>
+        </div>
+        <form id="work-bar-empty" class="work-bar-empty" autocomplete="off" hidden>
+          <div class="work-bar-copy">
+            <strong id="work-bar-need-title">Choose a working folder first</strong>
+            <span id="work-bar-need-hint" class="hint"></span>
+          </div>
+          <div class="work-bar-input-row">
+            <input id="work-bar-input" type="text" placeholder="Working folder path, e.g. ~/Desktop/Project" spellcheck="false" />
+            <button type="submit" id="work-bar-go" class="primary small">Open</button>
+          </div>
+        </form>
+      </section>
       <ol id="thread"></ol>
       <div id="thread-index-tools" class="thread-index-tools" hidden>
         <button

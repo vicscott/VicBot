@@ -1,19 +1,29 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { COMPILED, ROOT } from "./config";
+import { bus } from "./bus";
+import { COMPILED, ROOT, VERSION } from "./config";
 import { hostSay, openCard } from "./engine/host";
 import { db } from "./store";
 import { busy } from "./wake/worker";
 
 /**
- * Updates from GitHub for a git checkout. The daemon fetches its upstream branch every few hours.
- * When new commits exist it opens one card per upstream head; applying is a fast-forward only, it
- * refuses a checkout with local edits or local commits, runs `bun install` when the lockfile
- * changed, then restarts the daemon. VICBOT_AUTO_UPDATE=1 applies without the card, when idle.
- * VICBOT_UPDATE_CHECK=0 turns checking off.
+ * Automatic update checks and real-time push notifications for VicBot.
+ *
+ * - Git checkouts: fetches the upstream branch periodically, emits a live SSE `update` push event
+ *   and opens one update card per upstream head. Applying runs a clean fast-forward only, runs
+ *   `bun install --frozen-lockfile` when the lockfile changed, and restarts the daemon gracefully.
+ *   Setting `VICBOT_AUTO_UPDATE=1` applies clean git updates automatically when idle.
+ * - Packaged / compiled releases (or explicit `VICBOT_UPDATE_FEED_URL`): checks GitHub Releases
+ *   (or a custom JSON feed), compares semver against `VERSION`, picks the matching platform asset,
+ *   pushes a live SSE `update` notification to connected clients, and opens one update card with
+ *   release notes and download link.
+ *
+ * Set `VICBOT_UPDATE_CHECK=0` to disable automatic checking.
  */
 export interface UpdateStatus {
   supported: boolean;
+  /** How updates are delivered: git fast-forward or packaged release download. */
+  channel?: "git" | "release";
   problem: string | null;
   branch: string | null;
   upstream: string | null;
@@ -23,12 +33,33 @@ export interface UpdateStatus {
   ahead: number;
   dirty: boolean;
   commits: string[];
+  /** Release page URL when a packaged release is available. */
+  releaseUrl?: string | null;
+  /** Platform-matched installer/binary asset URL when published on the release. */
+  assetUrl?: string | null;
+  /** Short plain-text summary of release notes. */
+  releaseNotes?: string | null;
   checkedAt: number | null;
 }
 
-const CHECK_MS = 6 * 60 * 60 * 1000;
+export const UPDATE_ENV_KEYS = [
+  "VICBOT_UPDATE_CHECK",
+  "VICBOT_AUTO_UPDATE",
+  "VICBOT_UPDATE_INTERVAL_MINUTES",
+  "VICBOT_UPDATE_REPO",
+  "VICBOT_UPDATE_FEED_URL",
+] as const;
+
+const DEFAULT_INTERVAL_MIN = 360; // 6 hours
 let last: UpdateStatus | null = null;
 let busyUpdating = false;
+let startupTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function updateIntervalMs(): number {
+  const raw = Number(process.env.VICBOT_UPDATE_INTERVAL_MINUTES ?? DEFAULT_INTERVAL_MIN);
+  const mins = Number.isFinite(raw) ? Math.min(10_080, Math.max(5, Math.round(raw))) : DEFAULT_INTERVAL_MIN;
+  return mins * 60_000;
+}
 
 async function git(args: string[], ms = 30_000): Promise<{ ok: boolean; out: string; err: string }> {
   const child = Bun.spawn(["git", "-C", ROOT, ...args], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
@@ -38,24 +69,195 @@ async function git(args: string[], ms = 30_000): Promise<{ ok: boolean; out: str
   return { ok: code === 0, out: out.trim(), err: err.trim() };
 }
 
-function empty(problem: string | null, supported = false): UpdateStatus {
-  return { supported, problem, branch: null, upstream: null, current: null, latest: null, behind: 0, ahead: 0, dirty: false, commits: [], checkedAt: Date.now() };
+function empty(problem: string | null, supported = false, channel?: "git" | "release"): UpdateStatus {
+  return {
+    supported,
+    ...(channel ? { channel } : {}),
+    problem,
+    branch: null,
+    upstream: null,
+    current: null,
+    latest: null,
+    behind: 0,
+    ahead: 0,
+    dirty: false,
+    commits: [],
+    releaseUrl: null,
+    assetUrl: null,
+    releaseNotes: null,
+    checkedAt: Date.now(),
+  };
 }
 
 export function updateCheckEnabled(): boolean {
   return process.env.VICBOT_UPDATE_CHECK !== "0";
 }
 
-/** Fetches the upstream branch and compares it with HEAD. Never changes the working tree. */
-export async function checkForUpdate(): Promise<UpdateStatus> {
-  if (COMPILED) return (last = empty("a compiled executable updates by downloading a new release"));
-  if (!existsSync(join(ROOT, ".git"))) return (last = empty("this install is not a git checkout"));
+/** Compares two semver strings (`v1.2.0` vs `1.1.0`). Returns >0 if `a > b`, <0 if `a < b`, 0 if equal. */
+export function compareSemver(a: string, b: string): number {
+  const parse = (raw: string) => {
+    const clean = raw.trim().replace(/^v/i, "");
+    const [core = "", pre = ""] = clean.split("-", 2);
+    const nums = core.split(".").map((n) => Number.parseInt(n, 10) || 0);
+    return { maj: nums[0] ?? 0, min: nums[1] ?? 0, pat: nums[2] ?? 0, pre };
+  };
+  const x = parse(a);
+  const y = parse(b);
+  if (x.maj !== y.maj) return x.maj - y.maj;
+  if (x.min !== y.min) return x.min - y.min;
+  if (x.pat !== y.pat) return x.pat - y.pat;
+  if (x.pre === y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  return x.pre.localeCompare(y.pre);
+}
+
+interface ReleaseAsset {
+  name?: string;
+  browser_download_url?: string;
+}
+
+/** Picks the best matching installer/binary download URL for the current platform and CPU architecture. */
+export function pickReleaseAsset(
+  assets: readonly ReleaseAsset[],
+  platform: string = process.platform,
+  arch: string = process.arch,
+): string | null {
+  const valid = assets.filter((a) => typeof a.name === "string" && typeof a.browser_download_url === "string" && /^https?:\/\//i.test(a.browser_download_url));
+  if (!valid.length) return null;
+  const score = (name: string): number => {
+    const lower = name.toLowerCase();
+    let s = 0;
+    if (platform === "darwin") {
+      if (lower.endsWith(".dmg")) s += 40;
+      else if (lower.includes("macos") || lower.includes("darwin")) s += 25;
+      else return -1;
+    } else if (platform === "win32") {
+      if (lower.endsWith(".exe") || lower.endsWith(".msi")) s += 40;
+      else if (lower.includes("win")) s += 25;
+      else return -1;
+    } else {
+      if (lower.includes("linux") || lower.endsWith(".tar.gz") || lower.endsWith(".appimage")) s += 30;
+      else return -1;
+    }
+    if (arch === "arm64" && (lower.includes("arm64") || lower.includes("aarch64"))) s += 20;
+    else if (arch === "x64" && (lower.includes("x64") || lower.includes("amd64") || lower.includes("x86_64"))) s += 20;
+    else if (lower.includes("universal")) s += 15;
+    return s;
+  };
+  const ranked = valid
+    .map((a) => ({ url: a.browser_download_url!, s: score(a.name!) }))
+    .filter((x) => x.s > 0)
+    .sort((a, b) => b.s - a.s);
+  return ranked[0]?.url ?? null;
+}
+
+function releaseFeedUrl(): string | null {
+  const custom = process.env.VICBOT_UPDATE_FEED_URL?.trim();
+  if (custom && /^https?:\/\//i.test(custom)) return custom;
+  const repo = process.env.VICBOT_UPDATE_REPO?.trim();
+  if (repo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
+    return `https://api.github.com/repos/${repo}/releases/latest`;
+  }
+  return null;
+}
+
+/**
+ * Checks a GitHub Releases endpoint or custom JSON release feed for a newer packaged version.
+ * Supports `{ tag_name, html_url, body, assets }` (GitHub Releases) and `{ version, url, assetUrl, notes }`.
+ */
+export async function checkReleaseFeed(opts: { feedUrl?: string | null; currentVersion?: string; fetch?: typeof fetch } = {}): Promise<UpdateStatus> {
+  const url = opts.feedUrl ?? releaseFeedUrl();
+  const cur = opts.currentVersion ?? VERSION;
+  if (!url) return empty("set VICBOT_UPDATE_REPO (owner/repo) or VICBOT_UPDATE_FEED_URL to check packaged releases", false, "release");
+  try {
+    const doFetch = opts.fetch ?? fetch;
+    const res = await doFetch(url, {
+      headers: { Accept: "application/vnd.github+json", "User-Agent": `VicBot/${cur}` },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) return empty(`release check returned HTTP ${res.status}`, true, "release");
+    const data = (await res.json()) as {
+      tag_name?: string;
+      version?: string;
+      html_url?: string;
+      url?: string;
+      assetUrl?: string;
+      body?: string;
+      notes?: string;
+      assets?: ReleaseAsset[];
+    };
+    const rawLatest = (data.tag_name ?? data.version ?? "").trim();
+    if (!rawLatest) return empty("release feed returned no version", true, "release");
+    const latest = rawLatest.replace(/^v/i, "");
+    const newer = compareSemver(latest, cur) > 0;
+    const notesRaw = (data.body ?? data.notes ?? "").trim();
+    const noteLines = notesRaw
+      ? notesRaw
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .slice(0, 8)
+      : [];
+    const releaseUrl = (data.html_url ?? data.url ?? null) && /^https?:\/\//i.test(String(data.html_url ?? data.url)) ? String(data.html_url ?? data.url) : null;
+    const assetUrl =
+      (data.assetUrl && /^https?:\/\//i.test(data.assetUrl) ? data.assetUrl : null) ??
+      (Array.isArray(data.assets) ? pickReleaseAsset(data.assets) : null);
+    return {
+      supported: true,
+      channel: "release",
+      problem: null,
+      branch: null,
+      upstream: "release",
+      current: `v${cur.replace(/^v/i, "")}`,
+      latest: `v${latest}`,
+      behind: newer ? 1 : 0,
+      ahead: 0,
+      dirty: false,
+      commits: noteLines.map((l) => l.slice(0, 160)),
+      releaseUrl,
+      assetUrl,
+      releaseNotes: noteLines.join("\n").slice(0, 1200) || null,
+      checkedAt: Date.now(),
+    };
+  } catch (err) {
+    return empty(`release check failed: ${err instanceof Error ? err.message : String(err)}`, true, "release");
+  }
+}
+
+/** Pushes the latest update status to every connected SSE client (web, desktop, mobile). */
+export function pushUpdate(status: UpdateStatus): void {
+  try {
+    bus.emit({ type: "update", status });
+  } catch {}
+}
+
+/** Fetches the upstream branch (or release feed for compiled installs) and compares with current. */
+export async function checkForUpdate(opts: { fetch?: typeof fetch } = {}): Promise<UpdateStatus> {
+  if (process.env.VICBOT_UPDATE_FEED_URL?.trim()) {
+    last = await checkReleaseFeed({ fetch: opts.fetch });
+    if (last.behind > 0) pushUpdate(last);
+    return last;
+  }
+  if (COMPILED || !existsSync(join(ROOT, ".git"))) {
+    const feed = releaseFeedUrl();
+    if (feed) {
+      last = await checkReleaseFeed({ feedUrl: feed, fetch: opts.fetch });
+      if (last.behind > 0) pushUpdate(last);
+      return last;
+    }
+    return (last = empty(
+      COMPILED
+        ? "set VICBOT_UPDATE_REPO or VICBOT_UPDATE_FEED_URL to receive packaged release updates"
+        : "this install is not a git checkout",
+    ));
+  }
   const branch = await git(["rev-parse", "--abbrev-ref", "HEAD"]);
   const upstream = await git(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
-  if (!branch.ok || !upstream.ok) return (last = empty("the current branch has no upstream to update from"));
+  if (!branch.ok || !upstream.ok) return (last = empty("the current branch has no upstream to update from", false, "git"));
   const remote = upstream.out.split("/")[0]!;
   const fetched = await git(["fetch", "--quiet", remote], 60_000);
-  if (!fetched.ok) return (last = { ...empty(`git fetch failed: ${fetched.err.split("\n")[0] ?? "unknown error"}`, true), branch: branch.out, upstream: upstream.out });
+  if (!fetched.ok) return (last = { ...empty(`git fetch failed: ${fetched.err.split("\n")[0] ?? "unknown error"}`, true, "git"), branch: branch.out, upstream: upstream.out });
   const counts = await git(["rev-list", "--left-right", "--count", `HEAD...${upstream.out}`]);
   const [ahead, behind] = counts.out.split(/\s+/).map(Number);
   const current = (await git(["rev-parse", "--short", "HEAD"])).out;
@@ -64,6 +266,7 @@ export async function checkForUpdate(): Promise<UpdateStatus> {
   const log = behind ? (await git(["log", "--format=%h %s", "-n", "10", `HEAD..${upstream.out}`])).out : "";
   last = {
     supported: true,
+    channel: "git",
     problem: null,
     branch: branch.out,
     upstream: upstream.out,
@@ -73,8 +276,12 @@ export async function checkForUpdate(): Promise<UpdateStatus> {
     ahead: ahead ?? 0,
     dirty,
     commits: log ? log.split("\n").map((l) => l.slice(0, 160)) : [],
+    releaseUrl: null,
+    assetUrl: null,
+    releaseNotes: null,
     checkedAt: Date.now(),
   };
+  if (last.behind > 0) pushUpdate(last);
   return last;
 }
 
@@ -82,11 +289,22 @@ export function lastUpdateStatus(): UpdateStatus | null {
   return last;
 }
 
-/** Why a fast-forward cannot be applied now, or null. */
+/** Test helper to reset cached update state. */
+export function resetUpdateState(): void {
+  last = null;
+  checkedAt = 0;
+  if (startupTimer) {
+    clearTimeout(startupTimer);
+    startupTimer = null;
+  }
+}
+
+/** Why an automatic in-place update cannot be applied now, or null. */
 export function blockedReason(s: UpdateStatus): string | null {
   if (!s.supported) return s.problem;
   if (s.problem) return s.problem;
   if (!s.behind) return "already up to date";
+  if (s.channel === "release") return "download and install the packaged release from the link";
   if (s.dirty) return "the checkout has uncommitted changes; commit or stash them first";
   if (s.ahead) return `the checkout has ${s.ahead} local commit(s) not on ${s.upstream}; push or rebase them first`;
   return null;
@@ -138,11 +356,25 @@ function cardFor(latest: string) {
   return db().cards().find((c) => c.kind === "update" && c.data?.latest === latest);
 }
 
-/** Opens one card per upstream head, retiring cards for older heads. */
-function offer(s: UpdateStatus): void {
-  if (!s.latest || cardFor(s.latest)) return;
+/** Opens one card per upstream head/version, retiring cards for older heads. */
+export function offerUpdate(s: UpdateStatus): void {
+  if (!s.latest || !s.behind || cardFor(s.latest)) return;
   const store = db();
   for (const c of store.cards({ open: true })) if (c.kind === "update") store.putCard({ ...c, status: "expired" });
+  if (s.channel === "release") {
+    const link = s.assetUrl || s.releaseUrl;
+    const notes = s.commits.length ? `\n\n${s.commits.map((c) => `- ${c}`).join("\n")}` : "";
+    openCard({
+      taskId: null,
+      kind: "update",
+      title: `VicBot update available: ${s.latest}`,
+      body: `${s.current} → ${s.latest}${notes}${link ? `\n\nDownload: ${link}` : ""}`,
+      options: [{ id: "later", label: "OK" }],
+      allowText: false,
+      data: { latest: s.latest, ...(link ? { url: link } : {}) },
+    });
+    return;
+  }
   const why = blockedReason(s);
   const list = s.commits.map((c) => `- ${c}`).join("\n");
   openCard({
@@ -161,17 +393,35 @@ function offer(s: UpdateStatus): void {
 
 let checkedAt = 0;
 
-/** Timer hook: checks every six hours; with VICBOT_AUTO_UPDATE=1 applies when no task is running. */
-export async function updateTick(now = Date.now()): Promise<void> {
-  if (!updateCheckEnabled() || now - checkedAt < CHECK_MS) return;
+/** Timer hook: checks on the configured interval; pushes SSE + opens card (or auto-applies when idle). */
+export async function updateTick(now = Date.now(), opts: { fetch?: typeof fetch } = {}): Promise<UpdateStatus | null> {
+  if (!updateCheckEnabled() || now - checkedAt < updateIntervalMs()) return null;
   checkedAt = now;
-  const s = await checkForUpdate();
-  if (!s.behind) return;
-  if (process.env.VICBOT_AUTO_UPDATE === "1" && !blockedReason(s) && busy() === 0) {
+  const s = await checkForUpdate(opts);
+  if (!s.behind) return s;
+  if (s.channel !== "release" && process.env.VICBOT_AUTO_UPDATE === "1" && !blockedReason(s) && busy() === 0) {
     await applyUpdate();
-    return;
+    return s;
   }
-  offer(s);
+  offerUpdate(s);
+  return s;
+}
+
+/** Schedules one non-blocking update check shortly after daemon boot so connected clients see updates quickly. */
+export function scheduleStartupUpdateCheck(delayMs = 10_000): () => void {
+  if (startupTimer) clearTimeout(startupTimer);
+  if (!updateCheckEnabled()) return () => {};
+  startupTimer = setTimeout(() => {
+    startupTimer = null;
+    void updateTick(Date.now()).catch(() => undefined);
+  }, delayMs);
+  startupTimer.unref?.();
+  return () => {
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+  };
 }
 
 export function answerUpdateCard(option: string | null): void {

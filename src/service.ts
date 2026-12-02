@@ -4,7 +4,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { HOST, HOME, PORT, ROOT, VERSION } from "./config";
 import { OUTLOOK_ENV_KEYS } from "./outlook";
 import { TRANSCRIPTION_ENV_KEYS } from "./transcribe";
+import { UPDATE_ENV_KEYS } from "./update";
 import { WECHAT_ENV_KEYS } from "./wechat-config";
+import { WECOM_ENV_KEYS } from "./wecom-kf-config";
 
 export type ServicePlatform = "linux" | "macos" | "windows";
 
@@ -94,6 +96,8 @@ function serviceEnv(home: string, host: string, port: number): Record<string, st
     "VICBOT_TELEGRAM_CHATS",
     "VICBOT_TELEGRAM_API",
     ...WECHAT_ENV_KEYS,
+    ...WECOM_ENV_KEYS,
+    ...UPDATE_ENV_KEYS,
     ...TRANSCRIPTION_ENV_KEYS,
     ...OUTLOOK_ENV_KEYS,
   ];
