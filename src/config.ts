@@ -150,7 +150,7 @@ export const BROWSER = {
   actionMs: Number(process.env.VICBOT_BROWSER_ACTION_MS ?? 45_000),
   /** Characters of page text returned by one snapshot. */
   snapshotChars: Number(process.env.VICBOT_BROWSER_SNAPSHOT_CHARS ?? 12_000),
-  maxElements: 80,
+  maxElements: envInt("VICBOT_BROWSER_MAX_ELEMENTS", 120, 20, 300),
   /** A grant outlives its run only by accident; this bounds the leak if a run never settles. */
   grantMs: 6 * 60 * 60_000,
 };

@@ -7,6 +7,7 @@ import { db, newId } from "../store";
 import type { Contract, Effort, Mode, Role, Route, Shape, Task, Trust } from "../types";
 import { propose } from "./contract";
 import { defaultTrust } from "./policy";
+import { CUSTOM_CWD_META, scanWorkspaceFiles, WORKSPACE_FILES_META } from "./workspace-index";
 
 export interface NewTask {
   goal: string;
@@ -67,11 +68,20 @@ export function createTask(input: NewTask): Task {
       if (pinned.length) meta.packs = JSON.stringify(pinned);
     }
   }
-  // Work that belongs to a browser-enabled conversation keeps the capability; the child's own trust
-  // still decides whether it may act or only read.
-  if (parent?.meta.browser === "1") {
+  // Work that belongs to a browser-enabled conversation keeps the capability unless the child
+  // explicitly opts out (`browser: "0"`, e.g. a read-only explore part in a chair plan).
+  if (parent?.meta.browser === "1" && meta.browser !== "0") {
     if (!meta.browser) meta.browser = "1";
     if (!meta.browserMode && parent.meta.browserMode) meta.browserMode = parent.meta.browserMode;
+  }
+  if (meta.browser === "0") delete meta.browser;
+  const cwd = input.cwd && parent && input.cwd === parent.cwd ? parent.cwd : resolveCwd(input.cwd, id);
+  if ((input.cwd && !parent) || parent?.meta[CUSTOM_CWD_META] === "1") {
+    meta[CUSTOM_CWD_META] = "1";
+    if (!meta[WORKSPACE_FILES_META]) {
+      const files = scanWorkspaceFiles(cwd);
+      if (files.length) meta[WORKSPACE_FILES_META] = JSON.stringify(files);
+    }
   }
   const task: Task = {
     id,
@@ -93,7 +103,7 @@ export function createTask(input: NewTask): Task {
     depth: parent ? parent.depth + 1 : 0,
     planKey: input.planKey ?? null,
     dependsOn: input.dependsOn ?? [],
-    cwd: input.cwd && parent && input.cwd === parent.cwd ? parent.cwd : resolveCwd(input.cwd, id),
+    cwd,
     harness: null,
     designated: input.designated ?? null,
     web: input.web ?? parent?.web ?? false,

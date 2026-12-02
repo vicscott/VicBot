@@ -20,6 +20,8 @@ import { lookupPapers, parseLookupQuery } from "./lookup";
 import { wechatInbox } from "./wechat-intake";
 import { wechatConfigured } from "./wechat-config";
 import { startWechat } from "./wechat";
+import { wecomKfConfigured } from "./wecom-kf-config";
+import { startWecomKf } from "./wecom-kf";
 import { TRANSCRIPTION, TranscriptionError, transcribeRequest, transcriptionConfig } from "./transcribe";
 import { evidenceBibTeX, evidenceRIS } from "./bibliography";
 import { catalogEntry, installPack, marketView, previewPacks, refreshRemoteMarket, removePack, setPackEnabled } from "./market";
@@ -38,7 +40,7 @@ import { harnessHealth } from "./harness/health";
 import { harnesses, loadHarnesses, reloadHarnesses } from "./harness/registry";
 import { route as decide } from "./router";
 import { db } from "./store";
-import { trackStream } from "./streams";
+import { replayThenFollow, trackStream } from "./streams";
 import { startTelegram } from "./telegram";
 import { telegramReady } from "./telegram-config";
 import { seedTemplates } from "./templates";
@@ -50,7 +52,7 @@ import { deferMemoryEffects, ensureMemory, instructionsBody, memorySearchView, m
 import { startTimers } from "./wake/timers";
 import { setDisabled } from "./harness/state";
 import { submitFeedback } from "./feedback";
-import { applyUpdate, blockedReason, checkForUpdate, lastUpdateStatus, setRestart, updateCheckEnabled } from "./update";
+import { applyUpdate, blockedReason, checkForUpdate, lastUpdateStatus, offerUpdate, scheduleStartupUpdateCheck, setRestart, updateCheckEnabled } from "./update";
 import { buildTelemetryReport, setTelemetry, shouldAskTelemetry, telemetryStatus } from "./telemetry";
 import { refreshHarnesses, startHarnessWatch, stopHarnessWatch } from "./harness/watch";
 import { createWatch, listWatches, pauseWatch, removeWatch, resumeWatch, setWatchDelivery, watchSourceMemory } from "./watch";
@@ -350,6 +352,7 @@ function meta(actor: Actor) {
     },
     telegram: telegramReady(),
     wechat: wechatConfigured(),
+    wecomKf: wecomKfConfigured(),
     market: (() => {
       const installs = db().marketInstalls();
       return { installed: installs.length, enabled: installs.filter((i) => i.enabled).length };
@@ -592,8 +595,16 @@ function stream(req: Request, server: Server<unknown>): Response {
         }
       };
       ctl.enqueue(enc.encode(": ready\n\n"));
-      if (cursor) for (const row of db().thread(cursor, 500)) send({ type: "thread", row });
-      off = bus.on(send);
+      // A row can be written between the replay query and bus.on(). Subscribe first and hold
+      // those events, then replay from the cursor and flush only rows the replay did not cover.
+      off = replayThenFollow(
+        bus,
+        cursor,
+        function* () {
+          if (cursor) for (const row of db().thread(cursor, 500)) yield { type: "thread" as const, row };
+        },
+        send,
+      );
       ping = setInterval(() => {
         try {
           ctl.enqueue(enc.encode(": ping\n\n"));
@@ -669,6 +680,7 @@ export function routes(): Record<string, unknown> {
     "/v1/update/check": {
       POST: api(async () => {
         const status = await checkForUpdate();
+        if (status.behind > 0) offerUpdate(status);
         return { status, blocked: blockedReason(status) };
       }, { scope: "full" }),
     },
@@ -1159,9 +1171,11 @@ export async function serve() {
   let server: Served | null = null;
   let telegram: { stop(): void } | null = null;
   let wechat: { stop(): void } | null = null;
+  let wecomKf: { stop(): void } | null = null;
+  let stopUpdateCheck: (() => void) | null = null;
   // Handlers go in before the first await: harness probes are third-party commands and can hang, and a
   // stop during startup must still release the lock and exit 0.
-  installLifecycle({ server: { stop: (force) => server?.stop(force) }, lock, services: [() => stopHarnessWatch(), () => telegram?.stop(), () => wechat?.stop(), () => closeBrowsers()] });
+  installLifecycle({ server: { stop: (force) => server?.stop(force) }, lock, services: [() => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), () => wechat?.stop(), () => wecomKf?.stop(), () => closeBrowsers()] });
   try {
     ensureMemory();
     // Repair memory writes that committed with an accepted message but were never materialized.
@@ -1207,6 +1221,8 @@ export async function serve() {
     setRestart(restartDaemon);
     telegram = startTelegram();
     wechat = startWechat();
+    wecomKf = startWecomKf();
+    stopUpdateCheck = scheduleStartupUpdateCheck();
     console.log(`VicBot ${VERSION} on ${server.url}`);
     for (const h of found) console.log(`  ${h.available ? "✓" : "✗"} ${h.manifest.id}${h.version ? ` (${h.version})` : ""}${h.problem ? ` — ${h.problem}` : ""}`);
     if (orphans) console.log(`Recovering ${orphans} task(s) that were running when VicBot stopped.`);

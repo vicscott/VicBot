@@ -195,6 +195,7 @@ const schemas: Record<string, unknown> = {
       ),
       telegram: boolean(),
       wechat: boolean(),
+      wecomKf: boolean(),
       market: closedObject({ installed: integer(), enabled: integer() }, ["installed", "enabled"]),
     },
     ["version", "you", "harness", "mapping", "bounds", "limits", "threshold", "capabilities", "telegram", "wechat", "market"],
@@ -524,7 +525,7 @@ const schemas: Record<string, unknown> = {
       closedObject({ kind: { const: "usage" }, input: number(), output: number(), cacheRead: number(), cost: number(), costReported: boolean() }, ["kind", "input", "output", "cacheRead", "cost"]),
       closedObject({ kind: { const: "notice" }, text: string() }, ["kind", "text"]),
       closedObject({ kind: { const: "error" }, text: string() }, ["kind", "text"]),
-      closedObject({ kind: { const: "limit" }, reason: { type: "string", enum: ["budget", "cost", "loop", "time", "usage", "auth"] }, text: string() }, ["kind", "reason", "text"]),
+      closedObject({ kind: { const: "limit" }, reason: { type: "string", enum: ["budget", "cost", "loop", "time", "usage", "auth", "quota"] }, text: string() }, ["kind", "reason", "text"]),
       closedObject({ kind: { const: "verdict" }, decision: ref("Decision"), reason: string(), source: ref("VerdictSource") }, ["kind", "decision", "reason", "source"]),
       closedObject({ kind: { const: "keywords" }, terms: arr(string()), source: { type: "string", enum: ["worker", "chair"] } }, ["kind", "terms", "source"]),
       closedObject({ kind: { const: "check" }, checkId: string(), check: { type: "string", enum: ["cmd", "test", "file", "citations", "retrieval", "support", "judge", "human"] }, ok: boolean(), detail: string() }, ["kind", "checkId", "check", "ok", "detail"]),
@@ -1575,6 +1576,7 @@ const schemas: Record<string, unknown> = {
   UpdateStatus: object(
     {
       supported: boolean(),
+      channel: { type: "string", enum: ["git", "release"] },
       problem: nullable(string()),
       branch: nullable(string()),
       upstream: nullable(string()),
@@ -1584,6 +1586,9 @@ const schemas: Record<string, unknown> = {
       ahead: integer(),
       dirty: boolean(),
       commits: arr(string()),
+      releaseUrl: nullable(string()),
+      assetUrl: nullable(string()),
+      releaseNotes: nullable(string()),
       checkedAt: nullable(integer()),
     },
     ["supported", "behind", "ahead"],
@@ -2316,7 +2321,7 @@ export const OPERATIONS: Record<string, OperationSpec> = {
   "POST /v1/events": {
     summary: "The one write endpoint",
     description:
-      "Says or reframes a message, routes, cancels, withdraws, edits a contract, grants trust, toggles workspace snapshots, answers a card, manages decisions, previews routing and up to three related conversations, sets the profile or runs the keeper. Every variant accepts an optional `id` for idempotent retries. Notify devices may only answer question/approval cards; preview is read-only. The profile and keeper types, full trust, irreversible options and cmd/test/retrieval/support checks need full scope. A say with attachments returns 404 for an unknown upload and 409 when a file was already claimed, is still uploading, belongs to another device, or its conversation is cancelled.",
+      "Says or reframes a message, routes, cancels, withdraws, edits a contract, grants trust, toggles workspace snapshots, answers a card, manages decisions, previews routing and up to three related conversations, sets the profile or runs the keeper. Every variant accepts an optional `id` for idempotent retries. Notify devices may only answer reversible question/approval cards; preview is read-only. The profile and keeper types, full trust, system-level irreversible cards and cmd/test/retrieval/support checks need full scope. A standard device may answer a task's operate approval. A say with attachments returns 404 for an unknown upload and 409 when a file was already claimed, is still uploading, belongs to another device, or its conversation is cancelled.",
     tag: "events",
     body: { schema: "EventRequest", example: { type: "say", text: "Summarize the latest single-cell clustering benchmarks", id: "3f1c0a1e-2b3c-4d5e-8f90-123456789abc" } },
     response: ok("EventResponse", "The action result. Shape depends on the variant."),

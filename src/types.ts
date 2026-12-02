@@ -57,6 +57,8 @@ export interface Brief {
   artifacts: string[];
   tried: string[];
   open_questions: string[];
+  /** Request the daemon-held browser on the handed-off task (when enabled on the host). */
+  browser?: boolean;
 }
 
 /**
@@ -79,6 +81,10 @@ export interface PlanItem {
   effort: Effort;
   dependsOn: string[];
   artifacts: string[];
+  /** Whether this part needs live web search. Defaults to the parent task's setting. */
+  web?: boolean;
+  /** Whether this part needs the daemon-held browser (when enabled on the host). */
+  browser?: boolean;
   /** A part-specific gate. Research evidence parts enforce citation coverage before the parent runs. */
   contract?: Contract;
 }
@@ -194,6 +200,8 @@ export interface TriageDecision {
   route?: Route;
   effort?: Effort;
   web?: boolean;
+  /** Request the daemon-held browser for web-portal interaction (forms, registration, dashboards). */
+  browser?: boolean;
   research?: boolean;
   orchestrate?: boolean;
   /** Candidate root conversation id chosen by triage; validated against the supplied list. */
@@ -441,7 +449,7 @@ export type VEvent =
   | { kind: "usage"; input: number; output: number; cacheRead: number; cost: number; costReported?: boolean; model?: string }
   | { kind: "notice"; text: string }
   | { kind: "error"; text: string }
-  | { kind: "limit"; reason: "budget" | "cost" | "loop" | "time" | "usage" | "auth"; text: string }
+  | { kind: "limit"; reason: "budget" | "cost" | "loop" | "time" | "usage" | "auth" | "quota"; text: string }
   | { kind: "verdict"; decision: Decision; reason: string; source: VerdictSource }
   | { kind: "keywords"; terms: string[]; source: "worker" | "chair" }
   | { kind: "check"; checkId: string; check: Check["kind"]; ok: boolean; detail: string }
@@ -1486,4 +1494,24 @@ export type BusMessage =
   | { type: "card"; card: Card }
   | { type: "decisions" }
   | { type: "note"; note: Note }
-  | { type: "attachment"; action: "uploaded" | "claimed" | "moved" | "released" | "deleted"; ids: string[]; rootId: string | null };
+  | { type: "attachment"; action: "uploaded" | "claimed" | "moved" | "released" | "deleted"; ids: string[]; rootId: string | null }
+  | {
+      type: "update";
+      status: {
+        supported: boolean;
+        channel?: "git" | "release";
+        problem: string | null;
+        branch: string | null;
+        upstream: string | null;
+        current: string | null;
+        latest: string | null;
+        behind: number;
+        ahead: number;
+        dirty: boolean;
+        commits: string[];
+        releaseUrl?: string | null;
+        assetUrl?: string | null;
+        releaseNotes?: string | null;
+        checkedAt: number | null;
+      };
+    };

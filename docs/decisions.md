@@ -50,10 +50,12 @@ is judged.
 ## Answering and deciding
 
 - **A card** shows its options and, when allowed, a text field. Answering here is the same as
-  answering in the conversation: the first answer wins. An irreversible option needs a full-scope
-  device. A notify device may answer only `question` and `approval` cards. A card acts only on the
-  state that opened it: if you resume, stop or block the task another way, its question, approval,
-  blocked or budget card is retired, and answering a retired card does nothing.
+  answering in the conversation: the first answer wins. A task approval with an irreversible option
+  can be answered from a standard phone or a full-scope device; system-level cards such as loading a
+  plugin or applying an update still need full scope. A notify device may answer only reversible
+  `question` and `approval` cards. A card acts only on the state that opened it: if you resume, stop
+  or block the task another way, its question, approval, blocked or budget card is retired, and
+  answering a retired card does nothing.
 - **A task status** has **Open**, which closes the dialog and opens its conversation. Recovery
   happens there, not in the queue: **Message this task** sends a new instruction and resumes a failed
   or blocked task, and a task-bound blocked card offers **Try again** or **Close it**. The queue does

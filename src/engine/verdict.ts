@@ -22,6 +22,7 @@ export function parseBrief(v: unknown): Brief | undefined {
     artifacts: list(b.artifacts, 10, 200),
     tried: list(b.tried, 10, 200),
     open_questions: list(b.open_questions, 10, 200),
+    ...(b.browser === true ? { browser: true } : {}),
   };
   while (JSON.stringify(brief).length > LIMITS.briefChars) {
     const longest = (["tried", "open_questions", "constraints", "artifacts"] as const).find((k) => brief[k].length);
@@ -44,7 +45,18 @@ function parsePlan(v: unknown): PlanItem[] | undefined {
     if (!key || !goal) return [];
     const route = ROUTES.includes(p.route as never) ? (p.route as PlanItem["route"]) : "explore";
     const effort = EFFORTS.includes(p.effort as never) ? (p.effort as PlanItem["effort"]) : "standard";
-    return [{ key, goal, route, effort, dependsOn: list(p.dependsOn, 6, 24), artifacts: list(p.artifacts, 10, 200) }];
+    return [
+      {
+        key,
+        goal,
+        route,
+        effort,
+        dependsOn: list(p.dependsOn, 6, 24),
+        artifacts: list(p.artifacts, 10, 200),
+        ...(p.web === true ? { web: true } : {}),
+        ...(p.browser === true ? { browser: true } : {}),
+      },
+    ];
   });
 }
 

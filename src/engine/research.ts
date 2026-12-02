@@ -20,6 +20,7 @@ export function researchContract(): Contract {
     constraints: [
       "Every factual claim about the world carries a source URL in the same sentence.",
       "State what remains uncertain or contradictory; do not fill gaps with invented facts.",
+      "Layer the synthesis cleanly: lead with a brief executive verdict and one compact comparison/decision table, keep the report focused (~3,000–6,000 chars unless exhaustive depth is requested), and synthesize rather than dumping raw part transcripts.",
     ],
     artifacts: [],
   };
@@ -29,7 +30,10 @@ export function researchContract(): Contract {
 function evidenceContract(): Contract {
   return {
     acceptance: [{ id: "citations", kind: "citations", minCoverage: 0.6 }],
-    constraints: ["Put the source URL in the same sentence as each finding, not only in a list at the end."],
+    constraints: [
+      "Put the source URL in the same sentence as each finding, not only in a list at the end.",
+      "Converge once primary authoritative sources are collected (~10–15 web calls); keep notes tight and high-signal for synthesis.",
+    ],
     artifacts: [],
   };
 }

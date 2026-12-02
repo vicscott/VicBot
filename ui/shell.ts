@@ -74,6 +74,24 @@ function initHintFold(): void {
   }
 }
 
+/**
+ * Every dialog gets a close control that stays at the top while its body scrolls. Long panels on a
+ * phone otherwise force the person to reach the footer before they can dismiss them.
+ */
+function initDialogClose(): void {
+  for (const dialog of document.querySelectorAll<HTMLDialogElement>("dialog")) {
+    if (dialog.id === "search" || dialog.querySelector(":scope > .dialog-close")) continue;
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "dialog-close ghost icon-btn";
+    close.textContent = "×";
+    close.title = "Close";
+    close.setAttribute("aria-label", "Close dialog");
+    close.onclick = () => dialog.close();
+    dialog.prepend(close);
+  }
+}
+
 function initSpotlightKeys(): void {
   const dialog = id<HTMLDialogElement>("search");
   const input = id<HTMLInputElement>("search-q");
@@ -110,5 +128,6 @@ function initSpotlightKeys(): void {
 export function initShell(): void {
   initParams();
   initHintFold();
+  initDialogClose();
   initSpotlightKeys();
 }

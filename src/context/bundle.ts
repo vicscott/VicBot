@@ -3,12 +3,15 @@ import { browserEnabled, browserPrompt } from "../browser";
 import { BOUNDS, LIMITS } from "../config";
 import { packBlock } from "../market";
 import { outlookConfigured } from "../outlook";
+import { db } from "../store";
 import type { Rendered } from "../templates";
 import type { Attachment, AttachmentPrompt, Note, PromptKind, Task } from "../types";
 import { factsFor, instructions, memoryCatalog, progress, searchMemory, type MemoryHit } from "../wake/memory";
 import { fitContext, type Section } from "./budget";
 import { envelope, escapeMarkers } from "./envelope";
 import { workerLibraryBlock } from "../engine/library-intent";
+import { parseRoutingKeywords } from "../engine/lexicon";
+import { CUSTOM_CWD_META, taskWorkspaceFiles } from "../engine/workspace-index";
 
 /** The harness-neutral context for one turn. `stable` never contains ids or the clock. */
 export interface Bundle {
@@ -118,6 +121,46 @@ function outlookBlock(): string {
   ].join("\n");
 }
 
+const RECENT_ROSTER_LIMIT = 10;
+const RECENT_ROSTER_HORIZON_MS = 14 * 24 * 60 * 60_000;
+
+function clipLine(text: string, max: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length > max ? `${clean.slice(0, Math.max(0, max - 1))}…` : clean;
+}
+
+/**
+ * Worker-only, read-only roster of recent root conversations and their workspaces so cross-topic
+ * summaries and follow-ups know exact project paths without scanning `$HOME` or `/tmp`.
+ */
+function workerRecentTasksBlock(task: Task, now: number): string {
+  const roots = db()
+    .tasks(80)
+    .filter(
+      (t) =>
+        !t.parentId &&
+        t.id !== task.rootId &&
+        t.status !== "cancelled" &&
+        !t.meta.mergedInto &&
+        now - t.updatedAt < RECENT_ROSTER_HORIZON_MS,
+    )
+    .slice(0, RECENT_ROSTER_LIMIT);
+  if (!roots.length) return "";
+  const lines = [
+    "Read-only roster of recent conversations and workspaces on this host. Use these paths directly when summarizing or cross-referencing earlier projects instead of scanning $HOME or /tmp.",
+  ];
+  for (const t of roots) {
+    const files = taskWorkspaceFiles(t).slice(0, 5);
+    const showWs = t.meta[CUSTOM_CWD_META] === "1" || (t.route === "build" && files.length > 0);
+    const ws = showWs ? ` · cwd: ${t.cwd}${files.length ? ` (files: ${files.join(", ")})` : ""}` : "";
+    const kw = parseRoutingKeywords(t.meta).slice(0, 4);
+    const tags = kw.length ? ` · tags: ${kw.join(", ")}` : "";
+    const tail = t.result ? ` · last: ${clipLine(t.result, 72)}` : "";
+    lines.push(`- #${t.id} [${t.status}, ${t.route ?? "explore"}, ${ago(now - t.updatedAt)} ago] ${clipLine(t.title, 64)}${ws}${tags}${tail}`);
+  }
+  return `## Recent conversations and workspaces (worker only, read-only)\n${envelope("recent-tasks", "roster", lines.join("\n"), 1800)}`;
+}
+
 /** The task block: per task, unchanged between turns unless the person edits the contract. */
 export function taskBlock(task: Task): string {
   const lines = [
@@ -222,6 +265,10 @@ export function buildBundle(input: BundleInput): Bundle {
     }
   }
   const rem = input.remaining;
+  if (workerPrompt && input.kind !== "delta") {
+    const roster = workerRecentTasksBlock(task, now);
+    if (roster) sections.push({ name: "recent-tasks", text: roster, cutOrder: 1, keep: "head" });
+  }
   sections.push({
     name: "clock",
     text: `## Now\n${new Date(now).toISOString()} · task opened ${ago(now - task.createdAt)} ago${rem ? ` · budget left: ${rem.toolCalls} tool calls, ${Math.round(rem.minutes)} min` : ""} · trust: ${task.trust}`,

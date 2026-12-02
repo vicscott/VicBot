@@ -1,3 +1,5 @@
+import { basename } from "node:path";
+import { browserAvailable } from "../browser";
 import { BOUNDS } from "../config";
 import { libraryView } from "../library";
 import { pinPacks } from "../market";
@@ -17,9 +19,11 @@ import {
 } from "../types";
 import { normalizeUrl } from "../urls";
 import { isWechatArticleUrl } from "../wechat-article";
-import { analyzeFrame, candidates as frameCandidates, conversationOf } from "./frame";
+import { analyzeFrame, candidates as frameCandidates, conversationOf, framingTerms } from "./frame";
+import { parseRoutingKeywords } from "./lexicon";
+import { CUSTOM_CWD_META, findWorkspaceMatches, strongIdentifiers, taskWorkspaceFiles } from "./workspace-index";
 
-export const TRIAGE_MAX_CANDIDATES = 5;
+export const TRIAGE_MAX_CANDIDATES = 12;
 
 const TASK_ID = /^t[0-9a-f]{10}$/;
 
@@ -72,6 +76,7 @@ export function normalizeTriage(raw: unknown): TriageDecision | undefined {
   if (typeof t.effort === "string" && EFFORTS.includes(t.effort as never)) out.effort = t.effort as Effort;
   if (t.web === true) out.web = true;
   else if (t.web === false) out.web = false;
+  if (t.browser === true) out.browser = true;
   if (t.research === true) out.research = true;
   if (t.orchestrate === true) out.orchestrate = true;
   if (typeof t.frameTarget === "string") {
@@ -90,17 +95,22 @@ export interface TriageCandidate {
   id: string;
   title: string;
   status: string;
+  route: string;
   touchedAgo: string;
   summary: string;
+  cwd?: string;
+  files?: string[];
+  keywords?: string[];
 }
 
 /**
- * Collects up to 5 bounded recent/lexically-related root conversations for the triage harness.
+ * Collects up to 12 bounded recent/related/workspace-matched root conversations for the triage harness.
  * The candidate ids are pinned in task meta so triage can only attach to an offered conversation.
  */
 export function collectTriageCandidates(text: string, excludeId?: string, now = Date.now()): TriageCandidate[] {
   const pool = frameCandidates(now, text).filter((c) => c.task.id !== excludeId);
   if (!pool.length) return [];
+  const poolById = new Map(pool.map((c) => [c.task.id, c]));
   const analysis = analyzeFrame({ text, now }, pool);
   const picked: { task: Task; touched: number }[] = [];
   const seen = new Set<string>();
@@ -110,16 +120,68 @@ export function collectTriageCandidates(text: string, excludeId?: string, now = 
     seen.add(task.id);
     picked.push({ task, touched });
   };
+
+  // 1. Exact workspace filename matches (e.g. "bedkit.py", "nextflow.config") always surface first.
+  for (const match of findWorkspaceMatches(text, excludeId, now)) {
+    const existing = poolById.get(match.task.id);
+    add(match.task, existing?.touched ?? match.task.updatedAt);
+  }
+
+  // 2. Strong identifier or single distinctive-term overlap (handles single tool/file/project anchors
+  //    that do not meet analyzeFrame's >=2-term threshold).
+  const msgIds = new Set(strongIdentifiers(text));
+  const msgTerms = framingTerms(text);
+  const df = new Map<string, number>();
+  for (const c of pool) {
+    for (const term of c.topic) df.set(term, (df.get(term) ?? 0) + 1);
+  }
+  const maxDf = Math.max(2, Math.floor(pool.length * 0.2));
+  const idScored = pool
+    .map((c) => {
+      let score = 0;
+      if (msgIds.size) {
+        const files = taskWorkspaceFiles(c.task);
+        const dirHint = c.task.meta[CUSTOM_CWD_META] === "1" ? basename(c.task.cwd) : "";
+        const stored = parseRoutingKeywords(c.task.meta);
+        const candIds = strongIdentifiers([c.task.title, c.task.goal, dirHint, ...files, ...stored].join("\n"));
+        for (const id of candIds) {
+          if (msgIds.has(id)) score += 6;
+        }
+      }
+      for (const term of msgTerms) {
+        if ((df.get(term) ?? 0) > maxDf) continue;
+        if (c.keywords?.has(term)) score += 3;
+        else if (c.topic.has(term)) score += 2;
+      }
+      return { c, score };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || b.c.touched - a.c.touched);
+  for (const item of idScored) add(item.c.task, item.c.touched);
+
+  // 3. Standard lexical/learned framing matches.
   for (const rel of analysis.related) add(rel.task, rel.touched);
+
+  // 4. Recency fill so up to 12 interleaved active topics remain visible to triage.
   const byRecent = [...pool].sort((a, b) => b.touched - a.touched);
   for (const item of byRecent) add(item.task, item.touched);
-  return picked.map(({ task, touched }) => ({
-    id: task.id,
-    title: clip(task.title, 100),
-    status: task.status,
-    touchedAgo: ago(now - touched),
-    summary: task.result ? clip(task.result, 140) : "",
-  }));
+
+  return picked.map(({ task, touched }) => {
+    const files = taskWorkspaceFiles(task).slice(0, 6);
+    const keywords = parseRoutingKeywords(task.meta).slice(0, 6);
+    const showCwd = task.meta[CUSTOM_CWD_META] === "1" || (task.route === "build" && files.length > 0);
+    return {
+      id: task.id,
+      title: clip(task.title, 100),
+      status: task.status,
+      route: task.route ?? "explore",
+      touchedAgo: ago(now - touched),
+      summary: task.result ? clip(task.result, 120) : "",
+      ...(showCwd ? { cwd: task.cwd } : {}),
+      ...(files.length ? { files } : {}),
+      ...(keywords.length ? { keywords } : {}),
+    };
+  });
 }
 
 /** Bounded prompt context given to the front-desk triage harness (read-only metadata only). */
@@ -130,8 +192,14 @@ export function buildTriageContextText(task: Task, candidates: readonly TriageCa
   if (candidates.length) {
     lines.push("", "Candidate conversations (only use one of these exact ids in frameTarget if this message clearly continues it; otherwise omit frameTarget):");
     for (const c of candidates) {
-      const tail = c.summary ? ` — last answer: ${c.summary}` : "";
-      lines.push(`- ${c.id} [${c.status}, ${c.touchedAgo}] ${c.title}${tail}`);
+      const ws = c.cwd
+        ? ` · cwd: ${basename(c.cwd)}${c.files?.length ? ` (${c.files.slice(0, 5).join(", ")})` : ""}`
+        : c.files?.length
+          ? ` · files: ${c.files.slice(0, 5).join(", ")}`
+          : "";
+      const kw = c.keywords?.length ? ` · tags: ${c.keywords.join(", ")}` : "";
+      const tail = c.summary ? ` — last: ${c.summary}` : "";
+      lines.push(`- ${c.id} [${c.status}, ${c.route}, ${c.touchedAgo}] ${c.title}${ws}${kw}${tail}`);
     }
   } else {
     lines.push("", "Candidate conversations: none (this will start a new conversation).");
@@ -168,6 +236,7 @@ export interface DispatchPlan {
   route: Route;
   effort: Effort;
   web: boolean;
+  browser: boolean;
   research: boolean;
   shape: Shape;
   addBudget: { toolCalls: number; minutes: number; cost: number };
@@ -177,8 +246,12 @@ export interface DispatchPlan {
 /** Turns a validated triage dispatch decision into concrete, bounded engine parameters. */
 export function resolveDispatchPlan(task: Task, decision: TriageDecision): DispatchPlan {
   const route: Route = decision.route ?? "explore";
-  const research = decision.research === true && route === "explore";
-  const orchestrate = decision.orchestrate === true && !research;
+  const browser = decision.browser === true && browserAvailable();
+  // The fixed read-only research template (scope/evidence/critique) cannot drive a browser or run
+  // operate parts. When triage asks for browser interaction or explicit chair orchestration, keep
+  // `research` off so the chair plans mixed explore + operate parts instead.
+  const research = decision.research === true && route === "explore" && !browser && decision.orchestrate !== true;
+  const orchestrate = (decision.orchestrate === true || (decision.research === true && browser)) && !research;
   const effort: Effort = research
     ? decision.effort === "quick"
       ? "standard"
@@ -192,6 +265,7 @@ export function resolveDispatchPlan(task: Task, decision: TriageDecision): Dispa
     route,
     effort,
     web,
+    browser,
     research,
     shape,
     addBudget: { toolCalls: base.toolCalls * 3, minutes: base.minutes * 3, cost: base.cost * 3 },
@@ -199,34 +273,75 @@ export function resolveDispatchPlan(task: Task, decision: TriageDecision): Dispa
   };
 }
 
-/** Upgrades a target conversation's capabilities when a triage-routed follow-up requires more than its prior turn. */
+/** Upgrades or retunes a target conversation when a triage-routed follow-up arrives. */
 export function upgradeTargetTask(
   target: Task,
   plan: DispatchPlan,
   trustFor: (route: Route) => Task["trust"],
   contractFor: (goal: string, route: Route, effort: Effort, research: boolean) => Task["contract"],
+  latestAsk?: string,
 ): Task {
   const store = db();
   const effortOrder: Record<Effort, number> = { quick: 0, standard: 1, deep: 2 };
   const promoting = target.role === "triage" || target.role === "chat";
+  const settled = FINAL.includes(target.status);
   const nextRoute: Route = promoting ? plan.route : (target.route ?? plan.route);
   const nextRole = promoting ? nextRoute : target.role;
-  const nextEffort: Effort = promoting || effortOrder[plan.effort] > effortOrder[target.effort] ? plan.effort : target.effort;
-  const nextWeb = !!(target.web || plan.web);
+  // Keep higher effort/web during an active in-flight run, but once a prior turn has settled,
+  // let the new turn's triage effort/web take effect instead of locking follow-ups at deep/web.
+  const nextEffort: Effort =
+    promoting || settled
+      ? plan.effort
+      : effortOrder[plan.effort] > effortOrder[target.effort]
+        ? plan.effort
+        : target.effort;
+  const nextWeb = promoting || settled ? plan.web : !!(target.web || plan.web);
   const nextTrust = promoting ? trustFor(nextRoute) : target.trust;
-  const needsContract = promoting && target.contract.acceptance.length === 0;
-  const needsBudget = promoting || effortOrder[nextEffort] > effortOrder[target.effort] || FINAL.includes(target.status);
+  const hadResearchCitations =
+    target.meta.research === "1" || target.contract.acceptance.some((c) => c.kind === "citations");
+  const autoContract = target.contractTier === "auto";
+  const retuneAutoContract =
+    autoContract &&
+    ((promoting && target.contract.acceptance.length === 0) ||
+      (settled && (plan.research || hadResearchCitations || nextEffort !== target.effort)));
+  const needsBudget = promoting || effortOrder[nextEffort] > effortOrder[target.effort];
   const patch: Partial<Task> = {};
+  const nextMeta: Record<string, string> = { ...target.meta };
+  let metaChanged = false;
   if (nextRoute !== target.route) patch.route = nextRoute;
   if (nextRole !== target.role) patch.role = nextRole;
   if (nextEffort !== target.effort) patch.effort = nextEffort;
   if (nextWeb !== !!target.web) patch.web = nextWeb;
   if (nextTrust !== target.trust) patch.trust = nextTrust;
-  if (needsContract) {
-    patch.contract = contractFor(target.goal, nextRoute, nextEffort, plan.research);
+  if (plan.browser && nextMeta.browser !== "1") {
+    nextMeta.browser = "1";
+    metaChanged = true;
+  }
+  if (retuneAutoContract) {
+    patch.contract = contractFor(latestAsk?.trim() || target.goal, nextRoute, nextEffort, plan.research);
     patch.contractTier = "auto";
   }
-  if (needsBudget && (promoting || effortOrder[nextEffort] > effortOrder[target.effort])) {
+  if (settled) {
+    const offset = String(store.checks(target.id).length);
+    if (nextMeta.turnCheckOffset !== offset) {
+      nextMeta.turnCheckOffset = offset;
+      metaChanged = true;
+    }
+    if (target.reworks !== 0) patch.reworks = 0;
+    if (plan.research && nextMeta.research !== "1") {
+      nextMeta.research = "1";
+      metaChanged = true;
+    }
+    if (hadResearchCitations || plan.research) {
+      const active = plan.research ? "1" : "0";
+      if (nextMeta.researchTurnActive !== active) {
+        nextMeta.researchTurnActive = active;
+        metaChanged = true;
+      }
+    }
+  }
+  if (metaChanged) patch.meta = nextMeta;
+  if (needsBudget) {
     const add = BOUNDS[nextEffort];
     patch.budget = {
       toolCalls: target.budget.toolCalls + add.toolCalls * 3,

@@ -24,7 +24,12 @@
     "magnetic resonance imaging",
     "functional mri",
     "diffusion weighted imaging",
-    "brain imaging"
+    "brain imaging",
+    "brain development",
+    "developmental neuroimaging",
+    "脑发育",
+    "发育脑影像",
+    "神经发育"
   ],
   "persona": {
     "title": "brain MRI analyst",
@@ -212,6 +217,46 @@
         "A significant cluster is not a validated clinical biomarker; external validation is a separate claim.",
         "Site harmonization or covariate adjustment can change the estimand; say what population the result describes."
       ]
+    },
+    {
+      "id": "developmental-cohort-access",
+      "name": "Developmental and multi-omics cohort access",
+      "when": "The task searches for, evaluates eligibility for, or applies to developmental brain imaging cohorts and paired omics datasets.",
+      "keywords": [
+        "brain development",
+        "developmental",
+        "pediatric",
+        "neonatal",
+        "adolescent",
+        "cohort",
+        "multi-omics",
+        "transcriptomics",
+        "genomics",
+        "DUA",
+        "DUC",
+        "OpenNeuro",
+        "BrainSpan",
+        "dHCP",
+        "HBN",
+        "ABCD",
+        "HBCD",
+        "HCP-D",
+        "脑发育",
+        "发育队列",
+        "多组学",
+        "数据集申请",
+        "数据使用协议"
+      ],
+      "steps": [
+        "Check institutional and regional eligibility from the applicant's affiliation or academic email domain first (for example NIH Controlled-Access geographic restrictions such as NOT-OD-25-083 affecting China, Hong Kong SAR and Macau SAR) before spending effort on ineligible DUCs.",
+        "Classify cohorts by access tier: Tier 0 open direct download (OpenNeuro BIDS, HBN open MRI S3, ABIDE/ADHD-200, BrainSpan transcriptomics, CELLxGENE/GEO developmental scRNA-seq), Tier 1 self-service registration/REDCap DUA (HBN phenotypic/omics, NITRC, Synapse, NIHPD, devCCNP), and Tier 2 institutional DUC/proposal (ALSPAC, IMAGEN, Generation R, GUSTO, UKB, NDA).",
+        "Explicitly pair developmental neuroimaging modalities with available omics layers (genotyping/WGS, bulk or single-cell RNA-seq, epigenomics/DNAm, proteomics, metabolomics) and note whether omics and imaging share subjects or require cross-cohort alignment.",
+        "Verify live portal URLs and current release migration status (for example retired standalone portals migrated to NDA or ScienceDB) before drafting applications, and track each cohort's status in a structured workspace file."
+      ],
+      "guardrails": [
+        "Do not claim a cohort is open or eligible without verifying current access policy and regional restrictions.",
+        "Never sign legal DUAs/DUCs, enter passwords, or bypass CAPTCHAs on the researcher's behalf; prepare pre-filled fields and hand off legal/verification steps clearly."
+      ]
     }
   ],
   "sources": [
@@ -259,6 +304,21 @@
       "title": "QSIPrep paper",
       "url": "https://doi.org/10.1038/s41592-021-01198-0",
       "why": "Methods reference for the QSIPrep pipeline."
+    },
+    {
+      "title": "OpenNeuro",
+      "url": "https://openneuro.org/",
+      "why": "Open BIDS neuroimaging repository with direct S3 and DataLad access across developmental cohorts."
+    },
+    {
+      "title": "BrainSpan Atlas of the Developing Human Brain",
+      "url": "https://www.brainspan.org/",
+      "why": "Open developmental human brain transcriptomics (prenatal through adult) for imaging-transcriptomics alignment."
+    },
+    {
+      "title": "Healthy Brain Network Data Portal",
+      "url": "https://data.healthybrainnetwork.org/",
+      "why": "Large pediatric/adolescent (5-21 y) open MRI repository with DUA-accessible phenotypic and genetic data."
     }
   ],
   "tools": [

@@ -18,7 +18,7 @@ export interface Executed {
   /** True only when every usage message carried a usable dollar cost. */
   usageCostReported: boolean;
   minutes: number;
-  limit: { reason: "budget" | "cost" | "time" | "usage" | "auth"; text: string } | null;
+  limit: { reason: "budget" | "cost" | "time" | "usage" | "auth" | "quota"; text: string } | null;
   trip: string | null;
   exitCode: number | null;
   spawnError: string | null;
@@ -29,8 +29,16 @@ export const LEASE_MS = 120_000;
 /** A provider refusing the credentials. Retrying the same run repeats the refusal. */
 const AUTH_ERROR = /\b(?:401|403)\b|permission_error|authentication_error|invalid[ _-]?api[ _-]?key|unauthori[sz]ed|api key/i;
 
+/** A provider billing/quota exhaustion error (HTTP 402, budget/allowance exhausted). */
+const QUOTA_ERROR =
+  /(?:^|\b(?:http|status)\s*)402\b|\b402\s*(?:payment|error|:|mistral)|payment required|api budget exhausted|insufficient[_ ]quota|quota exceeded|out of (?:its|your) allowance|credit balance is too low|billing[_ ]hard[_ ]limit/i;
+
 export function isAuthError(text: string): boolean {
   return AUTH_ERROR.test(text);
+}
+
+export function isQuotaError(text: string): boolean {
+  return QUOTA_ERROR.test(text);
 }
 /** A single usage message is a delta. These caps reject poison without guessing at a real bill. */
 export const USAGE_MAX_TOKENS = 50_000_000;
@@ -132,6 +140,9 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
       if (!produced && ev.kind === "error") startProblem = ev.text;
       if (ev.kind === "error" && !out.limit && isAuthError(ev.text)) {
         out.limit = { reason: "auth", text: `the model provider rejected the credentials: ${ev.text.replace(/\s+/g, " ").slice(0, 300)}` };
+        handle.kill();
+      } else if (ev.kind === "error" && !out.limit && isQuotaError(ev.text)) {
+        out.limit = { reason: "quota", text: `the model provider reported exhausted quota or budget: ${ev.text.replace(/\s+/g, " ").slice(0, 300)}` };
         handle.kill();
       }
       let recorded = ev;

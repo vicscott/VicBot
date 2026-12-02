@@ -108,6 +108,41 @@ const DICT: Record<string, { zh: string; en: string }> = {
   nothingRunning: { zh: "当前没有进行中的任务。", en: "Nothing running." },
   noConvs: { zh: "还没有对话记录。", en: "No conversations yet." },
   homeTarget: { zh: "首页 · VicBot 自动归类与分配", en: "Home · VicBot decides where this goes" },
+  editionDaily: { zh: "日常版", en: "Daily" },
+  editionWork: { zh: "工作版", en: "Work" },
+  sharedMemory: { zh: "共享记忆", en: "Shared memory" },
+  workProjectsTitle: { zh: "工作文件夹", en: "Project folders" },
+  workAllProjects: { zh: "全部项目", en: "All projects" },
+  workCwdPlaceholder: { zh: "指定项目文件夹路径，如 ~/Desktop/Project", en: "Working folder path, e.g. ~/Desktop/Project" },
+  workUseDir: { zh: "打开", en: "Open" },
+  workSwitchDir: { zh: "切换目录", en: "Switch" },
+  workNeedDirTitle: { zh: "请先指定工作文件夹", en: "Choose a working folder first" },
+  workNeedDirHint: {
+    zh: "工作版按项目目录管理文件与任务，并与日常版共享同一份记忆与知识库。",
+    en: "Work organizes files and tasks by project folder while sharing memory and Library with Daily.",
+  },
+  workNeedDirToast: { zh: "工作版需要先指定一个工作文件夹，才能开始新项目任务。", en: "Specify a working folder first to start a project task in Work edition." },
+  workTarget: { zh: "工作版 · {dir}", en: "Work · {dir}" },
+  workTargetNone: { zh: "工作版 · 未指定工作文件夹", en: "Work · No working folder selected" },
+  workNewTask: { zh: "新项目任务", en: "New project task" },
+  workNewTaskPlus: { zh: "＋ 新项目任务", en: "＋ New project task" },
+  workWelcomeTitle: { zh: "工作版 · 项目空间", en: "Work · Project workspace" },
+  workWelcomeSub: {
+    zh: "选定工作文件夹后，代码、数据、脚本与文档都会留在该目录中；你的个人偏好、长期记忆和知识库与日常版完全共享。",
+    en: "Choose a working folder so code, data, scripts and docs stay organized inside your project. Your profile, long-term memory and Library stay shared with Daily.",
+  },
+  workPlaceholder: { zh: "在当前项目文件夹中交代任务…  Enter 发送 · Shift+Enter 换行", en: "Describe work in this project folder…  Enter sends · Shift+Enter for a new line" },
+  workNoProjects: { zh: "还没有项目文件夹，先在上方输入一个路径。", en: "No project folders yet. Enter a folder path above." },
+  workNoConvs: { zh: "这个项目文件夹里还没有对话任务。", en: "No project conversations in this folder yet." },
+  checkUpdate: { zh: "检查更新", en: "Check update" },
+  updateChecking: { zh: "正在检查更新…", en: "Checking for updates…" },
+  updateUpToDate: { zh: "已是最新版本。", en: "Already up to date." },
+  updateAvailableRelease: { zh: "发现新版本 {latest}（当前 {current}）", en: "New version {latest} available (current {current})" },
+  updateAvailableGit: { zh: "发现 {n} 个新更新（{current} → {latest}）", en: "{n} update(s) available ({current} → {latest})" },
+  updateApplyBtn: { zh: "立即更新并重启", en: "Update & restart" },
+  updateApplying: { zh: "正在更新…", en: "Updating…" },
+  updateDownloadBtn: { zh: "下载新版本", en: "Download release" },
+  updateLaterBtn: { zh: "稍后", en: "Later" },
   homePlaceholder: { zh: "提问、吩咐任务或输入 /status…  回车发送 · Shift+回车换行", en: "Ask anything, follow up, or say “status”…  Enter sends · Shift+Enter for a new line" },
   freshPlaceholder: { zh: "描述你想开始的新任务…  回车发送 · Shift+回车换行", en: "Describe the new task…  Enter sends · Shift+Enter for a new line" },
   followUpPlaceholder: { zh: "继续在这个对话中追问…", en: "Follow up here. It continues this task with what it already knows." },
@@ -249,6 +284,17 @@ export function applyStaticI18n(): void {
   set('#filters button[data-filter="all"]', t("filterAll"));
   set('#filters button[data-filter="active"]', t("filterActive"));
   set('#filters button[data-filter="done"]', t("filterDone"));
+  set('#edition-seg button[data-edition="daily"]', t("editionDaily"));
+  set('#edition-seg button[data-edition="work"]', t("editionWork"));
+  set("#work-projects-title", t("workProjectsTitle"));
+  set("#work-shared-mem", t("sharedMemory"));
+  set("#work-bar-shared", t("sharedMemory"));
+  set("#work-cwd-go", t("workUseDir"));
+  set("#work-bar-go", t("workUseDir"));
+  const workCwdInput = document.getElementById("work-cwd-input") as HTMLInputElement | null;
+  if (workCwdInput) workCwdInput.placeholder = t("workCwdPlaceholder");
+  const workBarInput = document.getElementById("work-bar-input") as HTMLInputElement | null;
+  if (workBarInput) workBarInput.placeholder = t("workCwdPlaceholder");
   set("#watches-btn span", t("watches"));
   set("#library-btn span", t("library"));
   set("#paper-btn span", t("paperInbox"));
@@ -256,6 +302,10 @@ export function applyStaticI18n(): void {
   set("#market-btn span", t("market"));
   set("#usage-btn span", t("spend"));
   set("#status-btn", t("status"));
+  set("#update-check-btn", t("checkUpdate"));
+  set("#update-apply-btn", t("updateApplyBtn"));
+  set("#update-download-link", t("updateDownloadBtn"));
+  set("#update-later-btn", t("updateLaterBtn"));
   set("#devices-btn", t("devices"));
   set("#host-btn", t("hostConnect"));
   set("#install-btn", t("installApp"));

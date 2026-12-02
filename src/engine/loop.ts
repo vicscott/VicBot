@@ -1,4 +1,5 @@
 import { existsSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
 import { moveForTask, promptsForTurn } from "../attachments";
 import { browserEnabled, grantBrowser, revokeBrowserRun } from "../browser";
 import { LIMITS } from "../config";
@@ -23,7 +24,7 @@ import { admitRun, withAdmission } from "./spend";
 import { execute, type Executed } from "./execute";
 import { briefText, handoff } from "./handoff";
 import { hostQuiet, hostSay, openCard, started, statusSummary, taskStatus } from "./host";
-import { runLibraryIntent, runWechatLibraryIntent } from "./library-intent";
+import { runLibraryIntent, runLibrarySaveAsync, runWechatLibraryIntent } from "./library-intent";
 import { clearReservedNotes, interrupted, live, markShutdownAbort, registerScan, releaseNoteReservation, reserveNote, scanActive, scansBlocked } from "./live";
 import { coordinate, createChildren } from "./plan";
 import { researchContract, researchPlan, researchSubquestions, researchTemplate, type ResearchPart } from "./research";
@@ -36,6 +37,7 @@ import { captureSnapshotAsync, observeChangesAsync } from "./snapshot-async";
 import { actorFromTask, buildTriageContextText, collectTriageCandidates, isWechatUrl, resolveDispatchPlan, resolveTriageTarget, upgradeTargetTask } from "./triage";
 import { clearVerdict, readVerdict, stripVerdict } from "./verdict";
 import { verify } from "./verify";
+import { CUSTOM_CWD_META, findWorkspaceMatches, isWorkspaceEmpty } from "./workspace-index";
 
 const OPEN: Status[] = STATUSES.filter((s) => s !== "cancelled");
 
@@ -272,10 +274,11 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
   }
   const prepared = withAdmission(admission, () => {
     const isTriage = role === "triage";
+    const chairNoTools = origin === "chair" && task.meta[CUSTOM_CWD_META] !== "1";
     const trust = origin === "chair" || role === "tune" || isTriage ? "read" : task.trust;
-    const web = !isTriage && !!task.web && h.manifest.capabilities.web;
-    if (task.web && !web && purpose === "work" && !isTriage) store.event(task.id, null, { kind: "notice", text: `This task needs current facts, but ${harnessId} has no web search. The answer will rely on what the model already knows.` });
-    const policy = policyFor(task.effort, trust, res, web, isTriage ? "none" : undefined);
+    const web = !isTriage && !chairNoTools && !!task.web && h.manifest.capabilities.web;
+    if (task.web && !web && purpose === "work" && !isTriage && !chairNoTools) store.event(task.id, null, { kind: "notice", text: `This task needs current facts, but ${harnessId} has no web search. The answer will rely on what the model already knows.` });
+    const policy = policyFor(task.effort, trust, res, web, isTriage || chairNoTools ? "none" : undefined);
     const continuing = purpose === "continue" || purpose === "rework" || purpose === "verdict";
     const plan = strictResume(task, h, continuing);
     if (plan.kind === "recovery") store.event(task.id, null, { kind: "session", id: plan.session.id, state: "lost", note: plan.note });
@@ -288,6 +291,32 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
       store.event(task.id, null, { kind: "notice", text: `${harnessId} cannot run commands at read trust, so this run has no read-only browser. Grant workspace trust, or designate a harness with a read-only sandbox.` });
     }
     const extraForTurn = [...ctx.extra];
+    if (purpose === "continue" && ctx.notes.length > 0 && !isTriage) {
+      const turnPatch: Partial<Task> = {};
+      const nextMeta: Record<string, string> = { ...task.meta };
+      let metaChanged = false;
+      const offset = String(store.checks(task.id).length);
+      if (nextMeta.turnCheckOffset !== offset) {
+        nextMeta.turnCheckOffset = offset;
+        metaChanged = true;
+      }
+      if (task.reworks !== 0) turnPatch.reworks = 0;
+      // Auto deep-research citation gates belong to the turn that requested research, not forever
+      // to later conversational follow-ups (SOP summaries, drafts, follow-up methodology Q&A).
+      if (
+        task.contractTier === "auto" &&
+        task.meta.research === "1" &&
+        task.meta.researchTurnActive !== "1" &&
+        task.contract.acceptance.some((c) => c.kind === "citations")
+      ) {
+        turnPatch.contract = propose(latestPersonRequest(task), task.route ?? "explore", task.effort);
+      }
+      if (metaChanged) turnPatch.meta = nextMeta;
+      if (Object.keys(turnPatch).length) {
+        const patched = store.patchTask(task.id, turnPatch);
+        if (patched) task = patched;
+      }
+    }
     if (isTriage && purpose === "work") {
       const candidates = task.meta.triageAllowFrame === "1" ? collectTriageCandidates(task.goal, task.id) : [];
       const candidateIds = candidates.map((c) => c.id);
@@ -559,6 +588,7 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
     store.event(task.id, run.id, { kind: "limit", reason: ex.limit.reason, text: ex.limit.text });
     if (ex.limit.reason === "usage") return blockOnUsage(store.task(task.id) ?? after, ex.limit.text);
     if (ex.limit.reason === "auth") return blockOnAuth(store.task(task.id) ?? after, harnessId, ex.limit.text);
+    if (ex.limit.reason === "quota") return blockOnQuota(store.task(task.id) ?? after, harnessId, ex.limit.text);
     return blockOnBudget(after, ex.limit.text);
   }
   if (ex.trip) {
@@ -680,6 +710,55 @@ async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseli
   }
 }
 
+/** Attaches a triage-framed message cleanly onto an existing target conversation and wakes it. */
+export function attachTriageToTarget(
+  task: Task,
+  validTarget: Task,
+  plan: ReturnType<typeof resolveDispatchPlan>,
+  actor: { device: string; scope: string },
+  opts: { runId?: string | null; personRowId?: number | null; latestAsk: string; libraryReply?: string | null; note?: string | null },
+): void {
+  const store = db();
+  const row = opts.personRowId ? store.threadRow(opts.personRowId) : null;
+  const files = row?.attachments ?? [];
+  const moved = files.length ? moveForTask(files, validTarget.id, task.rootId, "") : [];
+  const nextMeta: Record<string, string> = { ...task.meta, mergedInto: validTarget.id, triageMode: "dispatch" };
+  delete nextMeta.pendingTriagePlan;
+  store.putTask({ ...task, status: "cancelled", statusReason: `continued in #${validTarget.id}`, meta: nextMeta });
+  const target = upgradeTargetTask(
+    validTarget,
+    plan,
+    (r) => lowerTrust(validTarget.ceiling, defaultTrust(r)),
+    (g, r, e, res) => (res ? researchContract() : propose(g, r, e)),
+    opts.latestAsk,
+  );
+  if (opts.libraryReply) hostSay(opts.libraryReply, target.id, "status");
+  const pieces = [
+    opts.latestAsk,
+    opts.note?.trim() ? `[Note from person: ${opts.note.trim()}]` : "",
+    opts.libraryReply ? `[Host saved to Library: ${opts.libraryReply}]` : "",
+  ].filter(Boolean);
+  const noteText = pieces.join("\n\n");
+  const note = store.putNote({ id: newId("n_"), taskId: target.id, text: noteText.slice(0, 8000), mode: "push", status: "queued", device: actor.device, createdAt: Date.now(), readAt: null, attachments: moved });
+  store.event(target.id, null, { kind: "steer", noteId: note.id, text: note.text, phase: "queued" });
+  if (opts.personRowId) {
+    store.reframeRow(opts.personRowId, target.id, { decision: "continue", taskId: target.id, reason: "followup", confidence: 0.9, alt: null, noteId: note.id });
+  }
+  store.ledger({
+    taskId: target.id,
+    runId: opts.runId ?? null,
+    action: "triage.dispatch",
+    initiator: "engine",
+    device: actor.device,
+    detail: { from: task.id, target: target.id, route: plan.route, effort: plan.effort, web: plan.web },
+  });
+  const running = live.has(target.id) || scanActive(target.id);
+  if (!running && target.status !== "waiting_child" && target.status !== "verifying" && target.status !== "needs_route") {
+    store.enqueue(target.id, "note", { noteId: note.id, initiator: "person" });
+  }
+  kick();
+}
+
 /** Dispatches a confirmed triage plan onto `task`, transitioning it from triage into its worker role. */
 export function dispatchTriagePlan(
   task: Task,
@@ -703,10 +782,12 @@ export function dispatchTriagePlan(
     triageDone: "1",
     triageMode: "dispatch",
     ...(opts.approved ? { triageApproved: "1" } : {}),
+    ...(plan.browser ? { browser: "1" } : {}),
     ...(plan.packs ? { packs: plan.packs } : {}),
     ...(plan.research
       ? {
           research: "1",
+          researchTurnActive: "1",
           ...(templatePlan ? { researchPlan: templatePlan.key } : {}),
           ...(fanout ? { researchFanout: JSON.stringify(fanout) } : {}),
         }
@@ -816,7 +897,7 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
       const intent = { kind: "save" as const, url: decision.library.url, wechat, text: latestAsk };
       libraryReply = wechat
         ? await runWechatLibraryIntent(intent, actor, { readArticle: decision.library.readWechat === true })
-        : runLibraryIntent(intent, actor);
+        : await runLibrarySaveAsync(intent, actor);
     } else if (decision.library.action === "list") {
       libraryReply = runLibraryIntent({ kind: "list", query: decision.library.query ?? "" }, actor);
     }
@@ -909,15 +990,21 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
       return;
     }
     case "dispatch": {
+      // Triage runs with zero tools and sees only the person's own message, so explicit personal
+      // context (research field, institutional email, affiliation) can be saved before dispatch.
+      if (v.remember?.length) {
+        for (const m of v.remember) remember(task.id, m);
+      }
       const plan = resolveDispatchPlan(task, decision);
       const needsConfirm = Boolean(decision.confirm) || (plan.route === "operate" && task.meta.triageApproved !== "1");
       if (needsConfirm) {
         const why = decision.confirm || "This request invokes host-level execution (`operate`) with elevated permissions. Confirm before VicBot runs it.";
         const pending = JSON.stringify({ plan, reason: v.reason, origin, latestAsk, libraryReply });
+        const effectiveTrust = plan.shape === "orchestrated" && plan.browser ? lowerTrust(task.ceiling, "workspace") : lowerTrust(task.ceiling, defaultTrust(plan.route));
         const body = [
           why,
           "",
-          `Route: ${plan.route} · Effort: ${plan.effort} · Trust ceiling: ${lowerTrust(task.ceiling, defaultTrust(plan.route))}`,
+          `Route: ${plan.route} · Effort: ${plan.effort} · Trust ceiling: ${effectiveTrust}${plan.browser ? " · Browser: enabled" : ""}`,
           `Request: ${short(latestAsk, 300)}`,
         ].join("\n");
         store.transition(
@@ -935,7 +1022,7 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
           title: `#${task.id} needs confirmation before running`,
           body,
           options: [
-            { id: "approve", label: "Approve & run", irreversible: plan.route === "operate" },
+            { id: "approve", label: "Approve & run", irreversible: plan.route === "operate" || plan.browser },
             { id: "cancel", label: "Cancel" },
           ],
           allowText: true,
@@ -952,35 +1039,69 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
         return;
       }
       if (validTarget && personRowId) {
-        const row = store.threadRow(personRowId);
-        const files = row?.attachments ?? [];
-        const moved = files.length ? moveForTask(files, validTarget.id, task.rootId, "") : [];
-        store.putTask({ ...task, status: "cancelled", statusReason: `continued in #${validTarget.id}`, meta: { ...task.meta, mergedInto: validTarget.id, triageMode: "dispatch" } });
-        const target = upgradeTargetTask(
-          validTarget,
-          plan,
-          (r) => lowerTrust(validTarget.ceiling, defaultTrust(r)),
-          (g, r, e, res) => (res ? researchContract() : propose(g, r, e)),
-        );
-        if (libraryReply) hostSay(libraryReply, target.id, "status");
-        const noteText = libraryReply ? `${latestAsk}\n\n[Host saved to Library: ${libraryReply}]` : latestAsk;
-        const note = store.putNote({ id: newId("n_"), taskId: target.id, text: noteText.slice(0, 8000), mode: "push", status: "queued", device: actor.device, createdAt: Date.now(), readAt: null, attachments: moved });
-        store.event(target.id, null, { kind: "steer", noteId: note.id, text: note.text, phase: "queued" });
-        store.reframeRow(personRowId, target.id, { decision: "continue", taskId: target.id, reason: "followup", confidence: 0.9, alt: null, noteId: note.id });
-        store.ledger({
-          taskId: target.id,
-          runId: run.id,
-          action: "triage.dispatch",
-          initiator: "engine",
-          device: actor.device,
-          detail: { from: task.id, target: target.id, route: plan.route, effort: plan.effort, web: plan.web },
-        });
-        const running = live.has(target.id) || scanActive(target.id);
-        if (!running && target.status !== "waiting_child" && target.status !== "verifying" && target.status !== "needs_route") {
-          store.enqueue(target.id, "note", { noteId: note.id, initiator: "person" });
-        }
-        kick();
+        attachTriageToTarget(task, validTarget, plan, actor, { runId: run.id, personRowId, latestAsk, libraryReply });
         return;
+      }
+      // Guardrail against silent workspace splitting: if triage dispatches a build task into a
+      // fresh empty folder while the request explicitly names file(s) owned by an existing recent
+      // workspace, pause and ask the person whether to continue in that workspace instead of
+      // recreating a duplicate copy in isolation.
+      if (
+        plan.route === "build" &&
+        task.meta[CUSTOM_CWD_META] !== "1" &&
+        task.meta.triageAllowFrame === "1" &&
+        task.meta.workspaceApproved !== "1" &&
+        isWorkspaceEmpty(task.cwd)
+      ) {
+        const wsMatches = findWorkspaceMatches(latestAsk, task.id);
+        if (wsMatches.length) {
+          const pending = JSON.stringify({
+            plan,
+            reason: v.reason,
+            origin,
+            latestAsk,
+            libraryReply,
+            matches: wsMatches.map((m) => m.task.id),
+          });
+          const matchLines = wsMatches.map(
+            (m) => `- #${m.task.id} (${basename(m.task.cwd)}): ${m.matchedFiles.slice(0, 4).join(", ")} — ${short(m.task.title, 80)}`,
+          );
+          const body = [
+            "This coding request names existing file(s) that are not in the new empty folder, but were found in a recent workspace:",
+            ...matchLines,
+            "",
+            "Choose an existing workspace to continue in place, or start fresh in a new empty folder.",
+          ].join("\n");
+          store.transition(
+            task.id,
+            OPEN,
+            "waiting_input",
+            { meta: { ...task.meta, triageMode: "confirm", pendingTriagePlan: pending } },
+            "existing workspace found; waiting for your choice",
+          );
+          openCard({
+            taskId: task.id,
+            kind: "approval",
+            title: `#${task.id} found an existing workspace for this file`,
+            body,
+            options: [
+              ...wsMatches.slice(0, 2).map((m) => ({ id: `use:${m.task.id}`, label: `Continue in #${m.task.id} (${basename(m.task.cwd)})` })),
+              { id: "fresh", label: "Start fresh in new folder" },
+              { id: "cancel", label: "Cancel" },
+            ],
+            allowText: true,
+            data: { triageWorkspacePick: "1" },
+          });
+          store.ledger({
+            taskId: task.id,
+            runId: run.id,
+            action: "triage.workspace_pick",
+            initiator: "engine",
+            device: actor.device,
+            detail: { matches: wsMatches.map((m) => ({ taskId: m.task.id, files: m.matchedFiles })) },
+          });
+          return;
+        }
       }
       dispatchCurrent(plan, v.reason);
       return;
@@ -1060,11 +1181,12 @@ export function reworkBlock(task: Task, failures: { id: string; detail: string }
   ].join("\n");
 }
 
-/** One rework per check; a check that fails a second time escalates instead. */
+/** One rework per check per turn; a check that fails a second time in the same turn escalates instead. */
 function reworkOrEscalate(task: Task, failures: { id: string; detail: string }[], final: string): void {
   const store = db();
   scoreLast(task, false);
-  const history = store.checks(task.id);
+  const offset = Math.max(0, Number.parseInt(task.meta.turnCheckOffset ?? "0", 10) || 0);
+  const history = store.checks(task.id).slice(offset);
   const repeated = failures.find((f) => history.filter((c) => c.checkId === f.id && !c.ok).length > LIMITS.reworksPerCheck);
   if (repeated) return escalate(task, `check "${repeated.id}" failed twice: ${repeated.detail.slice(0, 300)}`);
   const block = reworkBlock(task, failures, final);
@@ -1144,6 +1266,25 @@ function blockOnAuth(task: Task, harness: string, why: string): void {
     kind: "blocked",
     title: `#${task.id} stopped: ${harness} credentials rejected`,
     body: `${why}\n\nFix the API key or model for ${harness}, then try again.`,
+    options: [
+      { id: "retry", label: "Try again" },
+      { id: "close", label: "Close it" },
+    ],
+    allowText: true,
+  });
+}
+
+/**
+ * A provider reporting exhausted billing/quota (HTTP 402, allowance depleted) blocks cleanly with
+ * a retryable card instead of burning a second verdict turn or falling back silently from triage.
+ */
+function blockOnQuota(task: Task, harness: string, why: string): void {
+  settle(task.id, "blocked", `quota: ${why}`);
+  openCard({
+    taskId: task.id,
+    kind: "blocked",
+    title: `#${task.id} paused: ${harness} provider quota exhausted`,
+    body: `${why}\n\nTop up the provider balance, wait for the allowance window to reset, or switch models for ${harness}, then choose Try again.`,
     options: [
       { id: "retry", label: "Try again" },
       { id: "close", label: "Close it" },

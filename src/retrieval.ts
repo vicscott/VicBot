@@ -28,6 +28,10 @@ export interface FetchedPage {
   bytes: number;
   /** Visible text for text pages; null for binary or unreadable responses. Never persisted. */
   text: string | null;
+  /** Optional bounded page title extracted from HTML metadata (<meta citation_title/og:title> or <title>). */
+  title?: string | null;
+  /** Optional DOI extracted from HTML academic meta tags (citation_doi / dc.identifier). */
+  doi?: string | null;
   error: string | null;
   /** The URL policy refused before any request was made. */
   blocked: boolean;
@@ -188,6 +192,38 @@ export function htmlToText(html: string): string {
 const READABLE = /^(text\/html|application\/xhtml\+xml|text\/plain|text\/markdown)\b/i;
 const TEXT_ANY = /^text\/[a-z0-9.+-]+\b/i;
 
+function metaAttr(tag: string, name: string): string | null {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i");
+  const m = re.exec(tag);
+  return m ? (m[1] ?? m[2] ?? m[3] ?? null) : null;
+}
+
+/** Extract bounded title and DOI from HTML head metadata without storing raw markup. */
+export function extractHtmlMeta(html: string): { title: string | null; doi: string | null } {
+  const head = html.slice(0, 80_000);
+  let citationTitle: string | null = null;
+  let ogTitle: string | null = null;
+  let doi: string | null = null;
+  for (const m of head.matchAll(/<meta\b[^>]{1,1000}>/gi)) {
+    const tag = m[0];
+    const key = (metaAttr(tag, "name") ?? metaAttr(tag, "property") ?? "").trim().toLowerCase();
+    const content = metaAttr(tag, "content")?.trim();
+    if (!key || !content) continue;
+    if (!citationTitle && (key === "citation_title" || key === "dc.title" || key === "dcterms.title")) {
+      citationTitle = clip(htmlToText(content), 300) || null;
+    } else if (!ogTitle && (key === "og:title" || key === "twitter:title")) {
+      ogTitle = clip(htmlToText(content), 300) || null;
+    } else if (!doi && (key === "citation_doi" || key === "prism.doi" || key === "dc.identifier" || key === "dc.identifier.doi")) {
+      const dm = /(10\.\d{4,9}\/[^\s"'<>]+)/i.exec(content);
+      if (dm) doi = dm[1]!.replace(/[.,;:]+$/, "").toLowerCase();
+    }
+  }
+  let pageTitle: string | null = null;
+  const tm = /<title\b[^>]*>([\s\S]{1,1000}?)<\/title>/i.exec(head);
+  if (tm) pageTitle = clip(htmlToText(tm[1]!), 300) || null;
+  return { title: citationTitle ?? ogTitle ?? pageTitle, doi };
+}
+
 async function readCapped(res: Response, maxBytes: number): Promise<{ bytes: number; text: string }> {
   const reader = res.body?.getReader();
   if (!reader) return { bytes: 0, text: "" };
@@ -272,8 +308,21 @@ export async function fetchPage(raw: string, deps: FetchDeps = {}): Promise<Fetc
         return { url: raw, finalUrl: u.toString(), status, contentType, bytes: 0, text: null, error: null, blocked: false };
       }
       const body = await readCapped(res, maxBytes);
-      const text = (contentType.includes("html") ? htmlToText(body.text) : body.text.replace(/\s+/g, " ").trim()).slice(0, RETRIEVAL.maxTextChars);
-      return { url: raw, finalUrl: u.toString(), status, contentType, bytes: body.bytes, text, error: null, blocked: false };
+      const isHtml = contentType.includes("html");
+      const meta = isHtml ? extractHtmlMeta(body.text) : null;
+      const text = (isHtml ? htmlToText(body.text) : body.text.replace(/\s+/g, " ").trim()).slice(0, RETRIEVAL.maxTextChars);
+      return {
+        url: raw,
+        finalUrl: u.toString(),
+        status,
+        contentType,
+        bytes: body.bytes,
+        text,
+        ...(meta?.title ? { title: meta.title } : {}),
+        ...(meta?.doi ? { doi: meta.doi } : {}),
+        error: null,
+        blocked: false,
+      };
     }
     return { url: raw, finalUrl: null, status: null, contentType: null, bytes: 0, text: null, error: "too many redirects", blocked: false };
   } finally {
