@@ -10,13 +10,17 @@ class VicBotBridgeViewController: CAPBridgeViewController {
 
 @objc(VicBotSharePlugin)
 class VicBotSharePlugin: CAPPlugin, CAPBridgedPlugin {
-    let identifier = "VicBotSharePlugin"
-    let jsName = "VicBotShare"
-    let pluginMethods = [
-        CAPPluginMethod(name: "list", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "read", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "remove", returnType: CAPPluginReturnPromise)
-    ]
+    // Computed properties make the Objective-C protocol requirements explicit. Stored `let`
+    // properties can otherwise fail to satisfy CAPBridgedPlugin in the App target.
+    var identifier: String { "VicBotSharePlugin" }
+    var jsName: String { "VicBotShare" }
+    var pluginMethods: [CAPPluginMethod] {
+        [
+            CAPPluginMethod(name: "list", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "read", returnType: CAPPluginReturnPromise),
+            CAPPluginMethod(name: "remove", returnType: CAPPluginReturnPromise)
+        ]
+    }
 
     @objc func list(_ call: CAPPluginCall) {
         do {
@@ -36,9 +40,8 @@ class VicBotSharePlugin: CAPPlugin, CAPBridgedPlugin {
             let handle = try FileHandle(forReadingFrom: path)
             defer { try? handle.close() }
             try handle.seek(toOffset: UInt64(offset))
-            guard let data = try handle.read(upToCount: ShareInbox.chunk), !data.isEmpty else {
-                throw ShareInbox.Failure.badRequest
-            }
+            let data = handle.readData(ofLength: ShareInbox.chunk)
+            guard !data.isEmpty else { throw ShareInbox.Failure.badRequest }
             call.resolve(["data": data.base64EncodedString()])
         } catch {
             call.reject(error.localizedDescription)

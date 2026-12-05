@@ -5,7 +5,7 @@
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.3.1"
+  !define APP_VERSION "1.3.2"
 !endif
 
 !define APP_NAME "VicBot"
