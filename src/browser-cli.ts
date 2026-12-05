@@ -9,6 +9,7 @@
  *   browser-cli fill e3 user@example.com
  *   browser-cli press Enter
  *   browser-cli wait 2000 "Signed in"
+ *   browser-cli handoff mfa
  *   browser-cli screenshot after-signin
  *   browser-cli close
  */
@@ -31,6 +32,8 @@ const USAGE = `usage: browser-cli <command> [args]
   press <key> [ref]          press a key on the page or on an element
   wait <ms> [text]           wait, or wait until the text appears
   back | reload
+  handoff <reason>           pause agent actions for a person in a visible browser
+                             reason: sign-in | mfa | consent | captcha | review | other
   screenshot [name] [--full]
   switch <index>             change the active page (see status)
   status | close | reset
@@ -86,6 +89,8 @@ function payload(): Record<string, unknown> {
       if (!Number.isInteger(index)) missing("switch", "a page index from status");
       return { index };
     }
+    case "handoff":
+      return args[0] ? { reason: args[0] } : {};
     case "snapshot":
     case "back":
     case "reload":

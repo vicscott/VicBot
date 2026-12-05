@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { LIMITS } from "../config";
 import { DECISIONS, EFFORTS, ROUTES, type Brief, type PlanItem, type Verdict, type VerdictSource } from "../types";
+import { normalizeDiscussionCast, normalizeDiscussionMessage, normalizeDiscussionRoundSummary } from "./discussion";
 import { normalizeKeywords } from "./lexicon";
 import { normalizeTriage } from "./triage";
 
@@ -81,14 +82,30 @@ export function normalize(raw: unknown): Verdict | null {
   if (Array.isArray(v.remember))
     out.remember = v.remember.slice(0, 10).flatMap((m) => {
       const r = (m ?? {}) as Record<string, unknown>;
-      const key = cap(r.key, 48);
+      const key = cap(r.key, 120);
       const text = cap(r.text, 2000);
-      return key && text ? [{ key, text, scope: r.scope === "long" ? ("long" as const) : ("short" as const), subject: cap(r.subject, 48) }] : [];
+      const visibility = r.visibility === "global" ? ("global" as const) : r.visibility === "project" ? ("project" as const) : undefined;
+      return key && text
+        ? [{
+            key,
+            text,
+            scope: r.scope === "long" ? ("long" as const) : ("short" as const),
+            subject: cap(r.subject, 120),
+            ...(visibility ? { visibility } : {}),
+            ...(cap(r.project, 80) ? { project: cap(r.project, 80) } : {}),
+          }]
+        : [];
     });
   const wake = v.wake as Record<string, unknown> | undefined;
   if (wake && typeof wake.afterMinutes === "number" && wake.afterMinutes > 0) out.wake = { afterMinutes: Math.min(wake.afterMinutes, 7 * 24 * 60), note: cap(wake.note, 500) ?? "follow up" };
   const plan = parsePlan(v.plan);
   if (plan?.length) out.plan = plan;
+  const cast = normalizeDiscussionCast(v.cast);
+  if (cast) out.cast = cast;
+  const discussionMessage = normalizeDiscussionMessage(v.discussionMessage);
+  if (discussionMessage) out.discussionMessage = discussionMessage;
+  const roundSummary = normalizeDiscussionRoundSummary(v.roundSummary);
+  if (roundSummary) out.roundSummary = roundSummary;
   const keywords = normalizeKeywords(v.keywords);
   if (keywords.length) out.keywords = keywords;
   const policy = cap(v.policy, 4000);
@@ -110,7 +127,8 @@ export function clearVerdict(cwd: string): void {
   if (existsSync(file)) rmSync(file);
 }
 
-export function readVerdict(cwd: string, since: number, finalText: string | null): { verdict: Verdict | null; source: VerdictSource; note?: string } {
+export function readVerdict(cwd: string | null, since: number, finalText: string | null): { verdict: Verdict | null; source: VerdictSource; note?: string } {
+  if (cwd === null) return fromTag(finalText, "read-only shared workspace requires a verdict tag");
   const file = verdictFile(cwd);
   if (existsSync(file) && statSync(file).mtimeMs >= since - 1000) {
     try {

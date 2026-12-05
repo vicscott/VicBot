@@ -73,8 +73,12 @@ The context bundle's `# Memory` section is assembled in this order:
 2. the standing instructions;
 3. this task's short facts, and for a child task also the conversation root's facts, each block
    labeled `From #<task>`;
-4. up to three recalled notes. A note whose key or subject matches the task title or goal is included
-   **whole**. Other relevant notes arrive as the single best-matching chunk, labeled
+4. up to three recalled notes. A note is included **whole** only when the task title or goal contains
+   its complete key or subject name, shares at least two distinctive name terms, or matches an
+   exact one-word name. Generic words such as `paper`, `study`, `review`, `notes` or `method` do not
+   qualify by themselves, so an unrelated `paper-*` note cannot consume the three note slots merely
+   because the task says "paper". Other relevant notes, including notes whose names had only a
+   generic match, arrive as the single best-matching chunk, labeled
    `chunk <n>/<total>; shares terms: …` so the model and the person can see why it was recalled.
 
 Only the catalog and selected excerpts travel; unrelated note bodies stay out of the prompt. Short
@@ -88,6 +92,40 @@ them are still escaped. Only the roles that do the work (`explore`, `build`, `op
 section. Reviewer, chair and tuner bundles do not, because their prompts decide checks and verdicts;
 a reviewer may still see specific records that were supplied to the worker as evidence, but not the
 automatic long-term memory catalog or recalled notes.
+
+## Project scope and simultaneous projects
+
+A long note has a stable id (the filename), a project id and a visibility:
+
+- `project` notes are recalled only in the project that wrote them;
+- `global` notes are available everywhere;
+- a request that names another project, or one of its notes, may compare it explicitly. That is the
+  only path that lets another project's body into a prompt.
+
+A project is not just a working folder. A conversation that names a project ("青梧课题组",
+"红榉项目", "Project Atlas") is scoped to that name, so two projects that share one folder do not
+leak into each other's prompts. When no project is named, a custom working folder remains the
+fallback; an unfiled conversation uses `general`. The scope and version of every recalled note are
+printed in its envelope (`青梧 · v2`), so a wrong scope is visible rather than silent.
+
+`memoryView()` reports **legacy key conflicts**: two notes in the same project that share a key but
+have different stable ids. They are listed with their ids instead of being merged, because the old
+files do not say which body is current. Resolve them by editing the note files; the next recall
+rebuilds the index.
+
+## Mixed scripts and the recall path
+
+Latin words are stemmed. CJK runs are character bigrams. A mixed run is split at the script boundary
+first, so `scRNA测序` is indexed as `scrna` plus `测序` rather than as one opaque Latin token. That
+makes a Chinese query such as `单细胞测序` able to reach a note titled `scRNA测序`. A single CJK
+bigram is accepted as a match when it appears in the note's key or subject; a body-only bigram must
+appear at least twice, which keeps generic words from filling the recall slots.
+
+Recall and triage use the **latest person request**, not the opening goal, so a follow-up in a long
+conversation does not keep recalling the first turn's project. A delta prompt (a continuing
+preamble-style session that does not resend the system prefix) carries the bounded short facts after
+the first turn, because otherwise a new constraint written between turns would never reach the
+model.
 
 ## When memory is written
 
@@ -135,8 +173,8 @@ research than for convenience: a note's provenance is only useful if the note wa
   not something VicBot checked. Source URLs belong in the evidence ledger, not in memory.
 - Recall is lexical (FTS5 BM25 over stems and CJK bigrams), not a trained semantic embedding.
   Synonyms with no shared stem ("glia" versus "astrocyte") can still be missed, and a single generic
-  shared word is not enough to pull a note in. A task sees at most three notes, one chunk each for
-  content matches.
+  shared word is not enough to pull a note in or to load its name whole. A task sees at most three
+  notes, one chunk each for content matches.
 - Chunks are derived, not authored: a chunk shown to the model is an exact slice of the note file,
   with no summarization. `manifest.json` is a catalog and status report, not a second memory.
 - A long note overwrites the same key. There is no history and no merge; the previous text is gone.

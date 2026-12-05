@@ -833,3 +833,15 @@ test("safety gate: operate dispatches and explicit confirm flags pause behind an
   expect(get(confirmed.id).role).toBe("build");
   expect(get(confirmed.id).meta.triageApproved).toBe("1");
 });
+
+test("a new message reopens a stuck routing decision instead of waiting forever", async () => {
+  const t = createTask({ goal: "an old plan that could not be routed", route: null, effort: "standard" });
+  expect(t.status).toBe("needs_route");
+  message(t.id, "请帮我写一封中文邮件草稿 #null:triage=reply", "push", me);
+  expect(db().inbox(t.id).some((e) => e.kind === "note" && e.status === "pending")).toBe(true);
+  await idle(20_000);
+  const after = get(t.id);
+  expect(after.role).toBe("triage");
+  expect(after.status).toBe("done");
+  expect(db().runs(t.id).some((r) => r.templateRole === "triage")).toBe(true);
+});

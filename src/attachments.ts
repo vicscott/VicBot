@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSy
 import { extname, join } from "node:path";
 import { ATTACHMENT_DIR, COMPILED, LIMITS, ROOT } from "./config";
 import { killTree, readStreamText, spawnTree } from "./daemon/children";
+import { extractSharedArchive } from "./shared-archive";
 import { db, newId } from "./store";
 import type {
   Attachment,
@@ -54,7 +55,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
 const strictDecoder = new TextDecoder("utf-8", { fatal: true });
 
-export type AttachmentKind = "pdf" | "text";
+export type AttachmentKind = "pdf" | "text" | "zip";
 
 /** Decode the browser's encoded filename, strip any path, and keep it single-line and short. */
 export function safeName(raw: string): string {
@@ -73,6 +74,12 @@ function detectKind(name: string, bytes: Uint8Array): AttachmentKind {
   const header = decoder.decode(bytes.slice(0, 5));
   const ext = extname(name).toLowerCase();
   if (header === "%PDF-") return "pdf";
+  if (ext === ".zip") {
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b && (
+      (bytes[2] === 3 && bytes[3] === 4) || (bytes[2] === 5 && bytes[3] === 6)
+    )) return "zip";
+    throw new AttachmentError(415, "that file does not start with a ZIP header");
+  }
   if (TEXT_EXT.has(ext)) {
     // Validate the whole file, not a prefix: a late NUL or invalid byte must be rejected at upload,
     // not silently replaced and indexed as readable text.
@@ -85,7 +92,7 @@ function detectKind(name: string, bytes: Uint8Array): AttachmentKind {
     return "text";
   }
   if (ext === ".pdf") throw new AttachmentError(415, "that file does not start with %PDF-");
-  throw new AttachmentError(415, `unsupported file type${ext ? ` ${ext}` : ""}; use PDF, Markdown, text, CSV or JSON`);
+  throw new AttachmentError(415, `unsupported file type${ext ? ` ${ext}` : ""}; use PDF, Markdown, text, CSV, JSON or ZIP`);
 }
 
 function mimeFor(name: string, declared: string | null): string {
@@ -94,6 +101,8 @@ function mimeFor(name: string, declared: string | null): string {
   switch (extname(name).toLowerCase()) {
     case ".pdf":
       return "application/pdf";
+    case ".zip":
+      return "application/zip";
     case ".md":
     case ".markdown":
       return "text/markdown";
@@ -281,8 +290,8 @@ export async function uploadAttachment(req: Request, actor: UploadActor): Promis
     if (!name) throw new AttachmentError(400, "missing or invalid file name");
     const bytes = await readBounded(req);
     const kind = detectKind(name, bytes);
-    const limit = kind === "pdf" ? ATTACHMENTS.maxFileBytes : ATTACHMENTS.maxTextBytes;
-    if (bytes.length > limit) throw new AttachmentError(413, `${kind === "pdf" ? "PDF" : "text"} files are limited to ${Math.floor(limit / 1024 / 1024)} MiB`);
+    const limit = kind === "text" ? ATTACHMENTS.maxTextBytes : ATTACHMENTS.maxFileBytes;
+    if (bytes.length > limit) throw new AttachmentError(413, `${kind === "text" ? kind : kind.toUpperCase()} files are limited to ${Math.floor(limit / 1024 / 1024)} MiB`);
     const hash = sha(bytes);
     const store = db();
     if (store.countAttachments() >= ATTACHMENTS.maxItems) throw new AttachmentError(409, "the file store is full; remove an attachment first");
@@ -329,6 +338,8 @@ export async function uploadAttachment(req: Request, actor: UploadActor): Promis
         text = decoder.decode(bytes).replace(/\r\n/g, "\n").replace(/\u0000/g, "");
         truncated = text.length > ATTACHMENTS.maxTextChars;
         text = text.slice(0, ATTACHMENTS.maxTextChars);
+      } else if (kind === "zip") {
+        ({ text, truncated } = await extractSharedArchive(bytes, ATTACHMENTS.maxTextChars));
       } else {
         const pdf = await extractPdf(blobPath(hash));
         text = pdf.text;

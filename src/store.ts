@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, sta
 CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, harness TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_task ON sessions(task_id, harness);
-CREATE TABLE IF NOT EXISTS jobs (task_id TEXT PRIMARY KEY, worker TEXT NOT NULL, lease_until INTEGER NOT NULL, cwd TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs (task_id TEXT PRIMARY KEY, worker TEXT NOT NULL, lease_until INTEGER NOT NULL, cwd TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'exclusive', reader_parent_id TEXT);
 CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, dedupe TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS inbox_dedupe ON inbox(dedupe) WHERE dedupe IS NOT NULL;
 CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(status, task_id);
@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_i
 CREATE INDEX IF NOT EXISTS events_task ON events(task_id, seq);
 CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, task_id TEXT, run_id TEXT, action TEXT NOT NULL, initiator TEXT NOT NULL, device TEXT, detail TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ledger_action_ts ON ledger(action, ts);
-CREATE TABLE IF NOT EXISTS checks (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, run_id TEXT, check_id TEXT NOT NULL, kind TEXT NOT NULL, ok INTEGER NOT NULL, detail TEXT NOT NULL, attempt INTEGER NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS checks (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, run_id TEXT, check_id TEXT NOT NULL, kind TEXT NOT NULL, ok INTEGER NOT NULL, detail TEXT NOT NULL, attempt INTEGER NOT NULL, ts INTEGER NOT NULL, receipt TEXT);
 CREATE TABLE IF NOT EXISTS feedback (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pair_codes (code_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
@@ -280,6 +280,17 @@ export class Store {
     const effectCols = new Set((this.db.query("PRAGMA table_info(memory_effects)").all() as Row[]).map((c) => c.name as string));
     if (!effectCols.has("root")) this.db.exec("ALTER TABLE memory_effects ADD COLUMN root TEXT NOT NULL DEFAULT ''");
     if (!effectCols.has("root_real")) this.db.exec("ALTER TABLE memory_effects ADD COLUMN root_real TEXT");
+    // Existing jobs were protected by the old cwd-wide exclusion. They remain exclusive while a
+    // migrated store is open; only new reader claims may share a cwd with readers of one parent.
+    const checkCols = new Set((this.db.query("PRAGMA table_info(checks)").all() as Row[]).map((c) => c.name as string));
+    if (!checkCols.has("receipt")) this.db.exec("ALTER TABLE checks ADD COLUMN receipt TEXT");
+    const jobCols = new Set((this.db.query("PRAGMA table_info(jobs)").all() as Row[]).map((c) => c.name as string));
+    if (!jobCols.has("mode")) this.db.exec("ALTER TABLE jobs ADD COLUMN mode TEXT NOT NULL DEFAULT 'exclusive'");
+    if (!jobCols.has("reader_parent_id")) {
+      this.db.exec("ALTER TABLE jobs ADD COLUMN reader_parent_id TEXT");
+      // A database opened during the first iteration of this migration may have used parent_id.
+      if (jobCols.has("parent_id")) this.db.exec("UPDATE jobs SET reader_parent_id = parent_id WHERE mode = 'reader'");
+    }
     // Skipped rows are an audit trail; older ones may still carry the text that was never written.
     this.db.exec("UPDATE memory_effects SET content = '' WHERE status = 'skipped' AND content <> ''");
     // A standalone FTS table cannot rebuild itself from a content table, so compare a cheap count.
@@ -406,6 +417,7 @@ export class Store {
       if (!task || (from !== "any" && !from.includes(task.status))) return null;
       const prev = task.status;
       Object.assign(task, patch, { status: to, statusReason: reason ?? patch.statusReason ?? (prev === to ? task.statusReason : null) });
+      if (to !== "blocked" && to !== "needs_route" && patch.pause === undefined) task.pause = null;
       this.putTask(task);
       return { task, prev };
     });
@@ -497,15 +509,27 @@ export class Store {
 
   // ── jobs: one active job per task, claimed by compare-and-set ──────────
 
-  claimJob(taskId: string, worker: string, leaseMs: number, cwd: string): boolean {
+  claimJob(taskId: string, worker: string, leaseMs: number, cwd: string, opts: { readerParentId?: string | null } = {}): boolean {
     return this.tx(() => {
       const now = Date.now();
       this.db.query("DELETE FROM jobs WHERE lease_until < ?").run(now);
-      const busy = this.db.query("SELECT 1 FROM jobs WHERE task_id = ? OR cwd = ?").get(taskId, cwd);
+      const readerParentId = opts.readerParentId ?? null;
+      const busy = readerParentId
+        ? this.db
+            .query("SELECT 1 FROM jobs WHERE task_id = ? OR (cwd = ? AND (reader_parent_id IS NULL OR reader_parent_id != ?))")
+            .get(taskId, cwd, readerParentId)
+        : this.db.query("SELECT 1 FROM jobs WHERE task_id = ? OR cwd = ?").get(taskId, cwd);
       if (busy) return false;
-      this.db.query("INSERT INTO jobs (task_id, worker, lease_until, cwd) VALUES (?, ?, ?, ?)").run(taskId, worker, now + leaseMs, cwd);
+      this.db
+        .query("INSERT INTO jobs (task_id, worker, lease_until, cwd, mode, reader_parent_id) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(taskId, worker, now + leaseMs, cwd, readerParentId ? "reader" : "exclusive", readerParentId);
       return true;
     });
+  }
+
+  /** The live lease for this exact task is a read-only plan reader, regardless of later Task edits. */
+  hasReaderLease(taskId: string): boolean {
+    return !!this.db.query("SELECT 1 FROM jobs WHERE task_id = ? AND reader_parent_id IS NOT NULL AND lease_until >= ?").get(taskId, Date.now());
   }
 
   renewJob(taskId: string, leaseMs: number): void {
@@ -535,7 +559,15 @@ export class Store {
   }
 
   pendingTasks(): string[] {
-    return (this.db.query("SELECT task_id, MIN(id) AS first FROM inbox WHERE status = 'pending' GROUP BY task_id ORDER BY first").all() as Row[]).map((r) => r.task_id as string);
+    // A final task must never replay an inbox event left behind by a crash. A blocked task is
+    // resumed by an explicit transition, not by the scheduler picking up its old start again.
+    return (
+      this.db
+        .query(
+          "SELECT i.task_id, MIN(i.id) AS first FROM inbox i JOIN tasks t ON t.id = i.task_id WHERE i.status = 'pending' AND (t.status NOT IN ('done','blocked','failed','cancelled') OR i.kind NOT IN ('start','recover')) GROUP BY i.task_id ORDER BY first",
+        )
+        .all() as Row[]
+    ).map((r) => r.task_id as string);
   }
 
   /** Claims every pending event for a task as one batch. */
@@ -1309,9 +1341,10 @@ export class Store {
 
   addCheck(c: Omit<CheckResult, "id" | "ts">): CheckResult {
     const ts = Date.now();
+    const receipt = c.receipt ? JSON.stringify(c.receipt) : null;
     const res = this.db
-      .query("INSERT INTO checks (task_id, run_id, check_id, kind, ok, detail, attempt, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(c.taskId, c.runId, c.checkId, c.kind, c.ok ? 1 : 0, c.detail, c.attempt, ts);
+      .query("INSERT INTO checks (task_id, run_id, check_id, kind, ok, detail, attempt, ts, receipt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(c.taskId, c.runId, c.checkId, c.kind, c.ok ? 1 : 0, c.detail, c.attempt, ts, receipt);
     return { ...c, id: Number(res.lastInsertRowid), ts };
   }
 
@@ -1326,6 +1359,7 @@ export class Store {
       detail: r.detail as string,
       attempt: r.attempt as number,
       ts: r.ts as number,
+      receipt: r.receipt ? (JSON.parse(r.receipt as string) as CheckResult["receipt"]) : null,
     }));
   }
 

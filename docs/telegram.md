@@ -97,10 +97,12 @@ separate from Telegram: it uses an official callback listener, verifies Tencent'
 envelope, and serves only allowlisted OpenIDs. It does not use a personal-WeChat protocol, hook or
 account session. See [wechat.md](wechat.md) for its setup and limits.
 
-Personal-account bridges remain out of scope. They rely on unofficial protocols, break frequently,
-and ask you to hand a third-party binary your account session. A WeChat Official Account is a
-separate account that you register and configure with Tencent; account type, verification and
-message-API permissions are Tencent's to decide.
+ClawBot is the separate personal-WeChat option: Tencent's official iLink bot session is obtained by
+QR, needs no public callback and is documented in [clawbot.md](clawbot.md). Unofficial account
+protocols and hooks remain out of scope; they break frequently and ask you to hand a third-party
+binary your account session. A WeChat Official Account is another separate account that you register
+and configure with Tencent; account type, verification and message-API permissions are Tencent's to
+decide.
 
 **QQ** has no bridge here. Its official bot platform needs an app id/secret and a public webhook
 endpoint; sandbox and production access are gated.

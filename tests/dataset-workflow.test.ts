@@ -64,6 +64,7 @@ test("triage, handoff, and chair plans propagate browser and web capabilities", 
     effort: "standard",
     web: true,
     browser: true,
+    research: false,
     orchestrate: true,
   });
   expect(triage?.browser).toBe(true);

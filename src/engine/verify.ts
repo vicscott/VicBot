@@ -1,10 +1,11 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { claimsForAnswer, isNoChangeClaim } from "../citations";
 import { retrievalCheck, type PageFetcher } from "../retrieval";
 import { LIMITS } from "../config";
 import { drainStream, killTree, spawnTree } from "../daemon/children";
-import type { Check, Task } from "../types";
+import type { ArtifactReceipt, Check, CheckReceipt, Task } from "../types";
 
 export interface CheckOutcome {
   check: Check;
@@ -12,6 +13,64 @@ export interface CheckOutcome {
   detail: string;
   /** The check could not run for an environmental reason; retrying the work will not help. */
   blocked?: boolean;
+  /** Paths, hashes, commands and exit codes observed by this check. */
+  receipt?: CheckReceipt;
+}
+
+/** A small RFC-4180-style reader; enough for sample sheets, with quoted commas and CRLF. */
+function csvRows(text: string, delimiter: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let quoted = false;
+  const src = text.replace(/^\uFEFF/, "");
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i]!;
+    if (quoted) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else quoted = false;
+      } else field += ch;
+      continue;
+    }
+    if (ch === '"' && field === "") quoted = true;
+    else if (ch === delimiter) {
+      row.push(field);
+      field = "";
+    } else if (ch === "\n") {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+    } else if (ch !== "\r") field += ch;
+  }
+  if (field !== "" || row.length) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((cell) => cell.trim() !== ""));
+}
+
+export interface CommandResult {
+  ok: boolean;
+  detail: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  durationMs: number;
+}
+
+/** A deterministic file receipt. Hashing bytes is independent of what the model says about them. */
+export function fileReceipt(cwd: string, path: string): ArtifactReceipt {
+  const full = resolve(cwd, path);
+  if (!existsSync(full)) return { path, exists: false, sha256: null, bytes: null };
+  try {
+    const bytes = readFileSync(full);
+    return { path, exists: true, sha256: createHash("sha256").update(bytes).digest("hex"), bytes: statSync(full).size };
+  } catch {
+    return { path, exists: false, sha256: null, bytes: null };
+  }
 }
 
 /** `cmd`/`test` checks run through the platform shell, so a Windows daemon can run them too. */
@@ -19,7 +78,13 @@ export function shellFor(cmd: string, platform: NodeJS.Platform = process.platfo
   return platform === "win32" ? [process.env.ComSpec || "cmd.exe", "/d", "/s", "/c", cmd] : ["/bin/sh", "-c", cmd];
 }
 
-export async function runCommand(cmd: string, cwd: string, timeoutSec = LIMITS.checkTimeoutSec): Promise<{ ok: boolean; detail: string }> {
+export async function runCommand(
+  cmd: string,
+  cwd: string,
+  timeoutSec = LIMITS.checkTimeoutSec,
+  expectedExit = 0,
+): Promise<CommandResult> {
+  const started = Date.now();
   const child = spawnTree(shellFor(cmd), { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
   const deadline = Math.max(1, timeoutSec * 1000);
   // Drain continuously but retain only a diagnostic tail. A byte cap here would turn a verbose
@@ -65,10 +130,12 @@ export async function runCommand(cmd: string, cwd: string, timeoutSec = LIMITS.c
     await Promise.allSettled([out.cancel(), err.cancel()]);
   }
   const tail = (out.tail() + (err.tail() ? `\n${err.tail()}` : "")).trim().slice(-1500);
+  const durationMs = Date.now() - started;
   if (timedOut || code === null) {
-    return { ok: false, detail: `timed out after ${timeoutSec}s\n${tail}` };
+    return { ok: false, detail: `timed out after ${timeoutSec}s\n${tail}`, exitCode: null, timedOut: true, durationMs };
   }
-  return { ok: code === 0, detail: `exit ${code}${tail ? `\n${tail}` : ""}` };
+  const expected = expectedExit === 0 ? "" : ` (expected ${expectedExit})`;
+  return { ok: code === expectedExit, detail: `exit ${code}${expected}${tail ? `\n${tail}` : ""}`, exitCode: code, timedOut: false, durationMs };
 }
 
 export interface DeterministicOptions {
@@ -80,14 +147,71 @@ export async function runDeterministic(task: Task, check: Check, opts: Determini
   switch (check.kind) {
     case "cmd":
     case "test": {
-      const r = await runCommand(check.cmd, task.cwd, check.timeoutSec);
-      return { check, ...r };
+      const expected = check.expectExit ?? 0;
+      // A preview/dry-run must be read-only. Hash the artifacts it could touch before and after;
+      // a command that writes one is a failed preview even when it exits 0.
+      const watched = check.readonly
+        ? [...new Set([...task.contract.artifacts, ...task.contract.acceptance.flatMap((c) => (c.kind === "file" || c.kind === "artifact" || c.kind === "table" ? [c.path] : []))])]
+        : [];
+      const before = new Map(watched.map((path) => [path, fileReceipt(task.cwd, path).sha256]));
+      const r = await runCommand(check.cmd, task.cwd, check.timeoutSec, expected);
+      const changed = watched.filter((path) => before.get(path) !== fileReceipt(task.cwd, path).sha256);
+      const receipt: CheckReceipt = { cmd: check.cmd, expectExit: expected, exitCode: r.exitCode, timedOut: r.timedOut, durationMs: r.durationMs, ...(changed.length ? { changed } : {}) };
+      if (changed.length) {
+        return { check, ok: false, detail: `${r.detail}\na read-only check changed: ${changed.join(", ")}`, receipt };
+      }
+      return { check, ...r, receipt };
     }
     case "file": {
-      const path = resolve(task.cwd, check.path);
-      if (!existsSync(path)) return { check, ok: false, detail: `${check.path} does not exist` };
-      if (check.contains && !readFileSync(path, "utf8").includes(check.contains)) return { check, ok: false, detail: `${check.path} does not contain "${check.contains}"` };
-      return { check, ok: true, detail: `${check.path} ok` };
+      const receipt = fileReceipt(task.cwd, check.path);
+      if (!receipt.exists) return { check, ok: false, detail: `${check.path} does not exist`, receipt };
+      if (check.contains && !readFileSync(resolve(task.cwd, check.path), "utf8").includes(check.contains))
+        return { check, ok: false, detail: `${check.path} does not contain "${check.contains}"`, receipt: { ...receipt, contains: false } };
+      if (check.sha256 && receipt.sha256 !== check.sha256.toLowerCase())
+        return { check, ok: false, detail: `${check.path} has SHA-256 ${receipt.sha256}, not the pinned ${check.sha256}`, receipt };
+      return { check, ok: true, detail: `${check.path} ok${check.sha256 ? " (SHA-256 matched)" : ""}`, receipt: { ...receipt, contains: check.contains ? true : undefined } };
+    }
+    case "artifact": {
+      const receipt = fileReceipt(task.cwd, check.path);
+      if (!receipt.exists) return { check, ok: false, detail: `${check.path} does not exist`, receipt };
+      if (check.minBytes !== undefined && (receipt.bytes ?? 0) < check.minBytes)
+        return { check, ok: false, detail: `${check.path} has ${receipt.bytes ?? 0} bytes, below the required ${check.minBytes}`, receipt };
+      if (check.sha256 && receipt.sha256 !== check.sha256.toLowerCase())
+        return { check, ok: false, detail: `${check.path} has SHA-256 ${receipt.sha256}, not the pinned ${check.sha256}`, receipt };
+      return { check, ok: true, detail: `${check.path} exists${receipt.bytes !== null ? ` (${receipt.bytes} bytes)` : ""}${check.sha256 ? ", SHA-256 matched" : ""}`, receipt };
+    }
+    case "table": {
+      const receipt = fileReceipt(task.cwd, check.path);
+      if (!receipt.exists) return { check, ok: false, detail: `${check.path} does not exist`, receipt };
+      if ((receipt.bytes ?? 0) > 5_000_000) return { check, ok: false, detail: `${check.path} is larger than 5 MB; a table check is bounded`, receipt };
+      const delimiter = check.delimiter === "tab" ? "\t" : (check.delimiter ?? ",");
+      const rows = csvRows(readFileSync(resolve(task.cwd, check.path), "utf8"), delimiter);
+      if (!rows.length) return { check, ok: false, detail: `${check.path} is empty`, receipt: { ...receipt, rows: 0 } };
+      const columns = rows[0]!.map((cell) => cell.trim());
+      const data = rows.slice(1);
+      const duplicateHeader = columns.find((name, index) => name && columns.indexOf(name) !== index);
+      const missing = (check.required ?? []).filter((name) => !columns.includes(name));
+      const uniqueCounts: Record<string, number> = {};
+      for (const [name, expected] of Object.entries(check.unique ?? {})) {
+        const at = columns.indexOf(name);
+        if (at < 0) {
+          uniqueCounts[name] = 0;
+          continue;
+        }
+        uniqueCounts[name] = new Set(data.map((row) => (row[at] ?? "").trim()).filter(Boolean)).size;
+      }
+      const problems: string[] = [];
+      if (duplicateHeader) problems.push(`duplicate header "${duplicateHeader}"`);
+      if (missing.length) problems.push(`missing required column(s): ${missing.join(", ")}`);
+      if (check.rows !== undefined && data.length !== check.rows) problems.push(`${data.length} data row(s), expected ${check.rows}`);
+      for (const [name, expected] of Object.entries(uniqueCounts)) {
+        if (expected !== check.unique![name]) problems.push(`${name} has ${expected} distinct value(s), expected ${check.unique![name]}`);
+      }
+      const counts = Object.entries(uniqueCounts).map(([name, count]) => `${name}=${count}`).join(", ");
+      const detail = problems.length
+        ? `${check.path}: ${problems.join("; ")}`
+        : `${check.path}: ${data.length} data row(s)${counts ? `; ${counts}` : ""}; required columns present`;
+      return { check, ok: problems.length === 0, detail, receipt: { ...receipt, rows: data.length, columns, uniqueCounts, missing } };
     }
     case "citations": {
       const found = claimsForAnswer(task.result ?? "", task.id);
@@ -130,22 +254,26 @@ export type Reviewer = (check: ReviewerCheck) => Promise<{ ok: boolean; detail: 
  * Judge reviews run before support, which fetches pages and calls a reviewer. Human checks are returned
  * for the gate to turn into a card.
  */
-export async function verify(task: Task, review: Reviewer): Promise<{ outcomes: CheckOutcome[]; human: Extract<Check, { kind: "human" }>[] }> {
+export async function verify(
+  task: Task,
+  review: Reviewer,
+): Promise<{ outcomes: CheckOutcome[]; human: Extract<Check, { kind: "human" }>[]; artifacts: ArtifactReceipt[] }> {
   const outcomes: CheckOutcome[] = [];
+  const artifacts = task.contract.artifacts.map((path) => fileReceipt(task.cwd, path));
   for (const check of task.contract.acceptance) {
     const r = await runDeterministic(task, check);
     if (r) outcomes.push(r);
   }
-  if (outcomes.some((o) => !o.ok)) return { outcomes, human: [] };
+  if (outcomes.some((o) => !o.ok)) return { outcomes, human: [], artifacts };
   for (const check of task.contract.acceptance) {
     if (check.kind !== "judge") continue;
     outcomes.push({ check, ...(await review(check)) });
-    if (!outcomes.at(-1)!.ok) return { outcomes, human: [] };
+    if (!outcomes.at(-1)!.ok) return { outcomes, human: [], artifacts };
   }
   for (const check of task.contract.acceptance) {
     if (check.kind !== "support") continue;
     outcomes.push({ check, ...(await review(check)) });
-    if (!outcomes.at(-1)!.ok) return { outcomes, human: [] };
+    if (!outcomes.at(-1)!.ok) return { outcomes, human: [], artifacts };
   }
-  return { outcomes, human: task.contract.acceptance.filter((c): c is Extract<Check, { kind: "human" }> => c.kind === "human") };
+  return { outcomes, human: task.contract.acceptance.filter((c): c is Extract<Check, { kind: "human" }> => c.kind === "human"), artifacts };
 }

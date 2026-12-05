@@ -12,6 +12,10 @@ import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "..");
 const MOBILE_DIR = join(ROOT, "mobile");
+const platform = process.argv[2];
+if (platform && platform !== "android" && platform !== "ios") throw new Error("Choose android or ios");
+const nativeDir = join(MOBILE_DIR, "native");
+const appId = (JSON.parse(readFileSync(join(MOBILE_DIR, "capacitor.config.json"), "utf8")) as { appId: string }).appId;
 const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string };
 const VERSION = pkg.version;
 const [maj = 1, min = 0, pat = 0] = VERSION.split(".").map((n) => Number.parseInt(n, 10) || 0);
@@ -23,7 +27,7 @@ const ICON_192 = join(ROOT, "ui", "icons", "icon-192.png");
 // ── Android ───────────────────────────────────────────────────────────────
 
 const androidDir = join(MOBILE_DIR, "android");
-if (existsSync(androidDir)) {
+if (platform !== "ios" && existsSync(androidDir)) {
   console.log(`==> Configuring Android native project (v${VERSION}, code ${VERSION_CODE})...`);
 
   // 1. Network security config allowing LAN HTTP connections to user's local VicBot host.
@@ -51,7 +55,28 @@ if (existsSync(androidDir)) {
         "<application",
         '<application\n        android:usesCleartextTraffic="true"\n        android:networkSecurityConfig="@xml/network_security_config"',
       );
-      writeFileSync(manifestPath, manifest);
+    }
+    if (!manifest.includes('android:name="android.intent.action.SEND"')) {
+      const filters = ["SEND", "SEND_MULTIPLE"].map((action) => `
+            <intent-filter>
+                <action android:name="android.intent.action.${action}" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="application/json" />
+            </intent-filter>`).join("\n");
+      if (!manifest.includes("</activity>")) throw new Error("Could not find the Capacitor Android activity");
+      manifest = manifest.replace("        </activity>", `${filters}\n        </activity>`);
+    }
+    writeFileSync(manifestPath, manifest);
+    const javaDir = join(androidDir, "app", "src", "main", "java", ...appId.split("."));
+    mkdirSync(javaDir, { recursive: true });
+    for (const name of ["MainActivity.java", "VicBotSharePlugin.java"]) {
+      const template = readFileSync(join(nativeDir, "android", name), "utf8");
+      writeFileSync(join(javaDir, name), template.replace("package com.vicbot.app;", `package ${appId};`));
     }
   }
 
@@ -99,7 +124,7 @@ if (existsSync(androidDir)) {
 // ── iOS ───────────────────────────────────────────────────────────────────
 
 const iosDir = join(MOBILE_DIR, "ios");
-if (existsSync(iosDir)) {
+if (platform !== "android" && existsSync(iosDir)) {
   console.log(`==> Configuring iOS native project (v${VERSION})...`);
 
   // 1. Patch Info.plist with ATS & Local Network usage description + version.
@@ -127,8 +152,32 @@ if (existsSync(iosDir)) {
       /(<key>CFBundleVersion<\/key>\s*<string>)[^<]*(<\/string>)/,
       `$1${VERSION_CODE}$2`,
     );
+    if (!plist.includes("VicBotShareGroup")) {
+      plist = plist.replace(/<\/dict>\s*<\/plist>\s*$/, `\t<key>VicBotShareGroup</key>\n\t<string>$(VICBOT_SHARE_GROUP)</string>\n</dict>\n</plist>\n`);
+    }
     writeFileSync(plistPath, plist);
   }
+
+  const xcodeDir = join(iosDir, "App");
+  const shareDir = join(xcodeDir, "Share");
+  mkdirSync(shareDir, { recursive: true });
+  for (const name of ["ShareInbox.swift", "ShareViewController.swift", "Share-Info.plist", "Share.entitlements"]) {
+    copyFileSync(join(nativeDir, "ios", name), join(shareDir, name));
+  }
+  copyFileSync(join(nativeDir, "ios", "VicBotBridgeViewController.swift"), join(xcodeDir, "App", "VicBotBridgeViewController.swift"));
+  const storyboardPath = join(xcodeDir, "App", "Base.lproj", "Main.storyboard");
+  const storyboard = readFileSync(storyboardPath, "utf8").replace(
+    'customClass="CAPBridgeViewController" customModule="Capacitor"',
+    'customClass="VicBotBridgeViewController" customModule="App" customModuleProvider="target"',
+  );
+  if (!storyboard.includes('customClass="VicBotBridgeViewController"')) throw new Error("Could not find the Capacitor iOS view controller");
+  writeFileSync(storyboardPath, storyboard);
+  const group = process.env.VICBOT_IOS_SHARE_GROUP || `group.${appId}`;
+  const generated = Bun.spawnSync([
+    "ruby", join(ROOT, "scripts", "configure-ios-share.rb"), join(xcodeDir, "App.xcodeproj"),
+    appId, group, VERSION, String(VERSION_CODE),
+  ], { stdout: "inherit", stderr: "inherit" });
+  if (generated.exitCode !== 0) throw new Error("Could not configure the iOS share target. Ensure the xcodeproj Ruby gem is installed.");
 
   // 2. Install VicBot 1024x1024 icon into AppIcon.appiconset if on macOS with sips, or copy 512px PNG.
   const iconSetDir = join(iosDir, "App", "App", "Assets.xcassets", "AppIcon.appiconset");

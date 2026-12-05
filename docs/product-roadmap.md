@@ -118,6 +118,17 @@ Daily-work features follow once the research core is trustworthy; they share the
   explicit sub-questions gets one evidence part per sub-question, with the list pinned in task meta.
   Selection is a deterministic text heuristic, the chosen key is pinned in task meta so renewals
   reproduce it, and there is no chair call or model-invented plan ([research.md](research.md)).
+- Chair plans can add a structured discussion after the execution DAG. Independent read-only
+  siblings can share a working-directory lease, while writers and browser actions keep exclusive
+  access. Discussion admits each round of 2–4 participants plus the chair as a batch, leaves room
+  in the root budget for synthesis and checks, and records numbered claims, objections and cast
+  changes. After up to three rounds, an accepted synthesis must cite the record and pass review
+  on a harness outside the working team. Review assesses whether those claims support the answer.
+  Ordinary DAG runs reserve budget individually.
+- A requirement change can pause new plan work at the next safe boundary. The chair gets the
+  amended requirements, completed results and bounded receipts of prior actions. Unstarted work
+  can be replaced and new host or browser actions need fresh authorization. In-progress steps
+  keep their pinned brief, and an ambiguous action receipt may still require a person to check it.
 - Standing research watches re-run one question daily or weekly on the host clock. Each firing is a
   fresh deep, web-capable root task under a citations-plus-review contract, carrying the previous
   accepted report as a bounded untrusted baseline; occurrences are claimed once, missed slots catch up

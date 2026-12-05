@@ -141,6 +141,23 @@ test("a corrupt PDF is kept but marked failed; unsupported files are rejected", 
   await expect(upload("fake.pdf", enc.encode("no header"), "application/pdf")).rejects.toThrow();
 });
 
+test("a shared ZIP keeps the original and indexes the conversation without expanding media", async () => {
+  const bytes = Buffer.from(
+    "UEsDBAoAAAAAAE1OhF2rV4oDJAAAACQAAAAIAAAAY2hhdC50eHRBIFdlQ2hhdCBtZXNzYWdlIGFib3V0IG5ldXJvaW1hZ2luZy5QSwMECgAAAAAATU6EXfW+TKINAAAADQAAAAkAAABwaG90by5wbmdpbWFnZSBwYXlsb2FkUEsBAh4DCgAAAAAATU6EXatXigMkAAAAJAAAAAgAAAAAAAAAAQAAAKSBAAAAAGNoYXQudHh0UEsBAh4DCgAAAAAATU6EXfW+TKINAAAADQAAAAkAAAAAAAAAAQAAAKSBSgAAAHBob3RvLnBuZ1BLBQYAAAAAAgACAG0AAAB+AAAAAAA=",
+    "base64",
+  );
+  const attached = await upload("微信聊天记录.zip", bytes);
+  expect(attached).toMatchObject({ status: "ready", mime: "application/zip", pages: null, bytes: bytes.length });
+  const saved = storedRow(attached.id);
+  expect(saved.text).toContain("photo.png");
+  expect(saved.text).not.toContain("image payload");
+  expect(searchAttachments("neuroimaging").items.map(({ id }) => id)).toEqual([attached.id]);
+  expect(Buffer.from(await Bun.file(blobPath(saved.sha256)).arrayBuffer()).equals(bytes)).toBe(true);
+  await expect(upload("fake.zip", enc.encode("not ZIP"))).rejects.toMatchObject({ status: 415 });
+  const malformed = await upload("broken.zip", bytes.subarray(0, 24));
+  expect(malformed.status).toBe("failed");
+});
+
 test("FTS follows updates and deletes through the external-content triggers", () => {
   const now = Date.now();
   const row: StoredAttachment = {

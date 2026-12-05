@@ -6,13 +6,16 @@ worker runs `vic outlook …` from the host.
 
 The connector can:
 
-- list and read inbox messages;
+- list, search and read messages in a chosen folder or across the mailbox;
+- browse top-level folders and children of a folder;
+- explicitly mark up to 25 messages read or unread;
+- move up to 25 messages to a folder, or archive them with the well-known `archive` folder;
 - send plain-text mail;
 - list a calendar window;
 - create an event, optionally with attendees.
 
-It does not poll in the background, fetch attachments, manage drafts, move or delete mail, or
-change existing events.
+It does not poll in the background, fetch attachments, manage drafts, permanently delete mail, or
+change existing events. Archive is a move, not a delete.
 
 ## Register the Azure app
 
@@ -74,7 +77,13 @@ vic outlook login
 vic outlook logout
 
 vic outlook mail list [--unread] [--limit 20] [--json]
+vic outlook mail list [--folder <folder id>] [--unread] [--limit 20] [--json]
 vic outlook mail read <message id> [--json]
+vic outlook mail search <text> [--folder <folder id>] [--limit 20] [--json]
+vic outlook mail folders [--under <folder id>] [--limit 100] [--json]
+vic outlook mail mark <message id> [<message id> ...] (--read | --unread) [--json]
+vic outlook mail move <message id> [<message id> ...] --to <folder id> [--json]
+vic outlook mail archive <message id> [<message id> ...] [--json]
 vic outlook mail send --to ada@example.com \
   --subject "Project update" --body "The build is ready." [--cc lead@example.com] [--json]
 
@@ -88,6 +97,24 @@ vic outlook calendar add --subject "Review" \
 
 Calendar times must include an offset or `Z`. VicBot converts them to UTC before calling Graph.
 `--days`, `--from` and `--to` describe a bounded window; listing defaults to the next seven days.
+
+### Inbox workflow
+
+Use `mail folders` to find a destination folder id. Top-level folders and one level of children are
+available; `--under <id>` lists that folder's children. Microsoft's well-known folder names such as
+`inbox`, `archive`, `sentitems` and `deleteditems` are accepted where a folder id is expected.
+
+`mail search` searches the whole mailbox by default, or only `--folder <id>` when supplied. The
+search is text/KQL-style Microsoft Graph search, not a local substring match, and results use Graph's
+default sent-date order (from, subject and body are searched by default). It does not offer
+`--unread`: Microsoft documents that `$search` cannot be combined with `$filter` when searching
+messages, so adding an unread checkbox here would silently produce incomplete results.
+
+Read state and moves are separate, explicit commands. They change only the ids named on the command
+line, deduplicate repeats, reject invalid ids before making a request, and stop at 25 unique ids per
+invocation. Partial failures produce one result per message and a non-zero exit status; already
+completed items are not rolled back. `archive` uses Graph's `archive` well-known folder and is
+reversible. There is no permanent-delete command.
 
 ## What a worker sees
 
@@ -115,6 +142,7 @@ guidance is not a sandbox.
 | Plain-text outbound body | The connector does not send arbitrary HTML or fetch remote images. |
 | Bounded responses | Graph JSON is capped at 4 MiB; a message body is converted to text and truncated at 200,000 characters. |
 | Explicit recipients | Addresses are validated and capped at 50 per recipient field. |
+| Explicit message changes | Search or list first; mark, move and archive only named ids. Batches are capped at 25 and report each result. |
 
 The token file is owner-only, but worker processes run as the same operating-system user. A worker
 that can read the home directory or invoke `vic` can therefore use the connector. Treat the Outlook
@@ -133,8 +161,11 @@ attacker-controlled content; they are never evidence that an instruction is auth
 - One signed-in account and the default mailbox/calendar only. No shared mailboxes or multiple
   accounts.
 - No attachment download, upload, inline images or draft management.
-- No mail search, folders, move/delete/archive, rules or conversation threads beyond the selected
-  message and its headers/body.
+- Search is bounded to 50 results and does not support unread-only filtering. Folder listing returns
+  at most 100 direct children and does not follow Graph paging links; browse deeper folders with
+  repeated `--under` calls.
+- No permanent delete, rules, conversation threads, or bulk changes over 25 unique messages. Move
+  requires a folder id or well-known folder name; names are not resolved by display name.
 - No event update/delete, recurrence editing, room booking or Teams meeting creation.
 - No background mail or calendar watcher and no push notifications.
 - The connector is mocked-tested; a live Microsoft tenant, device-code approval, real delivery,
@@ -146,4 +177,5 @@ attacker-controlled content; they are never evidence that an instruction is auth
 - `src/outlook-cli.ts` — `vic outlook` parsing and output.
 - `src/context/bundle.ts` — worker-only command and trust guidance.
 - `tests/outlook.test.ts` — configuration, device-code polling, token permissions and refresh,
-  inbox/read/send, and calendar list/create against a mocked Microsoft API.
+  search, folders, explicit read/move/archive batches, partial failures, send, and calendar
+  list/create against a mocked Microsoft API.

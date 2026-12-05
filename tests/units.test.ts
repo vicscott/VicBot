@@ -179,11 +179,11 @@ test("loop guard: the same call three times trips", () => {
   expect(g.observe(call)?.reason).toContain("3×");
 });
 
-test("router: syntax-only routing defers semantic decisions to triage unless @harness is designated", () => {
+test("router: explicit workload hints defer route semantics to triage unless @harness is designated", () => {
   const natural = route("deep research the policy evidence");
-  expect(natural).toMatchObject({ route: "explore", effort: "quick", shape: "single", research: false, web: false, triage: true });
+  expect(natural).toMatchObject({ route: "explore", effort: "deep", shape: "orchestrated", research: true, web: true, triage: true });
   const designated = route("@codex deep research this");
-  expect(designated).toMatchObject({ designated: "codex", shape: "designated", effort: "standard", research: false, triage: false });
+  expect(designated).toMatchObject({ designated: "codex", shape: "designated", effort: "deep", research: false, triage: false });
 });
 
 test("research templates are chosen deterministically from the request and pinned on the task", () => {
@@ -344,9 +344,9 @@ test("a blocked handoff child does not strand its parent", () => {
 
 test("router: @harness designation parses syntax; natural language goes through triage", () => {
   expect(route("@codex look into this")).toMatchObject({ designated: "codex", shape: "designated", triage: false, text: "look into this" });
-  expect(route("implement the parser in src/parse.ts")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "quick" });
+  expect(route("implement the parser in src/parse.ts")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "standard" });
   expect(route("孕期环境对神经发育的影响")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "quick" });
-  expect(route("请部署这个服务可以吗？")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "quick" });
+  expect(route("请部署这个服务可以吗？")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "standard" });
   expect(route("???")).toMatchObject({ route: null, triage: false });
 });
 

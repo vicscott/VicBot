@@ -1,6 +1,7 @@
 import { DEFAULT_TRUST } from "../config";
 import { harnessHealth } from "../harness/health";
 import { available, harness, harnesses, type Installed } from "../harness/registry";
+import { preferenceKey, readHarnessState } from "../harness/state";
 import type { HarnessPolicy, ServeRole } from "../harness/types";
 import type { Effort, Route, Trust } from "../types";
 import { TRUSTS } from "../types";
@@ -45,18 +46,34 @@ function matches(h: Installed, route: Route, effort: Effort, role: ServeRole): b
   return h.manifest.serves.some((rule) => (rule.role ?? "worker") === role && (!rule.route || rule.route === route) && (!rule.effort || rule.effort === effort));
 }
 
+/** A broken state file must not stop routing; the settings endpoint surfaces that error separately. */
+function preferredId(route: Route, effort: Effort): string | null {
+  try {
+    return readHarnessState().preferred[preferenceKey(route, effort)] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Picks a harness from the installed manifests: the lowest rank whose `serves` rules match,
  * then any harness that claims the route and role. A task that needs the web prefers harnesses
- * with web search and falls back to the rest. Nothing here names a harness.
+ * with web search and falls back to the rest. A worker preference overrides the serve ranks, but
+ * never a designation, an unavailable harness or a required web capability.
  */
-export function selectHarness(opts: { route: Route; effort: Effort; role: ServeRole; designated?: string | null; exclude?: string[]; web?: boolean }, now = Date.now()): Installed | null {
+export function selectHarness(opts: { route: Route; effort: Effort; role: ServeRole; designated?: string | null; exclude?: string[]; strictExclude?: boolean; web?: boolean }, now = Date.now()): Installed | null {
   const pool = available(now);
-  if (opts.designated) return pool.find((h) => h.manifest.id === opts.designated) ?? null;
   const exclude = new Set(opts.exclude ?? []);
+  if (opts.designated) return pool.find((h) => h.manifest.id === opts.designated && (!opts.strictExclude || !exclude.has(h.manifest.id))) ?? null;
   const ranked = pool.filter((h) => eligible(h, opts));
   const preferred = ranked.filter((h) => !exclude.has(h.manifest.id));
-  const tiers = opts.web ? [preferred.filter((h) => h.manifest.capabilities.web), preferred, ranked] : [preferred, ranked];
+  if (opts.role === "worker") {
+    const id = preferredId(opts.route, opts.effort);
+    const pick = id ? pool.find((h) => h.manifest.id === id) : null;
+    if (pick && eligible(pick, opts) && !exclude.has(pick.manifest.id) && (!opts.web || pick.manifest.capabilities.web)) return pick;
+  }
+  const tiers = opts.web ? [preferred.filter((h) => h.manifest.capabilities.web), preferred] : [preferred];
+  if (!opts.strictExclude) tiers.push(ranked);
   for (const tier of tiers) {
     const pick = tier.find((h) => matches(h, opts.route, opts.effort, opts.role)) ?? tier[0];
     if (pick) return pick;

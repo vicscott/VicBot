@@ -27,9 +27,24 @@ export type Status = (typeof STATUSES)[number];
 export const FINAL: readonly Status[] = ["done", "blocked", "failed", "cancelled"];
 
 export type Check =
-  | { id: string; kind: "cmd"; cmd: string; timeoutSec?: number }
-  | { id: string; kind: "test"; cmd: string; timeoutSec?: number }
-  | { id: string; kind: "file"; path: string; contains?: string }
+  | { id: string; kind: "cmd"; cmd: string; timeoutSec?: number; expectExit?: number; readonly?: boolean }
+  | { id: string; kind: "test"; cmd: string; timeoutSec?: number; expectExit?: number; readonly?: boolean }
+  | { id: string; kind: "file"; path: string; contains?: string; sha256?: string }
+  /** An output the task must produce; verification records its path, size and SHA-256. */
+  | { id: string; kind: "artifact"; path: string; sha256?: string; minBytes?: number }
+  /** A CSV table check: record count, distinct-value counts and required columns. */
+  | {
+      id: string;
+      kind: "table";
+      path: string;
+      /** Expected number of data rows, excluding the header. */
+      rows?: number;
+      /** Column name → expected number of distinct non-empty values. */
+      unique?: Record<string, number>;
+      /** Columns that must exist in the header. */
+      required?: string[];
+      delimiter?: string;
+    }
   | { id: string; kind: "citations"; minCoverage: number; allowEmpty?: boolean }
   /** Fetch cited public URLs and require a share of 2xx responses. Reachability, not entailment. */
   | { id: string; kind: "retrieval"; minCoverage: number; maxPages?: number }
@@ -59,6 +74,135 @@ export interface Brief {
   open_questions: string[];
   /** Request the daemon-held browser on the handed-off task (when enabled on the host). */
   browser?: boolean;
+}
+
+export const DISCUSSION_ACTS = ["claim", "question", "answer", "objection", "position"] as const;
+export type DiscussionAct = (typeof DISCUSSION_ACTS)[number];
+
+export const DISCUSSION_ENDINGS = ["settled", "budget", "deadlock", "blocking"] as const;
+export type DiscussionEnding = (typeof DISCUSSION_ENDINGS)[number];
+
+/** One read-only reviewer/analysis participant the chair explicitly casts. */
+export interface DiscussionParticipant {
+  /** Stable address used by other participants. Unique within the discussion. */
+  key: string;
+  role: string;
+  brief: Brief;
+  /** Acceptance-check ids this participant is responsible for addressing. */
+  covers: string[];
+  /** Explicit installed harness. A scheduler must never replace this silently. */
+  harness: string;
+}
+
+export interface DiscussionBudget {
+  minutes?: number;
+  cost?: number;
+}
+
+/** The chair's opt-in discussion cast. Execution still comes from the ordinary plan. */
+export interface DiscussionCast {
+  question?: string;
+  participants: DiscussionParticipant[];
+  /** Defaults to 3 and is capped at 3. */
+  maxRounds?: number;
+  budget?: DiscussionBudget;
+}
+
+/** What a participant files in its verdict. The host assigns its id, sender and round. */
+export interface DiscussionMessageInput {
+  /** Participant key, or null/omitted for the chair. */
+  to?: string | null;
+  act: DiscussionAct;
+  text: string;
+  cites?: string[];
+  replyTo?: string;
+  blocking?: boolean;
+}
+
+/** One immutable entry in the shared discussion log. */
+export interface DiscussionClaim {
+  /** Discussion-local numbered claim id, c1, c2, ... */
+  id: string;
+  discussionId: string;
+  round: number;
+  from: string;
+  to: string | null;
+  act: DiscussionAct;
+  text: string;
+  cites: string[];
+  replyTo?: string;
+  blocking?: boolean;
+  at: number;
+}
+
+export interface DiscussionRoundRecord {
+  round: number;
+  /** The chair's one-paragraph summary for participants in the next round. */
+  summary: string;
+  /** Whether this round introduced any claim text not already in the shared log. */
+  changed: boolean;
+  /** Participant key -> normalized position label, used only to detect a repeated split. */
+  positions: Record<string, string>;
+  /** Objections the chair explicitly leaves unresolved. */
+  unresolvedObjections: string[];
+  minutes: number;
+  cost: number;
+  at: number;
+}
+
+/** A chair's structured close for the participant round it just read. */
+export interface DiscussionRoundSummaryInput {
+  summary: string;
+  /** Participant key -> short position label; used only for repeated-split detection. */
+  positions?: Record<string, string>;
+  /** Objection claim ids the chair explicitly records as unresolved. */
+  unresolvedObjections?: string[];
+}
+
+/** One explicit, auditable cast change during a renewal. */
+export interface DiscussionSwap {
+  round: number;
+  from: string | null;
+  to: string | null;
+  fromHarness: string | null;
+  toHarness: string | null;
+  fromRole: string | null;
+  toRole: string | null;
+  reason: string;
+  at: number;
+}
+
+export interface DiscussionEndingRecord {
+  ending: DiscussionEnding;
+  reason: string;
+  unresolvedObjections: string[];
+  /** Present for deadlock: the repeated positional split, one entry per participant. */
+  split?: Array<{ participant: string; position: string }>;
+  at: number;
+}
+
+/**
+ * Replayable discussion state. The ordinary task/plan remains authoritative for execution; this is
+ * the shared deliberation log and its explicit bounds.
+ */
+export interface DiscussionState {
+  version: 1;
+  id: string;
+  taskId: string;
+  question: string;
+  cast: DiscussionParticipant[];
+  maxRounds: number;
+  budget: DiscussionBudget;
+  round: number;
+  status: "running" | DiscussionEnding;
+  claims: DiscussionClaim[];
+  rounds: DiscussionRoundRecord[];
+  swaps: DiscussionSwap[];
+  renewals: number;
+  used: { minutes: number; cost: number };
+  ending: DiscussionEndingRecord | null;
+  createdAt: number;
+  updatedAt: number;
 }
 
 /**
@@ -94,6 +238,13 @@ export interface MemoryWrite {
   text: string;
   scope: "short" | "long";
   subject?: string;
+  /**
+   * Long-note visibility. Project notes are recalled only in the project that wrote them;
+   * global notes are available everywhere. Defaults to the task's project.
+   */
+  visibility?: "project" | "global";
+  /** Optional project name override when one conversation works on more than one project. */
+  project?: string;
 }
 
 /**
@@ -139,13 +290,30 @@ export interface MemoryChunk {
 
 /** Read-only views: long-term memory is inspected, not edited, through the API. */
 export interface MemoryNoteView {
+  id: string;
   key: string;
+  title: string;
   subject: string;
   source: string;
   updated: string;
+  project: string;
+  projectLabel: string;
+  visibility: "project" | "global";
+  version: number;
+  legacy: boolean;
+  /** Another note in the same project already uses this key; one of them is an unresolved legacy collision. */
+  conflict?: boolean;
   chars: number;
   chunks: number;
   excerpt: string;
+}
+
+export interface MemoryConflictView {
+  key: string;
+  project: string;
+  projectLabel: string;
+  /** Stable note ids that share the key. Their bodies were not merged or deleted. */
+  ids: string[];
 }
 
 export interface MemoryIndexView {
@@ -163,15 +331,23 @@ export interface MemoryView {
   index: MemoryIndexView;
   chunking: { maxChars: number; overlap: number };
   retrieval: { exact: string; content: string; fallback: string; rebuild: string };
+  /** Legacy notes that cannot be merged automatically because their provenance is ambiguous. */
+  conflicts: MemoryConflictView[];
   /** True when the note list was cut at 500; `index.notes` is the full count. */
   truncated: boolean;
 }
 
 export interface MemoryHitView {
+  id: string;
   key: string;
+  title: string;
   subject: string;
   source: string;
   updated: string;
+  project: string;
+  projectLabel: string;
+  visibility: "project" | "global";
+  version: number;
   whole: boolean;
   ord: number;
   chunks: number;
@@ -222,6 +398,12 @@ export interface Verdict {
   remember?: MemoryWrite[];
   wake?: { afterMinutes: number; note: string };
   plan?: PlanItem[];
+  /** Opt-in structured discussion among read-only participants after the DAG finishes. */
+  cast?: DiscussionCast;
+  /** A participant's one structured message for this turn. */
+  discussionMessage?: DiscussionMessageInput;
+  /** A chair's structured close after reading one participant round. */
+  roundSummary?: DiscussionRoundSummaryInput;
   /** Bounded topic terms a worker or chair names for this conversation's local router index. */
   keywords?: string[];
   policy?: string;
@@ -247,6 +429,8 @@ export interface Task {
   role: Role;
   status: Status;
   statusReason: string | null;
+  /** Why a non-final pause can continue, and the exact event that re-enters the failed phase. */
+  pause?: TaskPause | null;
   rootId: string;
   parentId: string | null;
   depth: number;
@@ -278,6 +462,26 @@ export interface Task {
   cost: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export type PauseCheckpoint = "route" | "work" | "synthesize" | "verify" | "discussion";
+export type PauseSource = "daily-cap" | "harness" | "review" | "budget" | "quota" | "auth" | "usage" | "approval" | "browser";
+
+/**
+ * A durable, machine-readable pause. Unlike a generic blocked card, this records whether the host
+ * may continue by itself and the exact inbox event/checkpoint to use when it does.
+ */
+export interface TaskPause {
+  source: PauseSource;
+  checkpoint: PauseCheckpoint;
+  reason: string;
+  autoResume: boolean;
+  /** A hard reset time when one exists (the daily guard's next midnight); null means condition-based. */
+  retryAt: number | null;
+  /** When the scheduler should next test auto-resume conditions. */
+  nextCheckAt: number | null;
+  resumeEvent: { kind: InboxKind; payload?: Record<string, unknown> };
+  createdAt: number;
 }
 
 export type RunPurpose = "work" | "continue" | "rework" | "verdict" | "verify" | "chair" | "tune";
@@ -417,6 +621,8 @@ export interface Run {
    * a failed capture. Those rows hold no daily allowance. Absent is a legacy row, treated as started.
    */
   harnessStarted?: boolean;
+  /** When this run's usage was charged to its root task, in the same transaction as the charge. */
+  billedAt?: number;
   /** The workspace capture taken before this run, when the task opted in. */
   snapshot?: SnapshotRef | null;
   /** Why a requested capture failed. Present only on a run that never started. */
@@ -452,9 +658,38 @@ export type VEvent =
   | { kind: "limit"; reason: "budget" | "cost" | "loop" | "time" | "usage" | "auth" | "quota"; text: string }
   | { kind: "verdict"; decision: Decision; reason: string; source: VerdictSource }
   | { kind: "keywords"; terms: string[]; source: "worker" | "chair" }
-  | { kind: "check"; checkId: string; check: Check["kind"]; ok: boolean; detail: string }
+  | { kind: "check"; checkId: string; check: Check["kind"]; ok: boolean; detail: string; receipt?: CheckReceipt }
+  | { kind: "artifacts"; artifacts: ArtifactReceipt[] }
   | { kind: "handoff"; phase: "asked" | "accepted" | "failed"; route?: Route; taskId?: string; reason: string }
   | { kind: "steer"; noteId: string; text: string; phase: "queued" | "read" | "withdrawn" }
+  | {
+      kind: "claim";
+      discussionId: string;
+      id: string;
+      round: number;
+      from: string;
+      to: string | null;
+      act: DiscussionAct;
+      text: string;
+      cites: string[];
+      replyTo?: string;
+      blocking?: boolean;
+      at: number;
+    }
+  | {
+      kind: "discussion";
+      phase: "opened";
+      discussionId: string;
+      taskId: string;
+      question: string;
+      cast: DiscussionParticipant[];
+      maxRounds: number;
+      budget: DiscussionBudget;
+      at: number;
+    }
+  | { kind: "discussion"; phase: "round"; discussionId: string; record: DiscussionRoundRecord }
+  | { kind: "discussion"; phase: "renewed"; discussionId: string; cast: DiscussionParticipant[]; renewals: number; swaps: DiscussionSwap[]; at: number }
+  | { kind: "discussion"; phase: "ended"; discussionId: string; ending: DiscussionEndingRecord }
   | { kind: "status"; from: Status; to: Status; reason?: string }
   | { kind: "context"; promptKind: PromptKind; chars: number; stableChars: number; cut: string[] }
   | { kind: "exit"; code: number | null };
@@ -774,6 +1009,38 @@ export interface AttachmentListView {
   maxTextChars: number;
 }
 
+/** What an executable check actually observed; shown next to the verdict, not inferred from it. */
+export interface CheckReceipt {
+  /** The command as run (cmd/test). */
+  cmd?: string;
+  expectExit?: number;
+  exitCode?: number | null;
+  timedOut?: boolean;
+  durationMs?: number;
+  /** A workspace-relative path observed by a file/artifact check. */
+  path?: string;
+  exists?: boolean;
+  sha256?: string | null;
+  bytes?: number | null;
+  contains?: boolean;
+  /** Table receipt: data rows, header columns and distinct counts. */
+  rows?: number;
+  columns?: string[];
+  uniqueCounts?: Record<string, number>;
+  missing?: string[];
+  /** Declared artifacts whose bytes changed during a check marked read-only. */
+  changed?: string[];
+  /** Artifact paths collected for the whole verification pass. */
+  artifacts?: ArtifactReceipt[];
+}
+
+export interface ArtifactReceipt {
+  path: string;
+  exists: boolean;
+  sha256: string | null;
+  bytes: number | null;
+}
+
 export interface CheckResult {
   id: number;
   taskId: string;
@@ -784,6 +1051,7 @@ export interface CheckResult {
   detail: string;
   attempt: number;
   ts: number;
+  receipt?: CheckReceipt | null;
 }
 
 export type Scope = "full" | "standard" | "notify";

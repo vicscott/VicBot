@@ -8,7 +8,8 @@ import { createTask } from "../src/engine/create";
 import { isWechatUrl, normalizeTriage, resolveDispatchPlan, resolveTriageTarget, upgradeTargetTask } from "../src/engine/triage";
 import { defaultTrust, lowerTrust } from "../src/engine/policy";
 import { propose } from "../src/engine/contract";
-import { route } from "../src/router";
+import { intake } from "../src/engine/tasks";
+import { estimateWorkload, route } from "../src/router";
 import { db, Store, useStore } from "../src/store";
 import { pick, seedTemplates } from "../src/templates";
 import { ensureMemory, remember } from "../src/wake/memory";
@@ -33,7 +34,7 @@ test("router: syntax-only parser handles @harness designation without keyword wo
   expect(piDesignated.text).toBe("quick check");
 });
 
-test("router: all natural-language requests defer semantic routing to front-desk triage", () => {
+test("router: non-bounded natural-language requests still defer semantic routing to front-desk triage", () => {
   for (const text of [
     "Can you fix this bug?",
     "请部署这个服务可以吗？",
@@ -47,16 +48,128 @@ test("router: all natural-language requests defer semantic routing to front-desk
   ]) {
     const decision = route(text);
     expect(decision.triage).toBe(true);
+    expect(decision.chat).toBe(false);
     expect(decision.designated).toBeNull();
     expect(decision.route).toBe("explore");
-    expect(decision.effort).toBe("quick");
-    expect(decision.web).toBe(false);
-    expect(decision.research).toBe(false);
-    expect(decision.chat).toBe(false);
     expect(decision.confidence).toBeGreaterThanOrEqual(ROUTE_THRESHOLD);
     expect(decision.confidence).toBeLessThanOrEqual(1);
     expect(decision.text).toBe(text);
   }
+});
+
+test("router: bounded Chinese and English asks take one direct quick chat turn", () => {
+  for (const text of [
+    "用两句话通俗解释什么是电力系统的鸭子曲线（Duck Curve）",
+    "帮我写一封 80 词的英文延期邮件草稿",
+    "推荐 2 部周五晚上放松的电影",
+    "Quickly explain what a monad is in two sentences.",
+    "Draft a short note asking my advisor to move our meeting.",
+  ]) {
+    const decision = route(text);
+    expect(decision).toMatchObject({ route: "explore", effort: "quick", shape: "single", chat: true, triage: false, web: false, research: false });
+    expect(decision.reason).toContain("direct quick reply");
+  }
+  expect(route("@pi 用两句话解释 CAP 定理")).toMatchObject({ designated: "pi", effort: "quick", shape: "designated", triage: false });
+});
+
+test("workload: bounded, current-fact, build, split and systematic-research asks get different envelopes", () => {
+  expect(estimateWorkload("用两句话解释 CAP 定理")).toMatchObject({ level: "light", effort: "quick", shape: "single", web: false, research: false, direct: true });
+
+  expect(estimateWorkload("今天上海天气怎么样？")).toMatchObject({ level: "complex", effort: "standard", shape: "single", web: true, research: false });
+  expect(estimateWorkload("What is the latest price for the Lite plan?")).toMatchObject({ level: "complex", effort: "standard", web: true });
+
+  expect(estimateWorkload("在工作目录修复 parser.ts 并运行测试")).toMatchObject({ level: "complex", effort: "standard", shape: "single", web: false });
+  expect(estimateWorkload("Fix the parser and run its tests")).toMatchObject({ level: "complex", effort: "standard", shape: "single" });
+
+  expect(estimateWorkload("帮我把这份 30 页 PDF 分成三部分并行总结")).toMatchObject({ level: "complex", effort: "standard", shape: "orchestrated", orchestrate: true });
+
+  expect(estimateWorkload("系统综述 2021–2026 年 GLP-1 对心血管结局的影响")).toMatchObject({ level: "complex", effort: "deep", shape: "orchestrated", web: true, research: true });
+  expect(estimateWorkload("Deep research the policy evidence")).toMatchObject({ level: "complex", effort: "deep", shape: "orchestrated", web: true, research: true });
+  expect(estimateWorkload("Systematically compare GCAM, MESSAGEix and TIMES/MARKAL for industrial decarbonization")).toMatchObject({
+    level: "complex",
+    effort: "deep",
+    shape: "orchestrated",
+    web: false,
+    research: false,
+  });
+});
+
+test("an explicit multi-agent discussion takes the chair route even alongside deep research", () => {
+  const text = "请让多个子代理讨论后做深度研究";
+  const task = createTask({ goal: text, route: "explore", effort: "standard" });
+  expect(route(text)).toMatchObject({ triage: true, shape: "orchestrated", research: false, web: true });
+  expect(resolveDispatchPlan(task, { mode: "dispatch", route: "explore", research: true })).toMatchObject({
+    shape: "orchestrated", research: false, web: true,
+  });
+  expect(estimateWorkload("什么是多代理讨论？").orchestrate).toBe(false);
+});
+
+test("intake: a bounded ask starts chat directly, while explicit effort still wins", () => {
+  const direct = intake("用两句话解释 CAP 定理", {}, { device: "test", scope: "full" });
+  expect(direct.task).toMatchObject({ route: "explore", effort: "quick", shape: "single", role: "chat", web: false });
+  expect(direct.task?.meta.triageOriginal).toBeUndefined();
+
+  const pinned = intake("用两句话解释 CAP 定理", { effort: "deep" }, { device: "test", scope: "full" });
+  expect(pinned.task).toMatchObject({ route: "explore", effort: "deep", role: "explore" });
+
+  const quick = intake("系统综述对照试验", { effort: "quick" }, { device: "test", scope: "full" });
+  expect(quick.task).toMatchObject({ effort: "quick", shape: "single" });
+  expect(quick.task?.meta.research).toBeUndefined();
+});
+
+test("router: account, host status and tentative ideas stay with front-desk triage", () => {
+  for (const request of [
+    "请帮我查收件箱",
+    "Can you log into Outlook?",
+    "请看一下这个项目",
+    "What tasks are running?",
+    "帮我看看任务进度",
+    "What if we used a different study design?",
+  ]) {
+    expect(route(request)).toMatchObject({ chat: false, triage: true });
+  }
+});
+
+test("triage: the workload envelope prevents over-spend and shortchanges on current facts or split work", () => {
+  const triage = (goal: string) =>
+    createTask({
+      goal,
+      route: "explore",
+      effort: "quick",
+      role: "triage",
+      meta: { triageOriginal: goal },
+    });
+
+  const simple = resolveDispatchPlan(triage("用两句话解释 CAP 定理"), { mode: "dispatch", route: "explore", effort: "deep" });
+  expect(simple).toMatchObject({ route: "explore", effort: "quick", shape: "single", web: false, research: false });
+
+  const current = resolveDispatchPlan(triage("今天上海天气怎么样？"), { mode: "dispatch", route: "explore", effort: "quick", research: false });
+  expect(current).toMatchObject({ route: "explore", effort: "standard", shape: "single", web: true, research: false });
+
+  const split = resolveDispatchPlan(triage("帮我把这份 30 页 PDF 分成三部分并行总结"), { mode: "dispatch", route: "explore", effort: "quick" });
+  expect(split).toMatchObject({ route: "explore", effort: "standard", shape: "orchestrated", web: false, research: false });
+
+  const deepResearch = resolveDispatchPlan(triage("系统综述 2021–2026 年 GLP-1 对心血管结局的影响"), { mode: "dispatch", route: "explore" });
+  expect(deepResearch).toMatchObject({ route: "explore", effort: "deep", shape: "orchestrated", web: true, research: true });
+});
+
+test("triage: continuing an existing discussion estimates the current request and respects research opt-outs", () => {
+  const discussion = createTask({
+    goal: "系统综述药物对心血管结局的影响",
+    route: "explore",
+    effort: "quick",
+    role: "triage",
+    meta: { triageOriginal: "系统综述药物对心血管结局的影响" },
+  });
+  const current = resolveDispatchPlan(discussion, { mode: "dispatch" }, "用两句话总结上一轮的结论");
+  expect(current).toMatchObject({ effort: "quick", shape: "single", web: false, research: false });
+
+  const citedTitle = resolveDispatchPlan(
+    discussion,
+    normalizeTriage({ mode: "dispatch", research: false })!,
+    "把刚才那篇系统综述提炼成五条结论",
+  );
+  expect(citedTitle).toMatchObject({ effort: "quick", shape: "single", web: false, research: false });
 });
 
 test("router: empty or punctuation-only input returns null route with bounded confidence", () => {
@@ -90,6 +203,7 @@ test("triage: normalizeTriage validates modes, routes, efforts, frameTarget and 
     route: "build",
     effort: "standard",
     web: true,
+    research: false,
     orchestrate: true,
     frameTarget: "t0123456789",
     library: { action: "save", url: "https://mp.weixin.qq.com/s/abc123", readWechat: true },

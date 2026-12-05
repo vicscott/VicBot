@@ -38,6 +38,51 @@ function tail(text: string, cap: number): string {
   return cut === -1 ? text.slice(text.length - cap) : text.slice(cut + 1);
 }
 
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+/** Words that describe the task shape, not a project name. */
+const GENERIC_PROJECT = new Set([
+  "项目", "课题", "课题组", "课题项目", "研究", "实验", "预实验", "工作", "任务", "分析", "数据",
+  "样本", "结果", "方法", "平台", "团队", "长期", "常规", "新的", "这个", "该", "本", "此",
+  "多个", "两个", "三个", "独立", "新开", "另开", "整个", "本次", "模拟", "综合", "总结",
+]);
+
+/**
+ * The project a request names, if it names one. Research conversations often hold several named
+ * projects in the same working folder ("青梧", "白杨", "红榉", "蓝杉"). Folder scope alone would
+ * let one project's notes enter another project's prompt, so a named project is a stronger scope
+ * than the folder. Only a short proper name immediately before 项目/课题/课题组/预实验 counts.
+ */
+export function namedProject(text: string): string | null {
+  const clean = oneLine(text, 400);
+  if (!clean) return null;
+  const candidates: string[] = [];
+  for (const m of clean.matchAll(/(?:^|[^\p{L}\p{N}])([\p{Script=Han}]{2,8})(?:课题组|项目组|项目|课题|预实验)/gu)) {
+    if (m[1]) candidates.push(m[1]);
+  }
+  for (const m of clean.matchAll(/\b(?:project|study)\s+([A-Za-z][A-Za-z0-9_-]{1,23})\b/giu)) {
+    if (m[1]) candidates.push(m[1]);
+  }
+  for (const m of clean.matchAll(/\b([A-Z][A-Za-z0-9_-]{1,23})\s+(?:project|study)\b/gu)) {
+    if (m[1]) candidates.push(m[1]);
+  }
+  for (const raw of candidates) {
+    let label = raw.trim();
+    // A capture can start with the request verb because Chinese has no spaces: "请记住青梧"
+    // and "关于白杨" name 青梧 and 白杨. Strip one leading phrase at a time, then re-check.
+    for (let i = 0; i < 4; i++) {
+      const next = label.replace(/^(请记住|记住|请|帮我|帮忙|我想|我们要|我需要|关于|针对|在|把|为|给|新开|另开|新建|开一个|一个|这个|该|本)/u, "").trim();
+      if (next === label) break;
+      label = next;
+    }
+    if (label.length < 2) continue;
+    if (GENERIC_PROJECT.has(label)) continue;
+    if (/^(新开|另开|一个|这个|该|本|此|多个|两个|三个|独立|整个|本次|新的|常规|长期|模拟|综合|研究|实验|分析|数据|样本|结果|方法|工作|任务)/u.test(label)) continue;
+    return label;
+  }
+  return null;
+}
+
 export interface MemoryEffectReport {
   applied: number;
   /** Rows from this run left pending after a write or bookkeeping error; replay retries them. */
@@ -383,21 +428,61 @@ export function told(taskId: string, text: string): void {
 }
 
 export interface LongNote {
+  /** Stable filename/id. It never changes when the title or body changes. */
+  id: string;
+  /** The person's key, preserved as text (including Chinese). */
   key: string;
+  title: string;
   subject: string;
   text: string;
   updated: string;
   source: string;
+  /** Project isolation key, or `general`/`global` for notes available everywhere. */
+  project: string;
+  projectLabel: string;
+  visibility: "project" | "global";
+  version: number;
+  /** An older flat file that predates stable ids and project metadata. */
+  legacy: boolean;
 }
 
-function parseNote(key: string, raw: string): LongNote {
+function oneLine(value: string, max = 120): string {
+  return value.replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/** ASCII identifiers keep their historical slug form; non-ASCII titles are preserved verbatim. */
+function identifier(value: string, max = 120): string {
+  const clean = oneLine(value, max);
+  return /^[\x00-\x7f]*$/.test(clean) ? safe(clean) : clean;
+}
+
+function parseNote(fileId: string, raw: string): LongNote {
   const fm = /^---\n([\s\S]*?)\n---\n?/.exec(raw);
   const meta: Record<string, string> = {};
   for (const line of (fm?.[1] ?? "").split("\n")) {
     const i = line.indexOf(":");
     if (i > 0) meta[line.slice(0, i).trim()] = line.slice(i + 1).trim();
   }
-  return { key, subject: meta.subject ?? key, updated: meta.updated ?? "", source: meta.source ?? "", text: raw.slice(fm?.[0].length ?? 0).trim() };
+  const key = oneLine(meta.key ?? meta.title ?? fileId);
+  const project = oneLine(meta.project ?? "general", 80) || "general";
+  const visibilityRaw = meta.visibility;
+  const visibility: "project" | "global" =
+    visibilityRaw === "global" || project === "global" || project === "general" ? "global" : "project";
+  const version = Number.isInteger(Number(meta.version)) && Number(meta.version) > 0 ? Number(meta.version) : 1;
+  return {
+    id: /^mn_[a-z0-9-]+$/i.test(meta.id ?? "") ? meta.id! : fileId,
+    key,
+    title: oneLine(meta.title ?? key),
+    subject: oneLine(meta.subject ?? key),
+    updated: meta.updated ?? "",
+    source: meta.source ?? "",
+    text: raw.slice(fm?.[0].length ?? 0).trim(),
+    project,
+    projectLabel: oneLine(meta.projectLabel ?? (project === "general" ? "General" : project), 80),
+    visibility,
+    version,
+    legacy: !meta.id || !meta.project || meta.visibility === undefined,
+  };
 }
 
 export function longNotes(): LongNote[] {
@@ -450,8 +535,9 @@ export function chunksFor(note: LongNote): MemoryChunk[] {
   const text = note.text.trim();
   if (!text) return [];
   return splitNote(text).map((piece, ord) => ({
-    id: `${safe(note.key)}#${ord}`,
-    noteKey: note.key,
+    // The derived index addresses notes by stable id. Two projects may use the same human key.
+    id: `${safe(note.id)}#${ord}`,
+    noteKey: note.id,
     subject: note.subject,
     source: note.source,
     updated: note.updated,
@@ -493,14 +579,41 @@ export function remember(taskId: string, w: MemoryWrite): string {
     });
     return path;
   }
-  const key = safe(w.key);
-  const path = join(notesDir(), `${key}.md`);
-  const subject = safe(w.subject ?? w.key);
+  const task = db().task(taskId);
+  const inferred = task ? projectForTask(task) : { id: "general", label: "General" };
+  const explicitProject = w.project ? projectIdForLabel(w.project) : null;
+  const visibility: "project" | "global" =
+    w.visibility === "global" || (!w.project && !w.visibility && inferred.id === "general") ? "global" : "project";
+  const project = visibility === "global" ? "global" : (explicitProject?.id ?? inferred.id);
+  const projectLabel = visibility === "global" ? "Global" : (explicitProject?.label ?? inferred.label);
+  const key = identifier(w.key, 120);
+  if (!key) return "";
+  const title = key;
+  const subject = identifier(w.subject ?? w.key, 120);
+  const existing = longNotes().find((n) => n.key === key && n.project === project && n.visibility === visibility);
+  // ASCII slugs keep their historical filename, so an external edit to an old note is still the
+  // same note. CJK and other titles get a collision-free stable id rather than collapsing to "note".
+  const simple = visibility === "global" && safe(key) === key && /^[a-z0-9][a-z0-9_-]{1,47}$/.test(key);
+  const id = existing?.id ?? (simple ? key : `mn_${contentHash(`${visibility}\0${project}\0${key}`).slice(0, 16)}`);
+  const path = join(notesDir(), `${id}.md`);
   const current = existsSync(path) ? read(path) : null;
+  const version = (existing && Number.isInteger(existing.version) ? existing.version : 0) + 1;
+  if (existing && current) {
+    const historyPath = join(dir(), "long", "history", `${id}.md`);
+    const history = existsSync(historyPath) ? read(historyPath) : "";
+    const entry = `## version ${existing.version} · ${existing.updated || "unknown date"}\n\n${current.trim()}\n\n`;
+    enqueue({
+      kind: "write",
+      target: join("long", "history", `${id}.md`),
+      content: history + entry,
+      baseHash: existsSync(historyPath) ? contentHash(history) : null,
+      source: taskId,
+    });
+  }
   enqueue({
     kind: "write",
-    target: join("long", "notes", `${key}.md`),
-    content: `---\nkey: ${key}\nsubject: ${subject}\nupdated: ${new Date().toISOString()}\nsource: ${safe(taskId)}\n---\n${text}\n`,
+    target: join("long", "notes", `${id}.md`),
+    content: `---\nid: ${id}\nkey: ${key}\ntitle: ${title}\nsubject: ${subject}\nproject: ${project}\nprojectLabel: ${projectLabel}\nvisibility: ${visibility}\nversion: ${version}\nupdated: ${new Date().toISOString()}\nsource: ${safe(taskId)}\n---\n${text}\n`,
     baseHash: current === null ? null : contentHash(current),
     source: taskId,
   });
@@ -508,13 +621,28 @@ export function remember(taskId: string, w: MemoryWrite): string {
 }
 
 export interface MemoryManifestNote {
+  id: string;
   key: string;
+  title: string;
   subject: string;
   source: string;
   updated: string;
+  project: string;
+  projectLabel: string;
+  visibility: "project" | "global";
+  version: number;
+  legacy: boolean;
+  conflict: boolean;
   chars: number;
   hash: string;
   chunks: number;
+}
+
+export interface MemoryConflict {
+  key: string;
+  project: string;
+  projectLabel: string;
+  ids: string[];
 }
 
 /** The machine-readable index catalog. `manifest.md` stays the human view. */
@@ -524,6 +652,8 @@ export interface MemoryManifestFile {
   chunking: { maxChars: number; overlap: number };
   retrieval: { exact: string; content: string; fallback: string; rebuild: string };
   notes: MemoryManifestNote[];
+  /** Key collisions that cannot be resolved automatically from the files. */
+  conflicts: MemoryConflict[];
   index: {
     backend: "sqlite-fts5";
     status: "pending" | "fresh";
@@ -533,13 +663,32 @@ export interface MemoryManifestFile {
 }
 
 const RETRIEVAL = {
-  exact: "A query that names a note key or subject loads the whole note.",
+  exact: "A query that contains a note's complete key or subject name, or shares at least two distinctive name terms, loads the whole note. One generic shared word does not.",
   content: "Otherwise SQLite FTS5 BM25 ranks chunks by their normalized terms, including CJK bigrams; the bundle gets the best chunk from each matching note with the shared terms named.",
   fallback: "An emptied index is rebuilt. If it cannot be read or rebuilt, key/subject and content matching over the note files still works.",
   rebuild: "Derived from long/notes/*.md. Safe to delete; the next recall rebuilds it.",
 };
 
+function conflictsOf(notes: LongNote[]): MemoryConflict[] {
+  const groups = new Map<string, LongNote[]>();
+  for (const note of notes) {
+    const group = `${note.project}\u0000${note.key}`;
+    groups.set(group, [...(groups.get(group) ?? []), note]);
+  }
+  return [...groups.values()]
+    .filter((group) => group.length > 1)
+    .map((group) => ({
+      key: group[0]!.key,
+      project: group[0]!.project,
+      projectLabel: group[0]!.projectLabel,
+      ids: group.map((note) => note.id).sort(),
+    }))
+    .sort((a, b) => a.project.localeCompare(b.project) || a.key.localeCompare(b.key));
+}
+
 function manifestFile(notes: LongNote[], index: MemoryManifestFile["index"]): MemoryManifestFile {
+  const conflicts = conflictsOf(notes);
+  const conflicted = new Set(conflicts.flatMap((c) => c.ids));
   return {
     version: 1,
     generated: new Date().toISOString(),
@@ -547,8 +696,25 @@ function manifestFile(notes: LongNote[], index: MemoryManifestFile["index"]): Me
     retrieval: { ...RETRIEVAL },
     notes: notes.map((n) => {
       const chunks = chunksFor(n);
-      return { key: n.key, subject: n.subject, source: n.source, updated: n.updated, chars: n.text.length, hash: contentHash(n.text), chunks: chunks.length };
+      return {
+        id: n.id,
+        key: n.key,
+        title: n.title,
+        subject: n.subject,
+        source: n.source,
+        updated: n.updated,
+        project: n.project,
+        projectLabel: n.projectLabel,
+        visibility: n.visibility,
+        version: n.version,
+        legacy: n.legacy,
+        conflict: conflicted.has(n.id),
+        chars: n.text.length,
+        hash: contentHash(n.text),
+        chunks: chunks.length,
+      };
     }),
+    conflicts,
     index,
   };
 }
@@ -561,7 +727,10 @@ function writeManifestJson(notes: LongNote[], index: MemoryManifestFile["index"]
 export function rebuildManifest(): string {
   const notes = longNotes().sort((a, b) => a.key.localeCompare(b.key));
   const lines = ["# Memory manifest", "", "Long notes (one fact per file in long/notes/):"];
-  for (const n of notes) lines.push(`- ${n.key} [${n.subject}]${n.source ? ` (from #${n.source})` : ""}: ${n.text.split("\n")[0]!.slice(0, 120)}`);
+  for (const n of notes) {
+    const where = n.visibility === "global" ? "global" : n.projectLabel;
+    lines.push(`- ${n.key} [${n.subject}]${n.source ? ` (from #${n.source})` : ""}: ${n.text.split("\n")[0]!.slice(0, 120)} · ${where} v${n.version}${n.legacy ? " · legacy" : ""}`);
+  }
   if (!notes.length) lines.push("- (none yet)");
   const text = lines.join("\n") + "\n";
   writeAtomic(join(dir(), "manifest.md"), text);
@@ -587,7 +756,7 @@ export interface MemoryIndexState {
 let indexedFingerprint: string | null = null;
 
 function fingerprintOf(notes: LongNote[]): string {
-  return contentHash(notes.map((n) => `${n.key}\u0000${n.subject}\u0000${n.updated}\u0000${n.text}`).join("\u0001"));
+  return contentHash(notes.map((n) => `${n.id}\u0000${n.key}\u0000${n.subject}\u0000${n.project}\u0000${n.visibility}\u0000${n.version}\u0000${n.updated}\u0000${n.text}`).join("\u0001"));
 }
 
 /**
@@ -611,13 +780,61 @@ export function ensureMemoryIndex(force = false): MemoryIndexState {
 
 export interface MemoryHit {
   note: LongNote;
-  /** The whole note for an exact key/subject match, otherwise the best matching chunk. */
+  /** The whole note for a strong key/subject-name match, otherwise the best matching chunk. */
   excerpt: string;
   why: string;
   whole: boolean;
   /** Zero-based chunk number and total chunk count; both zero for a whole note. */
   ord: number;
   chunks: number;
+}
+
+export interface MemoryProject {
+  id: string;
+  label: string;
+}
+
+/** Stable project identity for a task. Explicit work folders separate unrelated research projects. */
+export function projectForTask(
+  task: Pick<Task, "cwd" | "meta"> & Partial<Pick<Task, "goal" | "title">>,
+): MemoryProject {
+  const explicitId = oneLine(task.meta.projectId ?? "", 80);
+  if (explicitId) return { id: explicitId, label: oneLine(task.meta.projectLabel ?? explicitId, 80) };
+  const explicitLabel = oneLine(task.meta.projectLabel ?? task.meta.project ?? "", 80);
+  if (explicitLabel && explicitLabel.toLowerCase() !== "general") {
+    const named = namedProject(explicitLabel) ?? explicitLabel;
+    return projectIdForLabel(named);
+  }
+  // A conversation can name several projects inside one folder. The name is a narrower scope than
+  // the folder and travels across sessions, so use it before the folder fallback.
+  const named = namedProject(`${task.title ?? ""}\n${task.goal ?? ""}`);
+  if (named) return projectIdForLabel(named);
+  if (task.meta.customCwd === "1") {
+    const label = oneLine(task.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? "general", 80);
+    return { id: `prj_${contentHash(resolve(task.cwd)).slice(0, 16)}`, label };
+  }
+  return { id: "general", label: "General" };
+}
+
+export function projectIdForLabel(label: string): MemoryProject {
+  const clean = oneLine(label, 80);
+  return { id: `prj_${contentHash(`label\0${clean}`).slice(0, 16)}`, label: clean };
+}
+
+function noteVisible(note: LongNote, query: string, project?: MemoryProject): boolean {
+  if (note.visibility === "global" || note.project === "general" || note.project === "global") return true;
+  const lower = query.toLowerCase();
+  // A person explicitly naming another stored project (or one of its notes) may compare it. This
+  // is the only path that lets another project's body enter the prompt, and the name must appear
+  // in the current request. Key names matter because "青梧" may be a note key, not a project label.
+  const named = [note.projectLabel, note.key, note.subject, note.title].filter((name) => name.length >= 2);
+  if (named.some((name) => (CJK.test(name) ? query.includes(name) : lower.includes(name.toLowerCase())))) return true;
+  if (!project) return true;
+  return note.project === project.id;
+}
+
+function visibleNotes(notes: LongNote[], query: string, project?: MemoryProject): LongNote[] {
+  return notes.filter((note) => noteVisible(note, query, project));
 }
 
 interface MemoryCandidate {
@@ -628,7 +845,6 @@ interface MemoryCandidate {
   chunks: number;
 }
 
-const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 /** Stems of words that appear in most notes or task descriptions; a shared one is not a connection. */
 const GENERIC = new Set([
   "paper", "studi", "study", "result", "approach", "method", "model", "data", "new", "propos", "show",
@@ -657,12 +873,16 @@ function displayTerms(text: string, shared: string[]): string[] {
   return out.slice(0, 4);
 }
 
-/** A single shared term is enough only when it is distinctive; two shared terms always qualify. */
-function distinctive(shared: string[], termsText: string): boolean {
+/**
+ * A single shared term is enough only when it is distinctive; two shared terms always qualify.
+ * A CJK bigram can be a whole concept ("测序"), so a key/subject hit counts even when the chunk
+ * repeats it only once; a body-only hit must repeat it, which keeps generic bigrams out.
+ */
+function distinctive(shared: string[], termsText: string, keyText = ""): boolean {
   if (shared.length >= 2) return true;
   const one = shared[0];
   if (!one) return false;
-  if (CJK.test(one)) return termsText.split(" ").filter((t) => t === one).length >= 2;
+  if (CJK.test(one)) return keyText.includes(one) || termsText.split(" ").filter((t) => t === one).length >= 2;
   return one.length >= 5;
 }
 
@@ -670,12 +890,12 @@ function distinctive(shared: string[], termsText: string): boolean {
 function lexicalCandidates(notes: LongNote[], qTerms: string[], taken: Set<string>): MemoryCandidate[] {
   const out: MemoryCandidate[] = [];
   for (const note of notes) {
-    if (taken.has(note.key)) continue;
+    if (taken.has(note.id)) continue;
     const chunks = chunksFor(note);
     let best: { chunk: MemoryChunk; shared: string[] } | null = null;
     for (const chunk of chunks) {
       const shared = sharedQueryTerms(qTerms, new Set(chunk.terms.split(" ").filter(Boolean)));
-      if (!distinctive(shared, chunk.terms)) continue;
+      if (!distinctive(shared, chunk.terms, `${note.key} ${note.subject}`)) continue;
       if (!best || shared.length > best.shared.length) best = { chunk, shared };
     }
     if (best) out.push({ note, chunk: best.chunk, shared: best.shared, fts: 0, chunks: chunks.length });
@@ -685,14 +905,14 @@ function lexicalCandidates(notes: LongNote[], qTerms: string[], taken: Set<strin
 }
 
 /**
- * Recall for one task. Exact key/subject matches keep the whole note (the old behavior); other
- * relevant notes arrive as labeled chunks with the terms that connected them. Context stays bounded:
- * at most `limit` notes, one excerpt each.
+ * Recall for one task. Strong key/subject-name matches keep the whole note; other relevant notes
+ * arrive as labeled chunks with the terms that connected them. Context stays bounded: at most
+ * `limit` notes, one excerpt each.
  */
-export function searchMemory(text: string, opts: { limit?: number } = {}): MemoryHit[] {
+export function searchMemory(text: string, opts: { limit?: number; project?: MemoryProject } = {}): MemoryHit[] {
   const limit = Math.max(1, opts.limit ?? 3);
-  const exact = relevantNotes(text, limit);
-  const hits: MemoryHit[] = exact.map((n) => ({ note: n, excerpt: n.text, why: "key or subject matches this task", whole: true, ord: 0, chunks: 0 }));
+  const exact = relevantNotes(text, limit, opts.project);
+  const hits: MemoryHit[] = exact.map((n) => ({ note: n, excerpt: n.text, why: "key or subject names this task", whole: true, ord: 0, chunks: 0 }));
 
   let state: MemoryIndexState | null = null;
   try {
@@ -700,11 +920,11 @@ export function searchMemory(text: string, opts: { limit?: number } = {}): Memor
   } catch {
     state = null;
   }
-  const notes = state?.notes ?? longNotes();
+  const notes = visibleNotes(state?.notes ?? longNotes(), text, opts.project);
   const qTerms = [...new Set(terms(text))].slice(0, 32);
   if (!qTerms.length || hits.length >= limit) return hits;
 
-  const taken = new Set(exact.map((n) => n.key));
+  const taken = new Set(exact.map((n) => n.id));
   const candidates: MemoryCandidate[] = [];
   if (state) {
     // FTS5 does the candidate selection; the shared-term count gives the rank a stable, readable basis.
@@ -717,7 +937,7 @@ export function searchMemory(text: string, opts: { limit?: number } = {}): Memor
     const byId = new Map(rows.map((r) => [r.id, r.score]));
     const chunkCount = new Map<string, number>();
     for (const c of state.chunks) chunkCount.set(c.noteKey, (chunkCount.get(c.noteKey) ?? 0) + 1);
-    const byKey = new Map(notes.map((n) => [n.key, n]));
+    const byKey = new Map(notes.map((n) => [n.id, n]));
     const best = new Map<string, MemoryCandidate>();
     for (const chunk of db().memoryChunks(rows.map((r) => r.id))) {
       if (taken.has(chunk.noteKey)) continue;
@@ -725,7 +945,7 @@ export function searchMemory(text: string, opts: { limit?: number } = {}): Memor
       if (!note) continue;
       const chunkTerms = new Set(chunk.terms.split(" ").filter(Boolean));
       const shared = sharedQueryTerms(qTerms, chunkTerms);
-      if (!distinctive(shared, chunk.terms)) continue;
+      if (!distinctive(shared, chunk.terms, `${note.key} ${note.subject}`)) continue;
       const fts = byId.get(chunk.id) ?? 0;
       const current = best.get(chunk.noteKey);
       if (!current || shared.length > current.shared.length || (shared.length === current.shared.length && fts > current.fts)) {
@@ -770,13 +990,23 @@ export function memoryView(): MemoryView {
   const state = tryIndex();
   const all = (state?.notes ?? longNotes()).slice().sort((a, b) => b.updated.localeCompare(a.updated) || a.key.localeCompare(b.key));
   const notes = all.slice(0, MEMORY_VIEW_NOTES);
+  const conflicts = conflictsOf(all);
+  const conflicted = new Set(conflicts.flatMap((c) => c.ids));
   return {
     catalog: memoryCatalog(),
     notes: notes.map((n) => ({
+      id: n.id,
       key: n.key,
+      title: n.title,
       subject: n.subject,
       source: n.source,
       updated: n.updated,
+      project: n.project,
+      projectLabel: n.projectLabel,
+      visibility: n.visibility,
+      version: n.version,
+      legacy: n.legacy,
+      conflict: conflicted.has(n.id),
       chars: n.text.length,
       chunks: chunksFor(n).length,
       excerpt: n.text.split("\n")[0]!.slice(0, 200),
@@ -784,17 +1014,24 @@ export function memoryView(): MemoryView {
     index: indexView(state),
     chunking: { maxChars: CHUNK_MAX_CHARS, overlap: CHUNK_OVERLAP_CHARS },
     retrieval: { ...RETRIEVAL },
+    conflicts,
     truncated: all.length > notes.length,
   };
 }
 
 /** The same recall a task gets, exposed for inspection. It never writes a note. */
-export function memorySearchView(query: string, limit = 5): MemorySearchView {
-  const hits: MemoryHitView[] = searchMemory(query, { limit }).map((h) => ({
+export function memorySearchView(query: string, limit = 5, project?: MemoryProject): MemorySearchView {
+  const hits: MemoryHitView[] = searchMemory(query, { limit, project }).map((h) => ({
+    id: h.note.id,
     key: h.note.key,
+    title: h.note.title,
     subject: h.note.subject,
     source: h.note.source,
     updated: h.note.updated,
+    project: h.note.project,
+    projectLabel: h.note.projectLabel,
+    visibility: h.note.visibility,
+    version: h.note.version,
     whole: h.whole,
     ord: h.ord,
     chunks: h.chunks,
@@ -805,11 +1042,11 @@ export function memorySearchView(query: string, limit = 5): MemorySearchView {
 }
 
 /** A bounded catalog for the prompt. The full note text is injected only when recall selects it. */
-export function memoryCatalog(maxChars = 2400): string {
-  const notes = longNotes().sort((a, b) => b.updated.localeCompare(a.updated) || a.key.localeCompare(b.key));
+export function memoryCatalog(maxChars = 2400, project?: MemoryProject): string {
+  const notes = visibleNotes(longNotes(), "", project).sort((a, b) => b.updated.localeCompare(a.updated) || a.key.localeCompare(b.key));
   const head = [
     "## Long-term memory",
-    `${notes.length} note(s) in long/notes/. Recall is automatic: a note whose key or subject matches this task is included whole; otherwise the closest passages are included as labeled chunks.`,
+    `${notes.length} note(s) in long/notes/. Recall is automatic: a note whose key or subject strongly names this task is included whole; otherwise the closest passages are included as labeled chunks.`,
   ].join("\n");
   if (!notes.length) return `${head}\n- (none yet)`;
   const lines: string[] = [];
@@ -825,16 +1062,46 @@ export function memoryCatalog(maxChars = 2400): string {
   return [head, ...lines].join("\n");
 }
 
-/** Long notes whose key or subject appears in the task text; full text, not only the index line. */
-export function relevantNotes(text: string, limit = 3): LongNote[] {
-  const hay = text.toLowerCase();
-  const tokens = (s: string): string[] => s.toLowerCase().split(/[^a-z0-9\u4e00-\u9fff]+/).filter((t) => t.length >= 3);
-  return longNotes()
-    .map((n) => {
-      const names = [...new Set([...tokens(n.key), ...tokens(n.subject), n.subject.toLowerCase(), n.key.toLowerCase()])].filter(Boolean);
-      const score = names.filter((name) => hay.includes(name)).length;
-      return { n, score };
-    })
+function nameWords(text: string): string[] {
+  return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter((word) => word.length >= 2);
+}
+
+function containsWordRun(hay: string[], needle: string[]): boolean {
+  if (!needle.length || needle.length > hay.length) return false;
+  for (let start = 0; start <= hay.length - needle.length; start++) {
+    if (needle.every((word, i) => hay[start + i] === word)) return true;
+  }
+  return false;
+}
+
+/**
+ * A whole note is a strong claim on the limited context budget. Require its complete key or
+ * subject, at least two distinctive name terms, or an exact one-word name. A single generic shared
+ * word ("paper", "study", "method") is not a name match; content recall can still select that note.
+ */
+function nameScore(text: string, words: Set<string>, runs: string[], note: LongNote): number {
+  let score = 0;
+  for (const name of [note.key, note.subject]) {
+    const nameRun = nameWords(name);
+    if (!nameRun.length) continue;
+    if (CJK.test(name) ? text.includes(name) : containsWordRun(runs, nameRun)) {
+      score = Math.max(score, 100 + nameRun.length);
+      continue;
+    }
+    const distinctive = [...new Set(nameRun)].filter((word) => !GENERIC.has(word) && !GENERIC.has(stem(word)));
+    const shared = distinctive.filter((word) => words.has(word));
+    if (shared.length >= 2 || (nameRun.length === 1 && shared.length === 1)) score = Math.max(score, shared.length);
+  }
+  return score;
+}
+
+/** Long notes whose key or subject names the task; full text, not only the index line. */
+export function relevantNotes(text: string, limit = 3, project?: MemoryProject): LongNote[] {
+  const lower = text.toLowerCase();
+  const runs = nameWords(lower);
+  const words = new Set(runs);
+  return visibleNotes(longNotes(), text, project)
+    .map((n) => ({ n, score: nameScore(lower, words, runs, n) }))
     .filter((x) => x.score > 0)
     .sort((a, b) => b.score - a.score || b.n.updated.localeCompare(a.n.updated) || a.n.key.localeCompare(b.n.key))
     .slice(0, limit)

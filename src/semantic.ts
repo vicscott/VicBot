@@ -56,21 +56,31 @@ export function stem(word: string): string {
   return w.length > 1 ? w : word;
 }
 
+const CJK_RUN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/u;
+
+/**
+ * Mixed-script runs are expected in research notes ("scRNA测序", "ATAC-seq 批次").
+ * A plain `\p{L}+` match would swallow the trailing Han characters into one Latin term
+ * and the note would be invisible to a Chinese query, so split at every script boundary first.
+ */
 export function terms(text: string): string[] {
   const out: string[] = [];
-  const runs = text.toLowerCase().match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+|[\p{L}\p{N}]+/gu) ?? [];
-  for (const run of runs) {
-    if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(run)) {
-      const chars = [...run];
+  const parts = text.toLowerCase().split(new RegExp(`(${CJK_RUN.source})`, "u"));
+  for (const part of parts) {
+    if (!part) continue;
+    if (CJK_RUN.test(part)) {
+      const chars = [...part];
       if (chars.length > 1) {
         for (let i = 0; i + 1 < chars.length; i++) out.push(`${chars[i]}${chars[i + 1]}`);
-      } else out.push(run);
+      } else out.push(part);
       continue;
     }
-    if (run.length < 2) continue;
-    if (/^\d+$/.test(run) && run.length > 4) continue;
-    if (STOP.has(run)) continue;
-    out.push(stem(run));
+    for (const run of part.match(/[\p{L}\p{N}]+/gu) ?? []) {
+      if (run.length < 2) continue;
+      if (/^\d+$/.test(run) && run.length > 4) continue;
+      if (STOP.has(run)) continue;
+      out.push(stem(run));
+    }
   }
   return out;
 }

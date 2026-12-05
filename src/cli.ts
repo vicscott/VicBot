@@ -1,11 +1,21 @@
 #!/usr/bin/env bun
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { ATTACHMENTS } from "./attachments";
 import { base, daemonIsLocal } from "./cli-url";
 import { dailyCapLines } from "./usage-format";
-import { VERSION } from "./config";
+import { HOME, VERSION } from "./config";
+import { loginWeixinBot } from "./weixin-bot";
+import {
+  addWeixinBotUser,
+  clearWeixinBotSession,
+  loadWeixinBotSession,
+  weixinBotConfig,
+  weixinBotProblem,
+  weixinBotSessionPath,
+} from "./weixin-bot-config";
 import type { Card, CitationView, LibraryView, MarketEntry, MarketPack, MarketView, MemorySearchView, MemoryView, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, SearchSnippetPart, SearchView, SnapshotRef, SourcesView, SystemView, Task, TemplateRow, UsageView, Watch, WatchSourceMemory, WatchView } from "./types";
 import type { RestorePreview } from "./engine/restore";
 
@@ -23,6 +33,59 @@ function bytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+async function clawbotLogin(): Promise<void> {
+  const QRCode = (await import("qrcode")).default;
+  const qrPath = join(HOME, "weixin-bot-qr.png");
+  mkdirSync(HOME, { recursive: true, mode: 0o700 });
+  console.log("ClawBot: 正在获取微信登录二维码…");
+  const session = await loginWeixinBot({
+    async onQR(content) {
+      const image = await QRCode.toBuffer(content, { width: 520, margin: 2 });
+      const fd = openSync(qrPath, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+      try {
+        fchmodSync(fd, 0o600);
+        ftruncateSync(fd, 0);
+        writeFileSync(fd, image);
+      } finally {
+        closeSync(fd);
+      }
+      if (process.stdout.isTTY) process.stdout.write(await QRCode.toString(content, { type: "terminal", small: true }));
+      console.log(`\n二维码图片：${qrPath}`);
+    },
+    onStatus(status) {
+      console.log(`ClawBot: ${status}`);
+    },
+    async onVerifyCode(signal) {
+      if (!process.stdin.isTTY) throw new Error("请在终端运行 `vic clawbot login` 并输入微信显示的配对码");
+      const terminal = createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        return (await terminal.question("请输入手机微信显示的配对码：", { signal })).trim();
+      } finally {
+        terminal.close();
+      }
+    },
+  });
+  console.log(`ClawBot: 登录成功${session.accountId ? ` (${session.accountId})` : ""}。`);
+  console.log("ClawBot: VicBot daemon 会在约 2 秒内自动开始收消息。");
+  if (session.userId) console.log(`ClawBot: 所有者 ID ${session.userId} 已自动加入白名单。`);
+}
+
+function clawbotStatus(): void {
+  const session = loadWeixinBotSession();
+  const cfg = weixinBotConfig();
+  if (!cfg) {
+    console.log("ClawBot: 未登录。运行 `vic clawbot login` 扫码。");
+    return;
+  }
+  const problem = weixinBotProblem(cfg);
+  console.log(`ClawBot: ${problem ? `配置有问题：${problem}` : "已配置"}`);
+  console.log(`account: ${session?.accountId ?? "(env token)"}`);
+  console.log(`owner: ${session?.userId ?? "(unknown)"}`);
+  console.log(`allowlist: ${cfg.open ? "open to all" : `${cfg.users.size} user(s)`}`);
+  console.log(`base: ${cfg.baseUrl}`);
+  console.log(`session: ${weixinBotSessionPath()}`);
 }
 
 const HELP = `vic — VicBot
@@ -94,8 +157,10 @@ const HELP = `vic — VicBot
   vic browser <task> <command> ...   drive that task's browser: open/snapshot/click/fill/press/
                                      select/wait/back/reload/screenshot/switch/status/close
   vic outlook status|login|logout     Microsoft 365 / Outlook connector
-  vic outlook mail list|read|send ...  inbox and sending; see: vic outlook help
+  vic outlook mail list|search|folders|read|mark|move|archive|send ...
   vic outlook calendar list|add ...    calendar window and new events; see: vic outlook help
+  vic clawbot login|status|logout    connect VicBot to WeChat ClawBot by QR; no public URL needed
+  vic clawbot allow <user id>        allow one WeChat user after their /id reply
   vic service print [--platform linux|macos|windows] [--out file]
                                      print a service unit/plist/task; registers nothing
   vic service install [--platform p] [--out file] [--yes] [--force-platform]
@@ -1311,6 +1376,33 @@ async function main(argv: string[]): Promise<void> {
       const r = await call<{ text?: string }>(`/v1/browser/${setting}`, { ...browserBody(setting, rest.slice(2)), taskId: id });
       console.log(r.text ?? "(done)");
       return;
+    }
+    case "clawbot": {
+      const action = rest[0] ?? "status";
+      if (action === "login") {
+        if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"; usage: vic clawbot login`);
+        await clawbotLogin();
+        return;
+      }
+      if (action === "status") {
+        if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"; usage: vic clawbot status`);
+        clawbotStatus();
+        return;
+      }
+      if (action === "logout") {
+        if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"; usage: vic clawbot logout`);
+        clearWeixinBotSession();
+        console.log("ClawBot: local login removed; the daemon will stop polling within a few seconds.");
+        return;
+      }
+      if (action === "allow") {
+        const id = rest[1];
+        if (!id || rest.length > 2) throw new Error("usage: vic clawbot allow <user id>");
+        const session = addWeixinBotUser(id);
+        console.log(`ClawBot: allowed ${id}; ${session.users.length} local user(s) now.`);
+        return;
+      }
+      throw new Error(`unknown clawbot command "${action}"; try login, status, logout or allow <user id>`);
     }
     case "service": {
       const sub = rest[0] ?? "print";

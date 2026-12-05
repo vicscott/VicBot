@@ -109,7 +109,7 @@ jobs:
           bun install
           ./node_modules/.bin/cap telemetry off || true
           ./node_modules/.bin/cap add android </dev/null
-          bun ../scripts/configure-mobile-native.ts
+          bun ../scripts/configure-mobile-native.ts android
       - name: Prepare Android release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -157,6 +157,12 @@ jobs:
           bun-version: 1.4.2
       - run: bun install --frozen-lockfile
       - run: bun run package:mobile:web
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.2"
+      # The native share target is added with the xcodeproj Ruby API. Use a runner Ruby whose
+      # gem path is on the default load path; the macOS system Ruby does not include user gems.
+      - run: gem install xcodeproj -v 1.27.0 --no-document
       - name: Generate and configure Capacitor iOS project
         working-directory: mobile
         env:
@@ -165,7 +171,7 @@ jobs:
           bun install
           ./node_modules/.bin/cap telemetry off || true
           ./node_modules/.bin/cap add ios </dev/null
-          bun ../scripts/configure-mobile-native.ts
+          bun ../scripts/configure-mobile-native.ts ios
       - name: Build iOS IPA (unsigned for AltStore/SideStore/Sideloadly)
         working-directory: mobile/ios/App
         run: |

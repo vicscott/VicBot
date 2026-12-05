@@ -22,6 +22,8 @@ import { wechatConfigured } from "./wechat-config";
 import { startWechat } from "./wechat";
 import { wecomKfConfigured } from "./wecom-kf-config";
 import { startWecomKf } from "./wecom-kf";
+import { startWeixinBot } from "./weixin-bot";
+import { weixinBotConfigured } from "./weixin-bot-config";
 import { TRANSCRIPTION, TranscriptionError, transcribeRequest, transcriptionConfig } from "./transcribe";
 import { evidenceBibTeX, evidenceRIS } from "./bibliography";
 import { catalogEntry, installPack, marketView, previewPacks, refreshRemoteMarket, removePack, setPackEnabled } from "./market";
@@ -29,6 +31,8 @@ import { evidence, evidenceMarkdown, sourcesFor } from "./evidence";
 import { evidenceReadingCopy } from "./reading-copy";
 import { selectHarness } from "./engine/policy";
 import { liveUsage } from "./engine/budget";
+import { dailyCapSnapshot, reservedBudget } from "./engine/spend";
+import { canAutoResumePaused } from "./engine/pause";
 import { logEvent } from "./log";
 import { markRoute, openApiDocument } from "./openapi";
 import { pwaRoutes } from "./pwa";
@@ -50,7 +54,7 @@ import { runKeeper } from "./wake/keeper";
 import { deferWake } from "./wake/kick";
 import { deferMemoryEffects, ensureMemory, instructionsBody, memorySearchView, memoryView, runPendingMemoryEffects, setInstructions } from "./wake/memory";
 import { startTimers } from "./wake/timers";
-import { setDisabled } from "./harness/state";
+import { harnessSettings, setDisabled, setHarnessPreference, validHarnessId, type HarnessSettings } from "./harness/state";
 import { submitFeedback } from "./feedback";
 import { applyUpdate, blockedReason, checkForUpdate, lastUpdateStatus, offerUpdate, scheduleStartupUpdateCheck, setRestart, updateCheckEnabled } from "./update";
 import { buildTelemetryReport, setTelemetry, shouldAskTelemetry, telemetryStatus } from "./telemetry";
@@ -227,6 +231,8 @@ async function browserAction(req: Request & { params: Record<string, string> }, 
     return Response.json({ error: (err as Error).message }, { status: 400 });
   }
   const grant = grantFor(req.headers.get("x-vicbot-browser"));
+  const action = req.params.action ?? "";
+  let actor: Actor | null = null;
   let task;
   let runId: string | null = null;
   let act: boolean;
@@ -239,7 +245,7 @@ async function browserAction(req: Request & { params: Record<string, string> }, 
     act = grant.act;
     originKind = "grant";
   } else {
-    const actor = authenticate(req, server.requestIP(req)?.address ?? null);
+    actor = authenticate(req, server.requestIP(req)?.address ?? null);
     if (!actor) return Response.json({ error: "pair this device first" }, { status: 401 });
     if (actor.scope === "notify") return Response.json({ error: "needs a standard or full device" }, { status: 403 });
     const id = typeof input.taskId === "string" && input.taskId ? input.taskId : "";
@@ -250,7 +256,26 @@ async function browserAction(req: Request & { params: Record<string, string> }, 
     originKind = "device";
   }
   try {
-    return Response.json(await runBrowserAction({ action: req.params.action ?? "", input, task, runId, act, grant: grant ?? null, origin: originKind }));
+    const resumeCard = action === "resume" && actor && task.status === "waiting_input"
+      ? db().cards({ taskId: task.id, open: true }).find((card) => card.data?.browserHandoff)
+      : undefined;
+    if (input.cardId !== undefined && input.cardId !== resumeCard?.id) {
+      throw new BrowserError("this browser handoff card is no longer active");
+    }
+    const handoff = resumeCard ? browserView().sessions.find((session) => session.taskId === task.id)?.handoff : null;
+    if (handoff && String(handoff.requestedAt) !== resumeCard?.data?.browserHandoff) {
+      throw new BrowserError("the browser is waiting at a different step");
+    }
+    const result = resumeCard && !handoff
+      ? { ok: true, action, text: "The browser handoff expired. The task will reopen the page and check its state.", url: null, title: null, refs: 0, truncated: false, handoff: null }
+      : await runBrowserAction({ action, input, task, runId, act, grant: grant ?? null, origin: originKind });
+    if (resumeCard && actor && db().task(task.id)?.status === "waiting_input" && db().card(resumeCard.id)?.status === "open") {
+      const text = handoff
+        ? "The person completed the manual browser step. Inspect the page to verify the result before continuing."
+        : "The browser session expired. Reopen the page and check its state before continuing. Do not assume the manual step succeeded.";
+      answerCard(resumeCard.id, "resume-browser", text, actor);
+    }
+    return Response.json(result);
   } catch (err) {
     return Response.json({ error: (err as Error).message }, { status: err instanceof BrowserError ? 400 : 500 });
   }
@@ -299,12 +324,20 @@ function askTelemetry(): void {
 }
 
 async function toggleHarness(id: string, disabled: boolean, actor: Actor) {
-  if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(id)) throw new Error("invalid harness id");
+  if (!validHarnessId(id)) throw new Error("invalid harness id");
   const state = setDisabled(id, disabled);
   db().ledger({ taskId: null, runId: null, action: disabled ? "harness.disable" : "harness.enable", initiator: "person", device: actor.device, detail: { id } });
   const r = await refreshHarnesses("person", actor.device);
   const view = harnessView();
   return { id, disabled: state.disabled, added: r.added, removed: r.removed, pending: r.pending.map((p) => p.id), harness: view, harnesses: view, mapping: harnessMapping() };
+}
+
+function harnessSettingsView(): HarnessSettings {
+  try {
+    return harnessSettings();
+  } catch (err) {
+    throw new HttpError(500, `could not read harness settings: ${(err as Error).message}`);
+  }
 }
 
 function harnessMapping() {
@@ -329,7 +362,7 @@ function meta(actor: Actor) {
         maxFiles: ATTACHMENTS.maxFilesPerMessage,
         maxPerTask: ATTACHMENTS.maxFilesPerTask,
         maxFileBytes: ATTACHMENTS.maxFileBytes,
-        accepted: [".pdf", ".md", ".markdown", ".txt", ".csv", ".json"],
+        accepted: [".pdf", ".md", ".markdown", ".txt", ".csv", ".json", ".zip"],
       },
       usage: true,
       decisions: true,
@@ -353,6 +386,7 @@ function meta(actor: Actor) {
     telegram: telegramReady(),
     wechat: wechatConfigured(),
     wecomKf: wecomKfConfigured(),
+    weixinBot: weixinBotConfigured(),
     market: (() => {
       const installs = db().marketInstalls();
       return { installed: installs.length, enabled: installs.filter((i) => i.enabled).length };
@@ -365,6 +399,7 @@ function taskDetail(id: string) {
   const task = store.task(id);
   if (!task) throw new HttpError(404, "no such task");
   const runs = store.runs(id);
+  const cards = store.cards({ taskId: id });
   return {
     task,
     runs,
@@ -373,11 +408,23 @@ function taskDetail(id: string) {
     events: store.events(id),
     checks: store.checks(id),
     notes: store.notes(id),
-    cards: store.cards({ taskId: id }),
+    cards,
     sessions: store.sessions(id),
     children: store.children(id),
     parent: task.parentId ? store.task(task.parentId) : null,
     ledger: store.ledgerRows(id, 100),
+    /** Machine-readable pause state plus the two no-model actions a client can offer. */
+    pause: task.pause
+      ? {
+          ...task.pause,
+          canResumeNow: canAutoResumePaused(task),
+          retryCard: cards.find((card) => card.status === "open" && (card.kind === "blocked" || card.kind === "budget")) ?? null,
+        }
+      : null,
+    spend: {
+      dailyCap: dailyCapSnapshot(),
+      rootReserved: reservedBudget(task.rootId),
+    },
   };
 }
 
@@ -472,9 +519,12 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
       result = setSnapshot(str(b.taskId, "taskId"), b.enabled, actor);
       break;
     }
-    case "answer":
-      result = answerCard(str(b.cardId, "cardId"), typeof b.option === "string" && b.option ? b.option : null, typeof b.text === "string" ? b.text : null, actor);
+    case "answer": {
+      const cardId = str(b.cardId, "cardId");
+      if (db().card(cardId)?.data?.browserHandoff) throw new HttpError(400, "resume this handoff through the browser action");
+      result = answerCard(cardId, typeof b.option === "string" && b.option ? b.option : null, typeof b.text === "string" ? b.text : null, actor);
       break;
+    }
     case "decision-add":
       needWrite();
       result = addDecision({ title: str(b.title, "title"), detail: typeof b.detail === "string" ? b.detail : "", options: decisionOptions(b.options) }, actor);
@@ -660,6 +710,28 @@ export function routes(): Record<string, unknown> {
         const view = harnessView();
         return { reloadedAt: Date.now(), harness: view, harnesses: view, mapping: harnessMapping() };
       }, { scope: "full" }),
+    },
+    "/v1/harness/settings": {
+      GET: api(() => harnessSettingsView()),
+      PUT: api(
+        async (req) => {
+          const b = await body(req);
+          const route = opt<Route>(b.route, ROUTES, "route");
+          if (!route) throw new Error("missing route");
+          const effort = opt<Effort>(b.effort, EFFORTS, "effort");
+          if (!effort) throw new Error("missing effort");
+          if (!Object.hasOwn(b, "id")) throw new Error("missing id");
+          const id = b.id === null ? null : str(b.id, "id");
+          if (id !== null && !validHarnessId(id)) throw new Error("invalid harness id");
+          try {
+            const state = setHarnessPreference(route, effort, id);
+            return { disabled: state.disabled, preferred: state.preferred };
+          } catch (err) {
+            throw new HttpError(500, `could not update harness settings: ${(err as Error).message}`);
+          }
+        },
+        { scope: "full" },
+      ),
     },
     /**
      * Stop or start loading one harness by id, built-ins included, and hot-reload. Enabling a user
@@ -1172,10 +1244,11 @@ export async function serve() {
   let telegram: { stop(): void } | null = null;
   let wechat: { stop(): void } | null = null;
   let wecomKf: { stop(): void } | null = null;
+  let weixinBot: { stop(): void } | null = null;
   let stopUpdateCheck: (() => void) | null = null;
   // Handlers go in before the first await: harness probes are third-party commands and can hang, and a
   // stop during startup must still release the lock and exit 0.
-  installLifecycle({ server: { stop: (force) => server?.stop(force) }, lock, services: [() => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), () => wechat?.stop(), () => wecomKf?.stop(), () => closeBrowsers()] });
+  installLifecycle({ server: { stop: (force) => server?.stop(force) }, lock, services: [() => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), () => wechat?.stop(), () => wecomKf?.stop(), () => weixinBot?.stop(), () => closeBrowsers()] });
   try {
     ensureMemory();
     // Repair memory writes that committed with an accepted message but were never materialized.
@@ -1222,6 +1295,7 @@ export async function serve() {
     telegram = startTelegram();
     wechat = startWechat();
     wecomKf = startWecomKf();
+    weixinBot = startWeixinBot();
     stopUpdateCheck = scheduleStartupUpdateCheck();
     console.log(`VicBot ${VERSION} on ${server.url}`);
     for (const h of found) console.log(`  ${h.available ? "✓" : "✗"} ${h.manifest.id}${h.version ? ` (${h.version})` : ""}${h.problem ? ` — ${h.problem}` : ""}`);

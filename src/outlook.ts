@@ -17,6 +17,9 @@ export const OUTLOOK = {
   maxMessageChars: 200_000,
   maxSubjectChars: 255,
   maxRecipients: 50,
+  maxBatchItems: 25,
+  maxSearchChars: 200,
+  maxFolders: 100,
   requestTimeoutMs: 30_000,
 };
 
@@ -78,6 +81,16 @@ export interface OutlookMailDetail extends OutlookMail {
   cc: string[];
   body: string;
   bodyTruncated: boolean;
+}
+
+export interface OutlookMailFolder {
+  id: string;
+  displayName: string;
+  parentFolderId: string | null;
+  wellKnownName: string | null;
+  childFolderCount: number;
+  totalItemCount: number;
+  unreadItemCount: number;
 }
 
 export interface OutlookEvent {
@@ -522,6 +535,10 @@ function numBool(value: unknown): boolean {
   return value === true;
 }
 
+function numInt(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+}
+
 function htmlToText(html: string): string {
   return html
     .replace(/<(script|style|head)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
@@ -542,6 +559,7 @@ function htmlToText(html: string): string {
 
 interface GraphMessage {
   id?: unknown;
+  parentFolderId?: unknown;
   subject?: unknown;
   from?: GraphAddress;
   toRecipients?: unknown;
@@ -573,6 +591,43 @@ function message(raw: GraphMessage, detail = false): OutlookMail | OutlookMailDe
   return { ...base, cc: addresses(raw.ccRecipients), body: body.text, bodyTruncated: body.truncated };
 }
 
+const GRAPH_ID = /^[A-Za-z0-9+/=_-]{1,4096}$/;
+
+function graphId(value: string, label: string): string {
+  const id = value.trim();
+  if (!GRAPH_ID.test(id)) throw new OutlookError(400, `${label} looks invalid`);
+  return id;
+}
+
+function mailIds(values: string[]): string[] {
+  if (!Array.isArray(values) || !values.length) throw new OutlookError(400, "at least one message id is required");
+  const ids = [...new Set(values.map((value) => graphId(value, "message id")))];
+  if (ids.length > OUTLOOK.maxBatchItems) throw new OutlookError(400, `at most ${OUTLOOK.maxBatchItems} messages can be changed at once`);
+  return ids;
+}
+
+interface GraphFolder {
+  id?: unknown;
+  displayName?: unknown;
+  parentFolderId?: unknown;
+  wellKnownName?: unknown;
+  childFolderCount?: unknown;
+  totalItemCount?: unknown;
+  unreadItemCount?: unknown;
+}
+
+function folder(raw: GraphFolder): OutlookMailFolder {
+  return {
+    id: str(raw.id) ?? "",
+    displayName: str(raw.displayName) ?? "(unnamed folder)",
+    parentFolderId: str(raw.parentFolderId),
+    wellKnownName: str(raw.wellKnownName),
+    childFolderCount: numInt(raw.childFolderCount),
+    totalItemCount: numInt(raw.totalItemCount),
+    unreadItemCount: numInt(raw.unreadItemCount),
+  };
+}
+
 export async function outlookAccount(cfg: OutlookConfig, deps: OutlookDeps = {}): Promise<OutlookAccount> {
   const raw = await graphJson<Record<string, unknown>>(cfg, "/me", {}, undefined, deps);
   return {
@@ -585,25 +640,86 @@ export async function outlookAccount(cfg: OutlookConfig, deps: OutlookDeps = {})
 
 export async function listOutlookMail(
   cfg: OutlookConfig,
-  opts: { limit?: number; unread?: boolean } = {},
+  opts: { limit?: number; unread?: boolean; folder?: string } = {},
   deps: OutlookDeps = {},
 ): Promise<OutlookMail[]> {
   const limit = Math.max(1, Math.min(50, Number.isInteger(opts.limit) ? opts.limit! : 20));
+  const folderId = opts.folder ? graphId(opts.folder, "folder id") : "inbox";
   const query: Record<string, string> = {
     $top: String(limit),
     $orderby: "receivedDateTime desc",
     $select: "id,subject,from,toRecipients,receivedDateTime,isRead,hasAttachments,bodyPreview,webLink",
   };
   if (opts.unread) query.$filter = "isRead eq false";
-  const data = await graphJson<{ value?: GraphMessage[] }>(cfg, "/me/mailFolders/inbox/messages", {}, query, deps);
+  const data = await graphJson<{ value?: GraphMessage[] }>(cfg, `/me/mailFolders/${encodeURIComponent(folderId)}/messages`, {}, query, deps);
   return (data.value ?? []).flatMap((m) => {
     const row = message(m) as OutlookMail;
     return row.id ? [row] : [];
   });
 }
 
+function searchPhrase(raw: string): string {
+  const query = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!query) throw new OutlookError(400, "a search query is required");
+  if (query.length > OUTLOOK.maxSearchChars) throw new OutlookError(400, `a search query is limited to ${OUTLOOK.maxSearchChars} characters`);
+  return `"${query.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+/**
+ * KQL-style mailbox search. Search results cannot be combined with $orderby, so Graph's default
+ * sent-date order is preserved. A folder narrows the endpoint; otherwise the search covers the
+ * whole mailbox.
+ */
+export async function searchOutlookMail(
+  cfg: OutlookConfig,
+  opts: { query: string; folder?: string; limit?: number },
+  deps: OutlookDeps = {},
+): Promise<OutlookMail[]> {
+  const query = searchPhrase(opts.query);
+  const folderId = opts.folder ? graphId(opts.folder, "folder id") : null;
+  const limit = Math.max(1, Math.min(50, Number.isInteger(opts.limit) ? opts.limit! : 20));
+  const data = await graphJson<{ value?: GraphMessage[] }>(
+    cfg,
+    folderId ? `/me/mailFolders/${encodeURIComponent(folderId)}/messages` : "/me/messages",
+    {},
+    {
+      $search: query,
+      $top: String(limit),
+      $select: "id,subject,from,toRecipients,receivedDateTime,isRead,hasAttachments,bodyPreview,webLink",
+    },
+    deps,
+  );
+  return (data.value ?? []).flatMap((m) => {
+    const row = message(m) as OutlookMail;
+    return row.id ? [row] : [];
+  });
+}
+
+export async function listOutlookMailFolders(
+  cfg: OutlookConfig,
+  opts: { under?: string; limit?: number } = {},
+  deps: OutlookDeps = {},
+): Promise<OutlookMailFolder[]> {
+  const parent = opts.under ? graphId(opts.under, "folder id") : null;
+  const limit = Math.max(1, Math.min(OUTLOOK.maxFolders, Number.isInteger(opts.limit) ? opts.limit! : OUTLOOK.maxFolders));
+  const data = await graphJson<{ value?: GraphFolder[] }>(
+    cfg,
+    parent ? `/me/mailFolders/${encodeURIComponent(parent)}/childFolders` : "/me/mailFolders",
+    {},
+    {
+      $top: String(limit),
+      $select: "id,displayName,parentFolderId,wellKnownName,childFolderCount,totalItemCount,unreadItemCount",
+    },
+    deps,
+  );
+  return (data.value ?? []).flatMap((item) => {
+    const row = folder(item);
+    return row.id ? [row] : [];
+  });
+}
+
 export async function readOutlookMail(cfg: OutlookConfig, id: string, deps: OutlookDeps = {}): Promise<OutlookMailDetail> {
-  if (!/^[A-Za-z0-9+/=_-]{1,4096}$/.test(id)) throw new OutlookError(400, "message id looks invalid");
+  id = graphId(id, "message id");
   const raw = await graphJson<GraphMessage>(
     cfg,
     `/me/messages/${encodeURIComponent(id)}`,
@@ -612,6 +728,93 @@ export async function readOutlookMail(cfg: OutlookConfig, id: string, deps: Outl
     deps,
   );
   return message(raw, true) as OutlookMailDetail;
+}
+
+export type OutlookMailChangeAction = "read" | "unread" | "move" | "archive";
+
+export interface OutlookMailChangeResult {
+  id: string;
+  ok: boolean;
+  isRead?: boolean;
+  folderId?: string | null;
+  error?: string;
+}
+
+export interface OutlookMailChangeBatch {
+  action: OutlookMailChangeAction;
+  completed: number;
+  failed: number;
+  results: OutlookMailChangeResult[];
+}
+
+async function changeBatch(
+  action: OutlookMailChangeAction,
+  values: string[],
+  change: (id: string) => Promise<Omit<OutlookMailChangeResult, "id" | "ok">>,
+): Promise<OutlookMailChangeBatch> {
+  const ids = mailIds(values);
+  const results: OutlookMailChangeResult[] = [];
+  for (const id of ids) {
+    try {
+      results.push({ id, ok: true, ...(await change(id)) });
+    } catch (err) {
+      results.push({ id, ok: false, error: safeOutlookError(err) });
+    }
+  }
+  const completed = results.filter((result) => result.ok).length;
+  return { action, completed, failed: results.length - completed, results };
+}
+
+export async function setOutlookMailRead(
+  cfg: OutlookConfig,
+  ids: string[],
+  read: boolean,
+  deps: OutlookDeps = {},
+): Promise<OutlookMailChangeBatch> {
+  return changeBatch(read ? "read" : "unread", ids, async (id) => {
+    const raw = await graphJson<GraphMessage>(
+      cfg,
+      `/me/messages/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify({ isRead: read }) },
+      undefined,
+      deps,
+    );
+    return { isRead: typeof raw.isRead === "boolean" ? raw.isRead : read };
+  });
+}
+
+async function moveMessages(
+  cfg: OutlookConfig,
+  ids: string[],
+  destinationId: string,
+  action: "move" | "archive",
+  deps: OutlookDeps,
+): Promise<OutlookMailChangeBatch> {
+  const destination = graphId(destinationId, "destination folder id");
+  return changeBatch(action, ids, async (id) => {
+    const raw = await graphJson<GraphMessage>(
+      cfg,
+      `/me/messages/${encodeURIComponent(id)}/move`,
+      { method: "POST", body: JSON.stringify({ destinationId: destination }) },
+      undefined,
+      deps,
+    );
+    return { folderId: str(raw.parentFolderId) ?? destination };
+  });
+}
+
+export async function moveOutlookMail(
+  cfg: OutlookConfig,
+  ids: string[],
+  destinationId: string,
+  deps: OutlookDeps = {},
+): Promise<OutlookMailChangeBatch> {
+  return moveMessages(cfg, ids, destinationId, "move", deps);
+}
+
+/** Archive is a move to the well-known archive folder; it does not permanently delete mail. */
+export async function archiveOutlookMail(cfg: OutlookConfig, ids: string[], deps: OutlookDeps = {}): Promise<OutlookMailChangeBatch> {
+  return moveMessages(cfg, ids, "archive", "archive", deps);
 }
 
 export interface SendMailInput {

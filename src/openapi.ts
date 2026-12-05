@@ -196,13 +196,19 @@ const schemas: Record<string, unknown> = {
       telegram: boolean(),
       wechat: boolean(),
       wecomKf: boolean(),
+      weixinBot: boolean(),
       market: closedObject({ installed: integer(), enabled: integer() }, ["installed", "enabled"]),
     },
-    ["version", "you", "harness", "mapping", "bounds", "limits", "threshold", "capabilities", "telegram", "wechat", "market"],
+    ["version", "you", "harness", "mapping", "bounds", "limits", "threshold", "capabilities", "telegram", "wechat", "wecomKf", "weixinBot", "market"],
   ),
+  BrowserHandoff: closedObject(
+    { reason: ref("BrowserHandoffReason"), requestedAt: integer(), url: string("Page origin and path, with query and fragment omitted."), title: string() },
+    ["reason", "requestedAt", "url", "title"],
+  ),
+  BrowserHandoffReason: { type: "string", enum: ["sign-in", "mfa", "consent", "captcha", "review", "other"] },
   BrowserSession: closedObject(
-    { taskId: string(), headful: boolean(), url: nullable({ type: "string" }), openedAt: integer(), lastUsed: integer() },
-    ["taskId", "headful", "url", "openedAt", "lastUsed"],
+    { taskId: string(), headful: boolean(), url: nullable({ type: "string" }), openedAt: integer(), lastUsed: integer(), handoff: nullable(ref("BrowserHandoff")) },
+    ["taskId", "headful", "url", "openedAt", "lastUsed", "handoff"],
     "One open browser, held by the daemon. Tokens and profile paths are not exposed.",
   ),
   BrowserView: closedObject(
@@ -219,8 +225,9 @@ const schemas: Record<string, unknown> = {
       title: nullable({ type: "string" }),
       refs: integer("Refs in the returned snapshot, e.g. e1…eN. They expire on the next snapshot or navigation."),
       truncated: boolean(),
+      handoff: nullable(ref("BrowserHandoff")),
     },
-    ["ok", "action", "text", "url", "title", "refs", "truncated"],
+    ["ok", "action", "text", "url", "title", "refs", "truncated", "handoff"],
   ),
   BrowserActionInput: object(
     {
@@ -234,6 +241,8 @@ const schemas: Record<string, unknown> = {
       name: string("For screenshot: a short file name."),
       fullPage: boolean(),
       index: integer("For switch: a page index from status."),
+      reason: ref("BrowserHandoffReason"),
+      cardId: string("For paired resume: the handoff card being confirmed."),
     },
     [],
     "One browser action. Only the fields the named action needs are read.",
@@ -256,6 +265,7 @@ const schemas: Record<string, unknown> = {
       role: ref("Role"),
       status: ref("Status"),
       statusReason: nullable({ type: "string" }),
+      pause: { oneOf: [ref("TaskPause"), { type: "null" }] },
       rootId: string(),
       parentId: nullable({ type: "string" }),
       depth: integer(),
@@ -321,6 +331,19 @@ const schemas: Record<string, unknown> = {
       "createdAt",
       "updatedAt",
     ],
+  ),
+  TaskPause: closedObject(
+    {
+      source: { type: "string", enum: ["daily-cap", "harness", "review", "budget", "quota", "auth", "usage", "approval", "browser"] },
+      checkpoint: { type: "string", enum: ["route", "work", "synthesize", "verify", "discussion"] },
+      reason: string(),
+      autoResume: boolean(),
+      retryAt: { oneOf: [integer(), { type: "null" }] },
+      nextCheckAt: { oneOf: [integer(), { type: "null" }] },
+      resumeEvent: closedObject({ kind: { type: "string", enum: ["start", "verify", "child", "continue"] }, payload: { type: "object", additionalProperties: true } }, ["kind"]),
+      createdAt: integer(),
+    },
+    ["source", "checkpoint", "reason", "autoResume", "retryAt", "nextCheckAt", "resumeEvent", "createdAt"],
   ),
   SnapshotChange: closedObject({ path: string(), kind: { type: "string", enum: ["added", "modified", "deleted"] }, detail: { type: "string", enum: ["content", "mode", "type", "target"] } }, ["path", "kind"]),
   SnapshotChanges: closedObject(
@@ -415,9 +438,15 @@ const schemas: Record<string, unknown> = {
   Check: {
     description: "One acceptance check. cmd, test and human checks are host actions; citations, retrieval and support inspect the answer or fetch cited pages.",
     oneOf: [
-      closedObject({ id: string(), kind: { const: "cmd" }, cmd: string(), timeoutSec: integer() }, ["id", "kind", "cmd"]),
-      closedObject({ id: string(), kind: { const: "test" }, cmd: string(), timeoutSec: integer() }, ["id", "kind", "cmd"]),
-      closedObject({ id: string(), kind: { const: "file" }, path: string(), contains: string() }, ["id", "kind", "path"]),
+      closedObject({ id: string(), kind: { const: "cmd" }, cmd: string(), timeoutSec: integer(), expectExit: integer("The required exit code; defaults to 0."), readonly: boolean("When true, the command must not change a declared artifact; a preview/dry-run check.") }, ["id", "kind", "cmd"]),
+      closedObject({ id: string(), kind: { const: "test" }, cmd: string(), timeoutSec: integer(), expectExit: integer("The required exit code; defaults to 0."), readonly: boolean("When true, the command must not change a declared artifact; a preview/dry-run check.") }, ["id", "kind", "cmd"]),
+      closedObject({ id: string(), kind: { const: "file" }, path: string(), contains: string(), sha256: string("When set, the file must have this SHA-256.") }, ["id", "kind", "path"]),
+      closedObject({ id: string(), kind: { const: "artifact" }, path: string(), sha256: string("When set, the artifact must have this SHA-256."), minBytes: integer() }, ["id", "kind", "path"]),
+      closedObject({
+        id: string(), kind: { const: "table" }, path: string(), rows: integer("Expected data rows, excluding the header."),
+        unique: { type: "object", additionalProperties: { type: "integer" }, description: "Column name → expected number of distinct non-empty values." },
+        required: arr(string()), delimiter: string("A single character, or \"tab\"."),
+      }, ["id", "kind", "path"]),
       closedObject({ id: string(), kind: { const: "citations" }, minCoverage: number(), allowEmpty: boolean() }, ["id", "kind", "minCoverage"]),
       closedObject({ id: string(), kind: { const: "retrieval" }, minCoverage: number(), maxPages: integer() }, ["id", "kind", "minCoverage"]),
       closedObject({ id: string(), kind: { const: "support" }, minSupport: number(), maxClaims: integer(), maxPages: integer(), allowEmpty: boolean() }, ["id", "kind", "minSupport"]),
@@ -434,6 +463,16 @@ const schemas: Record<string, unknown> = {
       route: ref("Route"),
       findings: arr(closedObject({ title: string(), severity: string(), evidence: string() }, ["title", "severity", "evidence"])),
       plan: arr(object({ key: string(), goal: string(), route: ref("Route"), effort: ref("Effort") }, ["key", "goal", "route", "effort"])),
+      cast: closedObject({
+        question: string(), participants: arr(ref("DiscussionParticipant")), maxRounds: integer(), budget: ref("DiscussionBudget"),
+      }, ["participants"]),
+      discussionMessage: closedObject({
+        to: nullable(string()), act: { enum: ["claim", "question", "answer", "objection", "position"] },
+        text: string(), cites: arr(string()), replyTo: string(), blocking: boolean(),
+      }, ["act", "text"]),
+      roundSummary: closedObject({
+        summary: string(), positions: { type: "object", additionalProperties: string() }, unresolvedObjections: arr(string()),
+      }, ["summary"]),
       keywords: arr(string("Bounded local topic terms for conversation framing; not instructions.")),
       policy: string(),
     },
@@ -460,6 +499,7 @@ const schemas: Record<string, unknown> = {
       model: string("The model the harness reported in its usage messages; absent when it did not say."),
       reservedCostUsd: number("The dollar ceiling this run was admitted with; absent on runs from before the daily guard."),
       harnessStarted: boolean("False when a capture was cancelled or failed before the harness started; absent on legacy runs."),
+      billedAt: integer("When this run's usage was charged to its root task; a crash before this marker is reconciled once at boot."),
       templateRole: ref("Role"),
       templateVersion: integer(),
       templateHash: string(),
@@ -511,6 +551,25 @@ const schemas: Record<string, unknown> = {
     },
     ["id", "taskId", "harness", "nativeId", "cwd", "state", "lostReason", "createdAt", "usedAt"],
   ),
+  DiscussionParticipant: closedObject({
+    key: string(), role: string(), covers: arr(string()), harness: string(),
+    brief: closedObject({
+      goal: string(), done_when: string(), constraints: arr(string()), artifacts: arr(string()), tried: arr(string()), open_questions: arr(string()), browser: boolean(),
+    }, ["goal", "done_when", "constraints", "artifacts", "tried", "open_questions"]),
+  }, ["key", "role", "brief", "covers", "harness"]),
+  DiscussionBudget: closedObject({ minutes: number(), cost: number() }, []),
+  DiscussionRoundRecord: closedObject({
+    round: integer(), summary: string(), changed: boolean(), positions: { type: "object", additionalProperties: string() },
+    unresolvedObjections: arr(string()), minutes: number(), cost: number(), at: integer(),
+  }, ["round", "summary", "changed", "positions", "unresolvedObjections", "minutes", "cost", "at"]),
+  DiscussionSwap: closedObject({
+    round: integer(), from: nullable(string()), to: nullable(string()), fromHarness: nullable(string()), toHarness: nullable(string()),
+    fromRole: nullable(string()), toRole: nullable(string()), reason: string(), at: integer(),
+  }, ["round", "from", "to", "fromHarness", "toHarness", "fromRole", "toRole", "reason", "at"]),
+  DiscussionEndingRecord: closedObject({
+    ending: { enum: ["settled", "budget", "deadlock", "blocking"] }, reason: string(), unresolvedObjections: arr(string()),
+    split: arr(closedObject({ participant: string(), position: string() }, ["participant", "position"])), at: integer(),
+  }, ["ending", "reason", "unresolvedObjections", "at"]),
   VEvent: {
     description: "A recorded task event. Unknown kinds must be ignored by clients.",
     oneOf: [
@@ -528,9 +587,23 @@ const schemas: Record<string, unknown> = {
       closedObject({ kind: { const: "limit" }, reason: { type: "string", enum: ["budget", "cost", "loop", "time", "usage", "auth", "quota"] }, text: string() }, ["kind", "reason", "text"]),
       closedObject({ kind: { const: "verdict" }, decision: ref("Decision"), reason: string(), source: ref("VerdictSource") }, ["kind", "decision", "reason", "source"]),
       closedObject({ kind: { const: "keywords" }, terms: arr(string()), source: { type: "string", enum: ["worker", "chair"] } }, ["kind", "terms", "source"]),
-      closedObject({ kind: { const: "check" }, checkId: string(), check: { type: "string", enum: ["cmd", "test", "file", "citations", "retrieval", "support", "judge", "human"] }, ok: boolean(), detail: string() }, ["kind", "checkId", "check", "ok", "detail"]),
+      closedObject({ kind: { const: "check" }, checkId: string(), check: { type: "string", enum: ["cmd", "test", "file", "artifact", "table", "citations", "retrieval", "support", "judge", "human"] }, ok: boolean(), detail: string(), receipt: { type: "object", additionalProperties: true } }, ["kind", "checkId", "check", "ok", "detail"]),
+      closedObject({ kind: { const: "artifacts" }, artifacts: arr(closedObject({ path: string(), exists: boolean(), sha256: nullable({ type: "string" }), bytes: nullable({ type: "integer" }) }, ["path", "exists", "sha256", "bytes"])) }, ["kind", "artifacts"]),
       closedObject({ kind: { const: "handoff" }, phase: { type: "string", enum: ["asked", "accepted", "failed"] }, route: ref("Route"), taskId: string(), reason: string() }, ["kind", "phase", "reason"]),
       closedObject({ kind: { const: "steer" }, noteId: string(), text: string(), phase: { type: "string", enum: ["queued", "read", "withdrawn"] } }, ["kind", "noteId", "text", "phase"]),
+      closedObject({
+        kind: { const: "claim" }, discussionId: string(), id: string(), round: integer(), from: string(), to: nullable(string()),
+        act: { enum: ["claim", "question", "answer", "objection", "position"] }, text: string(), cites: arr(string()), replyTo: string(), blocking: boolean(), at: integer(),
+      }, ["kind", "discussionId", "id", "round", "from", "to", "act", "text", "cites", "at"]),
+      closedObject({
+        kind: { const: "discussion" }, phase: { const: "opened" }, discussionId: string(), taskId: string(), question: string(),
+        cast: arr(ref("DiscussionParticipant")), maxRounds: integer(), budget: ref("DiscussionBudget"), at: integer(),
+      }, ["kind", "phase", "discussionId", "taskId", "question", "cast", "maxRounds", "budget", "at"]),
+      closedObject({ kind: { const: "discussion" }, phase: { const: "round" }, discussionId: string(), record: ref("DiscussionRoundRecord") }, ["kind", "phase", "discussionId", "record"]),
+      closedObject({
+        kind: { const: "discussion" }, phase: { const: "renewed" }, discussionId: string(), cast: arr(ref("DiscussionParticipant")), renewals: integer(), swaps: arr(ref("DiscussionSwap")), at: integer(),
+      }, ["kind", "phase", "discussionId", "cast", "renewals", "swaps", "at"]),
+      closedObject({ kind: { const: "discussion" }, phase: { const: "ended" }, discussionId: string(), ending: ref("DiscussionEndingRecord") }, ["kind", "phase", "discussionId", "ending"]),
       closedObject({ kind: { const: "status" }, from: ref("Status"), to: ref("Status"), reason: string() }, ["kind", "from", "to"]),
       closedObject({ kind: { const: "context" }, promptKind: ref("PromptKind"), chars: integer(), stableChars: integer(), cut: arr(string()) }, ["kind", "promptKind", "chars", "stableChars", "cut"]),
       closedObject({ kind: { const: "exit" }, code: nullable({ type: "integer" }) }, ["kind", "code"]),
@@ -546,11 +619,12 @@ const schemas: Record<string, unknown> = {
       taskId: string(),
       runId: nullable({ type: "string" }),
       checkId: string(),
-      kind: { type: "string", enum: ["cmd", "test", "file", "citations", "retrieval", "support", "judge", "human"] },
+      kind: { type: "string", enum: ["cmd", "test", "file", "artifact", "table", "citations", "retrieval", "support", "judge", "human"] },
       ok: boolean(),
       detail: string(),
       attempt: integer(),
       ts: integer(),
+      receipt: { type: "object", additionalProperties: true, description: "Command, exit code, duration, path, bytes and SHA-256 observed by this check." },
     },
     ["id", "taskId", "runId", "checkId", "kind", "ok", "detail", "attempt", "ts"],
   ),
@@ -1533,6 +1607,28 @@ const schemas: Record<string, unknown> = {
     description:
       "The action's result. say/reframe may return {task?, note?, row?}; route/cancel/contract/trust/snapshot return the affected task or note; answer returns the answered card; decision actions return queue rows; preview returns Preview; profile returns {text}; keeper returns a report of archived tasks, contradictions, tuning work and the self-review task (or why none started).",
   },
+  HarnessSettings: closedObject(
+    {
+      disabled: arr(string("Harness ids that are not loaded until enabled again, including ids whose manifest is no longer installed.")),
+      preferred: {
+        type: "object",
+        description: "Sparse worker preferences keyed by the existing `route/effort` mapping format. A missing slot uses the manifest order.",
+        propertyNames: { type: "string", pattern: "^(?:explore|build|operate)/(?:quick|standard|deep)$" },
+        additionalProperties: string("The preferred harness id for this worker slot."),
+      },
+    },
+    ["disabled", "preferred"],
+    "Execution-engine settings. Preferences affect workers only; reviewers and chairs keep their separate role selection.",
+  ),
+  HarnessPreferenceInput: closedObject(
+    {
+      route: ref("Route"),
+      effort: ref("Effort"),
+      id: nullable(string("A harness id, or null to remove this slot's override and use its default selection.")),
+    },
+    ["route", "effort", "id"],
+    "One worker route/effort override.",
+  ),
   HarnessReload: closedObject(
     {
       reloadedAt: integer(),
@@ -1741,11 +1837,11 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     summary: "Open browser sessions",
     description: "Lists the task sessions the daemon is holding. It never returns a grant token, a cookie or a profile path. A session survives between runs of the same task, so a sign-in is not repeated every turn.",
     tag: "browser",
-    response: ok("BrowserView", "The capability and its sessions.", { enabled: true, maxSessions: 3, sessions: [{ taskId: "t_0123456789", headful: false, url: "https://example.com/", openedAt: 1730000000000, lastUsed: 1730000001000 }] }),
+    response: ok("BrowserView", "The capability and its sessions.", { enabled: true, maxSessions: 3, sessions: [{ taskId: "t_0123456789", headful: false, url: "https://example.com/", openedAt: 1730000000000, lastUsed: 1730000001000, handoff: null }] }),
   },
   "POST /v1/browser/{action}": {
     summary: "Drive a task's browser",
-    description: "One action per call: open, snapshot, click, fill, select, press, wait, back, reload, screenshot, switch, status, close or reset. A harness sends the per-run `x-vicbot-browser` grant token that the daemon put in its environment; a paired device may instead send its bearer token and name a taskId in the body. The task's trust decides whether the session may act or only read. Every action is written to the task as a tool event, and a navigation is also recorded as a source. Only public http(s) URLs are allowed; local and private hosts are refused, and a navigation host is resolved before the page loads. A browser session keeps cookies for its own task only.",
+    description: "One action per call: open, snapshot, click, fill, select, press, wait, back, reload, screenshot, switch, status, handoff, resume, close or reset. A harness sends its per-run `x-vicbot-browser` grant. A paired device sends its bearer token and a taskId. During handoff the grant can only read status. A standard or full paired device can resume the browser and answer the task's handoff card. Task trust governs act versus read. Browser actions are recorded as tool events and navigation as sources. Sessions accept public http(s) URLs and store cookies per task.",
     tag: "browser",
     body: { schema: "BrowserActionInput", example: { taskId: "t_0123456789", url: "https://example.com/" } },
     response: ok("BrowserResult", "The action result and a fresh page snapshot where one applies.", {
@@ -1756,8 +1852,9 @@ export const OPERATIONS: Record<string, OperationSpec> = {
       title: "Example Domain",
       refs: 1,
       truncated: false,
+      handoff: null,
     }),
-    errors: [404],
+    errors: [400, 404],
   },
   "POST /v1/tasks/{id}/browser": {
     summary: "Enable or disable a task's browser",
@@ -1772,6 +1869,21 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     description: "Rebuilds the harness registry from manifests and publishes it atomically. The probes execute third-party commands with inherited credentials, so this needs full scope.",
     tag: "harness",
     response: ok("HarnessReload", "The refreshed registry and route mapping.", { reloadedAt: 1730000000000, harness: [], harnesses: [], mapping: {} }),
+  },
+  "GET /v1/harness/settings": {
+    summary: "Read execution-engine settings",
+    description: "Returns the disabled harness ids and the sparse worker preferences keyed by `route/effort` (for example, `explore/quick`). Missing preference slots use the normal manifest order. The disabled list includes ids whose plugins are currently absent so the UI can still offer to enable them. Paired devices may read this.",
+    tag: "harness",
+    response: ok("HarnessSettings", "Current disabled ids and explicit worker overrides.", { disabled: ["pi"], preferred: { "explore/standard": "codex" } }),
+    errors: [500],
+  },
+  "PUT /v1/harness/settings": {
+    summary: "Set or revert a worker preference",
+    description: "Sets the preferred engine for one worker route/effort slot, or removes that override when `id` is null. The choice is persisted atomically and applies to new worker selections only. An explicit @harness designation wins, reviewers and chairs keep their own selection, a preference that is disabled or unavailable falls back to the normal order, and a required web capability is honored when a web-capable harness is available. Full scope.",
+    tag: "harness",
+    body: { schema: "HarnessPreferenceInput", example: { route: "explore", effort: "standard", id: "codex" } },
+    response: ok("HarnessSettings", "The settings after the change.", { disabled: [], preferred: { "explore/standard": "codex", "explore/quick": "pi" } }),
+    errors: [500],
   },
   "POST /v1/harness/{id}/disable": {
     summary: "Stop loading a harness",
@@ -2157,7 +2269,7 @@ export const OPERATIONS: Record<string, OperationSpec> = {
   },
   "POST /v1/attachments": {
     summary: "Upload a file",
-    description: "Sends raw bytes, not JSON and not multipart. The file name is required in `x-vicbot-name` (URL-encoded accepted). PDFs are capped at 20 MiB; text formats at 2 MiB. The file is untrusted person input, never a source or evidence.",
+    description: "Send raw file bytes with the name in `x-vicbot-name` (URL encoding allowed). PDF and ZIP uploads are capped at 20 MiB and text formats at 2 MiB. ZIP uploads retain the archive and index bounded UTF-8 excerpts. Uploaded files are untrusted person input.",
     tag: "attachments",
     header: [
       { name: "x-vicbot-name", required: true, schema: { type: "string" }, description: "File name, URL-encoded if needed." },
@@ -2464,6 +2576,7 @@ const TAG_DESCRIPTIONS: Record<string, string> = {
   memory: "Long-term memory: the derived chunk index, its catalog and the exact recall a task receives. Read-only.",
   usage: "Recorded spend. Missing or unreported cost is labeled, never treated as zero.",
   browser: "The daemon-held browser: per-task sessions, a per-run grant and public-URL policy.",
+  harness: "Installed execution engines, enable/disable state, reloads and per-worker route/effort preferences.",
 };
 
 function components(): Record<string, unknown> {
@@ -2477,7 +2590,7 @@ function components(): Record<string, unknown> {
     413: "The file or request exceeds a size cap.",
     415: "The file type is not accepted, or a PDF/text file failed its content check.",
     429: "Another upload is in progress; one active upload and one waiter are allowed.",
-    500: "The daemon could not store the uploaded bytes.",
+    500: "The daemon could not read or write a required local store.",
     503: "The daemon is shutting down and this is a non-GET request.",
   };
   for (const [code, name] of Object.entries(RESPONSE_NAMES)) {

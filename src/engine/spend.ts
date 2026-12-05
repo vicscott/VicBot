@@ -1,56 +1,144 @@
 import type { Budget, DailyCapView, Effort, Task } from "../types";
 import { USAGE_RUN_LIMIT, dailyCapState } from "../usage";
-import { reserve } from "./budget";
+import { preflight, preflightNeed, preflightRound } from "./budget";
 
 export type AdmissionReason = "ok" | "task-budget" | "daily-cap" | "daily-cap-config";
 
 export interface Admission {
-  /** Null when the run must not start. Otherwise the task's budget, cost-clamped to the daily remainder. */
+  /** Unique ticket id. */
+  id: string;
+  /** Null when the run must not start. Otherwise the root share; normal admission may clamp cost to the day. */
   reserve: Budget | null;
   reason: AdmissionReason;
   /** A person-facing explanation, including what to do next. */
   detail: string;
   /**
-   * Releases this admission's in-process hold. Call it once the run row exists (its persisted
-   * `reservedCostUsd` takes over) or after the turn aborts before persisting a run. It is idempotent.
+   * Releases a ticket that has not become a run. Once `retain` succeeds this is a no-op, so a
+   * `finally` cannot accidentally drop a live run's reservation. It is idempotent.
    */
   release: () => void;
+  /**
+   * Transfers this ticket to a persisted run after `store.putRun(run)`. The root hold stays in place,
+   * while the host guard stops counting the in-memory cost (the row's `reservedCostUsd` now owns it).
+   * Call synchronously after the row write. Idempotent for the same run; false after release/settle.
+   */
+  retain: (runId: string) => boolean;
+  /**
+   * Ends the ticket after the run's usage has been charged to the root task (`used` includes it).
+   * For a retained run this is the only release point. Idempotent.
+   */
+  settle: () => void;
 }
 
-interface PendingHold {
-  cost: number;
-  taskId: string;
+interface Ticket {
+  id: string;
+  rootId: string;
+  owner: string;
+  reserve: Budget;
+  phase: "pending" | "claimed" | "retained";
+  runId: string | null;
+  batchId: string | null;
 }
 
 /**
- * Admissions can be minutes apart while a snapshot is captured, before the run row exists. This
- * synchronous ledger stops two such turns from each taking the same remaining daily allowance.
- * Every normal exit releases its ticket and `failOnEngineError` releases whatever a thrown turn left
- * behind. There is deliberately no time-based expiry: a capture can outlive any short TTL, and
- * dropping a live hold would let a second turn take the same allowance. A restart clears the map.
+ * One synchronous, per-process ledger covers every root task. A ticket reserves tool calls, minutes
+ * and dollars before a run row exists, then stays in the root ledger after `retain` until actual
+ * usage is charged. This closes both races:
+ *
+ * - two turns on one root cannot each reserve the same task allowance;
+ * - two turns cannot each spend the same host daily cost remainder while a snapshot is captured.
+ *
+ * Only pending or claimed tickets add to the host guard's in-memory cost. Once retained, the
+ * persisted running run's `reservedCostUsd` owns that cost, so the two sources are never added.
+ *
+ * There is deliberately no time-based expiry: a capture or harness can outlive any short TTL, and
+ * dropping a live hold would admit a second run against the same allowance. A process restart clears
+ * this map; persisted run rows still hold their dollar ceiling for the daily guard. Tool-call and
+ * minute ceilings are in-process only because no harness survives that restart.
  */
-const pending = new Map<string, PendingHold>();
+const tickets = new Map<string, Ticket>();
 let ticketSeq = 0;
+let batchSeq = 0;
 
-/** Releases every in-process hold a task owns. Safe when the task has none. */
+/**
+ * Force-releases every pending or retained ticket a task owns. Used for engine/lifecycle failure,
+ * where no later charge will arrive. Normal success must use the ticket's `settle` after charging.
+ */
 export function releaseAdmissionsFor(taskId: string): void {
-  for (const [id, hold] of pending) if (hold.taskId === taskId) pending.delete(id);
+  for (const [id, ticket] of tickets) if (ticket.owner === taskId) tickets.delete(id);
+}
+
+/** Force-release by persisted run id when the start closure is no longer available. */
+export function releaseAdmissionForRun(runId: string): void {
+  for (const [id, ticket] of tickets) if (ticket.runId === runId) tickets.delete(id);
+}
+
+/**
+ * Claim one not-yet-started share from a round. Ownership is `(batchId, owner)`; the owner should be
+ * the task id that will start. Claiming is single-use and returns null when the share is already
+ * claimed, retained or released. The returned ticket keeps the host's pending-cost hold until
+ * `retain(run.id)` transfers it to the persisted run.
+ */
+export function claimReservedAdmission(owner: string, batchId: string): Admission | null {
+  for (const ticket of tickets.values()) {
+    if (ticket.owner !== owner || ticket.batchId !== batchId || ticket.phase !== "pending") continue;
+    ticket.phase = "claimed";
+    return admissionHandle(ticket.id, ticket.reserve);
+  }
+  return null;
+}
+
+export function hasReservedAdmission(owner: string, batchId: string): boolean {
+  return [...tickets.values()].some((ticket) => ticket.owner === owner && ticket.batchId === batchId);
+}
+
+/**
+ * Release queued/claimed round shares that will never start because their task was cancelled.
+ * Retained run shares are deliberately untouched; those settle only after usage is charged (or are
+ * force-released by the engine-failure `releaseAdmissionsFor` path). Returns the number released.
+ */
+export function cancelReservedAdmission(owner: string, batchId?: string): number {
+  let released = 0;
+  for (const [id, ticket] of tickets) {
+    if (ticket.owner !== owner || (batchId !== undefined && ticket.batchId !== batchId)) continue;
+    if (ticket.phase === "retained") continue;
+    tickets.delete(id);
+    released += 1;
+  }
+  return released;
+}
+
+const zero = (): Budget => ({ toolCalls: 0, minutes: 0, cost: 0 });
+
+const add = (sum: Budget, held: Budget): Budget => ({
+  toolCalls: sum.toolCalls + held.toolCalls,
+  minutes: sum.minutes + held.minutes,
+  cost: sum.cost + held.cost,
+});
+
+/** All active reservations under one root, pending and retained. */
+export function reservedBudget(rootId: string): Budget {
+  let total = zero();
+  for (const ticket of tickets.values()) if (ticket.rootId === rootId) total = add(total, ticket.reserve);
+  return { ...total, cost: round4(total.cost) };
 }
 
 function pendingCost(): number {
   let total = 0;
-  for (const hold of pending.values()) total += hold.cost;
+  for (const ticket of tickets.values()) if (ticket.phase !== "retained") total += ticket.reserve.cost;
   return total;
 }
 
 /** Test-only: clears holds and the cached guard state. */
 export function resetAdmissionState(): void {
-  pending.clear();
+  tickets.clear();
   ticketSeq = 0;
+  batchSeq = 0;
   cached = null;
 }
 
 const round4 = (n: number): number => Math.round(n * 10000) / 10000;
+const floor4 = (n: number): number => Math.floor((n + Number.EPSILON) * 10000) / 10000;
 
 const money = (n: number): string => (n === 0 ? "$0" : n >= 1 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`);
 
@@ -81,6 +169,79 @@ export interface AdmissionOptions {
   limit?: number;
   /** The task that owns the in-process hold, so a thrown turn can release it. Defaults to the root. */
   owner?: string;
+  /** Room deliberately left for later runs, such as synthesis and review. */
+  holdBack?: Partial<Budget>;
+  /** Exact all-or-none share. When set, admission never clamps a dimension. */
+  requested?: Partial<Budget>;
+  /** Optional coordinator batch label for `claimReservedAdmission`. */
+  batchId?: string;
+}
+
+function admissionHandle(id: string, reserve: Budget): Admission {
+  return {
+    id,
+    reserve: { ...reserve },
+    reason: "ok",
+    detail: "",
+    release: () => {
+      const current = tickets.get(id);
+      if (current && current.phase !== "retained") tickets.delete(id);
+    },
+    retain: (runId: string) => {
+      const current = tickets.get(id);
+      if (!current) return false;
+      if (current.phase === "retained") return current.runId === runId;
+      current.phase = "retained";
+      current.runId = runId;
+      return true;
+    },
+    settle: () => {
+      tickets.delete(id);
+    },
+  };
+}
+
+function openAdmission(rootId: string, owner: string, reserve: Budget, batchId: string | null = null): Admission {
+  const id = `adm_${++ticketSeq}`;
+  const ticket: Ticket = { id, rootId, owner, reserve: { ...reserve }, phase: "pending", runId: null, batchId };
+  tickets.set(id, ticket);
+  return admissionHandle(id, reserve);
+}
+
+function deny(reason: AdmissionReason, detail: string): Admission {
+  return {
+    id: "",
+    reserve: null,
+    reason,
+    detail,
+    release: () => {},
+    retain: () => false,
+    settle: () => {},
+  };
+}
+
+const MIN_DAILY_SHARE = 0.0001;
+
+/** Strict exact-share admission used by rounds and short reviewer/discussion requests. */
+function admitExact(root: Task, requested: Partial<Budget>, opts: AdmissionOptions): Admission {
+  const taskPreflight = preflightNeed(root, requested, {
+    reserved: reservedBudget(root.id),
+    holdBack: opts.holdBack,
+  });
+  const taskReserve = taskPreflight.reserve;
+  if (!taskReserve) return deny("task-budget", taskPreflight.detail);
+
+  const cap = dailyCapState(opts.now ?? Date.now(), opts.limit ?? USAGE_RUN_LIMIT);
+  if (cap.problem) return deny("daily-cap-config", cap.problem);
+  if (cap.truncated) return deny("daily-cap", dailyCapReason(cap));
+  if (cap.limitUsd !== null) {
+    const extraHold = pendingCost();
+    const remaining = Math.max(0, (cap.remainingUsd ?? 0) - extraHold);
+    if (remaining < MIN_DAILY_SHARE || taskReserve.cost > remaining + 1e-9) {
+      return deny("daily-cap", dailyCapReason(cap, extraHold));
+    }
+  }
+  return openAdmission(root.id, opts.owner ?? root.id, taskReserve, opts.batchId ?? null);
 }
 
 /**
@@ -90,38 +251,124 @@ export interface AdmissionOptions {
  * fails closed: the guard cannot prove headroom, so it admits nothing.
  */
 export function admitRun(root: Task, effort: Effort, opts: AdmissionOptions = {}): Admission {
+  if (opts.requested) return admitExact(root, opts.requested, opts);
   const now = opts.now ?? Date.now();
-  const taskReserve = reserve(root, effort);
-  if (!taskReserve) {
-    return { reserve: null, reason: "task-budget", detail: "the task's budget is used up", release: () => {} };
-  }
+  // Keep the established reason order: a root with no nominal room is task-budget, even though a
+  // daily hold may also be exhausted. Active root tickets are applied after the host guard check so
+  // an already-held daily remainder still reports daily-cap, as it did before root reservations.
+  const nominal = preflight(root, effort, { holdBack: opts.holdBack });
+  if (!nominal.reserve) return deny("task-budget", nominal.detail);
   const cap = dailyCapState(now, opts.limit ?? USAGE_RUN_LIMIT);
   if (cap.problem) {
-    return { reserve: null, reason: "daily-cap-config", detail: cap.problem, release: () => {} };
-  }
-  if (cap.limitUsd === null) {
-    return { reserve: taskReserve, reason: "ok", detail: "", release: () => {} };
+    return deny("daily-cap-config", cap.problem);
   }
   if (cap.truncated) {
-    return { reserve: null, reason: "daily-cap", detail: dailyCapReason(cap), release: () => {} };
+    return deny("daily-cap", dailyCapReason(cap));
   }
-  const extraHold = pendingCost();
-  const remaining = Math.max(0, (cap.remainingUsd ?? 0) - extraHold);
-  if (remaining <= 0.00005) {
-    return { reserve: null, reason: "daily-cap", detail: dailyCapReason(cap, extraHold), release: () => {} };
+  let remainingWithCap = Number.POSITIVE_INFINITY;
+  if (cap.limitUsd !== null) {
+    const extraHold = pendingCost();
+    remainingWithCap = Math.max(0, (cap.remainingUsd ?? 0) - extraHold);
+    if (remainingWithCap < MIN_DAILY_SHARE) return deny("daily-cap", dailyCapReason(cap, extraHold));
   }
-  const cost = round4(Math.min(taskReserve.cost, remaining));
-  const ticket = `adm_${++ticketSeq}`;
-  pending.set(ticket, { cost, taskId: opts.owner ?? root.id });
-  let released = false;
+
+  const taskPreflight = preflight(root, effort, {
+    reserved: reservedBudget(root.id),
+    holdBack: opts.holdBack,
+  });
+  const taskReserve = taskPreflight.reserve;
+  if (!taskReserve) return deny("task-budget", taskPreflight.detail);
+  if (cap.limitUsd === null) return openAdmission(root.id, opts.owner ?? root.id, taskReserve);
+
+  const cost = floor4(Math.min(taskReserve.cost, remainingWithCap));
+  if (cost < MIN_DAILY_SHARE) return deny("daily-cap", dailyCapReason(cap));
+  return openAdmission(root.id, opts.owner ?? root.id, { ...taskReserve, cost }, opts.batchId ?? null);
+}
+
+export interface RoundRequest {
+  /** Defaults to quick when neither effort nor an exact reserve is supplied. */
+  effort?: Effort;
+  /** Exact per-run share. Missing dimensions are zero; unlike a normal reservation, none are clamped. */
+  reserve?: Partial<Budget>;
+  /**
+   * The in-process owner for this run; defaults to the round owner or root id. Use a unique owner per
+   * request if the coordinator will claim it later with `claimReservedAdmission(owner, batchId)`.
+   */
+  owner?: string;
+}
+
+export interface RoundAdmission {
+  /** Generated (or caller-supplied) label for `claimReservedAdmission(owner, batchId)`. */
+  batchId: string | null;
+  ok: boolean;
+  admissions: Admission[];
+  /** Sum of every reserved ceiling in the round; null when no ticket was opened. */
+  reserve: Budget | null;
+  reason: AdmissionReason;
+  detail: string;
+  /** Releases the round's unretained tickets. Safe to call after a pre-run failure. */
+  release: () => void;
+}
+
+/**
+ * Atomically admits a full set of exact run ceilings under one root. Either every request gets its
+ * whole share or none does; unlike ordinary `admitRun`, a host daily-cap remainder never clips one
+ * share. `holdBack` is subtracted for every individual request, so a scheduler can reserve a worker
+ * batch while retaining room for the later synthesis/review admissions.
+ */
+export function admitRound(root: Task, requests: RoundRequest[], opts: AdmissionOptions = {}): RoundAdmission {
+  const batchId = opts.batchId ?? `rnd_${++batchSeq}`;
+  const plan = preflightRound(
+    root,
+    requests.map((request) => ({ effort: request.effort ?? "quick", reserve: request.reserve })),
+    { reserved: reservedBudget(root.id), holdBack: opts.holdBack },
+  );
+  if (!plan.ok) {
+    return {
+      batchId: null,
+      ok: false,
+      admissions: [],
+      reserve: null,
+      reason: "task-budget",
+      detail: plan.detail,
+      release: () => {},
+    };
+  }
+  const admissions: Admission[] = [];
+  for (const [index, request] of requests.entries()) {
+    const admission = admitRun(root, request.effort ?? "quick", {
+      now: opts.now,
+      limit: opts.limit,
+      owner: request.owner ?? opts.owner ?? root.id,
+      holdBack: opts.holdBack,
+      requested: plan.reserves[index]!,
+      batchId,
+    });
+    if (!admission.reserve) {
+      for (const opened of admissions) opened.settle();
+      return {
+        batchId: null,
+        ok: false,
+        admissions: [],
+        reserve: null,
+        reason: admission.reason,
+        detail: admission.detail,
+        release: () => {},
+      };
+    }
+    admissions.push(admission);
+  }
+  let reserve = zero();
+  for (const admission of admissions) reserve = add(reserve, admission.reserve!);
   return {
-    reserve: { ...taskReserve, cost },
+    batchId,
+    ok: true,
+    admissions,
+    reserve: { ...reserve, cost: round4(reserve.cost) },
     reason: "ok",
     detail: "",
     release: () => {
-      if (released) return;
-      released = true;
-      pending.delete(ticket);
+      for (const admission of admissions) admission.release();
     },
   };
 }
@@ -130,14 +377,15 @@ let cached: { at: number; state: DailyCapView } | null = null;
 const CACHE_MS = 5_000;
 
 /**
- * Runs the synchronous admission-to-persistence work and releases the in-process hold if it throws.
- * Once the run row is written its `reservedCostUsd` owns the hold, so callers release normally after.
+ * Runs synchronous admission-to-persistence work and force-settles the ticket if it throws. On
+ * success, call `admission.retain(run.id)` immediately after the row is written, then `settle()`
+ * after charging the root. The existing `release()` is safe in a surrounding `finally`.
  */
 export function withAdmission<T>(admission: Admission, fn: () => T): T {
   try {
     return fn();
   } catch (err) {
-    admission.release();
+    admission.settle();
     throw err;
   }
 }

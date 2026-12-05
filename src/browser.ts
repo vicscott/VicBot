@@ -112,6 +112,16 @@ export interface BrowserResult {
   title: string | null;
   refs: number;
   truncated: boolean;
+  handoff: BrowserHandoffStatus | null;
+}
+
+export type BrowserHandoffReason = "sign-in" | "mfa" | "consent" | "captcha" | "review" | "other";
+
+export interface BrowserHandoffStatus {
+  reason: BrowserHandoffReason;
+  requestedAt: number;
+  url: string;
+  title: string;
 }
 
 interface Session {
@@ -126,7 +136,11 @@ interface Session {
   idle: ReturnType<typeof setTimeout> | null;
   busy: boolean;
   actionSeq: number;
+  handoff: BrowserHandoffStatus | null;
 }
+
+const HANDOFF_REASONS = new Set<BrowserHandoffReason>(["sign-in", "mfa", "consent", "captcha", "review", "other"]);
+const HANDOFF_MAX_MS = 30 * 60_000;
 
 const sessions = new Map<string, Session>();
 const grants = new Map<string, BrowserGrant>();
@@ -296,9 +310,12 @@ const shotsDir = (taskId: string): string => join(BROWSER_DIR, "shots", taskId);
 
 function armIdle(session: Session): void {
   if (session.idle) clearTimeout(session.idle);
+  const delay = session.handoff
+    ? Math.max(0, session.handoff.requestedAt + HANDOFF_MAX_MS - Date.now())
+    : BROWSER.idleMs;
   session.idle = setTimeout(() => {
     if (!session.busy) void closeSession(session.taskId, false);
-  }, BROWSER.idleMs);
+  }, delay);
   session.idle.unref?.();
 }
 
@@ -317,8 +334,8 @@ async function sessionFor(task: Task): Promise<Session> {
     await closeSession(task.id, false);
   }
   if (sessions.size >= BROWSER.maxSessions) {
-    const idle = [...sessions.values()].filter((s) => !s.busy).sort((a, b) => a.lastUsed - b.lastUsed)[0];
-    if (!idle) throw new BrowserError(`all ${BROWSER.maxSessions} browser sessions are busy; close one first`);
+    const idle = [...sessions.values()].filter((s) => !s.busy && !s.handoff).sort((a, b) => a.lastUsed - b.lastUsed)[0];
+    if (!idle) throw new BrowserError(`all ${BROWSER.maxSessions} browser sessions are busy or awaiting a person; close one first`);
     await closeSession(idle.taskId, false);
   }
   mkdirSync(profileDir(task.id), { recursive: true, mode: 0o700 });
@@ -335,7 +352,20 @@ async function sessionFor(task: Task): Promise<Session> {
       await driver.goto(resumeUrl);
     } catch {}
   }
-  const session: Session = { taskId: task.id, driver, headful, createdAt: Date.now(), lastUsed: Date.now(), refs: new Map(), lastUrl: resumeUrl, lastSource: null, idle: null, busy: false, actionSeq: 0 };
+  const session: Session = {
+    taskId: task.id,
+    driver,
+    headful,
+    createdAt: Date.now(),
+    lastUsed: Date.now(),
+    refs: new Map(),
+    lastUrl: resumeUrl,
+    lastSource: null,
+    idle: null,
+    busy: false,
+    actionSeq: 0,
+    handoff: null,
+  };
   sessions.set(task.id, session);
   armIdle(session);
   return session;
@@ -360,9 +390,10 @@ export async function closeBrowsers(): Promise<void> {
 
 // ── actions ────────────────────────────────────────────────────────────────
 
-const ACTIONS = new Set(["open", "snapshot", "click", "fill", "select", "press", "wait", "back", "reload", "screenshot", "status", "switch", "close", "reset"]);
+const ACTIONS = new Set(["open", "snapshot", "click", "fill", "select", "press", "wait", "back", "reload", "screenshot", "status", "switch", "close", "reset", "handoff", "resume"]);
 const ACT_ONLY = new Set(["click", "fill", "select", "press", "switch", "reset"]);
 const FREE = new Set(["status", "close"]);
+const HANDOFF_ALLOWED = new Set(["status", "resume"]);
 
 export interface ActionContext {
   action: string;
@@ -406,6 +437,10 @@ function eventInput(action: string, input: Record<string, unknown>): string {
       return String(input.index ?? "").slice(0, 10);
     case "screenshot":
       return String(input.name ?? "screenshot").slice(0, 80);
+    case "handoff":
+      return String(input.reason ?? "other").slice(0, 20);
+    case "resume":
+      return "paired-device";
     default:
       return "";
   }
@@ -424,7 +459,34 @@ function recordSource(session: Session, taskId: string, runId: string | null, ac
   } catch {}
 }
 
+function handoffStatus(session: Session): BrowserHandoffStatus | null {
+  return session.handoff ? { ...session.handoff } : null;
+}
+
+function handoffPageUrl(raw: string): string {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    return url.href;
+  } catch {
+    return "";
+  }
+}
+
 async function statusText(session: Session): Promise<string> {
+  if (session.handoff) {
+    const { reason, requestedAt, title, url } = session.handoff;
+    return [
+      "# Browser",
+      `## Manual handoff: ${reason}`,
+      `Requested ${new Date(requestedAt).toISOString()} for ${title || url}.`,
+      "Agent actions are paused. Complete the step directly in the visible browser; only the paired person can resume this handoff.",
+    ].join("\n");
+  }
   const status = await session.driver.status();
   const lines = [`# Browser`, status.url, status.title, `Mode: ${session.headful ? "headful" : "headless"} · opened ${new Date(session.createdAt).toISOString()}`, "", "## Pages"];
   for (const page of status.pages) lines.push(`- ${page.index}${page.active ? " (active)" : ""} ${page.url}${page.title ? ` — ${oneLine(page.title, 100)}` : ""}`);
@@ -441,6 +503,12 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
   const { action, input } = ctx;
   if (!ACTIONS.has(action)) throw new BrowserError(`unknown browser action ${action}`);
   if (ACT_ONLY.has(action) && !ctx.act) throw new BrowserError("this run is read-only for the browser; clicking, typing and switching are refused");
+  if (action === "resume" && ctx.origin !== "device") {
+    throw new BrowserError("manual resume is a paired-person action; the per-run browser grant cannot resume a handoff");
+  }
+  if ((action === "close" || action === "reset") && ctx.origin === "grant" && sessions.get(ctx.task.id)?.handoff) {
+    throw new BrowserError("a manual handoff is active; the paired person must resume or close it from a paired device");
+  }
   if (ctx.grant) {
     const harness = ctx.grant.harnessCalls?.() ?? 0;
     if (!FREE.has(action) && ctx.grant.used + harness >= ctx.grant.limit) {
@@ -454,12 +522,18 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
     const id = `browser-${Date.now()}`;
     db().event(ctx.task.id, ctx.runId, { kind: "tool", id, name: `browser.${action}`, phase: "start", input: "" });
     db().event(ctx.task.id, ctx.runId, { kind: "tool", id, name: `browser.${action}`, phase: "end", input: "", ok: true });
-    return { ok: true, action, text: action === "reset" ? "Browser closed and this task's profile was deleted." : "Browser closed. This task's profile and cookies were kept.", url: null, title: null, refs: 0, truncated: false };
+    return { ok: true, action, text: action === "reset" ? "Browser closed and this task's profile was deleted." : "Browser closed. This task's profile and cookies were kept.", url: null, title: null, refs: 0, truncated: false, handoff: null };
   }
   if (action === "status" && !sessions.has(ctx.task.id)) {
-    return { ok: true, action, text: "# Browser\nNo browser session is open for this task. The next action that needs a page starts one.", url: null, title: null, refs: 0, truncated: false };
+    return { ok: true, action, text: "# Browser\nNo browser session is open for this task. The next action that needs a page starts one.", url: null, title: null, refs: 0, truncated: false, handoff: null };
+  }
+  if ((action === "handoff" || action === "resume") && !sessions.has(ctx.task.id)) {
+    throw new BrowserError(action === "handoff" ? "open the page before requesting a manual handoff" : "there is no browser session to resume");
   }
   const session = await sessionFor(ctx.task);
+  if (session.handoff && !HANDOFF_ALLOWED.has(action)) {
+    throw new BrowserError("a manual handoff is active; the person must complete the step in the visible browser and press the paired UI resume action. This run cannot continue until the structured status shows handoff: null.");
+  }
   if (session.busy) throw new BrowserError("the browser is already handling an action for this task");
   session.busy = true;
   session.actionSeq += 1;
@@ -470,6 +544,8 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
   let result: BrowserResult | null = null;
   try {
     let note: string | undefined;
+    let startHandoff: BrowserHandoffReason | null = null;
+    let endHandoff = false;
     switch (action) {
       case "open": {
         const raw = text(input.url, "url", 2048);
@@ -525,7 +601,7 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
         const path = join(shotsDir(ctx.task.id), `${Date.now()}-${safe}.png`);
         const size = await session.driver.screenshot(path, input.fullPage === true);
         toolEvent(ctx.task.id, ctx.runId, toolId, name, "end", summary, true);
-        return { ok: true, action, text: `Screenshot saved to ${path} (${size.width}×${size.height}).`, url: session.lastUrl, title: null, refs: session.refs.size, truncated: false };
+        return { ok: true, action, text: `Screenshot saved to ${path} (${size.width}×${size.height}).`, url: session.lastUrl, title: null, refs: session.refs.size, truncated: false, handoff: handoffStatus(session) };
       }
       case "switch": {
         const index = Number(input.index);
@@ -535,18 +611,41 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
         note = "active page changed; take a snapshot for fresh refs";
         break;
       }
+      case "handoff": {
+        const rawReason = input.reason === undefined ? "other" : text(input.reason, "reason", 20);
+        if (!HANDOFF_REASONS.has(rawReason as BrowserHandoffReason)) {
+          throw new BrowserError("handoff reason must be sign-in, mfa, consent, captcha, review or other");
+        }
+        if (!session.headful) {
+          throw new BrowserError(`manual handoff needs a visible browser; run "vic browser ${ctx.task.id} headful", open the page again, then retry handoff`);
+        }
+        if (!session.lastUrl || !/^https?:/i.test(session.lastUrl)) throw new BrowserError("open an http(s) page before requesting a manual handoff");
+        startHandoff = rawReason as BrowserHandoffReason;
+        break;
+      }
+      case "resume":
+        if (!session.handoff) throw new BrowserError("there is no active manual handoff to resume");
+        endHandoff = true;
+        break;
       case "status": {
         const textOut = await statusText(session);
         toolEvent(ctx.task.id, ctx.runId, toolId, name, "end", summary, true);
-        return { ok: true, action, text: textOut, url: session.lastUrl, title: null, refs: session.refs.size, truncated: false };
+        return { ok: true, action, text: textOut, url: session.handoff?.url ?? session.lastUrl, title: null, refs: session.handoff ? 0 : session.refs.size, truncated: false, handoff: handoffStatus(session) };
       }
     }
     const snapshot = await session.driver.snapshot();
     const formatted = formatSnapshot(snapshot, { act: ctx.act });
+    if (startHandoff) {
+      session.handoff = { reason: startHandoff, requestedAt: Date.now(), url: handoffPageUrl(snapshot.url), title: oneLine(snapshot.title, 200) };
+      note = `Manual handoff active: ${startHandoff}. The browser is visible and agent actions are paused. Ask the person to complete the step directly in that window; do not ask them to paste a password, one-time code or payment data into chat. Ask for a human verdict, then wait for the person to press the paired UI "I've completed it" action. Do not run resume from this run; after they confirm, run \`status\` and continue only when the structured handoff is null.`;
+    } else if (endHandoff) {
+      session.handoff = null;
+      note = "Manual handoff ended. Human completion was not verified; inspect the page and do not claim the step succeeded without evidence.";
+    }
     session.refs = formatted.refs;
     session.lastUrl = snapshot.url;
     session.lastUsed = Date.now();
-    recordSource(session, ctx.task.id, ctx.runId, action, snapshot);
+    if (!startHandoff && !endHandoff) recordSource(session, ctx.task.id, ctx.runId, action, snapshot);
     toolEvent(ctx.task.id, ctx.runId, toolId, name, "end", summary, true);
     result = {
       ok: true,
@@ -556,6 +655,7 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
       title: snapshot.title || null,
       refs: formatted.refs.size,
       truncated: formatted.text.includes("… (truncated)"),
+      handoff: handoffStatus(session),
     };
     return result;
   } catch (err) {
@@ -572,11 +672,15 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
 
 // ── task setting, view and prompt ──────────────────────────────────────────
 
-export function browserView(): { enabled: boolean; maxSessions: number; sessions: { taskId: string; headful: boolean; url: string | null; openedAt: number; lastUsed: number }[] } {
+export function browserView(): {
+  enabled: boolean;
+  maxSessions: number;
+  sessions: { taskId: string; headful: boolean; url: string | null; openedAt: number; lastUsed: number; handoff: BrowserHandoffStatus | null }[];
+} {
   return {
     enabled: BROWSER.enabled,
     maxSessions: BROWSER.maxSessions,
-    sessions: [...sessions.values()].map((s) => ({ taskId: s.taskId, headful: s.headful, url: s.lastUrl, openedAt: s.createdAt, lastUsed: s.lastUsed })),
+    sessions: [...sessions.values()].map((s) => ({ taskId: s.taskId, headful: s.headful, url: s.lastUrl, openedAt: s.createdAt, lastUsed: s.lastUsed, handoff: handoffStatus(s) })),
   };
 }
 
@@ -634,12 +738,13 @@ export function browserPrompt(task: Task): string {
     `${command} open https://example.com`,
     `${command} snapshot`,
     "```",
-    "Commands: `open <url>`, `snapshot`, `click <ref>`, `fill <ref> <text>`, `select <ref> <value>`, `press <key> [ref]`, `wait <ms> [text]`, `back`, `reload`, `screenshot [name]`, `switch <n>`, `status`, `close`.",
+    "Commands: `open <url>`, `snapshot`, `click <ref>`, `fill <ref> <text>`, `select <ref> <value>`, `press <key> [ref]`, `wait <ms> [text]`, `back`, `reload`, `handoff <reason>`, `screenshot [name]`, `switch <n>`, `status [--json]`, `close`.",
     act
       ? "This run may click and type. Refs come from the latest snapshot; take a new snapshot after the page changes."
-      : "This run is read-only for the browser: open, snapshot, wait, back, reload, screenshot, status and close work; click, fill, select, press and switch are refused.",
+      : "This run is read-only for the browser: open, snapshot, wait, back, reload, handoff, screenshot, status and close work; click, fill, select, press and switch are refused.",
     "Public http(s) pages only; local and private addresses are blocked. The profile keeps cookies for this task only, never for another conversation.",
-    "Stop and report instead of acting if a page asks for a card, payment details, a password you were not given, a CAPTCHA, a legal signature, or a one-time code you do not have. When pausing for the person on a portal, keep the browser profile intact and tell them they can switch visible (`vic browser <task> headful`) or supply the verification code/missing fields to continue. Never claim a click or a page you did not actually observe. Every action is recorded in this task.",
+    "For sign-in, MFA, consent, CAPTCHA or a final human review, switch to a visible browser (`vic browser <task> headful`) and run `handoff <sign-in|mfa|consent|captcha|review|other>`. Ask the person to complete the step directly in that window; never ask them to paste a password, one-time code or payment data into chat. Request a human verdict: the person must press the paired UI “I’ve completed it” action. Do not run resume yourself; wait for the paired person, then run `status --json` and continue only when its structured `handoff` is null.",
+    "Stop and report instead of acting if a page asks for a card or payment details, or for a credential you cannot hand off safely. Never claim a click or a page you did not actually observe. Every action is recorded in this task.",
   ];
-  return lines.join("\n").slice(0, 1800);
+  return lines.join("\n");
 }

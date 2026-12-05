@@ -7,6 +7,7 @@ import { TRANSCRIPTION_ENV_KEYS } from "./transcribe";
 import { UPDATE_ENV_KEYS } from "./update";
 import { WECHAT_ENV_KEYS } from "./wechat-config";
 import { WECOM_ENV_KEYS } from "./wecom-kf-config";
+import { WEIXIN_BOT_ENV_KEYS } from "./weixin-bot-config";
 
 export type ServicePlatform = "linux" | "macos" | "windows";
 
@@ -97,6 +98,7 @@ function serviceEnv(home: string, host: string, port: number): Record<string, st
     "VICBOT_TELEGRAM_API",
     ...WECHAT_ENV_KEYS,
     ...WECOM_ENV_KEYS,
+    ...WEIXIN_BOT_ENV_KEYS,
     ...UPDATE_ENV_KEYS,
     ...TRANSCRIPTION_ENV_KEYS,
     ...OUTLOOK_ENV_KEYS,
@@ -126,6 +128,9 @@ export function serviceConfig(platform: ServicePlatform, opts: ServiceOptions = 
   if (process.env.VICBOT_TELEGRAM_TOKEN) secretNotes.push("The generated file contains your Telegram bot token; keep it readable only by you (chmod 600).");
   if (process.env.VICBOT_WECHAT_TOKEN || process.env.VICBOT_WECHAT_AES_KEY || process.env.VICBOT_WECHAT_APP_SECRET) {
     secretNotes.push("The generated file contains WeChat callback credentials; keep it readable only by you (chmod 600).");
+  }
+  if (process.env.VICBOT_WEIXIN_BOT_TOKEN) {
+    secretNotes.push("The generated file contains a WeChat ClawBot token; keep it readable only by you (chmod 600).");
   }
   if (process.env.VICBOT_ASR_API_KEY || process.env.OPENAI_API_KEY) {
     secretNotes.push("The generated file contains a speech-provider API key; keep it readable only by you (chmod 600).");

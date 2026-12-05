@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { createPairCode, redeemPairCode } from "../src/auth";
 import {
   assertBrowserUrl,
   browserPrompt,
@@ -20,9 +21,14 @@ import {
 } from "../src/browser";
 import { BROWSER } from "../src/config";
 import { createTask } from "../src/engine/create";
+import { wake } from "../src/engine/loop";
 import { observationRecord } from "../src/evidence";
+import { parseManifest } from "../src/harness/manifest";
+import { harnesses, setHarnesses } from "../src/harness/registry";
+import { applyEvent, routes } from "../src/server";
 import { db, Store, useStore } from "../src/store";
-import type { Task } from "../src/types";
+import { seedTemplates } from "../src/templates";
+import type { Task, VEvent } from "../src/types";
 
 const publicLookup = async () => [{ address: "93.184.216.34" }];
 
@@ -372,6 +378,139 @@ test("the fill text never enters the transcript", async () => {
   revokeBrowserRun("r_secret");
 });
 
+test("manual handoff pauses a visible browser until the paired person resumes it", async () => {
+  const driver = useFake();
+  const t = task("operate");
+  setTaskBrowser(t.id, true, "headful");
+  const issued = grantBrowser({ taskId: t.id, runId: "r_handoff", act: true, limit: 8 })!;
+  const grant = grantFor(issued.token);
+  const ctx = (action: string, input: Record<string, unknown>) => ({ action, input, task: db().task(t.id)!, runId: "r_handoff", act: true, grant, origin: "grant" as const });
+
+  await runBrowserAction(ctx("open", { url: "https://example.com" }));
+  await expect(runBrowserAction(ctx("handoff", { reason: "payment" }))).rejects.toThrow(/handoff reason/);
+  const paused = await runBrowserAction(ctx("handoff", { reason: "mfa" }));
+  expect(paused.text).toContain("Manual handoff active: mfa");
+  expect(paused.text).toContain("visible");
+  expect(paused.text).toContain("paused");
+  expect(paused.text).toContain("resume");
+  expect(paused.handoff).toMatchObject({ reason: "mfa", url: "https://example.com/", title: "Example Domain" });
+  expect(typeof paused.handoff?.requestedAt).toBe("number");
+  expect(browserView().sessions.find((session) => session.taskId === t.id)?.handoff).toEqual(paused.handoff);
+
+  const before = driver.calls.filter((call) => call.startsWith("click") || call.startsWith("fill"));
+  await expect(runBrowserAction(ctx("click", { ref: "e1" }))).rejects.toThrow(/manual handoff is active/);
+  await expect(runBrowserAction(ctx("fill", { ref: "e2", text: "not-recorded" }))).rejects.toThrow(/manual handoff is active/);
+  await expect(runBrowserAction(ctx("reset", {}))).rejects.toThrow(/manual handoff is active/);
+  expect(driver.calls.filter((call) => call.startsWith("click") || call.startsWith("fill"))).toEqual(before);
+  expect(driver.calls).not.toContain("close");
+
+  const status = await runBrowserAction(ctx("status", {}));
+  expect(status.text).toContain("Manual handoff: mfa");
+  expect(status.text).toContain("Agent actions are paused");
+  expect(status.handoff).toEqual(paused.handoff);
+  await expect(runBrowserAction(ctx("resume", {}))).rejects.toThrow(/paired-person action/);
+
+  const personCtx = (action: string, input: Record<string, unknown>) => ({ action, input, task: db().task(t.id)!, runId: null, act: true, grant: null, origin: "device" as const });
+  const resumed = await runBrowserAction(personCtx("resume", {}));
+  expect(resumed.text).toContain("Manual handoff ended");
+  expect(resumed.text).toContain("not verified");
+  expect(resumed.handoff).toBeNull();
+  await runBrowserAction(ctx("click", { ref: "e1" }));
+  expect(driver.calls).toContain("click 0:0");
+
+  const events = db().events(t.id).map((event) => event.event);
+  expect(events.some((event) => event.kind === "tool" && event.phase === "end" && event.name === "browser.handoff" && event.ok)).toBe(true);
+  expect(events.some((event) => event.kind === "tool" && event.phase === "end" && event.name === "browser.resume" && event.ok)).toBe(true);
+  expect(JSON.stringify(events)).toContain('"input":"paired-device"');
+  expect(JSON.stringify(db().events(t.id))).not.toContain("not-recorded");
+  revokeBrowserRun("r_handoff");
+});
+
+test("manual handoff refuses a headless session and says how to make it visible", async () => {
+  const driver = useFake();
+  const t = task();
+  const issued = grantBrowser({ taskId: t.id, runId: "r_headless_handoff", act: true, limit: 4 })!;
+  const grant = grantFor(issued.token);
+  const ctx = (action: string, input: Record<string, unknown>) => ({ action, input, task: db().task(t.id)!, runId: "r_headless_handoff", act: true, grant, origin: "grant" as const });
+
+  await runBrowserAction(ctx("open", { url: "https://example.com" }));
+  await expect(runBrowserAction(ctx("handoff", { reason: "mfa" }))).rejects.toThrow(new RegExp(`vic browser ${t.id} headful`));
+  const status = await runBrowserAction(ctx("status", {}));
+  expect(status.text).not.toContain("Manual handoff:");
+  expect(driver.calls).not.toContain("click 0:0");
+  revokeBrowserRun("r_headless_handoff");
+});
+
+test("the paired handoff button answers the waiting card and wakes the same task once", async () => {
+  useFake();
+  seedTemplates();
+  const previous = harnesses();
+  const manifest = parseManifest({
+    id: "browser-flow", name: "Browser flow", protocol: "1.0",
+    entry: { kind: "stdio", cmd: ["true"] }, routes: ["operate"], roles: ["worker"],
+  });
+  const taskId = createTask({
+    goal: "Open the test portal and report the confirmation", route: "operate", effort: "standard",
+    designated: manifest.id, contract: { artifacts: [], constraints: [], acceptance: [] },
+    meta: { browser: "1", browserMode: "headful" },
+  }).id;
+  let turns = 0;
+  setHarnesses([{
+    manifest, available: true, version: "test", problem: null,
+    adapter: {
+      manifest,
+      spawn(spec) {
+        const events = async function* (): AsyncGenerator<VEvent> {
+          const grant = grantFor(spec.env?.VICBOT_BROWSER_TOKEN ?? null)!;
+          const act = (action: string, input: Record<string, unknown>) =>
+            runBrowserAction({ action, input, task: db().task(taskId)!, runId: spec.runId, act: true, grant, origin: "grant" });
+          if (++turns === 1) {
+            await act("open", { url: "https://example.com" });
+            await act("handoff", { reason: "mfa" });
+          } else {
+            expect((await act("status", {})).handoff).toBeNull();
+            expect(spec.prompt).toContain("Inspect the page to verify the result");
+          }
+          yield { kind: "text", text: 'Portal state checked.\n<verdict>{"decision":"pass","reason":"result recorded"}</verdict>' };
+          yield { kind: "exit", code: 0 };
+        };
+        return { events: events(), sessionId: () => null, kill: () => {} };
+      },
+    },
+  }]);
+  try {
+    db().enqueue(taskId, "start", { initiator: "person" });
+    await wake(taskId, db().claimInbox(taskId));
+    expect(db().task(taskId)?.status).toBe("waiting_input");
+    const card = db().cards({ taskId, open: true })[0]!;
+    expect(card.data?.reason).toBe("mfa");
+    expect(() => applyEvent({ type: "answer", cardId: card.id, option: "resume-browser" }, { scope: "full", device: "test" })).toThrow(/browser action/);
+    type Handler = (req: Request & { params: { action: string } }, server: never) => Promise<Response>;
+    const handler = (routes()["/v1/browser/:action"] as { POST: Handler }).POST;
+    const server = { requestIP: () => null } as never;
+    const resume = async (scope: "standard" | "notify", cardId: string) => {
+      const { token } = redeemPairCode(createPairCode(scope).code, "test device");
+      const request = new Request("http://127.0.0.1:7420/v1/browser/resume", {
+        method: "POST", headers: { host: "127.0.0.1:7420", authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ taskId, cardId }),
+      });
+      return handler(Object.assign(request, { params: { action: "resume" } }), server);
+    };
+    expect((await resume("notify", card.id)).status).toBe(403);
+    expect((await resume("standard", "stale-card")).status).toBe(400);
+    expect((await resume("standard", card.id)).status).toBe(200);
+    expect((await resume("standard", card.id)).status).toBe(400);
+    expect(db().card(card.id)?.status).toBe("answered");
+    const inbox = db().claimInbox(taskId);
+    expect(inbox.filter((event) => event.kind === "answer")).toHaveLength(1);
+    await wake(taskId, inbox);
+    expect(turns).toBe(2);
+    expect(db().task(taskId)?.status).toBe("done");
+  } finally {
+    setHarnesses(previous);
+  }
+});
+
 test("status does not start a browser, and close then status are safe", async () => {
   let starts = 0;
   setBrowserDriverFactory(async () => {
@@ -397,6 +536,12 @@ test("the browser switch is per task, is inherited by children, and drives the p
   expect(prompt).toContain("browser-cli.ts");
   expect(prompt).toContain("snapshot");
   expect(prompt).toContain("card");
+  expect(prompt).toContain("handoff");
+  expect(prompt).toContain("resume");
+  expect(prompt).toContain("I’ve completed it");
+  expect(prompt).toContain("status --json");
+  expect(prompt).toContain("Do not run resume yourself");
+  expect(prompt).not.toContain("supply the verification code");
   expect(prompt).not.toContain("read-only");
 
   const child = createTask({ goal: "Read the invoice", parent: on, route: "explore", effort: "quick" });
@@ -404,6 +549,7 @@ test("the browser switch is per task, is inherited by children, and drives the p
   expect(child.meta.browserMode).toBe("headful");
   const readOnly = browserPrompt(child);
   expect(readOnly).toContain("read-only");
+  expect(readOnly).toContain("handoff");
 
   const off = setTaskBrowser(t.id, false);
   expect(off.meta.browser).toBeUndefined();

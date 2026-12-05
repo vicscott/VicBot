@@ -31,6 +31,7 @@ export interface ComposerDraft {
   effort: Effort | "";
   cwd: string;
   browser: boolean;
+  browserMode?: "headful";
   snapshot: boolean;
   updatedAt: number;
 }
@@ -119,6 +120,7 @@ function sanitizeDraft(v: unknown, now: number): ComposerDraft | null {
     effort,
     cwd: typeof v.cwd === "string" ? v.cwd.slice(0, DRAFT_MAX_CWD) : "",
     browser: v.browser === true,
+    ...(v.browser === true && v.browserMode === "headful" ? { browserMode: "headful" } : {}),
     snapshot: v.snapshot === true,
     updatedAt,
   };

@@ -93,7 +93,79 @@ const DICT: Record<string, { zh: string; en: string }> = {
   details: { zh: "详情", en: "Details" },
   decisions: { zh: "待决策", en: "Decisions" },
   aboutYou: { zh: "个人偏好", en: "About you" },
-  appearance: { zh: "外观与设置", en: "Appearance" },
+  appearance: { zh: "外观和语言", en: "Appearance and language" },
+  settings: { zh: "设置", en: "Settings" },
+  settingsGeneral: { zh: "常规", en: "General" },
+  settingsEngines: { zh: "执行引擎", en: "Execution engines" },
+  settingsMemory: { zh: "记忆", en: "Memory" },
+  settingsPreferences: { zh: "个人设置", en: "Preferences" },
+  settingsTools: { zh: "工作区工具", en: "Workspace tools" },
+  settingsHost: { zh: "主机和设备", en: "Host and devices" },
+  settingsDefaultEngine: { zh: "默认执行引擎", en: "Default engine" },
+  settingsTaskType: { zh: "任务类型", en: "Task type" },
+  settingsEffort: { zh: "处理深度", en: "Effort" },
+  settingsEnginePreference: { zh: "首选引擎", en: "Preference" },
+  settingsEngineEffective: { zh: "当前默认选择：{id}", en: "Current default: {id}" },
+  settingsEngineNone: { zh: "暂无可用引擎", en: "No engine available" },
+  settingsInstalledEngines: { zh: "已配置的引擎", en: "Configured engines" },
+  settingsRescan: { zh: "重新扫描", en: "Rescan" },
+  settingsSave: { zh: "保存", en: "Save" },
+  settingsEngineEnable: { zh: "启用", en: "Enable" },
+  browserHandoffTitle: { zh: "需要你操作浏览器", en: "Browser handoff" },
+  browserLabel: { zh: "使用浏览器", en: "Browser" },
+  browserWindowLabel: { zh: "在主机上显示窗口", en: "Show browser on host" },
+  browserHandoffInstruction: { zh: "请在 VicBot 主机打开的浏览器窗口完成当前步骤，再回到这里继续。", en: "Complete this step in the browser window on the VicBot host, then return here to continue." },
+  browserHandoffResume: { zh: "完成后继续", en: "I’ve completed it" },
+  browserHandoffRetry: { zh: "暂时无法继续浏览器任务，请稍后重试。", en: "The browser task could not resume. Please try again." },
+  browserHandoffClosed: { zh: "交接已结束。", en: "This handoff is closed." },
+  browserHandoffResumed: { zh: "已确认继续。", en: "Continuation confirmed." },
+  settingsEngineDisable: { zh: "停用", en: "Disable" },
+  settingsEngineReady: { zh: "可用", en: "Available" },
+  settingsEnginePaused: { zh: "暂时暂停", en: "Temporarily paused" },
+  settingsEngineDisabled: { zh: "已停用", en: "Disabled" },
+  settingsEngineUnavailable: { zh: "暂不可用", en: "Unavailable" },
+  settingsEngineUnavailableOption: { zh: "{id}（暂不可用）", en: "{id} (unavailable)" },
+  settingsEngineWeb: { zh: "支持联网搜索", en: "Web search" },
+  settingsRolesTitle: { zh: "角色覆盖", en: "Role coverage" },
+  settingsRoleWorker: { zh: "执行", en: "Worker" },
+  settingsRoleChair: { zh: "计划 / 讨论", en: "Chair / discussion" },
+  settingsRoleVerify: { zh: "独立复核", en: "Independent review" },
+  settingsRoleNone: { zh: "没有可用引擎", en: "No available engine" },
+  settingsRoleWhy: { zh: "不可用：{why}", en: "Unavailable: {why}" },
+  settingsEngineInstallHelp: {
+    zh: "在主机上用 vic harness add 安装插件，再重新扫描。首选引擎不可用时，VicBot 会按任务需求选择可用引擎。",
+    en: "Install plugins on the host with vic harness add, then rescan. VicBot chooses an available engine for the task when the preference cannot be used.",
+  },
+  settingsLoading: { zh: "正在加载…", en: "Loading…" },
+  settingsApplied: { zh: "设置已应用。", en: "Settings applied." },
+  settingsReadOnly: { zh: "当前设备可查看。修改需使用拥有完整权限的设备。", en: "This device can view settings. Changes require a device with full access." },
+  settingsUnsupported: { zh: "当前主机版本暂不支持此设置。", en: "This setting requires a newer host." },
+  settingsNeedsAccess: { zh: "请配对设备或检查设备权限。", en: "Pair this device or check its permissions." },
+  settingsRequestFailed: { zh: "请求未完成。", en: "The request did not complete." },
+  settingsMemorySearch: { zh: "搜索长期记忆", en: "Search long-term memory" },
+  settingsMemoryIndex: { zh: "{notes} 条长期记忆 · {chunks} 个索引片段", en: "{notes} long-term notes · {chunks} indexed excerpts" },
+  settingsMemoryFallback: { zh: "全文索引暂不可用，当前直接搜索记忆文件。", en: "The full-text index is unavailable. Search is reading the note files." },
+  settingsMemoryEmpty: { zh: "未找到匹配的长期记忆。", en: "No matching long-term notes." },
+  settingsMemoryConflicts: { zh: "发现 {n} 个旧笔记键冲突，未自动合并；请检查记忆文件和历史版本。", en: "{n} legacy note key conflict(s) were reported, not merged; inspect the memory files and history." },
+  settingsMemoryTerms: { zh: "匹配词：{terms}", en: "Matching terms: {terms}" },
+  settingsMemoryExact: { zh: "标题或键精确匹配", en: "Exact title or key match" },
+  settingsMemorySource: { zh: "来源任务 #{id}", en: "Source task #{id}" },
+  progressSending: { zh: "正在发送…", en: "Sending…" },
+  progressAccepted: { zh: "已收到，正在处理", en: "Message accepted" },
+  progressQueued: { zh: "排队中", en: "Queued" },
+  progressWorking: { zh: "处理中", en: "Working" },
+  progressReviewing: { zh: "正在复核结果", en: "Checking the result" },
+  progressWaiting: { zh: "等待你的回复", en: "Waiting for you" },
+  progressApproval: { zh: "等待你确认", en: "Waiting for your approval" },
+  progressPartsWaiting: { zh: "等待子任务", en: "Waiting on sub-tasks" },
+  progressScheduled: { zh: "已安排后续执行", en: "Scheduled" },
+  progressRouting: { zh: "等待分配任务", en: "Waiting for a route" },
+  progressParts: { zh: "正在处理 {n} 个子任务", en: "Working on {n} sub-task(s)" },
+  progressEarlier: { zh: "查看此前 {n} 个步骤", en: "View {n} earlier step(s)" },
+  progressStarting: { zh: "正在启动…", en: "Starting up…" },
+  progressQuiet: { zh: "{dur} 内暂无新步骤，任务仍在运行", en: "Still running · no new steps for {dur}" },
+  progressActions: { zh: "{n} 次工具调用", en: "{n} tool call(s)" },
+  progressThinkingLog: { zh: "模型诊断摘要", en: "Model diagnostic summary" },
   copy: { zh: "复制", en: "Copy" },
   copied: { zh: "已复制", en: "Copied" },
   quote: { zh: "引用", en: "Quote" },
@@ -199,6 +271,22 @@ const DICT: Record<string, { zh: string; en: string }> = {
   finishedIn: { zh: "耗时 {dur}", en: "Finished in {dur}" },
   stoppedIn: { zh: "已停止 · {dur}", en: "Stopped in {dur}" },
   blockedIn: { zh: "已暂停 · {dur}", en: "Blocked in {dur}" },
+  pauseDailyCap: { zh: "等待每日额度的下一个本地日", en: "Waiting for the daily spending guard" },
+  pauseReview: { zh: "等待独立复核引擎", en: "Waiting for an independent reviewer" },
+  pauseHarness: { zh: "等待可用的执行引擎", en: "Waiting for an available engine" },
+  pauseBudget: { zh: "任务预算已用完", en: "Task budget exhausted" },
+  pauseQuota: { zh: "等待额度恢复", en: "Waiting for quota" },
+  pauseUsage: { zh: "等待用量限制解除", en: "Waiting for a usage limit to clear" },
+  pauseAuth: { zh: "需要重新授权", en: "Needs authorization" },
+  pauseApproval: { zh: "等待确认", en: "Waiting for approval" },
+  pauseBrowser: { zh: "等待浏览器操作完成", en: "Waiting for the browser" },
+  pauseNext: { zh: "下次检查：{time}", en: "Next check: {time}" },
+  pauseResumeStage: { zh: "恢复阶段：{stage}", en: "Resume at: {stage}" },
+  pauseStageRoute: { zh: "选路", en: "routing" },
+  pauseStageWork: { zh: "执行", en: "work" },
+  pauseStageSynthesize: { zh: "汇总", en: "synthesis" },
+  pauseStageVerify: { zh: "复核", en: "verification" },
+  pauseStageDiscussion: { zh: "讨论", en: "discussion" },
   failedIn: { zh: "未完成 · {dur}", en: "Failed in {dur}" },
   citationsCollapsed: { zh: "引用覆盖检查（非联网任务默认折叠）", en: "Claim citations (not applicable for this task)" },
   // Host connection dialog
@@ -310,6 +398,31 @@ export function applyStaticI18n(): void {
   set("#host-btn", t("hostConnect"));
   set("#install-btn", t("installApp"));
   set("#fb-side", t("feedback"));
+  set("#settings-title", t("settings"));
+  set('#settings-nav [data-settings="general"]', t("settingsGeneral"));
+  set('#settings-nav [data-settings="engines"]', t("settingsEngines"));
+  set("#engine-roles-title", t("settingsRolesTitle"));
+  set('#settings-nav [data-settings="memory"]', t("settingsMemory"));
+  set("#settings-preferences-title", t("settingsPreferences"));
+  set("#settings-tools-title", t("settingsTools"));
+  set("#settings-host-title", t("settingsHost"));
+  set("#engine-routing-title", t("settingsDefaultEngine"));
+  set("#engine-route-label", t("settingsTaskType"));
+  set("#engine-effort-label", t("settingsEffort"));
+  set("#engine-choice-label", t("settingsEnginePreference"));
+  set("#engine-save", t("settingsSave"));
+  set("#engine-installed-title", t("settingsInstalledEngines"));
+  set("#engine-reload", t("settingsRescan"));
+  set("#memory-query-label", t("settingsMemorySearch"));
+  set("#memory-submit", t("search"));
+  set("#browser-label", t("browserLabel"));
+  set("#browser-window-label", t("browserWindowLabel"));
+  set("#appearance-btn", t("appearance"));
+  const settingsButton = document.getElementById("settings-btn");
+  settingsButton?.setAttribute("aria-label", t("settings"));
+  settingsButton?.setAttribute("title", t("settings"));
+  document.getElementById("settings-nav")?.setAttribute("aria-label", t("settings"));
+  document.getElementById("settings-close")?.setAttribute("aria-label", t("close"));
   set("#head-details", t("details"));
   set("#search-btn span", t("search"));
   set("#decisions-btn", t("decisions"));
@@ -356,5 +469,5 @@ export function applyStaticI18n(): void {
   const searchQ = document.getElementById("search-q") as HTMLInputElement | null;
   if (searchQ) searchQ.placeholder = t("searchPlaceholder");
   const toolsNav = document.getElementById("tools");
-  if (toolsNav) toolsNav.dataset.label = t("tools");
+  if (toolsNav) toolsNav.setAttribute("aria-label", t("library"));
 }

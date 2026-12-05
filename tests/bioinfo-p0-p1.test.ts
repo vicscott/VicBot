@@ -208,7 +208,7 @@ test("P0-3: triage build dispatch pauses with workspace-pick card instead of sil
   const deDir = makeTempWorkspace("vicbot-scrna-", { "sc_de_analysis.py": "# scRNA DE script" });
   const orig = createTask({
     title: "Debug sc_de_analysis.py",
-    goal: "Fix 4 bugs in sc_de_analysis.py",
+    goal: "Fix 4 bugs in sc_de_analysis.py #null:write=sc_de_analysis.py",
     route: "build",
     effort: "standard",
     cwd: deDir,
@@ -234,15 +234,15 @@ test("P0-3: triage build dispatch pauses with workspace-pick card instead of sil
   expect(db().task(paused.id)!.status).toBe("cancelled");
   expect(db().task(paused.id)!.meta.mergedInto).toBe(orig.id);
   const origAfter = db().task(orig.id)!;
-  expect(origAfter.status).toBe("done");
+  expect(origAfter.status, origAfter.statusReason ?? "").toBe("done");
   expect(db().notes(orig.id).some((n) => n.text.includes("--min-pct"))).toBe(true);
 });
 
 test("P0-3: a brand-new build task naming a non-existent file dispatches immediately with no workspace prompt", async () => {
-  const fresh = intake("Create brand_new_tool.py with unit tests #null:triage=dispatch:build:standard", {}, me);
+  const fresh = intake("Create brand_new_tool.py with unit tests #null:write=brand_new_tool.py #null:triage=dispatch:build:standard", {}, me);
   await idle(10_000);
   const t = db().task(fresh.task!.id)!;
-  expect(t.status).toBe("done");
+  expect(t.status, t.statusReason ?? "").toBe("done");
   expect(t.route).toBe("build");
 });
 

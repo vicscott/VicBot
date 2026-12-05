@@ -45,25 +45,9 @@
         <button data-filter="done">Done</button>
       </div>
       <ul id="task-list"></ul>
-      <nav id="tools" class="tools" aria-label="Tools">
-        <button id="watches-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z" /><circle cx="12" cy="12" r="2.8" /></svg><span>Watches</span></button>
+      <nav id="tools" class="tools" aria-label="Library">
         <button id="library-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5V5a1.5 1.5 0 0 1 1.5-1.5H8V19.5" /><path d="M8 3.5h4V19.5H8" /><path d="m14 4.6 3.4-.9 3.6 15-3.4.9Z" /><path d="M3 19.5h18" /></svg><span>Library</span></button>
-        <button id="paper-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 13.5 6 5h12l2.5 8.5V19a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1Z" /><path d="M3.5 13.5H9l1 2h4l1-2h5.5" /></svg><span>Paper inbox</span></button>
-        <button id="files-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6.5A1.5 1.5 0 0 0 5 4.5v15A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5V8Z" /><path d="M14 3v5h5" /><path d="M8.5 13h7M8.5 16.5h5" /></svg><span>Files</span></button>
-        <button id="market-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9Z" /><path d="m4 7.5 8 4.5 8-4.5M12 12v9" /></svg><span>Market</span></button>
-        <button id="usage-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M21 20H3" /></svg><span>Spend</span></button>
       </nav>
-      <footer id="sidebar-foot">
-        <div id="harness-status"></div>
-        <div class="foot-actions">
-          <button id="status-btn" class="ghost small" type="button" hidden>Status</button>
-          <button id="update-check-btn" class="ghost small" type="button" hidden>Check update</button>
-          <button id="devices-btn" class="ghost small" hidden>Devices</button>
-          <button id="host-btn" class="ghost small" type="button">Host</button>
-          <button id="install-btn" class="ghost small" type="button" hidden>Install app</button>
-          <button id="fb-side" class="ghost small" type="button">Feedback</button>
-        </div>
-      </footer>
     </aside>
 
     <div
@@ -79,6 +63,7 @@
     ></div>
 
     <main id="host">
+      <button type="button" id="mobile-share-open" class="offline-banner" hidden>Shared with VicBot</button>
       <div id="auth-banner" class="offline-banner" role="status" hidden>
         <span>This device is not paired. Enter a pairing code to reconnect.</span>
         <button type="button" id="auth-pair" class="small ghost">Pair</button>
@@ -111,15 +96,9 @@
         <button id="head-details" class="ghost small" type="button" hidden>Details</button>
         <button id="search-btn" class="ghost small search-btn" type="button" hidden title="Search conversations and messages (⌘K / Ctrl-K)"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></svg><span>Search</span><kbd>⌘K</kbd></button>
         <button id="decisions-btn" class="ghost small" type="button" hidden>Decisions</button>
-        <button id="appearance-btn" class="ghost small icon-btn" type="button" title="Appearance" aria-label="Appearance" aria-haspopup="dialog">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 3a9 9 0 1 0 0 18h1.2a1.8 1.8 0 0 0 .7-3.45 1.8 1.8 0 0 1 .7-3.45H17a4 4 0 0 0 4-4c0-3.9-4-7.1-9-7.1Z" />
-            <circle cx="7.5" cy="10.5" r=".9" fill="currentColor" stroke="none" />
-            <circle cx="11" cy="7.5" r=".9" fill="currentColor" stroke="none" />
-            <circle cx="15" cy="9" r=".9" fill="currentColor" stroke="none" />
-          </svg>
+        <button id="settings-btn" class="ghost small icon-btn" type="button" title="Settings" aria-label="Settings" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 6h3m4 0h9M4 12h9m4 0h3M4 18h4m4 0h8" /><circle cx="9" cy="6" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="10" cy="18" r="2" /></svg>
         </button>
-        <button id="profile-btn" class="ghost small icon-btn" type="button" title="About you" aria-label="About you">About you</button>
       </header>
       <section id="work-bar" class="work-bar" aria-label="Active project folder" hidden>
         <div id="work-bar-active" class="work-bar-active" hidden>
@@ -230,7 +209,8 @@
             <button type="button" data-effort="standard">Std</button>
             <button type="button" data-effort="deep">Deep</button>
           </div>
-          <label id="browser-wrap" class="browser-toggle" title="Give this conversation a real browser: it can open pages, click and type, and stays signed in for this task."><input type="checkbox" id="browser" /> Browser</label>
+          <label id="browser-wrap" class="browser-toggle"><input type="checkbox" id="browser" /><span id="browser-label">Browser</span></label>
+          <label id="browser-window-wrap" class="browser-toggle" hidden><input type="checkbox" id="browser-window" /><span id="browser-window-label">Show browser on host</span></label>
           <label id="snapshot-wrap" class="browser-toggle" title="Capture the working folder before each worker run and show what changed afterwards. Large folders or an incomplete capture stop the run instead of running unprotected."><input type="checkbox" id="snapshot" /> Snapshot</label>
           <span id="guess" class="guess"></span>
           <input id="cwd" placeholder="Working dir (optional)" spellcheck="false" />
@@ -406,6 +386,22 @@
       </form>
     </dialog>
 
+    <dialog id="mobile-share" aria-labelledby="mobile-share-title">
+      <form method="dialog">
+        <h3 id="mobile-share-title">Review shared content</h3>
+        <label><span>Send to</span><select></select></label>
+        <label><span>Message</span><textarea rows="6" maxlength="100000"></textarea></label>
+        <ul hidden></ul>
+        <p class="hint share-warnings" hidden></p>
+        <p class="hint share-message" role="status"></p>
+        <div class="row">
+          <button type="button" class="small ghost danger share-discard">Discard</button>
+          <button type="button" class="small ghost share-close">Later</button>
+          <button type="submit" class="small primary">Send</button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="files">
       <form method="dialog">
         <h3>Files</h3>
@@ -482,6 +478,73 @@
       </div>
       <div class="row">
         <button type="button" id="decisions-close" class="small">Close</button>
+      </div>
+    </dialog>
+
+    <dialog id="settings" aria-labelledby="settings-title">
+      <button id="settings-close" class="dialog-close ghost icon-btn" type="button" aria-label="Close">×</button>
+      <h3 id="settings-title">Settings</h3>
+      <nav class="settings-nav" id="settings-nav" aria-label="Settings">
+        <button type="button" data-settings="general" aria-controls="settings-general" aria-pressed="true">General</button>
+        <button type="button" data-settings="engines" aria-controls="settings-engines" aria-pressed="false">Execution engines</button>
+        <button type="button" data-settings="memory" aria-controls="settings-memory" aria-pressed="false">Memory</button>
+      </nav>
+      <div id="settings-general" class="settings-panel">
+        <section class="settings-group">
+          <h4 id="settings-preferences-title">Preferences</h4>
+          <button id="appearance-btn" class="tool" type="button">Appearance and language</button>
+          <button id="profile-btn" class="tool" type="button" hidden>About you</button>
+        </section>
+        <section class="settings-group">
+          <h4 id="settings-tools-title">Workspace tools</h4>
+          <button id="watches-btn" class="tool" type="button" hidden><span>Watches</span></button>
+          <button id="paper-btn" class="tool" type="button" hidden><span>Paper inbox</span></button>
+          <button id="files-btn" class="tool" type="button" hidden><span>Files</span></button>
+          <button id="market-btn" class="tool" type="button" hidden><span>Market</span></button>
+          <button id="usage-btn" class="tool" type="button" hidden><span>Spend</span></button>
+        </section>
+        <section class="settings-group">
+          <h4 id="settings-host-title">Host and devices</h4>
+          <button id="host-btn" class="tool" type="button">Host connection</button>
+          <button id="status-btn" class="tool" type="button" hidden>Status</button>
+          <button id="devices-btn" class="tool" type="button" hidden>Devices</button>
+          <button id="update-check-btn" class="tool" type="button" hidden>Check update</button>
+          <button id="install-btn" class="tool" type="button" hidden>Install app</button>
+          <button id="fb-side" class="tool" type="button">Feedback</button>
+        </section>
+      </div>
+      <div id="settings-engines" class="settings-panel" hidden>
+        <section class="settings-section">
+          <h4 id="engine-routing-title">Default engine</h4>
+          <form id="engine-routing" class="settings-form">
+            <label><span id="engine-route-label">Task type</span><select id="engine-route"></select></label>
+            <label><span id="engine-effort-label">Effort</span><select id="engine-effort"></select></label>
+            <label><span id="engine-choice-label">Preference</span><select id="engine-choice"></select></label>
+            <button type="submit" id="engine-save" class="primary small" disabled>Save</button>
+          </form>
+          <p id="engine-effective" class="hint"></p>
+        </section>
+        <section class="settings-section">
+          <div class="settings-section-head">
+            <h4 id="engine-installed-title">Installed engines</h4>
+            <button id="engine-reload" type="button" class="ghost small" disabled>Rescan</button>
+          </div>
+          <ul id="engine-list" class="settings-list"></ul>
+          <div class="settings-section-head"><h4 id="engine-roles-title">Role coverage</h4></div>
+          <ul id="engine-roles" class="settings-list"></ul>
+          <p id="engine-install-note" class="hint"></p>
+        </section>
+        <p id="engine-message" class="settings-message" role="status"></p>
+      </div>
+      <div id="settings-memory" class="settings-panel" hidden>
+        <p id="memory-summary" class="hint" role="status"></p>
+        <form id="memory-search" class="memory-search" role="search">
+          <label for="memory-query" id="memory-query-label">Search long-term memory</label>
+          <input id="memory-query" type="search" maxlength="1000" required />
+          <button id="memory-submit" class="primary small" type="submit">Search</button>
+        </form>
+        <p id="memory-message" class="settings-message" role="status"></p>
+        <ul id="memory-results" class="settings-list memory-results"></ul>
       </div>
     </dialog>
 

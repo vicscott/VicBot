@@ -4,6 +4,7 @@ import { kick } from "../wake/kick";
 import { appendProgress } from "../wake/memory";
 import { humanizeSourcePaths } from "../references";
 import { report } from "./host";
+import { cancelReservedAdmission } from "./spend";
 import { recordWorkspaceFiles } from "./workspace-index";
 
 /**
@@ -16,8 +17,13 @@ export function settle(taskId: string, to: Status, reason?: string, patch: Parti
   const basePatch = to === "done" && typeof patch.result === "string" ? { ...patch, result: humanizeSourcePaths(patch.result) } : { ...patch };
   if (to === "done") {
     const meta = basePatch.meta ?? existing?.meta;
-    if (meta?.researchTurnActive === "1") {
-      basePatch.meta = { ...meta, researchTurnActive: "0" };
+    if (meta?.researchTurnActive === "1" || meta?.strictPlanReview === "1" || meta?.synthesized === "1") {
+      basePatch.meta = {
+        ...meta,
+        ...(meta.researchTurnActive === "1" ? { researchTurnActive: "0" } : {}),
+        ...(meta.strictPlanReview === "1" ? { strictPlanReview: "0" } : {}),
+        ...(meta.synthesized === "1" ? { synthesized: "0" } : {}),
+      };
     }
   }
   const clean = basePatch;
@@ -26,6 +32,7 @@ export function settle(taskId: string, to: Status, reason?: string, patch: Parti
   if (to === "done") recordWorkspaceFiles(task);
   appendProgress(task.id, `${to}${reason ? `: ${reason}` : ""}`);
   if (FINAL.includes(to)) {
+    cancelReservedAdmission(task.id);
     // A proposal card is actionable only while its review is done. Leaving done by any other final
     // status retires the card first, so a stale approval cannot start work from a failed re-run.
     if (to !== "done") store.expireCards(task.id, "proposal");

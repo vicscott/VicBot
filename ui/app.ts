@@ -1,8 +1,8 @@
-import { stepOf, thought, type Step } from "../src/progress";
+import { stepOf, type Step } from "../src/progress";
 import { digest } from "../src/digest";
 import { capSummary } from "../src/usage-format";
 import { copyToClipboard, inline, markdown } from "./markdown";
-import { applyStaticI18n, isDevMode, onUiPrefsChange, routeLabel, statusLabel, t, timeBucketKey } from "./i18n";
+import { applyStaticI18n, getLang, isDevMode, onUiPrefsChange, routeLabel, statusLabel, t, timeBucketKey } from "./i18n";
 import {
   applyEditionAttr,
   collectProjects,
@@ -43,13 +43,15 @@ import { initFeedback } from "./feedback";
 import { initShell } from "./shell";
 import { initLibrary } from "./library";
 import { initMarket } from "./market";
+import { initMobileShare, type SharedItem } from "./mobile-share";
 import { initPanelResize } from "./panel-resize";
+import { initSettings, type EngineView } from "./settings";
 import { initSystem } from "./system";
 import { initThreadIndex } from "./thread-index";
 import { initWatches } from "./watches";
 import { workState } from "./work-state";
 import type { Board, Team } from "../src/engine/team";
-import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, Task, ThreadContextView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
+import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, Task, TaskPause, ThreadContextView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
 
 interface Detail {
   task: Task;
@@ -75,8 +77,8 @@ interface RestorePreview {
 
 interface Meta {
   you: { device: string; scope: string };
-  harness?: { id: string; available: boolean; version: string | null; problem: string | null; health?: { state: string; failures: number; problem: string | null; retryInMs: number }; capabilities: { web: boolean } }[];
-  harnesses?: { id: string; available: boolean; version: string | null; problem: string | null; health?: { state: string; failures: number; problem: string | null; retryInMs: number }; capabilities: { web: boolean } }[];
+  harness?: EngineView[];
+  harnesses?: EngineView[];
   mapping: Record<string, string | null>;
   telegram: boolean;
   market: { installed: number; enabled: number };
@@ -125,7 +127,6 @@ const els = {
   workBarInput: $<HTMLInputElement>("work-bar-input"),
   list: $<HTMLUListElement>("task-list"),
   filters: $("filters"),
-  harness: $("harness-status"),
   conn: $("conn"),
   thread: $<HTMLOListElement>("thread"),
   form: $<HTMLFormElement>("composer"),
@@ -143,6 +144,8 @@ const els = {
   effortSeg: $("effort-seg"),
   browserWrap: $("browser-wrap"),
   browser: $<HTMLInputElement>("browser"),
+  browserWindowWrap: $("browser-window-wrap"),
+  browserWindow: $<HTMLInputElement>("browser-window"),
   snapshotWrap: $("snapshot-wrap"),
   snapshot: $<HTMLInputElement>("snapshot"),
   guess: $("guess"),
@@ -490,7 +493,7 @@ async function authFetch(path: string, init: RequestInit = {}, usedToken?: strin
 }
 
 async function api<T>(path: string, body?: unknown, signal?: AbortSignal, usedToken?: string | null): Promise<T> {
-  const res = await authFetch(
+  return apiRequest(
     path,
     {
       method: body === undefined ? "GET" : "POST",
@@ -500,6 +503,10 @@ async function api<T>(path: string, body?: unknown, signal?: AbortSignal, usedTo
     },
     usedToken,
   );
+}
+
+async function apiRequest<T>(path: string, init?: RequestInit, usedToken?: string | null): Promise<T> {
+  const res = await authFetch(path, init, usedToken);
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
   if (!res.ok) throw new ApiError(data.error ?? res.statusText, res.status);
   return data;
@@ -767,6 +774,17 @@ function filesFailed(): boolean {
   return state.pendingFiles.some((f) => f.state === "failed");
 }
 
+async function uploadComposerFile(file: File, credential?: string | null, signal?: AbortSignal): Promise<Attachment> {
+  const headers = {
+    "content-type": file.type || "application/octet-stream",
+    "x-vicbot-name": encodeURIComponent(file.name),
+  };
+  const res = await authFetch("/v1/attachments", { method: "POST", headers, body: file, signal }, credential);
+  const data = (await res.json().catch(() => ({}))) as { attachment?: Attachment; error?: string };
+  if (!res.ok || !data.attachment) throw new Error(data.error ?? res.statusText);
+  return data.attachment;
+}
+
 async function uploadPending(file: File): Promise<void> {
   draftAttachNotice = "";
   const item: PendingFile = { key: crypto.randomUUID(), name: file.name, size: file.size, state: "uploading" };
@@ -774,16 +792,9 @@ async function uploadPending(file: File): Promise<void> {
   state.attachBusy++;
   renderAttachRow();
   try {
-    const headers: Record<string, string> = {
-      "content-type": file.type || "application/octet-stream",
-      "x-vicbot-name": encodeURIComponent(file.name),
-    };
-    const res = await authFetch("/v1/attachments", { method: "POST", headers, body: file });
-    const data = (await res.json().catch(() => ({}))) as { attachment?: Attachment; error?: string };
-    if (!res.ok || !data.attachment) throw new Error(data.error ?? res.statusText);
-    item.attachment = data.attachment;
-    item.state = data.attachment.status === "failed" ? "failed" : "ready";
-    item.error = data.attachment.error ?? undefined;
+    item.attachment = await uploadComposerFile(file);
+    item.state = item.attachment.status === "failed" ? "failed" : "ready";
+    item.error = item.attachment.error ?? undefined;
     // The deletion/claim can arrive before this upload's own response; do not keep a dead chip.
     if (state.goneFiles.has(item.attachment.id)) {
       state.goneFiles.delete(item.attachment.id);
@@ -2035,28 +2046,8 @@ function renderList(): void {
   els.list.replaceChildren(...items);
 }
 
-function harnessInfo(id: string) {
-  return (state.meta?.harness ?? state.meta?.harnesses ?? []).find((x) => x.id === id);
-}
-
-function renderHarnesses(): void {
+function renderHostControls(): void {
   if (!state.meta) return;
-  const list = state.meta.harness ?? state.meta.harnesses ?? [];
-  els.harness.replaceChildren(
-    ...list.map((x) => {
-      const health = x.health && x.health.state !== "ok" ? x.health : null;
-      const paused = health?.state === "blocked";
-      const cls = !x.available && !paused ? "off" : health ? "warn" : "";
-      const el = h("span", `h ${cls}`, x.id);
-      const routes = Object.entries(state.meta!.mapping).filter(([, v]) => v === x.id).map(([key]) => key);
-      const label = health?.state === "blocked" ? "paused" : health?.state === "trial" ? "ready to retry" : health?.state;
-      const healthNote = health
-        ? `\n${label} after ${health.failures} start failure${health.failures === 1 ? "" : "s"}${health.problem ? `: ${health.problem}` : ""}${health.state === "blocked" ? ` (retry in ${Math.max(1, Math.ceil(health.retryInMs / 1000))}s)` : ""}`
-        : "";
-      el.title = `${x.version ?? ""}${x.problem ? ` — ${x.problem}` : ""}${healthNote}\nserves: ${routes.join(", ") || "fallback only"}${x.capabilities?.web ? "\nweb search" : ""}`;
-      return el;
-    }),
-  );
   const caps = state.meta.capabilities;
   els.statusBtn.hidden = false;
   els.updateCheckBtn.hidden = state.meta.you.scope !== "full";
@@ -2066,8 +2057,7 @@ function renderHarnesses(): void {
   els.marketBtn.hidden = !caps?.market;
   els.marketBtn.title = `${state.meta.market?.installed ?? 0} installed · ${state.meta.market?.enabled ?? 0} enabled`;
   els.libraryBtn.hidden = !caps?.library;
-  // In Simple mode, Paper inbox is integrated right inside Library via the Import button; Developer mode also shows the standalone sidebar shortcut.
-  els.paperBtn.hidden = !isDevMode() || !caps?.papers || state.meta.you.scope === "notify";
+  els.paperBtn.hidden = !caps?.papers || state.meta.you.scope === "notify";
   els.libraryImportBtn.hidden = !caps?.papers || state.meta.you.scope === "notify";
   els.usageBtn.hidden = !caps?.usage;
   els.decisionsBtn.hidden = !caps?.decisions;
@@ -2118,6 +2108,30 @@ function renderHead(): void {
 function cardNode(card: Card): HTMLElement {
   const box = h("div", `card ${card.status}`);
   box.dataset.card = card.id;
+  if (card.data?.browserHandoff && card.taskId) {
+    box.append(h("div", "ct", t("browserHandoffTitle")));
+    if (card.status !== "open") {
+      box.append(h("div", "ans", t(card.status === "expired" ? "browserHandoffClosed" : "browserHandoffResumed")));
+      return box;
+    }
+    box.append(h("div", "cb", t("browserHandoffInstruction")));
+    if (state.meta?.you.scope !== "notify") {
+      const button = h("button", "small primary", t("browserHandoffResume")) as HTMLButtonElement;
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          await api("/v1/browser/resume", { taskId: card.taskId, cardId: card.id });
+        } catch {
+          toast(t("browserHandoffRetry"));
+          button.disabled = false;
+        }
+      };
+      const row = h("div", "co");
+      row.append(button);
+      box.append(row);
+    }
+    return box;
+  }
   // A question's body is the ask. Older cards repeated it in the title, so show one label and the
   // body; the task id is already in the heading and every row around the card.
   if (card.kind === "question" && card.body) {
@@ -2845,8 +2859,7 @@ function upsertCard(card: Card): void {
 interface Activity {
   taskId: string;
   el: HTMLElement;
-  steps: (Step & { child: boolean; ts: number })[];
-  thinking: string;
+  steps: (Step & { chinese: string | null; child: boolean; ts: number })[];
   lastAt: number;
   /** When the current turn started; only its steps are shown. */
   turnAt: number;
@@ -2866,30 +2879,38 @@ const PAUSE_STEP = new Set(["Waiting for your answer", "Waiting for your approva
 
 function dur(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));
+  if (getLang() === "zh") {
+    if (s < 60) return `${s} 秒`;
+    if (s < 3600) return `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
+    return `${Math.floor(s / 3600)} 小时 ${Math.floor((s % 3600) / 60)} 分`;
+  }
   if (s < 60) return `${s}s`;
   if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 }
 
-function webOn(t: Task): boolean {
-  return !!t.web && !!harnessInfo(t.harness ?? "")?.capabilities?.web;
-}
-
 const PHASE: Partial<Record<Task["status"], string>> = {
-  queued: "Queued",
-  working: "Working",
-  verifying: "Checking the result",
-  waiting_input: "Waiting for you",
-  waiting_approval: "Waiting for your approval",
-  waiting_child: "Waiting on its parts",
-  waiting_timer: "Scheduled",
-  needs_route: "Waiting for a route",
+  queued: "progressQueued",
+  working: "progressWorking",
+  verifying: "progressReviewing",
+  waiting_input: "progressWaiting",
+  waiting_approval: "progressApproval",
+  waiting_child: "progressPartsWaiting",
+  waiting_timer: "progressScheduled",
+  needs_route: "progressRouting",
+};
+
+const FINISHED_PHASE: Partial<Record<Task["status"], string>> = {
+  done: "finishedIn",
+  cancelled: "stoppedIn",
+  blocked: "blockedIn",
+  failed: "failedIn",
 };
 
 function ensureActivity(t: Task): Activity {
   let a = activity.get(t.id);
   if (!a) {
-    a = { taskId: t.id, el: h("li", "activity"), steps: [], thinking: "", lastAt: t.updatedAt, turnAt: 0, pendingAt: 0, pendingAfterRow: 0, pendingFromUpdatedAt: 0, loaded: false };
+    a = { taskId: t.id, el: h("li", "activity"), steps: [], lastAt: t.updatedAt, turnAt: 0, pendingAt: 0, pendingAfterRow: 0, pendingFromUpdatedAt: 0, loaded: false };
     activity.set(t.id, a);
     void loadActivity(a);
   }
@@ -2910,7 +2931,7 @@ function sendingNode(): HTMLElement {
   li.setAttribute("role", "status");
   li.setAttribute("aria-live", "polite");
   const head = h("div", "a-head");
-  head.append(workDots(), h("span", "a-phase", "Sending…"), h("span", "a-who", "to the daemon"));
+  head.append(workDots(), h("span", "a-phase", t("progressSending")));
   li.append(head);
   return li;
 }
@@ -2918,29 +2939,25 @@ function sendingNode(): HTMLElement {
 /** Adds one event to its conversation's progress. Child tasks report into their root's card. */
 function track(taskId: string, se: StoredEvent): void {
   const a = activity.get(rootId(taskId));
-  if (!a) return;
+  if (!a || se.event.kind === "thinking") return;
   a.lastAt = se.ts;
-  if (se.event.kind === "thinking") {
-    a.thinking = thought(se.event.text);
-    return;
-  }
   const step = stepOf(se.event, se.runId);
-  if (!step) return;
-  if (se.event.kind === "tool" || se.event.kind === "run") a.thinking = "";
+  if (!step || step.text === "Filing its verdict" || step.text === "Loading a skill") return;
+  const chinese = stepOf(se.event, se.runId, "zh")?.text ?? null;
   const child = taskId !== a.taskId;
   const i = step.key ? a.steps.findIndex((x) => x.key === step.key) : -1;
   if (i >= 0) a.steps[i] = { ...a.steps[i]!, tone: step.tone };
-  else a.steps.push({ ...step, child, ts: se.ts });
+  else a.steps.push({ ...step, chinese, child, ts: se.ts });
   if (a.steps.length > 300) a.steps.splice(0, a.steps.length - 300);
 }
 
 function renderActivity(a: Activity): void {
-  const t = state.tasks.get(a.taskId);
-  if (!t) return;
-  const final = FINAL.includes(t.status);
+  const task = state.tasks.get(a.taskId);
+  if (!task) return;
+  const final = FINAL.includes(task.status);
   // A waiting root is still working while a child runs. A just-accepted message also stays live
   // until the task stream confirms it, so a delayed event cannot make the phone look idle.
-  const work = workState(t, state.tasks.values(), a.pendingAt);
+  const work = workState(task, state.tasks.values(), a.pendingAt);
   const { activeParts, pending, paused, busy } = work;
   // Rebuilding the card replaces its Details and Stop buttons. A one-second repaint must not steal
   // keyboard focus from them, so leave a busy card alone while focus is inside it.
@@ -2950,45 +2967,47 @@ function renderActivity(a: Activity): void {
   const steps = a.steps
     .filter((s) => s.ts >= a.turnAt)
     .filter((s) => !(paused && PAUSE_STEP.has(s.text)))
+    .map((s) => ({ ...s, text: getLang() === "zh" ? s.chinese ?? "" : s.text }))
+    .filter((s) => s.text)
     .filter((s, i, all) => i === 0 || s.text !== all[i - 1]!.text || s.tone !== all[i - 1]!.tone);
-  if (!busy && ((final && !steps.length && a.loaded) || t.status === "needs_route" || (t.status === "waiting_input" && !steps.length))) {
+  if (!busy && ((final && !steps.length && a.loaded) || task.status === "needs_route" || (task.status === "waiting_input" && !steps.length))) {
     a.el.className = "activity none";
     a.el.replaceChildren();
     return;
   }
-  a.el.className = `activity ${busy ? "live" : `ended ${t.status}`}${pending ? " pending" : ""}`;
+  a.el.className = `activity ${busy ? "live" : `ended ${task.status}`}${pending ? " pending" : ""}`;
   if (pending) a.el.setAttribute("aria-live", "polite");
   else a.el.removeAttribute("aria-live");
   const head = h("div", "a-head");
-  head.append(h("span", `dot ${busy ? "working" : t.status}`));
+  head.append(h("span", `dot ${busy ? "working" : task.status}`));
   if (busy) head.append(workDots());
   const activePart = activeParts[0];
-  const who = activeParts.length
-    ? [activePart?.harness, activePart?.route && `${activePart.route} · ${activePart.effort}`, activeParts.length > 1 ? `${activeParts.length} parts` : `part ${activePart?.id}`]
-        .filter(Boolean)
-        .join(" · ")
-    : [t.harness, t.route && `${t.route} · ${t.effort}`, webOn(t) && "web search on"].filter(Boolean).join(" · ");
-  const since = pending ? a.pendingAt : a.turnAt || activePart?.createdAt || t.createdAt;
-  const took = dur(Math.max(t.updatedAt, a.lastAt) - since);
+  const displayTask = activePart ?? task;
+  const who = isDevMode() ? [displayTask.harness, displayTask.route && routeLabel(displayTask.route)].filter(Boolean).join(" · ") : "";
+  const since = pending ? a.pendingAt : a.turnAt || activePart?.createdAt || task.createdAt;
+  const took = dur(Math.max(task.updatedAt, a.lastAt) - since);
+  const phase = PHASE[task.status] ? t(PHASE[task.status]!) : statusLabel(task.status);
   if (pending) {
-    head.append(h("span", "a-phase", "Daemon is working"), h("span", "a-who", "message accepted"), h("span", "a-clock", dur(Date.now() - since)));
+    head.append(h("span", "a-phase", t("progressAccepted")), h("span", "a-clock", dur(Date.now() - since)));
   } else if (final && !activeParts.length) {
-    const verb = t.status === "done" ? "Finished" : t.status === "cancelled" ? "Stopped" : t.status === "blocked" ? "Blocked" : "Failed";
-    head.append(h("span", "a-phase", `${verb} in ${took}`), h("span", "a-who", `${who} · ${steps.filter((s) => s.key).length} tool calls`));
+    head.append(h("span", "a-phase", t(FINISHED_PHASE[task.status] ?? "finishedIn", { dur: took })));
+    if (who) head.append(h("span", "a-who", `${who} · ${t("progressActions", { n: steps.filter((s) => s.key).length })}`));
   } else if (paused) {
-    head.append(h("span", "a-phase", PHASE[t.status] ?? t.status.replace(/_/g, " ")), h("span", "a-who", `${who} · paused after ${took}`));
+    head.append(h("span", "a-phase", phase));
+    if (who) head.append(h("span", "a-who", who));
   } else {
-    const phase = activeParts.length ? (activeParts.length === 1 ? "Working on a part" : `${activeParts.length} parts working`) : PHASE[t.status] ?? t.status.replace(/_/g, " ");
-    head.append(h("span", "a-phase", phase), h("span", "a-who", who), h("span", "a-clock", dur(Date.now() - since)));
+    head.append(h("span", "a-phase", activeParts.length ? t("progressParts", { n: activeParts.length }) : phase));
+    if (who) head.append(h("span", "a-who", who));
+    head.append(h("span", "a-clock", dur(Date.now() - since)));
   }
-  head.onclick = () => select(t.id);
+  head.onclick = () => select(task.id);
   const nodes: HTMLElement[] = [head];
   if (!pending && (!final || activeParts.length)) {
     const list = h("ol", "a-steps");
     const hidden = steps.length - SHOWN_STEPS;
     if (hidden > 0) {
-      const more = h("li", "a-more", `+${hidden} earlier step${hidden > 1 ? "s" : ""}`);
-      more.onclick = () => select(t.id);
+      const more = h("li", "a-more", t("progressEarlier", { n: hidden }));
+      more.onclick = () => select(task.id);
       list.append(more);
     }
     for (const s of steps.slice(-SHOWN_STEPS)) {
@@ -2997,27 +3016,18 @@ function renderActivity(a: Activity): void {
       list.append(li);
     }
     const quiet = Date.now() - a.lastAt;
-    if (t.status === "working" || t.status === "verifying" || activeParts.length) {
-      const now = h("li", "a-now");
-      now.textContent = a.thinking
-        ? a.thinking
-        : quiet > 45_000
-          ? `Quiet for ${dur(quiet)}; the run is still alive`
-          : activeParts.length
-            ? "A part is still running"
-            : steps.length
-              ? "Thinking…"
-              : "Starting up…";
-      list.append(now);
+    if (task.status === "working" || task.status === "verifying" || activeParts.length) {
+      if (quiet > 45_000) list.append(h("li", "a-now", t("progressQuiet", { dur: dur(quiet) })));
+      else if (!steps.length) list.append(h("li", "a-now", t("progressStarting")));
     }
     if (list.childElementCount) nodes.push(list);
     const row = h("div", "a-actions");
-    const open = h("button", "small ghost", "Details");
-    open.onclick = () => select(t.id);
+    const open = h("button", "small ghost", t("details"));
+    open.onclick = () => select(task.id);
     row.append(open);
     if (state.meta?.you.scope !== "notify") {
-      const stop = h("button", "small ghost danger", t.status === "working" || t.status === "verifying" || t.status === "queued" ? "Stop" : "Cancel");
-      stop.onclick = () => stopTask(t);
+      const stop = h("button", "small ghost danger", t(["working", "verifying", "queued"].includes(task.status) ? "stop" : "cancelTask"));
+      stop.onclick = () => stopTask(task);
       row.append(stop);
     }
     nodes.push(row);
@@ -3072,6 +3082,7 @@ function captureDraft(): { draft: ComposerDraft | null; tooLarge: boolean } {
       effort: state.fresh ? state.effort : "",
       cwd: state.fresh ? els.cwd.value.trim() : "",
       browser: state.fresh ? els.browser.checked : false,
+      ...(state.fresh && els.browser.checked && els.browserWindow.checked ? { browserMode: "headful" } : {}),
       snapshot: state.fresh ? els.snapshot.checked : false,
       updatedAt: Date.now(),
     },
@@ -3163,6 +3174,7 @@ function restoreDraft(key: string): void {
     state.effort = d?.effort ?? "";
     els.cwd.value = d?.cwd ?? "";
     els.browser.checked = d?.browser ?? false;
+    els.browserWindow.checked = d?.browserMode === "headful";
     if (d) {
       els.snapshot.checked = d.snapshot;
       snapshotChoiceInitialized = true;
@@ -3247,6 +3259,7 @@ function updateComposer(): void {
   els.targetClear.hidden = state.fresh;
   const showNewControls = state.fresh || (work && !task);
   for (const el of [els.routeSeg, els.effortSeg, els.browserWrap, els.snapshotWrap, els.cwd]) el.hidden = !showNewControls;
+  els.browserWindowWrap.hidden = !showNewControls || !els.browser.checked;
   if (work && !task && activeDir && !els.cwd.value.trim()) els.cwd.value = activeDir;
   els.interruptWrap.hidden = !task || !["working", "verifying"].includes(task.status);
   if (!task) els.interrupt.checked = false;
@@ -3425,6 +3438,7 @@ async function submit(): Promise<void> {
           effort: state.effort || undefined,
           cwd: (work ? workCwd : els.cwd.value.trim()) || undefined,
           browser: els.browser.checked || undefined,
+          ...(els.browser.checked && els.browserWindow.checked ? { browserMode: "headful" } : {}),
           snapshot: snapshotChoiceInitialized ? els.snapshot.checked : undefined,
           ...(q ? { quote: q } : {}),
           ...(files ? { attachments: files } : {}),
@@ -3606,6 +3620,13 @@ async function select(id: string | null): Promise<void> {
   renderDetail();
 }
 
+function pauseSummary(pause: TaskPause): string {
+  const source = t(`pause${pause.source.charAt(0).toUpperCase()}${pause.source.slice(1)}`.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase()));
+  const stage = t(`pauseStage${pause.checkpoint.charAt(0).toUpperCase()}${pause.checkpoint.slice(1)}`);
+  const when = pause.nextCheckAt ? new Date(pause.nextCheckAt).toLocaleString() : pause.retryAt ? new Date(pause.retryAt).toLocaleString() : "";
+  return [source, t("pauseResumeStage", { stage }), when ? t("pauseNext", { time: when }) : ""].filter(Boolean).join(" · ");
+}
+
 function renderDetailMeta(): void {
   const d = state.detail;
   if (!d) return;
@@ -3643,6 +3664,9 @@ function renderDetailMeta(): void {
   const banners: HTMLElement[] = [];
   const lost = [...d.events].reverse().find((e) => e.event.kind === "session");
   if (lost?.event.kind === "session" && lost.event.state === "lost") banners.push(h("div", "banner lost", `Session restarted: ${lost.event.note ?? "the previous session was lost"}. The task continued from its recovery block, so earlier tool output is not in context.`));
+  if (task.pause && task.status !== "blocked") {
+    banners.push(h("div", "banner", `${statusLabel(task.status)} · ${pauseSummary(task.pause)}${task.pause.reason ? ` — ${task.pause.reason}` : ""}`));
+  }
   if (task.status === "blocked" || task.status === "failed") banners.push(h("div", `banner ${task.status}`, `${statusLabel(task.status)}: ${task.statusReason ?? ""}`));
   else if (task.statusReason && !FINAL.includes(task.status) && !d.cards.some((c) => c.status === "open" && (c.kind === "question" || c.kind === "approval"))) {
     // The open question card below already carries the ask; repeating it in the banner makes the
@@ -3772,9 +3796,13 @@ function checkLabel(c: Check): string {
   switch (c.kind) {
     case "cmd":
     case "test":
-      return c.cmd;
+      return `${c.cmd}${c.readonly ? " · read-only" : ""}`;
     case "file":
       return c.path;
+    case "artifact":
+      return `${c.path}${c.sha256 ? ` · sha256 ${c.sha256.slice(0, 12)}…` : ""}`;
+    case "table":
+      return `${c.path}${c.rows !== undefined ? ` · ${c.rows} rows` : ""}${c.unique ? ` · ${Object.entries(c.unique).map(([name, count]) => `${name}=${count}`).join(", ")}` : ""}`;
     case "citations":
       return `at least ${Math.round(c.minCoverage * 100)}% of claims cited${c.allowEmpty ? " (empty allowed)" : ""}`;
     case "retrieval":
@@ -4141,7 +4169,7 @@ function eventNode(se: StoredEvent): HTMLElement | null {
     case "thinking": {
       const li = h("li", "ev-thinking");
       const det = h("details");
-      det.append(h("summary", "", "thinking"), h("p", "", ev.text));
+      det.append(h("summary", "", t("progressThinkingLog")), h("p", "", ev.text));
       li.append(det);
       return li;
     }
@@ -4173,8 +4201,28 @@ function eventNode(se: StoredEvent): HTMLElement | null {
     }
     case "keywords":
       return h("li", "ev-meta", `${ev.source === "chair" ? "Chair" : "Worker"} indexed topic terms: ${ev.terms.join(", ")}`);
-    case "check":
-      return h("li", `ev-check ${ev.ok ? "ok" : "bad"}`, `${ev.ok ? "✓" : "✗"} check ${ev.checkId} (${ev.check}): ${ev.detail}`);
+    case "check": {
+      const li = h("li", `ev-check ${ev.ok ? "ok" : "bad"}`, `${ev.ok ? "✓" : "✗"} check ${ev.checkId} (${ev.check}): ${ev.detail}`);
+      const r = ev.receipt;
+      if (r) {
+        const bits = [
+          r.cmd ? `cmd: ${r.cmd}` : "",
+          r.exitCode !== undefined ? `exit ${r.exitCode ?? "?"}${r.expectExit !== undefined && r.expectExit !== 0 ? ` (expected ${r.expectExit})` : ""}` : "",
+          r.timedOut ? "timed out" : "",
+          r.durationMs !== undefined ? `${r.durationMs} ms` : "",
+          r.changed?.length ? `changed: ${r.changed.join(", ")}` : "",
+          r.path ? `${r.path}${r.bytes !== null && r.bytes !== undefined ? ` · ${r.bytes} bytes` : ""}` : "",
+          r.rows !== undefined ? `${r.rows} rows` : "",
+          r.uniqueCounts ? Object.entries(r.uniqueCounts).map(([name, count]) => `${name}=${count}`).join(", ") : "",
+          r.missing?.length ? `missing: ${r.missing.join(", ")}` : "",
+          r.sha256 ? `sha256 ${r.sha256}` : "",
+        ].filter(Boolean);
+        if (bits.length) li.append(h("span", "ev-receipt", bits.join(" · ")));
+      }
+      return li;
+    }
+    case "artifacts":
+      return h("li", "ev-meta", `Artifacts observed: ${ev.artifacts.map((a) => `${a.path}${a.exists ? ` (${a.bytes ?? 0} bytes, sha256 ${a.sha256})` : " (missing)"}`).join(" · ")}`);
     case "handoff": {
       const li = h("li", "ev-meta");
       li.append(linked(`Handoff ${ev.phase}${ev.route ? ` → ${ev.route}` : ""}${ev.taskId ? ` #${ev.taskId}` : ""}: ${ev.reason}`));
@@ -4182,6 +4230,15 @@ function eventNode(se: StoredEvent): HTMLElement | null {
     }
     case "steer":
       return h("li", "ev-meta", `Note ${ev.phase}: ${ev.text.slice(0, 160)}`);
+    case "claim":
+      return h("li", ev.blocking ? "ev-error" : "ev-meta", `[${ev.id}] ${ev.from} → ${ev.to ?? "Chair"} · ${ev.act} · ${ev.text}`);
+    case "discussion": {
+      const text = ev.phase === "opened" ? ev.question
+        : ev.phase === "round" ? `${ev.record.round} · ${ev.record.summary}`
+        : ev.phase === "renewed" ? ev.swaps.map((swap) => swap.reason).join(" · ")
+        : `${ev.ending.ending} · ${ev.ending.reason}`;
+      return h("li", "ev-meta", `${t("discussion")} · ${text}`);
+    }
     case "status":
       return h("li", "ev-meta", `${ev.from.replace(/_/g, " ")} → ${ev.to.replace(/_/g, " ")}${ev.reason ? `: ${ev.reason}` : ""}`);
     case "context":
@@ -4349,12 +4406,37 @@ function renderPaneBody(): void {
       if (t.contract.artifacts.length) list.append(h("li", "hint", `Artifacts: ${t.contract.artifacts.join(", ")}`));
       const table = h("table", "grid");
       const head = h("tr");
-      for (const c of ["check", "kind", "attempt", "result", "detail"]) head.append(h("th", "", c));
+      for (const c of ["check", "kind", "attempt", "result", "detail", "observed"]) head.append(h("th", "", c));
       table.append(head);
       for (const c of d.checks) {
         const tr = h("tr");
-        tr.append(h("td", "", c.checkId), h("td", "", c.kind), h("td", "", String(c.attempt)), h("td", c.ok ? "ok-t" : "bad-t", c.ok ? "pass" : "fail"), h("td", "", c.detail.slice(0, 400)));
+        const r = c.receipt;
+        const observed = r
+          ? [
+              r.cmd,
+              r.exitCode !== undefined ? `exit ${r.exitCode ?? "?"}${r.expectExit !== undefined && r.expectExit !== 0 ? ` (expected ${r.expectExit})` : ""}` : "",
+              r.timedOut ? "timed out" : "",
+              r.durationMs !== undefined ? `${r.durationMs} ms` : "",
+              r.changed?.length ? `changed: ${r.changed.join(", ")}` : "",
+              r.path ? `${r.path}${r.bytes !== null && r.bytes !== undefined ? ` · ${r.bytes} bytes` : ""}` : "",
+              r.rows !== undefined ? `${r.rows} rows` : "",
+              r.uniqueCounts ? Object.entries(r.uniqueCounts).map(([name, count]) => `${name}=${count}`).join(", ") : "",
+              r.missing?.length ? `missing: ${r.missing.join(", ")}` : "",
+              r.sha256 ? `sha256 ${r.sha256}` : "",
+            ].filter(Boolean).join(" · ")
+          : "";
+        tr.append(h("td", "", c.checkId), h("td", "", c.kind), h("td", "", String(c.attempt)), h("td", c.ok ? "ok-t" : "bad-t", c.ok ? "pass" : "fail"), h("td", "", c.detail.slice(0, 400)), h("td", "receipt-cell", observed));
         table.append(tr);
+      }
+      const artifactsEvent = [...d.events].reverse().find((e) => e.event.kind === "artifacts");
+      const artifactList = h("ul", "bd-list");
+      if (artifactsEvent?.event.kind === "artifacts") {
+        for (const a of artifactsEvent.event.artifacts) artifactList.append(h("li", "", `${a.path}${a.exists ? ` · ${a.bytes ?? 0} bytes · ${a.sha256}` : " · missing"}`));
+      }
+      let artifactBox: HTMLElement | null = null;
+      if (artifactsEvent?.event.kind === "artifacts") {
+        artifactBox = h("div", "bd-sec");
+        artifactBox.append(h("h4", "", "Artifact receipts (SHA-256 observed at verification)"), artifactList);
       }
       // A paused task has no results yet because no run has finished, not because a check is broken.
       const paused = ["waiting_input", "waiting_approval", "needs_route", "blocked"].includes(t.status);
@@ -4362,7 +4444,7 @@ function renderPaneBody(): void {
       const empty = paused
         ? h("p", "hint", `No check results yet: the task is ${t.status.replace(/_/g, " ")}. Checks run when a run finishes.`)
         : h("p", "hint", "No results yet.");
-      els.pane.replaceChildren(h("p", "hint", t.contract.acceptance.length ? "Done when:" : "No checks: a pass verdict is enough."), list, d.checks.length ? table : empty);
+      els.pane.replaceChildren(h("p", "hint", t.contract.acceptance.length ? "Done when:" : "No checks: a pass verdict is enough."), list, ...(artifactBox ? [artifactBox] : []), d.checks.length ? table : empty);
       return;
     }
     case "contract": {
@@ -4372,7 +4454,7 @@ function renderPaneBody(): void {
       area.spellcheck = false;
       area.readOnly = !writable;
       const save = h("button", "small primary", "Save contract");
-      const msg = h("p", "hint", `Tier: ${t.contractTier}. Checks: cmd {cmd}, test {cmd}, file {path, contains?}, citations {minCoverage?, allowEmpty?}, retrieval {minCoverage?, maxPages?}, support {minSupport?, maxClaims?, maxPages?, allowEmpty?}, judge {rubric}, human {ask}. Applies from the next run.`);
+      const msg = h("p", "hint", `Tier: ${t.contractTier}. Checks: cmd {cmd}, test {cmd}, file {path, contains?, sha256?}, artifact {path, sha256?, minBytes?}, table {path, rows?, unique?, required?}, citations {minCoverage?, allowEmpty?}, retrieval {minCoverage?, maxPages?}, support {minSupport?, maxClaims?, maxPages?, allowEmpty?}, judge {rubric}, human {ask}. Applies from the next run.`);
       save.onclick = async () => {
         try {
           const updated = await send<Task>({ type: "contract", taskId: t.id, contract: JSON.parse(area.value) });
@@ -4449,16 +4531,16 @@ function onMessage(m: BusMessage): void {
       decisionsUi.refresh();
       return;
     case "event": {
-      track(m.taskId, m.event);
-      {
+      const ev = m.event.event;
+      if (ev.kind !== "thinking") {
+        track(m.taskId, m.event);
         const a = activity.get(rootId(m.taskId));
         if (a && a.pendingAt > 0) settlePending(a);
+        renderActivitySoon(rootId(m.taskId));
       }
-      const ev = m.event.event;
       // Tool and notice lines become the roster's "last step"; refresh when they settle, not on start.
-      const teamChange = ["run", "check", "route", "handoff", "steer", "source", "verdict", "limit", "status", "user", "notice", "usage"].includes(ev.kind) || ev.kind === "tool";
+      const teamChange = ["run", "check", "route", "handoff", "steer", "source", "verdict", "limit", "status", "user", "notice", "usage", "claim", "discussion"].includes(ev.kind) || ev.kind === "tool";
       if (state.detail && rootId(m.taskId) === rootId(state.detail.task.id) && teamChange) refreshTeam();
-      renderActivitySoon(rootId(m.taskId));
       if (m.event.event.kind === "tool" && m.event.event.phase === "start") renderListSoon();
       if (state.detail?.task.id !== m.taskId) return;
       state.detail.events.push(m.event);
@@ -4696,7 +4778,7 @@ async function resync(): Promise<boolean> {
     ]);
     if (meta) {
       state.meta = meta;
-      renderHarnesses();
+      renderHostControls();
     }
     // A snapshot can be older than a live update that arrived while it was in flight. Never move
     // the local copy backwards; the record's timestamps decide.
@@ -4937,10 +5019,11 @@ els.hostConnectGo.onclick = async () => {
 
 onUiPrefsChange(() => {
   applyStaticI18n();
-  renderHarnesses();
+  renderHostControls();
   renderList();
   renderHead();
   renderThread(false);
+  for (const card of activity.values()) renderActivity(card);
   updateComposer();
   if (state.detail) renderDetail();
 });
@@ -5142,6 +5225,16 @@ els.profileSave.onclick = async () => {
 };
 
 initAppearance(els, h);
+initSettings({
+  request: (path, method, body) => apiRequest(path, {
+    method,
+    ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+  }),
+  refresh: refreshMeta,
+  host: () => state.meta
+    ? { scope: state.meta.you.scope, engines: state.meta.harness ?? state.meta.harnesses ?? [], mapping: state.meta.mapping }
+    : null,
+});
 
 // ── wiring ───────────────────────────────────────────────────────────────
 
@@ -5267,7 +5360,7 @@ async function refreshMeta(): Promise<void> {
   const meta = await loadMeta();
   if (!meta) return;
   state.meta = meta;
-  renderHarnesses();
+  renderHostControls();
 }
 setInterval(() => {
   for (const a of activity.values()) {
@@ -5294,7 +5387,7 @@ async function boot(): Promise<void> {
       const conv = convOf(row);
       if (conv) state.touched.set(conv, Math.max(state.touched.get(conv) ?? 0, row.ts));
     }
-    renderHarnesses();
+    renderHostControls();
     if (meta.capabilities?.decisions) void decisionsUi.load();
     if (meta.you.scope === "full") {
       void api<{ status: UpdateStatusView | null }>("/v1/update")
@@ -5389,7 +5482,11 @@ async function registerShell(): Promise<void> {
 }
 
 els.cwd.oninput = scheduleDraftSave;
-els.browser.onchange = scheduleDraftSave;
+els.browser.onchange = () => {
+  updateComposer();
+  scheduleDraftSave();
+};
+els.browserWindow.onchange = scheduleDraftSave;
 els.snapshot.onchange = scheduleDraftSave;
 
 const navBtn = $<HTMLButtonElement>("nav-btn");
@@ -5424,3 +5521,69 @@ void registerShell();
 void boot();
 
 initShell();
+
+const shareUploads = new Map<string, { host: string; credential: string | null; ids: string[] }>();
+
+async function queueMobileShare(
+  item: SharedItem,
+  text: string,
+  destination: { id: string; title: string },
+  readFile: (index: number) => Promise<File>,
+): Promise<() => Promise<void>> {
+  const host = serverBase();
+  const credential = token();
+  const pairing = state.meta?.you;
+  const id = `share-${item.id.toLowerCase()}`;
+  const deliver = () => retryOutboxItem(id).then((sent) => {
+    if (!sent) toast("The shared message is saved in the outbox. Retry when VicBot is reachable.");
+  });
+  const store = await ensureOutboxStore();
+  if (!store) throw new Error(state.outboxError || "Saved messages are unavailable.");
+  for (const raw of await store.all()) {
+    const prior = readOutboxItem(raw);
+    if (prior?.id !== id) continue;
+    if (prior.device !== pairing?.device) throw new Error("This share is already queued for another pairing.");
+    shareUploads.delete(id);
+    putOutboxItem(prior);
+    return deliver;
+  }
+
+  const sameConnection = () => serverBase() === host && token() === credential && state.meta?.you.device === pairing?.device;
+  if (!sameConnection() || !pairing || pairing.scope === "notify" || !host || !credential) throw new Error("Connect and pair VicBot before sending.");
+  if (destination.id && !state.tasks.has(destination.id)) throw new Error("This conversation is no longer available.");
+  if (item.files.length && (!state.attachEnabled || item.files.length > state.attachMax)) throw new Error("The connected VicBot host cannot accept these files.");
+  if (item.files.some((file) => file.name.toLowerCase().endsWith(".zip")) && !state.meta?.capabilities?.attachments?.accepted?.includes(".zip")) {
+    throw new Error("Update the VicBot host to send ZIP archives from WeChat.");
+  }
+  const saved = shareUploads.get(id);
+  const ids = saved?.host === host && saved.credential === credential ? saved.ids : [];
+  shareUploads.set(id, { host, credential, ids });
+  for (let index = ids.length; index < item.files.length; index++) {
+    const file = await readFile(index);
+    if (!sameConnection()) throw new Error("The VicBot connection changed. Review and send the share again.");
+    const attachment = await uploadComposerFile(file, credential, outboxTimeout(60_000));
+    if (attachment.status === "failed") throw new Error(attachment.error || `Could not read ${file.name}.`);
+    ids.push(attachment.id);
+  }
+  if (!sameConnection()) throw new Error("The VicBot connection changed. Review and send the share again.");
+  const payload: OutboxPayload = {
+    type: "say", text,
+    ...(destination.id ? { taskId: destination.id } : { fresh: true }),
+    ...(ids.length ? { attachments: ids } : {}),
+  };
+  const queued = await queueOutboxMessage(payload, { id, target: destination.title, attachmentNames: item.files.map(({ name }) => name), interrupt: false });
+  if (!queued.ok) throw new Error(queued.reason);
+  shareUploads.delete(id);
+  return deliver;
+}
+
+if (isNativeShell()) initMobileShare({
+  ready: () => Boolean(state.meta && state.meta.you.scope !== "notify" && serverBase() && token()),
+  current: () => state.view,
+  destinations: () => [...state.tasks.values()]
+    .filter((task) => task.id === task.rootId && !task.meta.mergedInto && task.status !== "cancelled")
+    .sort((left, right) => right.updatedAt - left.updatedAt)
+    .map((task) => ({ id: task.id, title: task.title || `#${task.id}` })),
+  queue: queueMobileShare,
+  notify: toast,
+});

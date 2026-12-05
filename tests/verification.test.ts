@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256 } from "../src/auth";
@@ -323,6 +324,61 @@ test("a reviewer that files no verdict is retried once, then blocks without blam
   expect(reviews).toHaveLength(2);
   expect(reviews.at(-1)).toMatchObject({ outcome: "no-verdict" });
   expect(store.events(t.id).some((e) => e.event.kind === "notice" && /retrying the review once/.test(e.event.text ?? ""))).toBe(true);
+});
+
+test("a reviewer that times out without a verdict blocks instead of marking the task done", async () => {
+  const store = db();
+  const cwd = mkdtempSync(join(tmpdir(), "vicbot-review-timeout-"));
+  const t = task({ cwd });
+  store.putTask(t);
+  const manifest = parseManifest({
+    id: "slow-reviewer",
+    name: "slow-reviewer",
+    protocol: "1.0",
+    entry: { kind: "stdio", cmd: ["true"] },
+    probe: [],
+    routes: ["explore"],
+    roles: ["worker", "verify"],
+    serves: [],
+  });
+  const slow: Installed = {
+    manifest,
+    adapter: {
+      manifest,
+      spawn: () => ({
+        events: (async function* () {
+          yield { kind: "session" as const, id: "slow-review", state: "live" as const };
+          yield { kind: "text" as const, text: "I reviewed it, but I did not file a verdict." };
+          await Bun.sleep(100);
+          yield { kind: "exit" as const, code: 0 };
+        })(),
+        sessionId: () => null,
+        kill: () => {},
+      }),
+    },
+    available: true,
+    version: "t",
+    problem: null,
+  };
+  setHarnesses([slow]);
+
+  const originalSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+    originalSetTimeout(handler, timeout === 60_000 ? 15 : timeout, ...args)) as typeof setTimeout;
+  try {
+    await finish(t, null, "the answer");
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+  }
+
+  expect(store.task(t.id)!.status).toBe("blocked");
+  expect(store.task(t.id)!.statusReason).toContain("review unavailable");
+  expect(store.task(t.id)!.statusReason).toContain("timed out without a verdict");
+  expect(store.checks(t.id).at(-1)).toMatchObject({ checkId: "review", ok: false });
+  const reviews = store.runs(t.id).filter((r) => r.purpose === "verify");
+  expect(reviews).toHaveLength(1);
+  expect(reviews[0]).toMatchObject({ outcome: "timeout" });
+  expect(store.cards({ taskId: t.id, open: true })).toHaveLength(1);
 });
 
 test("a review that hits its tool ceiling blocks once instead of retrying or blaming the work", async () => {
@@ -820,4 +876,114 @@ test("verify runs with tools:none on non-build tasks without artifacts and caps 
     { route: "explore", tools: "none", maxMinutes: 1 },
     { route: "build", tools: "read", maxMinutes: 1 },
   ]);
+});
+
+test("verification records command exit codes, expected exits, file hashes and artifacts", async () => {
+  const store = db();
+  const cwd = mkdtempSync(join(tmpdir(), "vicbot-receipt-"));
+  writeFileSync(join(cwd, "out.txt"), "artifact body");
+  const sha = createHash("sha256").update("artifact body").digest("hex");
+  const t = task({
+    id: "t_receipt",
+    cwd,
+    contract: {
+      acceptance: [
+        { id: "zero", kind: "cmd", cmd: "printf ok" },
+        { id: "three", kind: "cmd", cmd: "exit 3", expectExit: 3 },
+        { id: "hashed", kind: "file", path: "out.txt", sha256: sha },
+        { id: "artifact", kind: "artifact", path: "out.txt", minBytes: 5, sha256: sha },
+      ],
+      constraints: [],
+      artifacts: ["out.txt", "missing.txt"],
+    },
+  });
+  store.putTask(t);
+  const { outcomes, artifacts } = await verify(t, async () => ({ ok: true, detail: "unused" }));
+  expect(outcomes.map((o) => o.ok)).toEqual([true, true, true, true]);
+  expect(outcomes[0]!.receipt).toMatchObject({ cmd: "printf ok", exitCode: 0, expectExit: 0 });
+  expect(outcomes[1]!.receipt).toMatchObject({ cmd: "exit 3", exitCode: 3, expectExit: 3 });
+  expect(outcomes[2]!.receipt).toMatchObject({ path: "out.txt", exists: true, sha256: sha });
+  expect(outcomes[3]!.receipt).toMatchObject({ path: "out.txt", bytes: 13, sha256: sha });
+  expect(artifacts).toEqual([
+    { path: "out.txt", exists: true, sha256: sha, bytes: 13 },
+    { path: "missing.txt", exists: false, sha256: null, bytes: null },
+  ]);
+});
+
+test("an expected exit code that does not match fails with the observed code", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "vicbot-receipt-fail-"));
+  const t = task({
+    id: "t_receipt_fail",
+    cwd,
+    contract: { acceptance: [{ id: "two", kind: "cmd", cmd: "exit 1", expectExit: 2 }], constraints: [], artifacts: [] },
+  });
+  const { outcomes } = await verify(t, async () => ({ ok: true, detail: "unused" }));
+  expect(outcomes[0]).toMatchObject({ ok: false });
+  expect(outcomes[0]!.detail).toContain("exit 1 (expected 2)");
+  expect(outcomes[0]!.receipt).toMatchObject({ cmd: "exit 1", exitCode: 1, expectExit: 2 });
+});
+
+test("a table check observes rows, distinct sample/plant counts and missing columns", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "vicbot-table-"));
+  writeFileSync(
+    join(cwd, "samples.csv"),
+    "sample_id,plant_id,batch,condition\n" +
+      "A01,P1,A,control\n" +
+      "A02,P1,A,control\n" +
+      "A02,P1,B,treatment\n" +
+      "A03,P2,,treatment\n",
+  );
+  const ok = task({
+    id: "t_table",
+    cwd,
+    contract: {
+      acceptance: [{ id: "table", kind: "table", path: "samples.csv", rows: 4, unique: { sample_id: 3, plant_id: 2 }, required: ["sample_id", "plant_id", "batch"] }],
+      constraints: [],
+      artifacts: [],
+    },
+  });
+  const first = await verify(ok, async () => ({ ok: true, detail: "unused" }));
+  expect(first.outcomes[0]).toMatchObject({ ok: true });
+  expect(first.outcomes[0]!.receipt).toMatchObject({ rows: 4, uniqueCounts: { sample_id: 3, plant_id: 2 }, missing: [] });
+
+  const wrong = task({
+    id: "t_table_wrong",
+    cwd,
+    contract: {
+      acceptance: [{ id: "table", kind: "table", path: "samples.csv", rows: 4, unique: { sample_id: 4 }, required: ["batch_status"] }],
+      constraints: [],
+      artifacts: [],
+    },
+  });
+  const second = await verify(wrong, async () => ({ ok: true, detail: "unused" }));
+  expect(second.outcomes[0]!.ok).toBe(false);
+  expect(second.outcomes[0]!.detail).toContain("sample_id has 3 distinct value(s), expected 4");
+  expect(second.outcomes[0]!.detail).toContain("missing required column(s): batch_status");
+});
+
+test("a read-only preview check fails when it changes a declared artifact", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "vicbot-readonly-"));
+  writeFileSync(join(cwd, "out.txt"), "original");
+  const t = task({
+    id: "t_readonly",
+    cwd,
+    contract: {
+      acceptance: [{ id: "preview", kind: "cmd", cmd: "printf changed > out.txt", readonly: true }],
+      constraints: [],
+      artifacts: ["out.txt"],
+    },
+  });
+  const { outcomes } = await verify(t, async () => ({ ok: true, detail: "unused" }));
+  expect(outcomes[0]!.ok).toBe(false);
+  expect(outcomes[0]!.detail).toContain("a read-only check changed: out.txt");
+  expect(outcomes[0]!.receipt?.changed).toEqual(["out.txt"]);
+
+  const quiet = task({
+    id: "t_readonly_ok",
+    cwd,
+    contract: { acceptance: [{ id: "preview", kind: "cmd", cmd: "printf ok", readonly: true }], constraints: [], artifacts: ["out.txt"] },
+  });
+  const passed = await verify(quiet, async () => ({ ok: true, detail: "unused" }));
+  expect(passed.outcomes[0]!.ok).toBe(true);
+  expect(passed.outcomes[0]!.receipt?.changed).toBeUndefined();
 });

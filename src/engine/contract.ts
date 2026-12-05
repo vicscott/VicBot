@@ -38,12 +38,57 @@ export function validateContract(raw: unknown): Contract {
     if (ids.has(id)) throw new Error(`duplicate check id ${id}`);
     ids.add(id);
     const timeoutSec = typeof k.timeoutSec === "number" ? Math.min(900, Math.max(1, k.timeoutSec)) : undefined;
+    const expectExit = (() => {
+      if (k.expectExit === undefined) return undefined;
+      if (typeof k.expectExit !== "number" || !Number.isInteger(k.expectExit) || k.expectExit < 0 || k.expectExit > 255)
+        throw new Error(`${id}.expectExit must be an integer between 0 and 255`);
+      return k.expectExit;
+    })();
+    const hash = (field: string) => {
+      if (k.sha256 === undefined) return undefined;
+      if (typeof k.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(k.sha256)) throw new Error(`${id}.${field} must be a 64-character SHA-256 hex digest`);
+      return k.sha256.toLowerCase();
+    };
+    const readonly = (() => {
+      if (k.readonly === undefined) return undefined;
+      if (typeof k.readonly !== "boolean") throw new Error(`${id}.readonly must be true or false`);
+      return k.readonly;
+    })();
     switch (k.kind) {
       case "cmd":
       case "test":
-        return { id, kind: k.kind, cmd: str(k.cmd, `${id}.cmd`), timeoutSec };
+        return { id, kind: k.kind, cmd: str(k.cmd, `${id}.cmd`), timeoutSec, ...(expectExit !== undefined ? { expectExit } : {}), ...(readonly ? { readonly } : {}) };
       case "file":
-        return { id, kind: "file", path: str(k.path, `${id}.path`, 300), contains: typeof k.contains === "string" && k.contains ? k.contains.slice(0, 300) : undefined };
+        return { id, kind: "file", path: str(k.path, `${id}.path`, 300), contains: typeof k.contains === "string" && k.contains ? k.contains.slice(0, 300) : undefined, ...(hash("sha256") ? { sha256: hash("sha256") } : {}) };
+      case "artifact": {
+        const minBytes = k.minBytes;
+        if (minBytes !== undefined && (typeof minBytes !== "number" || !Number.isInteger(minBytes) || minBytes < 0)) throw new Error(`${id}.minBytes must be a non-negative integer`);
+        return { id, kind: "artifact", path: str(k.path, `${id}.path`, 300), ...(minBytes !== undefined ? { minBytes } : {}), ...(hash("sha256") ? { sha256: hash("sha256") } : {}) };
+      }
+      case "table": {
+        const path = str(k.path, `${id}.path`, 300);
+        const expectedRows = k.rows;
+        if (expectedRows !== undefined && (typeof expectedRows !== "number" || !Number.isInteger(expectedRows) || expectedRows < 0)) throw new Error(`${id}.rows must be a non-negative integer`);
+        let unique: Record<string, number> | undefined;
+        if (k.unique !== undefined) {
+          if (!k.unique || typeof k.unique !== "object" || Array.isArray(k.unique)) throw new Error(`${id}.unique must be an object mapping column names to counts`);
+          const entries = Object.entries(k.unique as Record<string, unknown>);
+          if (entries.length > 12) throw new Error(`${id}.unique: at most 12 columns`);
+          unique = {};
+          for (const [column, count] of entries) {
+            if (!column.trim() || column.length > 100) throw new Error(`${id}.unique has an invalid column name`);
+            if (typeof count !== "number" || !Number.isInteger(count) || count < 0) throw new Error(`${id}.unique.${column} must be a non-negative integer`);
+            unique[column] = count;
+          }
+        }
+        let required: string[] | undefined;
+        if (k.required !== undefined) {
+          if (!Array.isArray(k.required) || k.required.length > 20) throw new Error(`${id}.required must be a list of at most 20 column names`);
+          required = k.required.map((name, index) => str(name, `${id}.required[${index}]`, 100));
+        }
+        const delimiter = k.delimiter === undefined ? undefined : k.delimiter === "tab" ? "tab" : str(k.delimiter, `${id}.delimiter`, 1);
+        return { id, kind: "table", path, ...(expectedRows !== undefined ? { rows: expectedRows } : {}), ...(unique ? { unique } : {}), ...(required ? { required } : {}), ...(delimiter ? { delimiter } : {}) };
+      }
       case "citations": {
         const raw = k.minCoverage;
         const min = raw === undefined ? 0.8 : raw;

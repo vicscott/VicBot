@@ -2,7 +2,7 @@ import { checkMove, claimForTask, moveForTask, resolveForMessage } from "../atta
 import { BOUNDS, LIMITS, ROUTE_THRESHOLD } from "../config";
 import { route as decide } from "../router";
 import { db, newId } from "../store";
-import { FINAL, ROUTES, TRUSTS, type AttachmentRef, type Card, type Contract, type Effort, type Frame, type Mode, type Note, type Quote, type Route, type Scope, type Task, type ThreadRow, type Trust } from "../types";
+import { FINAL, ROUTES, TRUSTS, type AttachmentRef, type Card, type Contract, type Effort, type Frame, type Mode, type Note, type Quote, type Route, type Scope, type Shape, type Task, type ThreadRow, type Trust } from "../types";
 import { kick } from "../wake/kick";
 import { archiveNote } from "../wake/keeper";
 import { remember } from "../wake/memory";
@@ -14,11 +14,13 @@ import { hostSay, openCard, personSaid, started, statusSummary, taskStatus, with
 import { killRun, live, scanActive, takeReservedNotes } from "./live";
 import { attachTriageToTarget, dispatchTriagePlan, rememberAccepted, reworkBlock } from "./loop";
 import { defaultTrust, lowerTrust, selectHarness } from "./policy";
+import { resumePausedTask } from "./pause";
 import { createProposalTask, parseProposal, proposalFromData, proposalText } from "./proposal";
 import { researchContract, researchSubquestions, researchTemplate } from "./research";
 import { settle } from "./settle";
 import { runLibraryIntent, runWechatLibraryIntent } from "./library-intent";
 import { isWechatUrl } from "./triage";
+import { captureContractAmendment, capturePlanAmendment, cancelPlanAmendmentForNote, cancelPlanAmendments, isProtectedPlanBoundary, pendingPlanAmendments, planAmendments, schedulePlanAmendmentReplan } from "./plan-amendment";
 import { answerPluginCard } from "../harness/watch";
 import { setTelemetry } from "../telemetry";
 import { answerUpdateCard } from "../update";
@@ -88,10 +90,15 @@ export function submit(
 ): Task {
   const d = decide(text);
   const quoted = extra.quote?.taskId ? conversationOf(extra.quote.taskId) : null;
-  const research = !extra.contract && d.research && opts.effort !== "quick" && (!opts.route || opts.route === "explore");
+  // A browser task cannot use the fixed read-only research plan: its whole point is to interact with
+  // a live page. Keep it as one worker so the start cannot stall behind an approval gate.
+  const research = !extra.contract && !opts.browser && d.research && opts.effort !== "quick" && (!opts.route || opts.route === "explore");
   const chat = !extra.contract && !opts.route && !opts.effort && d.chat && !research;
   const route = chat ? "explore" : (opts.route ?? (d.confidence >= ROUTE_THRESHOLD ? d.route : null) ?? quoted?.route ?? "explore");
   const effort = chat ? "quick" : (opts.effort ?? (quoted && !d.route ? quoted.effort : d.effort));
+  // An explicit route/effort pin is the person's choice. It may still cause research when the request
+  // and effort both warrant it, but it must not silently turn a pinned quick/single task into a chair.
+  const shape: Shape = opts.browser ? "single" : (opts.route || opts.effort) && !research ? "single" : d.shape;
   const web = chat ? false : (extra.web ?? (d.web || (!d.route && !!quoted?.web)));
   const ask = d.text.trim() || text;
   const template = research ? researchTemplate({ goal: ask }) : null;
@@ -113,7 +120,7 @@ export function submit(
     title: titleOf(ask),
     route,
     effort,
-    shape: d.shape,
+    shape,
     designated: d.designated,
     web,
     snapshot: opts.snapshot,
@@ -125,14 +132,14 @@ export function submit(
     meta: Object.keys(meta).length ? meta : undefined,
   });
   extra.onCreated?.(task);
-  ledger(task, "task.create", actor, { route, effort, shape: d.shape, confidence: d.confidence, research, chat });
+  ledger(task, "task.create", actor, { route, effort, shape, confidence: d.confidence, research, chat });
   // The router now falls back to explore; a sent message never stops at a route card. assignRoute
   // remains for legacy needs_route tasks and an explicit person choice.
-  const h = selectHarness({ route, effort, role: d.shape === "orchestrated" && !research ? "chair" : "worker", designated: d.designated, web });
+  const h = selectHarness({ route, effort, role: shape === "orchestrated" && !research ? "chair" : "worker", designated: d.designated, web });
   const inherited = !opts.route && route !== d.route && quoted;
   // The person spoke before the router answered; keep that order in the record and the discussion.
   db().event(task.id, null, { kind: "user", text: task.goal, via: actor.device });
-  db().event(task.id, null, { kind: "route", route, effort, shape: d.shape, harness: h?.manifest.id ?? "none", confidence: opts.route ? 1 : chat ? 0.7 : inherited ? 1 : d.confidence, reason: opts.route ? "chosen by you" : chat ? "light conversation: quick reply" : inherited ? `same route as quoted #${quoted.id}` : d.reason });
+  db().event(task.id, null, { kind: "route", route, effort, shape, harness: h?.manifest.id ?? "none", confidence: opts.route ? 1 : chat ? 0.7 : inherited ? 1 : d.confidence, reason: opts.route ? "chosen by you" : chat ? "light conversation: quick reply" : inherited ? `same route as quoted #${quoted.id}` : d.reason });
   db().enqueue(task.id, "start", { initiator: "person", ...(extra.context?.length ? { context: extra.context } : {}) }, `start:${task.id}`);
   kick();
   return task;
@@ -282,6 +289,13 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor): IntakeR
     row = personSaid(clean, t.id, quote, { decision: "new", taskId: t.id, reason: frameReason, confidence: 1, alt: null, noteId: null }, refs);
   };
   if (ideaCmd) return { task: submitIdea(ideaCmd[1]!.trim(), opts, actor, quote, onCreated), row };
+  // A bounded, self-contained ask needs one quick chat turn, not a triage turn followed by a worker.
+  // Quoted, attached or browser-enabled requests still need contextual triage.
+  if (parsed.chat && !quote && !files.length && !opts.route && !opts.effort && !opts.browser) {
+    const task = submit(textBody, opts, actor, { quote, onCreated });
+    announce(task);
+    return { task, row };
+  }
   if (configured || parsed.designated) {
     const task = submit(textBody, opts, actor, { quote, onCreated });
     announce(task);
@@ -457,6 +471,14 @@ export function reframe(rowId: number, to: string, actor: Actor): IntakeResult {
   return { task, row: moved };
 }
 
+function recordPersonNote(task: Task, text: string, mode: "push" | "interrupt" | "fold", actor: Actor, attachments: AttachmentRef[] = []): Note {
+  const store = db();
+  const note = store.putNote({ id: newId("n_"), taskId: task.id, text: text.slice(0, 8000), mode, status: "queued", device: actor.device, createdAt: Date.now(), readAt: null, attachments });
+  store.event(task.id, null, { kind: "steer", noteId: note.id, text: note.text, phase: "queued" });
+  ledger(task, `note.${mode}`, actor, { noteId: note.id });
+  return note;
+}
+
 /**
  * A message to a task. Push (default) queues it for the next turn; interrupt stops the current run
  * and continues at once with the message. Nothing is ever rejected because a run is busy.
@@ -464,15 +486,28 @@ export function reframe(rowId: number, to: string, actor: Actor): IntakeResult {
 export function message(taskId: string, text: string, mode: "push" | "interrupt" | "fold", actor: Actor, attachments: AttachmentRef[] = []): Note {
   const store = db();
   const task = writable(taskId);
-  const note = store.putNote({ id: newId("n_"), taskId, text: text.slice(0, 8000), mode, status: "queued", device: actor.device, createdAt: Date.now(), readAt: null, attachments });
-  store.event(taskId, null, { kind: "steer", noteId: note.id, text: note.text, phase: "queued" });
-  ledger(task, `note.${mode}`, actor, { noteId: note.id });
+  const note = recordPersonNote(task, text, mode, actor, attachments);
+  // A plan parent keeps the normal queued note and records the same text as a durable requirement
+  // amendment. It is deliberately not applied to a running part.
+  const amendment = capturePlanAmendment(taskId, note, actor);
+  if (isProtectedPlanBoundary(task)) {
+    if (!amendment) {
+      store.event(taskId, null, {
+        kind: "notice",
+        text: "Message held for the next plan boundary; synthesis or review was not interrupted.",
+      });
+    }
+    return note;
+  }
   const running = live.has(taskId) || scanActive(taskId);
   if (mode === "fold") return note;
   if (running && mode === "interrupt") {
     killRun(taskId);
     store.enqueue(taskId, "note", { noteId: note.id, initiator: "person" });
-  } else if (!running && task.status !== "waiting_child" && task.status !== "verifying" && task.status !== "needs_route") {
+  } else if (!running && task.status !== "waiting_child" && task.status !== "verifying") {
+    // A new message also reopens a routing decision. Without this the conversation stayed in
+    // needs_route forever and a later, independent request (a draft, a status question) was never
+    // dispatched. The wake path turns it into a fresh front-desk triage turn.
     store.enqueue(taskId, "note", { noteId: note.id, initiator: "person" });
   }
   kick();
@@ -498,8 +533,14 @@ function releaseNoteFiles(note: Note): void {
 
 export function withdraw(noteId: string, actor: Actor): Note {
   const store = db();
+  const target = store.note(noteId);
+  const task = target && store.task(target.taskId);
+  if (task && planAmendments(task).some((item) => item.noteId === noteId && item.state === "scheduled")) {
+    throw new Error("the amendment is already part of the replanning brief. Send a new message to revise it");
+  }
   const note = store.moveNote(noteId, "queued", "withdrawn");
   if (!note) throw new Error("that note was already delivered or withdrawn");
+  cancelPlanAmendmentForNote(noteId, `note withdrawn by ${actor.device}`);
   releaseNoteFiles(note);
   store.event(note.taskId, null, { kind: "steer", noteId, text: note.text, phase: "withdrawn" });
   ledger(store.task(note.taskId), "note.withdraw", actor, { noteId });
@@ -513,6 +554,7 @@ export function cancel(taskId: string, actor: Actor): Task {
   killRun(taskId);
   store.cancelTimers(taskId);
   store.expireCards(taskId);
+  cancelPlanAmendments(taskId, `task cancelled by ${actor.device}`);
   // Queued notes have not been delivered. A read note is withdrawn only when this task's current
   // not-yet-started turn reserved it: historical read notes belong to earlier runs and their
   // attachments may be shared with other conversations.
@@ -561,6 +603,16 @@ export function editContract(taskId: string, raw: unknown, actor: Actor): Task {
   // All three authorities need a full-scope device.
   if (actor.scope !== "full" && contract.acceptance.some((c) => c.kind === "cmd" || c.kind === "test" || c.kind === "retrieval" || c.kind === "support")) {
     throw new Error("cmd, test, retrieval and support checks act from the host; only a full-scope device can set them");
+  }
+  if (task.status === "waiting_child") {
+    const planKids = store.children(taskId).filter((kid) => !!kid.planKey);
+    if (!planKids.length) {
+      throw new Error(`#${taskId} has a handoff in flight; its brief is pinned. Wait for it to finish or stop it before editing the contract`);
+    }
+    const amended = captureContractAmendment(taskId, contract, actor);
+    if (!amended) throw new Error(`#${taskId} changed while the contract was being edited; try again`);
+    ledger(task, "task.contract", actor, { checks: contract.acceptance.length, artifacts: contract.artifacts.length });
+    return amended.task;
   }
   ledger(task, "task.contract", actor, { checks: contract.acceptance.length, artifacts: contract.artifacts.length });
   store.event(taskId, null, { kind: "notice", text: `Contract edited: ${contract.acceptance.length} check(s), ${contract.artifacts.length} artifact(s), ${contract.constraints.length} constraint(s).` });
@@ -750,7 +802,14 @@ export function answerCard(cardId: string, option: string | null, text: string |
       if (card.data?.triageConfirm === "1") {
         const task = need(taskId);
         if (opt?.id === "approve") {
-          let pending: { plan: Parameters<typeof dispatchTriagePlan>[1]; reason: string; origin?: "work" | "continue"; latestAsk?: string; libraryReply?: string | null } | null = null;
+          let pending: {
+            plan: Parameters<typeof dispatchTriagePlan>[1];
+            reason: string;
+            origin?: "work" | "continue";
+            latestAsk?: string;
+            libraryReply?: string | null;
+            memory?: Parameters<typeof rememberAccepted>[1]["remember"];
+          } | null = null;
           try {
             pending = task.meta.pendingTriagePlan ? JSON.parse(task.meta.pendingTriagePlan) : null;
           } catch {
@@ -759,6 +818,7 @@ export function answerCard(cardId: string, option: string | null, text: string |
           if (!pending?.plan) {
             settle(taskId, "failed", "approved confirmation card had no pending dispatch plan");
           } else {
+            for (const m of pending.memory ?? []) remember(taskId, m);
             dispatchTriagePlan(task, pending.plan, pending.reason || "approved by person", actor, {
               origin: pending.origin,
               latestAsk: pending.latestAsk,
@@ -775,6 +835,15 @@ export function answerCard(cardId: string, option: string | null, text: string |
         break;
       }
       if (opt?.id === "approve") {
+        const current = need(taskId);
+        if (pendingPlanAmendments(current).length) {
+          const waiting = store.transition(taskId, ["waiting_input"], "waiting_child", {}, "replanning for a newer requirement");
+          if (waiting) {
+            store.enqueue(taskId, "child", { initiator: "person" });
+            kick();
+            break;
+          }
+        }
         const done = settle(taskId, "done", `approved by you${text ? `: ${text}` : ""}`);
         const accepted = store.runs(taskId).filter((r) => r.verdict).at(-1)?.verdict;
         if (done && accepted) rememberAccepted(taskId, accepted);
@@ -792,6 +861,12 @@ export function answerCard(cardId: string, option: string | null, text: string |
         const root = store.task(task.rootId) ?? task;
         const add = BOUNDS[task.effort];
         store.patchTask(root.id, { budget: { toolCalls: root.budget.toolCalls + add.toolCalls, minutes: root.budget.minutes + add.minutes, cost: root.budget.cost + add.cost } });
+        if (card.data?.retryDiscussionRound === "1") {
+          store.transition(taskId, ["blocked"], "waiting_child", {}, "retrying admission to the discussion round");
+          store.enqueue(taskId, "child", { initiator: "person" });
+          kick();
+          break;
+        }
         store.transition(taskId, ["blocked"], "queued", { loopTrips: 0 }, "budget extended by you");
         store.enqueue(taskId, "continue", { nudge: "", initiator: "person" });
         store.putNote({ id: newId("n_"), taskId, text: "Your budget was extended. Continue where you stopped.", mode: "push", status: "queued", device: actor.device, createdAt: Date.now(), readAt: null });
@@ -801,6 +876,45 @@ export function answerCard(cardId: string, option: string | null, text: string |
     case "blocked":
       if (!taskId) break;
       if (opt?.id === "close") settle(taskId, "cancelled", "closed by you");
+      else if (card.data?.retryDiscussionRound === "1") {
+        store.transition(taskId, ["blocked"], "waiting_child", {}, "retrying admission to the discussion round");
+        store.enqueue(taskId, "child", { initiator: "person" });
+        kick();
+      }
+      else if (card.data?.retryPlanReview === "1" || card.data?.retryPlanSynthesis === "1") {
+        const current = need(taskId);
+        let amendment: ReturnType<typeof capturePlanAmendment> = null;
+        if (text?.trim()) {
+          const note = recordPersonNote(current, text, "push", actor);
+          amendment = capturePlanAmendment(taskId, note, actor, { allowBlocked: true });
+          if (amendment) {
+            // The existing synthesis was judged against the old requirements. Re-plan it instead
+            // of asking a reviewer to bless stale output.
+            schedulePlanAmendmentReplan(current, { allowBlocked: true });
+            break;
+          }
+        }
+        const synthesis = card.data.retryPlanSynthesis === "1";
+        const reason = synthesis ? "retrying the final synthesis" : "retrying the plan review on the existing result";
+        const retried = store.transition(taskId, ["blocked", "failed"], "queued", {}, reason);
+        if (!retried) throw new Error(`#${taskId} changed while the retry was being prepared`);
+        if (synthesis) store.enqueue(taskId, "start", { synthesis: true, initiator: "person", cardId }, `plan-synthesis-retry:${cardId}`);
+        else store.enqueue(taskId, "verify", { initiator: "person", cardId }, `plan-review-retry:${cardId}`);
+        kick();
+      } else if (card.data?.retryChair === "1") {
+        const current = need(taskId);
+        // The note is intentional and stays in the normal pending-note flow. The chair start below
+        // consumes it in the same wake, while a retry with no text remains text-free.
+        if (text?.trim()) recordPersonNote(current, text, "push", actor);
+        const retried = store.transition(taskId, ["blocked", "failed"], "queued", {}, "re-planning after a corrected chair plan");
+        if (!retried) throw new Error(`#${taskId} changed while the chair retry was being prepared`);
+        store.enqueue(taskId, "start", { chair: true, initiator: "person" }, `chair-retry:${cardId}`);
+        kick();
+      }
+      else if (need(taskId).pause && !text?.trim() && opt?.id === "retry") {
+        // A retry of an environmental pause resumes the phase that stopped, not the original work.
+        resumePausedTask(need(taskId), "retry requested by you");
+      }
       else {
         // A capture failure offers this explicit escape hatch. It is scoped to the task the card
         // belongs to, so a person cannot accidentally turn snapshots off for other conversations.

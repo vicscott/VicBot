@@ -4,8 +4,8 @@ What VicBot means when it says a task is done, and what a paired device is allow
 
 ## The check order
 
-1. **Deterministic checks** (`file`, `cmd`, `test`, `citations`, `retrieval`) run first. If one fails,
-   the review does not run: a broken build never costs a review.
+1. **Deterministic checks** (`file`, `artifact`, `table`, `cmd`, `test`, `citations`, `retrieval`) run
+   first. If one fails, the review does not run: a broken build never costs a review.
 2. **Judge checks** run as a read-trust, fresh session with the work and the rubric. The reviewer is
    asked to file `pass` or fail with facts. When the conversation used the browser or reported sources,
    the reviewer also gets a bounded **recorded activity** block: the daemon's browser action log and
@@ -21,6 +21,39 @@ What VicBot means when it says a task is done, and what a paired device is allow
 4. **Human checks** become a card and the task waits for you.
 
 A pass with declared artifacts must also have changed at least one of them.
+
+## Executable receipts
+
+Every deterministic check records what it actually observed in the `checks` row and the event
+stream. The receipt is not a model statement:
+
+| Check | Receipt |
+|---|---|
+| `cmd` / `test` | command, required `expectExit` (default 0), observed exit code, timeout, duration |
+| `file` | workspace-relative path, existence, bytes, SHA-256; `contains` is a separate pass/fail |
+| `artifact` | path, existence, bytes, SHA-256, optional `minBytes` and pinned SHA-256 |
+| `table` | path, header columns, data-row count, distinct-value counts, missing required columns |
+
+`expectExit` lets a check state that exit 1 means "the QC script found the expected problem" instead
+of treating every non-zero exit as a broken tool. The detail line echoes the expected code, so `0/1/2`
+has a checkable meaning.
+
+A `cmd`/`test` check marked `readonly: true` hashes every declared artifact before and after the
+command. If the command changes one, the check fails even when it exits 0. This is the preview /
+dry-run rule: a preview may report that a write is needed, but it must not perform it.
+
+`artifact`, `file` and `table` checks bind a confirmation to a path and a version. Pin `sha256` when
+the person approved one exact file; leave it out when any regenerated version is acceptable. At the
+end of verification the daemon also records a receipt for every `contract.artifacts` entry, including
+missing ones, so the person can see which files the pass inspected.
+
+```json
+{"id":"qc","kind":"table","path":"samples.csv","rows":4,"unique":{"sample_id":3,"plant_id":2},
+ "required":["sample_id","plant_id","batch"]}
+```
+
+The checks view shows the receipt next to the result. A model review remains a judgement; these
+receipts are the direct observation it judges against.
 
 ## The brief a verdict belongs to
 

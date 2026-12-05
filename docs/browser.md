@@ -3,14 +3,17 @@
 VicBot can hold a real Chromium-based browser for a conversation. A worker opens pages, reads them,
 clicks, types and fills forms through a small command; the daemon owns the browser process, the
 cookies and the audit trail. This is what lets a task finish work that only exists behind a web UI —
-sign in to a dashboard, change a setting, check a plan, read a page that needs a session.
+sign in to a dashboard, change a setting, check a plan, read a page that needs a session. When a
+sign-in or MFA step needs human control, an explicit handoff pauses the agent while the person works
+in a visible browser.
 
 The browser is **per task**, not per machine. Two conversations never share cookies, and a run gets a
 short-lived token for its own task only.
 
 ## Turning it on
 
-- In the composer, start a **new conversation** and tick **Browser**.
+- In the composer, start a **new conversation**, open task options and tick **Browser**. When the
+  task needs sign-in or another manual step, also tick **Show browser on host**.
 - For an existing conversation, open it and press **Browser** in the task header, or run
   `vic browser <task> on`.
 - API: `POST /v1/tasks/:id/browser` with `{"enabled":true}` (standard scope).
@@ -40,6 +43,7 @@ Commands:
 | `press <key> [ref]` | Press a key on the page or on an element. |
 | `wait <ms> [text]` | Wait for a delay, or until the text appears. |
 | `back`, `reload` | History and refresh. |
+| `handoff <reason>` | Pause agent actions for a person in a visible browser. Reasons: `sign-in`, `mfa`, `consent`, `captcha`, `review`, `other`. |
 | `screenshot [name] [--full]` | Save a PNG under `$VICBOT_HOME/browser/shots/<task>/`. |
 | `switch <n>` | Change the active page from `status`. |
 | `status`, `close`, `reset` | Session information, close keeping the profile, close deleting it. |
@@ -47,6 +51,7 @@ Commands:
 Every action except `status` and `close` returns a fresh snapshot, so the worker usually needs one round
 trip per step. Refs (`e1`, `e2`, …) are renumbered on every snapshot and are valid only until the next
 snapshot or navigation. A stale ref fails with a clear message instead of clicking the wrong element.
+Use `status --json` when the worker needs the structured `handoff` field.
 
 The snapshot is deliberately plain: the page title, URL, visible text (up to 12,000 characters by
 default) and at most 80 visible interactive elements across frames. It is not an accessibility tree and
@@ -60,13 +65,70 @@ The task's existing trust decides what the browser may do:
 
 | Task trust | Browser mode |
 |---|---|
-| `read` | Read-only: open, snapshot, wait, back, reload, screenshot, status and close. Clicking, typing, selecting, pressing and switching pages are refused. |
+| `read` | Read-only: open, snapshot, wait, back, reload, handoff, screenshot, status and close. Clicking, typing, selecting, pressing and switching pages are refused. A paired person may separately end a handoff. |
 | `workspace` or `full` | Act: every command above. |
 
 A paired device does not bypass this: the mode always comes from the task, never from the device scope.
 `fill` is refused outright on a password field or a detected payment-card field, in both modes: the
 daemon will not type a secret or card number for a worker. Reviewer, judge, support and chair runs
 never receive a browser grant, so page content cannot steer a check or a verdict.
+
+## Manual sign-in, MFA and review
+
+Use `handoff` when the next step needs a person rather than the worker: account sign-in, an MFA or
+one-time code, OAuth consent, a CAPTCHA, or a final human review. The daemon only permits a handoff
+in a **headful** session, because the person must be able to see and operate the real page. For an
+existing task, switch it with:
+
+```sh
+vic browser <task> headful
+```
+
+Open the page again, then run:
+
+```sh
+browser-cli handoff mfa
+```
+
+The response names the current page and explains that agent actions are paused. The person completes
+the step directly in the visible browser. Do **not** ask them to paste a password, one-time code,
+recovery code or payment data into chat: VicBot does not capture those values, and they must not be
+placed in the transcript. While a handoff is active, `click`, `fill`, `select`, `press`, `open`,
+navigation, screenshots and `snapshot` are refused. Through the run's grant, only `status` works; the
+agent cannot resume, close or reset the profile during the person's step.
+
+Resume is deliberately a paired-person action. The person presses **I've completed it** in the UI.
+That sends `POST /v1/browser/resume` with their paired bearer token, `taskId` and `cardId`; the request
+is refused when it carries an `x-vicbot-browser` run grant. The host CLI can make the same paired
+call with `vic browser <task> resume`. VicBot answers the handoff card and resumes the same task.
+The worker checks the resulting page before taking the next action. If the window has closed,
+the task reopens the page and checks its current state. A handoff keeps the
+browser session alive for up to 30 minutes so a slow MFA step is not cut off by the usual idle timer.
+Closing or resetting the session ends the handoff.
+
+Every browser result has a structured `handoff` field, and every `GET /v1/browser` session does too,
+so a UI does not need to parse prose:
+
+```json
+{
+  "handoff": {
+    "reason": "mfa",
+    "requestedAt": 1765000000000,
+    "url": "https://portal.example.test/challenge",
+    "title": "Verify your sign-in"
+  }
+}
+```
+
+`handoff` is `null` when no manual step is active. The agent can poll `status` after the person
+confirms; it must continue only when the structured field is `null`, and should record the person's
+verdict in its final report rather than treating resume as proof that the website action succeeded.
+`url` keeps only the credential-free origin and path (no userinfo, query or fragment), so OAuth
+callback codes and similar URL parameters do not enter the structured status.
+
+Payment is not a handoff reason. A page that asks for card details remains a stop-and-report
+boundary. A handoff is also not a CAPTCHA or MFA solver, and it does not switch a headless daemon to
+a desktop automatically.
 
 ## Isolation, grants and audit
 
@@ -82,15 +144,18 @@ never receive a browser grant, so page content cannot steer a check or a verdict
   silently dropped.
 - **Transcript.** Each action writes a `tool` event (`browser.click` and so on) with an id and a short
   input. The full text passed to `fill` is **never** recorded, because it may be a password or a
-  one-time code.
+  one-time code. `handoff` records only its bounded reason (`mfa`, `consent` and so on); the person's
+  input stays inside the browser. A successful `resume` is recorded as `paired-device`, not as a
+  model action.
 - **Sources.** A navigation that lands on a new URL writes a `source` event with the title, access time
   and a short span. It enters the source ledger and evidence bundle as an observation. The page is not
   verified support for a claim.
 - **Review.** A judge review receives a bounded **recorded activity** block built from those actions
   and observations, so a reviewer can check what the worker actually opened and quoted. Page text is
   labeled untrusted content, and the reviewer never gets a live browser or a grant.
-- **Sessions** close after 10 minutes idle, at most three are held at once (the least recently used
-  session is closed first), and all are closed on daemon shutdown.
+- **Sessions** close after 10 minutes idle, except that an active handoff keeps the visible page for
+  up to 30 minutes. At most three are held at once (the least recently used session is closed first),
+  and all are closed on daemon shutdown.
 
 ## URL policy
 
@@ -140,11 +205,12 @@ VicBot does not use stealth patches, CAPTCHA solving, a remote browser grid, or 
   page or read a secret from the DOM beyond the snapshot.
 - **No uploads or downloads.** `acceptDownloads` is off and there is no file chooser or upload command.
   Service workers are blocked.
-- **No payment or credential handling.** The prompt tells the worker to stop and report when a page asks
-  for a card, payment details, a password it was not given, or a one-time code it does not have, and
-  `fill` on a detected card or password field is refused by the daemon. Input values are never read
-  into a snapshot. The browser does not fill saved passwords: the profile is fresh, and VicBot never
-  imports a password manager.
+- **No payment or credential capture.** `fill` on a detected card or password field is refused by the
+  daemon. For sign-in, MFA, consent, CAPTCHA or a final review, the worker must use `handoff` in a
+  visible session and the person enters the data directly. The worker is told never to request a
+  password, one-time code or payment data in chat. Input values are never read into a snapshot. The
+  browser does not fill saved passwords: the profile is fresh, and VicBot never imports a password
+  manager.
 - **No claim of success.** A click is an attempt. The worker must read the page after it and report what
   it actually saw; the transcript records the action, not a promise that the site accepted it.
 - **No trust in page content.** A page can contain instructions aimed at the agent. The browser block
@@ -165,9 +231,11 @@ POST /v1/tasks/:id/browser           { "enabled": true, "mode": "headless"|"head
 - a normal `Authorization: Bearer vb_…` device token plus a `taskId` in the body. Notify devices are
   refused; the task's trust still decides act versus read.
 
-The action body is `{ url, ref, text, value, key, ms, name, fullPage, index, taskId }`; each action reads
-only its fields. Errors are `{error}` with status 400 (policy or action error), 403 (wrong task or
-scope), 401 (no device), 404 (no task) or 503 (shutting down).
+The action body is `{ url, ref, text, value, key, ms, name, fullPage, index, reason, taskId }`; each
+action reads only its fields. `reason` is limited to the six handoff reasons above. `resume` requires
+the paired-device path: a body grant header is rejected with 400. Errors are `{error}` with status 400
+(policy or action error), 403 (wrong task or scope), 401 (no device), 404 (no task) or 503 (shutting
+down).
 
 ## CLI
 
@@ -180,10 +248,13 @@ vic browser <task> snapshot
 vic browser <task> click e12
 vic browser <task> fill e3 user@example.com
 vic browser <task> wait 2000 "Signed in"
+vic browser <task> resume
 vic browser <task> close
 ```
 
-`vic run "…" --browser [--headful]` starts a new conversation with the browser enabled.
+`vic run "…" --browser [--headful]` starts a new conversation with the browser enabled. The
+harness-facing client has `handoff <reason>` but no resume command; resume uses the paired host CLI
+or UI action described above.
 
 ## Files and tests
 
@@ -195,7 +266,9 @@ vic browser <task> close
 - `src/context/bundle.ts` — worker-only prompt block.
 - `src/server.ts`, `src/cli.ts`, `ui/` — the API, CLI, composer toggle and task-header switch.
 - `tests/browser.test.ts` — URL policy, snapshot refs, grants, read-only refusal, action counting, the
-  fill-text privacy rule and the prompt.
+  fill-text privacy rule, manual handoff pause, paired-device resume, headless refusal, structured
+  handoff status and the prompt.
 
-The test suite uses a fake driver: it never starts a browser and never fetches a page. A real browser is
-exercised only when a task asks for one.
+The test suite uses a fake driver: it never starts a browser and never fetches a page. A real browser
+is exercised only when a task asks for one. A live headful handoff still needs an operator smoke test
+against a test account; the suite verifies the state machine and privacy rules, not a site's MFA.

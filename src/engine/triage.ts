@@ -19,6 +19,7 @@ import {
 } from "../types";
 import { normalizeUrl } from "../urls";
 import { isWechatArticleUrl } from "../wechat-article";
+import { estimateWorkload, requestsDiscussion } from "../router";
 import { analyzeFrame, candidates as frameCandidates, conversationOf, framingTerms } from "./frame";
 import { parseRoutingKeywords } from "./lexicon";
 import { CUSTOM_CWD_META, findWorkspaceMatches, strongIdentifiers, taskWorkspaceFiles } from "./workspace-index";
@@ -77,7 +78,7 @@ export function normalizeTriage(raw: unknown): TriageDecision | undefined {
   if (t.web === true) out.web = true;
   else if (t.web === false) out.web = false;
   if (t.browser === true) out.browser = true;
-  if (t.research === true) out.research = true;
+  if (typeof t.research === "boolean") out.research = t.research;
   if (t.orchestrate === true) out.orchestrate = true;
   if (typeof t.frameTarget === "string") {
     const clean = t.frameTarget.trim().replace(/^#/, "");
@@ -244,20 +245,42 @@ export interface DispatchPlan {
 }
 
 /** Turns a validated triage dispatch decision into concrete, bounded engine parameters. */
-export function resolveDispatchPlan(task: Task, decision: TriageDecision): DispatchPlan {
+export function resolveDispatchPlan(task: Task, decision: TriageDecision, currentRequest?: string): DispatchPlan {
   const route: Route = decision.route ?? "explore";
+  const request = currentRequest?.trim() || task.meta.triageOriginal || task.goal;
+  const workload = estimateWorkload(request);
   const browser = decision.browser === true && browserAvailable();
+  const skipResearchHeuristics = decision.research === false && workload.research;
   // The fixed read-only research template (scope/evidence/critique) cannot drive a browser or run
   // operate parts. When triage asks for browser interaction or explicit chair orchestration, keep
   // `research` off so the chair plans mixed explore + operate parts instead.
-  const research = decision.research === true && route === "explore" && !browser && decision.orchestrate !== true;
-  const orchestrate = (decision.orchestrate === true || (decision.research === true && browser)) && !research;
-  const effort: Effort = research
-    ? decision.effort === "quick"
-      ? "standard"
-      : "deep"
-    : (decision.effort ?? "standard");
-  const web = research || decision.web === true;
+  // Workload cues fill a missing research decision. An explicit false must be honoured: it is the
+  // only way a follow-up can say "summarise this earlier research" without replaying a deep plan.
+  const wantsResearch = decision.research === true || (decision.research === undefined && workload.research);
+  const research = wantsResearch && route === "explore" && !browser && decision.orchestrate !== true && !requestsDiscussion(request);
+  const wantsOrchestration =
+    decision.orchestrate === true || workload.orchestrate || (!skipResearchHeuristics && workload.shape === "orchestrated") || (wantsResearch && browser);
+  // A chair is expensive. Keep it for explicit split/parallel work, real research, or a genuinely
+  // complex mixed browser/research task; a bounded request never becomes orchestrated by accident.
+  const orchestrate =
+    wantsOrchestration &&
+    !research &&
+    (workload.orchestrate ||
+      (!skipResearchHeuristics && workload.level === "complex") ||
+      decision.research === true ||
+      (decision.orchestrate === true && browser && decision.web === true));
+  const order: Record<Effort, number> = { quick: 0, standard: 1, deep: 2 };
+  let effort: Effort = decision.effort ?? (skipResearchHeuristics ? "quick" : workload.effort);
+  // The model may see context the text alone does not, but it may not drop below the deterministic
+  // floor, or turn a bounded request into deep work without an explicit request. A deliberate
+  // `standard` choice is preserved because it may reflect history the current message does not show.
+  if (!skipResearchHeuristics && order[effort] < order[workload.effort]) effort = workload.effort;
+  if (!skipResearchHeuristics && effort === "deep" && order[workload.cap] < order.deep) effort = workload.cap;
+  // Workspace writes and host/external actions need enough room to inspect, change and check a
+  // result even when the request itself is terse.
+  if ((route === "build" || route === "operate") && order[effort] < order.standard) effort = "standard";
+  if (research) effort = decision.effort === "quick" ? "standard" : "deep";
+  const web = research || decision.web === true || (decision.web === undefined && !skipResearchHeuristics && workload.web);
   const shape: Shape = research || orchestrate ? "orchestrated" : "single";
   const base = BOUNDS[effort];
   const pinned = !task.meta.packs ? pinPacks(task.goal) : [];

@@ -2,20 +2,27 @@ import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  archiveOutlookMail,
   createOutlookEvent,
   listOutlookCalendar,
   listOutlookMail,
+  listOutlookMailFolders,
   loadOutlookTokens,
   loginOutlook,
+  moveOutlookMail,
   outlookAccount,
   outlookConfig,
   readOutlookMail,
   removeOutlookTokens,
   safeOutlookError,
+  searchOutlookMail,
   sendOutlookMail,
+  setOutlookMailRead,
   type OutlookConfig,
   type OutlookEvent,
   type OutlookMail,
+  type OutlookMailChangeBatch,
+  type OutlookMailFolder,
   type OutlookMailDetail,
 } from "./outlook";
 
@@ -24,8 +31,13 @@ const HELP = `vic outlook — Microsoft 365 / Outlook connector
   vic outlook status [--json]
   vic outlook login
   vic outlook logout
-  vic outlook mail list [--unread] [--limit 20] [--json]
+  vic outlook mail list [--folder <id>] [--unread] [--limit 20] [--json]
   vic outlook mail read <message id> [--json]
+  vic outlook mail search <text> [--folder <id>] [--limit 20] [--json]
+  vic outlook mail folders [--under <folder id>] [--json]
+  vic outlook mail mark <id> [<id> ...] (--read | --unread) [--json]
+  vic outlook mail move <id> [<id> ...] --to <folder id> [--json]
+  vic outlook mail archive <id> [<id> ...] [--json]
   vic outlook mail send --to a@example.com [--to b@example.com] [--cc c@example.com]
                           --subject "Subject" (--body "Text" | --body-file note.txt) [--json]
   vic outlook calendar list [--days 7 | --from ISO --to ISO] [--limit 20] [--json]
@@ -38,7 +50,8 @@ Environment:
   VICBOT_OUTLOOK_TOKEN_FILE  optional token path, default $VICBOT_HOME/outlook.json
 
 The first login uses Microsoft's device-code flow: no public callback or client secret is needed.
-Tokens stay on this host with owner-only permissions. Mail bodies are text-only when sent.`;
+Tokens stay on this host with owner-only permissions. Mail bodies are text-only when sent.
+Message changes are explicit, limited to 25 ids per command, and archive is a reversible move.`;
 
 function configured(): OutlookConfig {
   const cfg = outlookConfig();
@@ -82,6 +95,26 @@ function printEvent(event: OutlookEvent): void {
   if (event.webLink) console.log(`  Open: ${event.webLink}`);
 }
 
+function printFolder(folder: OutlookMailFolder): void {
+  const known = folder.wellKnownName ? ` [${folder.wellKnownName}]` : "";
+  console.log(`${folder.id}  ${folder.displayName}${known}`);
+  console.log(`  ${folder.totalItemCount} item${folder.totalItemCount === 1 ? "" : "s"}, ${folder.unreadItemCount} unread, ${folder.childFolderCount} child folder${folder.childFolderCount === 1 ? "" : "s"}`);
+}
+
+function printMailChanges(batch: OutlookMailChangeBatch, json: boolean | undefined): void {
+  if (json) {
+    console.log(JSON.stringify(batch, null, 2));
+  } else {
+    for (const result of batch.results) {
+      if (!result.ok) console.log(`FAILED ${result.id}: ${result.error ?? "unknown error"}`);
+      else if (batch.action === "read" || batch.action === "unread") console.log(`${batch.action === "read" ? "Read" : "Unread"} ${result.id}`);
+      else console.log(`Moved ${result.id} → ${result.folderId ?? "another folder"}`);
+    }
+    console.log(`${batch.completed} completed, ${batch.failed} failed.`);
+  }
+  if (batch.failed) process.exitCode = 1;
+}
+
 function optionStrings(value: unknown): string[] {
   const values = Array.isArray(value) ? value : value === undefined ? [] : [value];
   return values.flatMap((item) => (typeof item === "string" ? item.split(",") : [])).map((item) => item.trim()).filter(Boolean);
@@ -95,12 +128,13 @@ async function mailCommand(args: string[]): Promise<void> {
       allowPositionals: false,
       options: {
         unread: { type: "boolean" },
+        folder: { type: "string" },
         limit: { type: "string" },
         json: { type: "boolean" },
       },
     });
     const limit = values.limit === undefined ? 20 : Number(values.limit);
-    const rows = await listOutlookMail(configured(), { unread: values.unread, limit });
+    const rows = await listOutlookMail(configured(), { unread: values.unread, limit, folder: values.folder });
     if (values.json) return console.log(JSON.stringify(rows, null, 2));
     if (!rows.length) return console.log(values.unread ? "No unread messages." : "No messages.");
     for (const row of rows) {
@@ -123,6 +157,86 @@ async function mailCommand(args: string[]): Promise<void> {
     const detail = await readOutlookMail(configured(), positionals[0]!);
     if (values.json) console.log(JSON.stringify(detail, null, 2));
     else printMail(detail);
+    return;
+  }
+  if (action === "search") {
+    const { values, positionals } = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: {
+        folder: { type: "string" },
+        limit: { type: "string" },
+        json: { type: "boolean" },
+      },
+    });
+    const query = positionals.join(" ").trim();
+    if (!query) throw new Error("usage: vic outlook mail search <text> [--folder <id>] [--limit 20] [--json]");
+    const limit = values.limit === undefined ? 20 : Number(values.limit);
+    const rows = await searchOutlookMail(configured(), { query, folder: values.folder, limit });
+    if (values.json) return console.log(JSON.stringify(rows, null, 2));
+    if (!rows.length) return console.log("No matching messages.");
+    for (const row of rows) {
+      const when = row.receivedAt ? new Date(row.receivedAt).toLocaleString() : "unknown date";
+      console.log(`${row.isRead ? " " : "●"} ${row.id}  ${when}  ${row.from ?? "unknown"}`);
+      console.log(`  ${row.subject}`);
+      if (row.preview) console.log(`  ${row.preview.replace(/\s+/g, " ").slice(0, 180)}`);
+    }
+    return;
+  }
+  if (action === "folders" || action === "folder") {
+    const { values } = parseArgs({
+      args: rest,
+      allowPositionals: false,
+      options: {
+        under: { type: "string" },
+        limit: { type: "string" },
+        json: { type: "boolean" },
+      },
+    });
+    const limit = values.limit === undefined ? undefined : Number(values.limit);
+    const folders = await listOutlookMailFolders(configured(), { under: values.under, limit });
+    if (values.json) return console.log(JSON.stringify(folders, null, 2));
+    if (!folders.length) return console.log("No mail folders found.");
+    for (const item of folders) printFolder(item);
+    return;
+  }
+  if (action === "mark") {
+    const { values, positionals } = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: {
+        read: { type: "boolean" },
+        unread: { type: "boolean" },
+        json: { type: "boolean" },
+      },
+    });
+    if (Boolean(values.read) === Boolean(values.unread)) throw new Error("use exactly one of --read or --unread");
+    const batch = await setOutlookMailRead(configured(), positionals, Boolean(values.read));
+    printMailChanges(batch, values.json);
+    return;
+  }
+  if (action === "move") {
+    const { values, positionals } = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: {
+        to: { type: "string" },
+        json: { type: "boolean" },
+      },
+    });
+    if (!values.to) throw new Error("--to <folder id> is required");
+    const batch = await moveOutlookMail(configured(), positionals, values.to);
+    printMailChanges(batch, values.json);
+    return;
+  }
+  if (action === "archive") {
+    const { values, positionals } = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: { json: { type: "boolean" } },
+    });
+    const batch = await archiveOutlookMail(configured(), positionals);
+    printMailChanges(batch, values.json);
     return;
   }
   if (action === "send") {
@@ -151,7 +265,7 @@ async function mailCommand(args: string[]): Promise<void> {
     console.log(values.json ? JSON.stringify(result, null, 2) : `Sent "${result.subject}" to ${result.to.join(", ")}.`);
     return;
   }
-  throw new Error("usage: vic outlook mail list|read|send ...");
+  throw new Error("usage: vic outlook mail list|read|search|folders|mark|move|archive|send ...");
 }
 
 async function calendarCommand(args: string[]): Promise<void> {

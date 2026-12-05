@@ -224,8 +224,8 @@ see.
 
 ## Limits
 
-- No personal-WeChat bridge, unofficial protocol, hook, injected client or account session. Those
-  break frequently, violate WeChat's terms, and hand a third party your account.
+- No unofficial personal-WeChat protocol, hook, injected client or password login. For the separate
+  Tencent ClawBot / iLink QR session, see [clawbot.md](clawbot.md).
 - No WeCom path in this adapter. WeCom's self-built app and 微信客服 APIs need an enterprise and
   their own callback/credential setup; they are a separate adapter, not a personal substitute.
 - No card answering, attachments, voice notes, images or group messages. General text chat is opt-in

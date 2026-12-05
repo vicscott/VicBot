@@ -141,6 +141,10 @@ function checkText(c: Check): string {
       return `\`${c.cmd}\` succeeds`;
     case "file":
       return `${c.path} exists${c.contains ? ` and contains "${c.contains}"` : ""}`;
+    case "artifact":
+      return `${c.path} exists with the required hash${c.minBytes !== undefined ? ` and at least ${c.minBytes} bytes` : ""}`;
+    case "table":
+      return `${c.path} has the required rows and distinct values`;
     case "citations":
       return `At least ${Math.round(c.minCoverage * 100)}% of claims cite a source${c.allowEmpty ? " (an empty answer is allowed)" : ""}`;
     case "retrieval":
@@ -260,6 +264,14 @@ export function team(id: string): Team {
           break;
         case "steer":
           if (ev.phase === "queued" && !withdrawn.has(ev.noteId)) add(YOU, current, clip(ev.text, 400));
+          break;
+        case "claim":
+          add(ev.from, ev.to ?? "Chair", `[${ev.id}] ${ev.act} · ${ev.text}`, ev.blocking ? "bad" : "plain");
+          break;
+        case "discussion":
+          if (ev.phase === "round") add("Chair", HOST, ev.record.summary);
+          if (ev.phase === "ended") add("Chair", HOST, `${ev.ending.ending} · ${ev.ending.reason}`, ev.ending.ending === "settled" ? "ok" : "bad");
+          if (ev.phase === "renewed") add("Chair", HOST, ev.swaps.map((swap) => swap.reason).join(" · "));
           break;
         case "check":
           if (ev.check !== "judge") add(`${HOST} checks`, current, `${ev.ok ? "✓" : "✗"} ${ev.checkId}: ${clip(ev.detail, 240)}`, ev.ok ? "ok" : "bad");

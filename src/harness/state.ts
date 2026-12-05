@@ -1,7 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HOME } from "../config";
 import { contentHash } from "../hash";
+import type { Effort, Route } from "../types";
 import { isPathToken } from "./registry";
 import type { Manifest } from "./types";
 
@@ -12,36 +13,104 @@ import type { Manifest } from "./types";
  * - `approved` maps a user manifest path to the fingerprint the person allowed. The watcher loads a
  *   user plugin only while its fingerprint still matches; a new or edited plugin waits for a card.
  * - `disabled` lists ids that are never loaded, built-ins included, until enabled again.
+ * - `preferred` maps a worker route/effort slot (`explore/quick`) to the engine the person chose.
+ *   Missing slots use the manifest order. Every selection still has to be available and eligible.
  */
 export interface HarnessState {
   approved: Record<string, string>;
   disabled: string[];
+  preferred: Record<string, string>;
 }
 
+export interface HarnessSettings {
+  disabled: string[];
+  preferred: Record<string, string>;
+}
+
+export class HarnessStateError extends Error {}
+
 const file = () => process.env.VICBOT_HARNESS_STATE ?? join(HOME, "harness-state.json");
+const HARNESS_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const PREFERENCE_SLOT = /^(?:explore|build|operate)\/(?:quick|standard|deep)$/;
+
+export function validHarnessId(id: string): boolean {
+  return HARNESS_ID.test(id);
+}
+
+export function preferenceKey(route: Route, effort: Effort): string {
+  return `${route}/${effort}`;
+}
+
+function emptyState(): HarnessState {
+  return { approved: {}, disabled: [], preferred: {} };
+}
 
 export function readHarnessState(): HarnessState {
+  let raw: string;
   try {
-    const raw = JSON.parse(readFileSync(file(), "utf8")) as Partial<HarnessState>;
-    const approved: Record<string, string> = {};
-    for (const [k, v] of Object.entries(raw.approved ?? {})) if (typeof v === "string") approved[k] = v;
-    const disabled = Array.isArray(raw.disabled) ? raw.disabled.filter((x): x is string => typeof x === "string") : [];
-    return { approved, disabled };
-  } catch {
-    return { approved: {}, disabled: [] };
+    raw = readFileSync(file(), "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return emptyState();
+    throw new HarnessStateError("harness state could not be read");
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HarnessStateError("harness state is not valid JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new HarnessStateError("harness state is not an object");
+  const rawState = parsed as Record<string, unknown>;
+  const rawApproved = rawState.approved ?? {};
+  if (!rawApproved || typeof rawApproved !== "object" || Array.isArray(rawApproved)) {
+    throw new HarnessStateError("harness state approvals are not an object");
+  }
+  const approved: Record<string, string> = {};
+  for (const [path, fingerprint] of Object.entries(rawApproved)) {
+    if (typeof fingerprint !== "string") throw new HarnessStateError("harness state has a non-text approval");
+    approved[path] = fingerprint;
+  }
+  const rawDisabled = rawState.disabled ?? [];
+  if (!Array.isArray(rawDisabled) || rawDisabled.some((id) => typeof id !== "string")) {
+    throw new HarnessStateError("harness state disabled ids are not a string list");
+  }
+  const disabled = [...new Set<string>(rawDisabled)].sort();
+  const rawPreferred = rawState.preferred ?? {};
+  if (!rawPreferred || typeof rawPreferred !== "object" || Array.isArray(rawPreferred)) {
+    throw new HarnessStateError("harness state preferences are not an object");
+  }
+  const preferred: Record<string, string> = {};
+  for (const [slot, id] of Object.entries(rawPreferred)) {
+    if (!PREFERENCE_SLOT.test(slot) || typeof id !== "string" || !validHarnessId(id)) {
+      throw new HarnessStateError("harness state has an invalid preference");
+    }
+    preferred[slot] = id;
+  }
+  return { approved, disabled, preferred };
 }
 
 function writeHarnessState(state: HarnessState): void {
   const path = file();
-  mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify({ approved: state.approved, disabled: [...new Set(state.disabled)].sort() }, null, 2)}\n`, { mode: 0o600 });
-  renameSync(tmp, path);
+  const preferred = Object.fromEntries(Object.entries(state.preferred).sort(([a], [b]) => a.localeCompare(b)));
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(tmp, `${JSON.stringify({ approved: state.approved, disabled: [...new Set(state.disabled)].sort(), preferred }, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, path);
+  } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {}
+    throw new HarnessStateError("harness state could not be written");
+  }
 }
 
 export function isDisabled(id: string, state = readHarnessState()): boolean {
   return state.disabled.includes(id);
+}
+
+export function harnessSettings(state = readHarnessState()): HarnessSettings {
+  return { disabled: [...state.disabled], preferred: { ...state.preferred } };
 }
 
 export function setDisabled(id: string, disabled: boolean): HarnessState {
@@ -49,6 +118,21 @@ export function setDisabled(id: string, disabled: boolean): HarnessState {
   const has = state.disabled.includes(id);
   if (has === disabled) return state;
   state.disabled = disabled ? [...state.disabled, id] : state.disabled.filter((x) => x !== id);
+  writeHarnessState(state);
+  return state;
+}
+
+export function setHarnessPreference(route: Route, effort: Effort, id: string | null): HarnessState {
+  const state = readHarnessState();
+  const key = preferenceKey(route, effort);
+  if (id === null) {
+    if (!(key in state.preferred)) return state;
+    delete state.preferred[key];
+  } else {
+    if (!validHarnessId(id)) throw new HarnessStateError("invalid harness id");
+    if (state.preferred[key] === id) return state;
+    state.preferred[key] = id;
+  }
   writeHarnessState(state);
   return state;
 }

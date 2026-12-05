@@ -3,6 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBundle } from "../src/context/bundle";
+import { project } from "../src/context/project";
 import { rememberAccepted } from "../src/engine/loop";
 import { db, Store, useStore } from "../src/store";
 import { pick, seedTemplates } from "../src/templates";
@@ -16,6 +17,7 @@ import {
   manifest,
   manifestJson,
   memoryCatalog,
+  projectForTask,
   memoryDir,
   memorySearchView,
   memoryView,
@@ -217,6 +219,36 @@ test("generic words alone do not pull a note into the prompt", () => {
   expect(searchMemory("Write a paper reporting the results of this study")).toEqual([]);
 });
 
+test("generic subject words neither become whole notes nor crowd out content recall", () => {
+  for (const [key, subject] of [["p1", "paper-notes"], ["p2", "study-notes"], ["p3", "methods-notes"]] as const) {
+    remember("t_noise", { key, subject, text: "Unrelated administrative text.", scope: "long" });
+  }
+  remember("t_signal", {
+    key: "phospho-endpoint",
+    subject: "kinase-assay",
+    text: "The measured endpoint was phosphorylation of the receptor.",
+    scope: "long",
+  });
+
+  const query = "Please review this paper and study the methods and note the phosphorylation endpoint.";
+  expect(relevantNotes(query)).toEqual([]);
+  const hits = searchMemory(query);
+  expect(hits.map((h) => h.note.key)).toEqual(["phospho-endpoint"]);
+  expect(hits[0]!.whole).toBe(false);
+  expect(hits[0]!.excerpt).toContain("phosphorylation");
+});
+
+test("whole-note recall still accepts an exact name or two distinctive name terms", () => {
+  remember("t_cohort", { key: "abcd-access", subject: "ABCD cohort", text: "The cohort needs a Data Use Certification.", scope: "long" });
+  remember("t_bake", { key: "baking", subject: "baking", text: "Sourdough needs a starter.", scope: "long" });
+  remember("t_advice", { key: "advisor-style", subject: "advisor-style", text: "The advisor prefers concise figures.", scope: "long" });
+
+  expect(relevantNotes("How do I apply to the ABCD cohort?").map((n) => n.key)).toEqual(["abcd-access"]);
+  expect(relevantNotes("How long should baking proof?").map((n) => n.key)).toEqual(["baking"]);
+  expect(relevantNotes("What advisor style should I use?").map((n) => n.key)).toEqual(["advisor-style"]);
+  expect(relevantNotes("What style should I use?")).toEqual([]);
+});
+
 test("CJK notes are recalled by content through bigram terms", () => {
   remember("t_cjk", {
     key: "cell-notes",
@@ -324,4 +356,57 @@ test("model-authored memory is not written until the task is done", () => {
   store.patchTask("t_root", { status: "done" });
   rememberAccepted("t_root", verdict);
   expect(facts("t_root")).toContain("hidden: written too early");
+});
+
+
+test("a named project scopes notes even when conversations share one folder", () => {
+  const store = db();
+  const cwd = mkdtempSync(join(tmpdir(), "vicbot-projects-"));
+  const qw = task({ id: "t_qw", goal: "青梧课题组的常规对比用哪个 FDR 和目录？", cwd, meta: { customCwd: "1" } });
+  const by = task({ id: "t_by", goal: "白杨预实验的 FDR 和目录还没定，需要确认什么？", cwd, meta: { customCwd: "1" } });
+  store.putTask(qw);
+  store.putTask(by);
+  remember(qw.id, { key: "青梧阈值", text: "青梧 FDR 0.05，目录 QW-v2-frozen。", scope: "long", subject: "青梧项目约定" });
+  remember(by.id, { key: "白杨阈值", text: "白杨的阈值还没有定。", scope: "long", subject: "白杨预实验" });
+
+  const qwHits = searchMemory("青梧常规对比的 FDR 和目录", { project: projectForTask(qw) });
+  const byHits = searchMemory("白杨预实验的 FDR 和目录", { project: projectForTask(by) });
+  expect(qwHits.map((h) => h.note.key)).toContain("青梧阈值");
+  expect(byHits.map((h) => h.note.key)).toContain("白杨阈值");
+  expect(byHits.map((h) => h.note.key)).not.toContain("青梧阈值");
+
+  // Naming both projects is the only path that lets the other project's body into the prompt.
+  const both = searchMemory("并排列出青梧和白杨两个项目的 FDR", { project: projectForTask(by) });
+  expect(new Set(both.map((h) => h.note.key))).toEqual(new Set(["青梧阈值", "白杨阈值"]));
+});
+
+test("mixed-script CJK terms are recalled by a Chinese query", () => {
+  const store = db();
+  const t = task({ id: "t_mixed", goal: "scRNA测序项目的深度是多少？", cwd: mkdtempSync(join(tmpdir(), "vicbot-mixed-")), meta: { customCwd: "1" } });
+  store.putTask(t);
+  remember(t.id, { key: "scRNA测序流程", text: "单细胞测序使用 QW 流程，测序深度 50M。", scope: "long", subject: "scRNA测序" });
+  const hits = searchMemory("单细胞测序的深度", { project: projectForTask(t) });
+  expect(hits.map((h) => h.note.key)).toContain("scRNA测序流程");
+});
+
+test("legacy notes with the same key in one project are reported, not silently merged", () => {
+  const dir = join(memoryDir(), "long", "notes");
+  const body = (id: string, text: string) =>
+    `---\nid: ${id}\nkey: 共享键\nsubject: 共享键\nproject: general\nvisibility: global\nversion: 1\n---\n${text}\n`;
+  writeAtomic(join(dir, "legacy-a.md"), body("legacy-a", "first body"));
+  writeAtomic(join(dir, "legacy-b.md"), body("legacy-b", "second body"));
+  const view = memoryView();
+  expect(view.conflicts).toEqual([{ key: "共享键", project: "general", projectLabel: "General", ids: ["legacy-a", "legacy-b"] }]);
+  expect(view.notes.filter((n) => n.key === "共享键").every((n) => n.conflict)).toBe(true);
+});
+
+test("a delta prompt carries facts written after the first turn", () => {
+  const store = db();
+  const t = task({ id: "t_delta", goal: "继续分析", meta: {} });
+  store.putTask(t);
+  remember(t.id, { key: "constraint", text: "只用 CD4 细胞", scope: "short" });
+  const bundle = buildBundle({ task: t, template: pick("explore"), kind: "delta", ask: "continue" });
+  expect(bundle.deltaMemory).toContain("只用 CD4 细胞");
+  const proj = project(bundle, { capabilities: { system: "preamble" } } as never);
+  expect(proj.prompt).toContain("只用 CD4 细胞");
 });
