@@ -99,9 +99,13 @@ enum ShareInbox {
         let output = try FileHandle(forWritingTo: dest)
         defer { try? output.close() }
         var size = 0
-        while let data = try input.read(upToCount: 65_536), !data.isEmpty {
+        // Keep the Capacitor deployment target (iOS 13.0): read(upToCount:)/write(contentsOf:)
+        // need iOS 13.4, while these APIs are available on the whole supported range.
+        while true {
+            let data = input.readData(ofLength: 65_536)
+            if data.isEmpty { break }
             guard data.count <= limit - size else { throw Failure.tooLarge }
-            try output.write(contentsOf: data)
+            output.write(data)
             size += data.count
         }
         guard size == expected else { throw Failure.badFile }
