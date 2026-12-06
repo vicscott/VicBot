@@ -1120,6 +1120,27 @@ export interface Device {
   lastSeen: number | null;
   revoked: boolean;
 }
+/** One address a phone can try for pairing. A loopback address is shown but not offered as a QR target. */
+export interface PairingAddress {
+  url: string;
+  label: string;
+  kind: "public" | "allowed" | "host" | "lan" | "current";
+  reachable: boolean;
+  secure: boolean;
+  note: string | null;
+}
+
+/** The pairing code and the phone-facing page/QR built from the host's reachable addresses. */
+export interface PairingOffer {
+  code: string;
+  expiresAt: number;
+  addresses: PairingAddress[];
+  /** `<base>/#pair=<code>` for the best reachable address; null when the host is loopback-only. */
+  pairUrl: string | null;
+  /** PNG data URL; null when there is no reachable address or QR generation failed. */
+  qrDataUrl: string | null;
+  warning: string | null;
+}
 
 export interface TimerRow {
   id: number;

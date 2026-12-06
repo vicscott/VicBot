@@ -16,7 +16,7 @@ import {
   weixinBotProblem,
   weixinBotSessionPath,
 } from "./weixin-bot-config";
-import type { Card, CitationView, HandoffSheet, LibraryView, MarketEntry, MarketPack, MarketView, MemorySearchView, MemoryView, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, SearchSnippetPart, SearchView, SnapshotRef, SourcesView, SystemView, Task, TemplateRow, UsageView, Watch, WatchSourceMemory, WatchView } from "./types";
+import type { Card, CitationView, HandoffSheet, LibraryView, MarketEntry, MarketPack, MarketView, MemorySearchView, MemoryView, PairingOffer, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, SearchSnippetPart, SearchView, SnapshotRef, SourcesView, SystemView, Task, TemplateRow, UsageView, Watch, WatchSourceMemory, WatchView } from "./types";
 import type { RestorePreview } from "./engine/restore";
 
 const TOKEN = process.env.VICBOT_TOKEN;
@@ -1234,8 +1234,19 @@ async function main(argv: string[]): Promise<void> {
       return;
     }
     case "pair": {
-      const r = await call<{ code: string; expiresAt: number }>("/v1/devices/code", { scope: values.scope ?? "standard" });
-      console.log(`Pairing code: ${r.code}\nValid until ${new Date(r.expiresAt).toLocaleTimeString()}, once. Enter it on the device's VicBot page.`);
+      const r = await call<PairingOffer>("/v1/devices/code", { scope: values.scope ?? "standard" });
+      if (values.json) {
+        console.log(JSON.stringify(r, null, 2));
+        return;
+      }
+      console.log(`Pairing code: ${r.code}\nValid until ${new Date(r.expiresAt).toLocaleTimeString()}, once.`);
+      for (const address of r.addresses) console.log(`${address.reachable ? "→" : "·"} ${address.label}: ${address.url}${address.secure ? " (HTTPS)" : ""}${address.note ? ` · ${address.note}` : ""}`);
+      if (r.pairUrl) console.log(`Pair link: ${r.pairUrl}`);
+      if (r.warning) console.log(`Warning: ${r.warning}`);
+      if (r.qrDataUrl && r.pairUrl && process.stdout.isTTY) {
+        const QRCode = (await import("qrcode")).default;
+        process.stdout.write(await QRCode.toString(r.pairUrl, { type: "terminal", small: true }));
+      }
       return;
     }
     case "harness": {

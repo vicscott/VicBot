@@ -91,6 +91,7 @@ function serviceEnv(home: string, host: string, port: number): Record<string, st
   // Include the optional remote-client settings so the daemon behaves like the shell it was generated from.
   const keys = [
     "VICBOT_ALLOWED_HOSTS",
+    "VICBOT_PUBLIC_URL",
     "VICBOT_MARKET_URL",
     "VICBOT_MARKET_ALLOW_HTTP",
     "VICBOT_TELEGRAM_TOKEN",

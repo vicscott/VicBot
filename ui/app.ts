@@ -51,7 +51,7 @@ import { initThreadIndex } from "./thread-index";
 import { initWatches } from "./watches";
 import { workState } from "./work-state";
 import type { Board, Team } from "../src/engine/team";
-import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, LedgerRow, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, HandoffSheet, Task, TaskPause, ThreadContextView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
+import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, LedgerRow, PairingOffer, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, HandoffSheet, Task, TaskPause, ThreadContextView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
 
 interface Detail {
   task: Task;
@@ -197,6 +197,12 @@ const els = {
   codeScope: $<HTMLSelectElement>("code-scope"),
   newCode: $<HTMLButtonElement>("new-code"),
   codeOut: $("code-out"),
+  pairOffer: $("pair-offer"),
+  pairQr: $<HTMLImageElement>("pair-qr"),
+  pairUrl: $("pair-url"),
+  pairAddresses: $<HTMLUListElement>("pair-addresses"),
+  pairWarning: $("pair-warning"),
+  pairCopyLink: $<HTMLButtonElement>("pair-copy-link"),
   watchesBtn: $<HTMLButtonElement>("watches-btn"),
   marketBtn: $<HTMLButtonElement>("market-btn"),
   market: $<HTMLDialogElement>("market"),
@@ -342,6 +348,20 @@ const els = {
   hostConnectClose: $<HTMLButtonElement>("host-connect-close"),
   libraryImportBtn: $<HTMLButtonElement>("library-import-btn"),
 };
+
+/** A pairing QR uses `#pair=<code>` so the code never reaches the server in a query or log. */
+const linkedPairCode = (() => {
+  try {
+    const raw = location.hash.replace(/^#/, "");
+    if (!raw) return null;
+    const code = new URLSearchParams(raw).get("pair");
+    if (!code) return null;
+    history.replaceState(null, "", location.pathname + location.search);
+    return code.trim().toUpperCase().slice(0, 24) || null;
+  } catch {
+    return null;
+  }
+})();
 
 const FINAL = ["done", "blocked", "failed", "cancelled"];
 /** Set once from /v1/meta so a refresh never overwrites a choice the person just made. */
@@ -4974,6 +4994,7 @@ els.staleReload.onclick = () => location.reload();
 // ── pairing and devices ──────────────────────────────────────────────────
 
 function showPair(): void {
+  if (linkedPairCode && !els.pairCode.value) els.pairCode.value = linkedPairCode;
   if (!els.pair.open) els.pair.showModal();
 }
 
@@ -5262,12 +5283,48 @@ els.updateCheckBtn.onclick = async () => {
 applyStaticI18n();
 els.devicesBtn.onclick = async () => {
   els.codeOut.textContent = "";
+  els.pairOffer.hidden = true;
   els.devices.showModal();
   await renderDevices();
 };
 els.newCode.onclick = async () => {
-  const r = await api<{ code: string; expiresAt: number }>("/v1/devices/code", { scope: els.codeScope.value });
-  els.codeOut.textContent = `${r.code} (until ${clock(r.expiresAt)})`;
+  els.newCode.disabled = true;
+  try {
+    const r = await api<PairingOffer>("/v1/devices/code", { scope: els.codeScope.value });
+    els.codeOut.textContent = `${r.code} (until ${clock(r.expiresAt)})`;
+    els.pairOffer.hidden = false;
+    els.pairUrl.textContent = r.pairUrl ?? t("pairNoLink");
+    els.pairQr.hidden = !r.qrDataUrl;
+    els.pairQr.src = r.qrDataUrl ?? "";
+    els.pairCopyLink.disabled = !r.pairUrl;
+    els.pairWarning.textContent = r.warning ?? "";
+    els.pairAddresses.replaceChildren(
+      ...r.addresses.map((address) => {
+        const li = h("li");
+        li.append(
+          h("span", "", `${address.label} · ${address.reachable ? (address.secure ? "HTTPS" : "HTTP") : "手机不可达"}`),
+          h("code", "", address.url),
+          ...(address.note ? [h("span", "hint", address.note)] : []),
+        );
+        return li;
+      }),
+    );
+  } catch (err) {
+    els.codeOut.textContent = (err as Error).message;
+    els.pairOffer.hidden = true;
+  } finally {
+    els.newCode.disabled = false;
+  }
+};
+els.pairCopyLink.onclick = async () => {
+  const url = els.pairUrl.textContent?.trim();
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    toast(t("copy"));
+  } catch {
+    toast(url);
+  }
 };
 
 let profileEdited = false;

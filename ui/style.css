@@ -2171,3 +2171,18 @@ html[data-edition="daily"][data-dev-mode="0"] #cwd { display: none; }
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+#pair-offer {
+  margin-top: 0.8rem;
+}
+#pair-qr {
+  display: block;
+  margin: 0.5rem auto;
+  image-rendering: pixelated;
+  background: #fff;
+  border-radius: 8px;
+}
+.pair-link {
+  word-break: break-all;
+  user-select: all;
+}

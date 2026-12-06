@@ -15,8 +15,13 @@ page-owned outbox in IndexedDB; it is not Cache Storage and the service worker n
   to the public internet.
 - **The proxy host in `VICBOT_ALLOWED_HOSTS`.** Host pinning applies to the page and `/v1`; add the
   public `host:port` the proxy presents, not just the loopback address.
-- **A paired device.** The first visit shows the pairing dialog. Create a code on a full-scope device
-  (`vic pair`, or Devices in the UI) and enter it on the new device.
+- **A paired device.** The first visit shows the pairing dialog. On the host open **Devices**, choose a
+  scope and press **New pairing code**; the dialog shows the reachable address, a link and a QR code.
+  Scan the QR or open `https://<host>/#pair=<code>`; the code is placed in the URL fragment so it is
+  never sent to the server, and the app strips it after showing the pairing dialog. `vic pair` prints
+  the same addresses and link. If the host listens only on `127.0.0.1`, the dialog warns instead of
+  offering an unreachable QR. Set `VICBOT_PUBLIC_URL` to the HTTPS proxy origin (for example a
+  Tailscale Serve URL) so the host can show the right address without guessing.
 
 ## Install
 

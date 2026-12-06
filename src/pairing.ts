@@ -1,0 +1,126 @@
+import { networkInterfaces } from "node:os";
+import { EXTRA_HOSTS, HOST, PORT } from "./config";
+import type { PairingAddress, PairingOffer } from "./types";
+
+const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost", "0:0:0:0:0:0:0:1"]);
+
+function isLoopbackHost(host: string): boolean {
+  let clean = host.trim().toLowerCase();
+  try {
+    clean = new URL(clean.includes("://") ? clean : `http://${clean}`).hostname;
+  } catch {}
+  clean = clean.replace(/^\[|\]$/g, "");
+  return LOOPBACK.has(clean) || clean.startsWith("127.");
+}
+
+function originOf(raw: string): { url: string; secure: boolean } | null {
+  const value = raw.trim();
+  if (!value) return null;
+  try {
+    const url = new URL(/^https?:\/\//i.test(value) ? value : `http://${value}`);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    return { url: url.origin, secure: url.protocol === "https:" };
+  } catch {
+    return null;
+  }
+}
+
+function lanIPv4(interfaces: ReturnType<typeof networkInterfaces>): string[] {
+  const out: string[] = [];
+  for (const rows of Object.values(interfaces)) {
+    for (const row of rows ?? []) {
+      if (row.family !== "IPv4" || row.internal) continue;
+      if (!row.address || LOOPBACK.has(row.address)) continue;
+      out.push(row.address);
+    }
+  }
+  return [...new Set(out)];
+}
+
+export interface PairingAddressOptions {
+  requestUrl?: string | null;
+  host?: string;
+  port?: number;
+  extraHosts?: string[];
+  publicUrl?: string | null;
+  interfaces?: ReturnType<typeof networkInterfaces>;
+}
+
+/**
+ * Build the addresses a phone might use. This is deliberately conservative: a daemon bound to
+ * loopback does not produce a LAN QR target, because the phone could never reach it; the UI gets a
+ * warning instead. A proxy/Tailscale URL is configured explicitly through VICBOT_PUBLIC_URL or an
+ * allowed host, never guessed from the Host header of a loopback request.
+ */
+export function pairingAddresses(opts: PairingAddressOptions = {}): { addresses: PairingAddress[]; warning: string | null } {
+  const host = opts.host ?? HOST;
+  const port = opts.port ?? PORT;
+  const extra = opts.extraHosts ?? EXTRA_HOSTS;
+  const publicUrl = opts.publicUrl ?? process.env.VICBOT_PUBLIC_URL ?? "";
+  const interfaces = opts.interfaces ?? networkInterfaces();
+  const candidates = new Map<string, PairingAddress>();
+  const add = (raw: string, label: string, kind: PairingAddress["kind"], note: string | null = null) => {
+    const parsed = originOf(raw);
+    if (!parsed) return;
+    const existing = candidates.get(parsed.url);
+    if (existing) return;
+    candidates.set(parsed.url, {
+      url: parsed.url,
+      label,
+      kind,
+      reachable: !isLoopbackHost(new URL(parsed.url).hostname),
+      secure: parsed.secure,
+      note,
+    });
+  };
+
+  add(publicUrl, "公网 / 代理地址", "public", "使用 VICBOT_PUBLIC_URL 配置的 HTTPS 地址");
+  for (const entry of extra) add(entry, "允许的主机", "allowed", "来自 VICBOT_ALLOWED_HOSTS");
+  const bound = host.trim();
+  const wildcard = bound === "0.0.0.0" || bound === "::";
+  if (!wildcard && !isLoopbackHost(bound)) {
+    add(`http://${bound.includes(":") && !bound.startsWith("[") ? `[${bound}]` : bound}:${port}`, "主机地址", "host");
+  }
+  if (wildcard) {
+    for (const ip of lanIPv4(interfaces)) add(`http://${ip}:${port}`, "局域网", "lan");
+  }
+  if (opts.requestUrl) {
+    try {
+      const origin = new URL(opts.requestUrl).origin;
+      add(origin, "当前访问地址", "current");
+    } catch {}
+  }
+
+  const addresses = [...candidates.values()].sort((a, b) => {
+    const score = (x: PairingAddress) => (x.reachable ? 4 : 0) + (x.secure ? 2 : 0) + (x.kind === "public" ? 2 : x.kind === "allowed" ? 1 : 0);
+    return score(b) - score(a) || (a.reachable === b.reachable ? 0 : a.reachable ? -1 : 1) || a.url.localeCompare(b.url);
+  });
+  const loopbackOnly = (wildcard === false && isLoopbackHost(bound) && !addresses.some((a) => a.reachable)) || (!addresses.some((a) => a.reachable) && !opts.requestUrl);
+  const warning = loopbackOnly
+    ? "主机当前只监听本机地址，手机无法直接连接。请用 Tailscale/HTTPS 代理地址，或设置 VICBOT_HOST=0.0.0.0（或局域网 IP）后重启，再生成新的配对码。"
+    : addresses.some((a) => a.reachable && !a.secure)
+      ? "这是 HTTP 地址，手机浏览器可以使用；若要在 iPhone/Android 上安装成应用，需要 HTTPS。"
+      : null;
+  return { addresses, warning };
+}
+
+/** Wrap a one-time code with the phone link and a QR. The code lives in the URL fragment, never in a request. */
+export async function pairingOffer(
+  req: { url: string; headers: { get(name: string): string | null } } | null,
+  code: { code: string; expiresAt: number },
+): Promise<PairingOffer> {
+  const requestUrl = req ? new URL(req.url).origin : null;
+  const { addresses, warning } = pairingAddresses({ requestUrl });
+  const best = addresses.find((a) => a.reachable) ?? null;
+  const pairUrl = best ? `${best.url}/#pair=${encodeURIComponent(code.code)}` : null;
+  let qrDataUrl: string | null = null;
+  if (pairUrl) {
+    try {
+      const QRCode = (await import("qrcode")).default;
+      qrDataUrl = await QRCode.toDataURL(pairUrl, { width: 360, margin: 1, errorCorrectionLevel: "M" });
+    } catch {
+      qrDataUrl = null;
+    }
+  }
+  return { ...code, addresses, pairUrl, qrDataUrl, warning: qrDataUrl ? warning : warning ?? (pairUrl ? "二维码生成失败，请复制配对链接。" : null) };
+}

@@ -1735,7 +1735,23 @@ const schemas: Record<string, unknown> = {
     },
     ["enabled", "active", "preview"],
   ),
-  PairCode: closedObject({ code: string(), expiresAt: integer("Epoch milliseconds; codes are single-use and expire after five minutes.") }, ["code", "expiresAt"]),
+  PairingAddress: closedObject(
+    {
+      url: string(), label: string(), kind: { type: "string", enum: ["public", "allowed", "host", "lan", "current"] },
+      reachable: boolean(), secure: boolean(), note: nullable({ type: "string" }),
+    },
+    ["url", "label", "kind", "reachable", "secure", "note"],
+  ),
+  PairCode: closedObject(
+    {
+      code: string(), expiresAt: integer("Epoch milliseconds; codes are single-use and expire after five minutes."),
+      addresses: arr(ref("PairingAddress")),
+      pairUrl: nullable({ type: "string", description: "A phone-facing URL with the code in the fragment, or null when the host is loopback-only." }),
+      qrDataUrl: nullable({ type: "string", description: "PNG data URL for the pairing page; null when no reachable address exists." }),
+      warning: nullable({ type: "string" }),
+    },
+    ["code", "expiresAt"],
+  ),
   PairInput: closedObject({ code: string(), name: string() }, ["code"]),
   PairResult: closedObject({ device: ref("Device"), token: string("Shown once. store it as a secret; only its SHA-256 hash is kept on the host.") }, ["device", "token"]),
   PairCodeInput: closedObject({ scope: ref("Scope") }, []),
@@ -2477,7 +2493,7 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     description: "The code is eight characters, single-use and valid for five minutes. Scope is fixed when the code is created; there is no endpoint to change it later.",
     tag: "devices",
     body: { schema: "PairCodeInput", example: { scope: "standard" } },
-    response: ok("PairCode", "The code and its expiry.", { code: "ABCD2345", expiresAt: 1730000300000 }),
+    response: ok("PairCode", "The code, its expiry, reachable addresses and a phone QR/link.", { code: "ABCD2345", expiresAt: 1730000300000, addresses: [], pairUrl: null, qrDataUrl: null, warning: "the host is loopback-only" }),
   },
   "POST /v1/devices/pair": {
     summary: "Redeem a pairing code",

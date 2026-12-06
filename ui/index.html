@@ -665,6 +665,14 @@
           <button type="button" id="new-code" class="small">New pairing code</button>
           <code id="code-out"></code>
         </div>
+        <div id="pair-offer" hidden>
+          <p id="pair-offer-hint" class="hint"></p>
+          <img id="pair-qr" alt="Pairing QR code" width="180" height="180" />
+          <p id="pair-url" class="hint pair-link"></p>
+          <div class="row"><button type="button" id="pair-copy-link" class="small">Copy pairing link</button></div>
+          <ul id="pair-addresses" class="settings-list"></ul>
+          <p id="pair-warning" class="hint"></p>
+        </div>
         <button class="small" value="close">Close</button>
       </form>
     </dialog>

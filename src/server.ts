@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import index from "../ui/index.html";
 import { allowedHosts, authenticate, createPairCode, redeemPairCode, revokeDevice } from "./auth";
+import { pairingOffer } from "./pairing";
 import { ATTACHMENTS, AttachmentError, blobPath, previewAttachments, removeAttachment, searchAttachments, startupAttachments, taskAttachments, unclaimedView, uploadAttachment } from "./attachments";
 import { SearchError, searchView, threadContext } from "./search";
 import { logTail, systemView, SystemLogError } from "./system";
@@ -1187,7 +1188,15 @@ export function routes(): Record<string, unknown> {
     },
     "/v1/events": { POST: api(postEvent) },
     "/v1/devices": api(() => db().devices(), { scope: "full" }),
-    "/v1/devices/code": { POST: api(async (req) => createPairCode(opt<Scope>((await body(req)).scope, ["full", "standard", "notify"], "scope") ?? "standard"), { scope: "full" }) },
+    "/v1/devices/code": {
+      POST: api(
+        async (req) => {
+          const code = createPairCode(opt<Scope>((await body(req)).scope, ["full", "standard", "notify"], "scope") ?? "standard");
+          return pairingOffer(req, code);
+        },
+        { scope: "full" },
+      ),
+    },
     "/v1/devices/pair": {
       POST: api(
         async (req) => {

@@ -209,7 +209,7 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `POST /v1/watches/:id/delete` | full | Delete the watch. |
 | `POST /v1/events` | paired* | The one write endpoint. *Notify may only answer reversible question/approval cards; preview is read-only; profile, keeper, full trust, system-level irreversible cards and host-command checks need full. A standard device may answer a task's operate approval. |
 | `GET /v1/devices` | full | Device records without hashes. |
-| `POST /v1/devices/code` | full | Create a single-use code. |
+| `POST /v1/devices/code` | full | Create a one-time code plus reachable addresses, a `#pair=` link and a QR PNG data URL. | Create a single-use code. |
 | `POST /v1/devices/pair` | open | Redeem a code; returns the token once. |
 | `POST /v1/devices/:id/revoke` | full | Revoke a device. |
 

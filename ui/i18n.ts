@@ -168,6 +168,9 @@ const DICT: Record<string, { zh: string; en: string }> = {
   progressThinkingLog: { zh: "模型诊断摘要", en: "Model diagnostic summary" },
   copy: { zh: "复制", en: "Copy" },
   workOrder: { zh: "任务说明", en: "Work order" },
+  pairOfferHint: { zh: "用手机扫描二维码，或复制下方配对链接。二维码只在本机生成，配对码五分钟后失效。", en: "Scan the QR with your phone, or copy the pairing link. The QR is generated on this host and the code expires in five minutes." },
+  pairCopyLink: { zh: "复制配对链接", en: "Copy pairing link" },
+  pairNoLink: { zh: "没有可用的手机地址。", en: "No phone-reachable address." },
   handoff: { zh: "交接单", en: "Handoff" },
   handoffTitle: { zh: "任务交接单", en: "Task handoff" },
   handoffHint: { zh: "由任务账本生成，不调用模型，不改变任务。", en: "Built from the task ledger. It does not call a model and does not change the task." },
@@ -405,6 +408,8 @@ export function applyStaticI18n(): void {
   set("#install-btn", t("installApp"));
   set("#fb-side", t("feedback"));
   set("#settings-title", t("settings"));
+  set("#pair-offer-hint", t("pairOfferHint"));
+  set("#pair-copy-link", t("pairCopyLink"));
   set("#handoff-title", t("handoffTitle"));
   set("#handoff-hint", t("handoffHint"));
   set("#handoff-copy", t("copy"));

@@ -170,7 +170,11 @@ VICBOT_HOST=100.x.y.z VICBOT_ALLOWED_HOSTS=vicbot.your-tailnet.ts.net:7420 bun s
 vic pair --scope standard     # one-time code, valid 5 minutes
 ```
 
-Open the page on the device and enter the code. Tokens are stored hashed; revoke devices from the Devices dialog. Over HTTPS — for example `tailscale serve --bg 7420` or a local Caddy/nginx proxy, with that host added to `VICBOT_ALLOWED_HOSTS` — the page can be installed as an app and caches its shell for offline opening. Plain `http://100.x.y.z:7420` is a browser client only: service workers require a secure context ([`docs/pwa.md`](docs/pwa.md)). Telegram (above) needs no pairing code: its numeric chat allowlist is the authorisation, and it never gets full scope.
+On the host, open **Devices**, choose the scope and press **New pairing code**. The dialog shows the
+reachable address, a phone-facing pairing link and a QR code; scan it with the phone, or open the link.
+The code is single-use and expires in five minutes. If the host only listens on `127.0.0.1`, the dialog
+says so instead of showing a QR that cannot work; start the daemon on a LAN/Tailscale address or set
+`VICBOT_PUBLIC_URL` to the HTTPS proxy origin. Tokens are stored hashed; revoke devices from the same dialog. Over HTTPS — for example `tailscale serve --bg 7420` or a local Caddy/nginx proxy, with that host added to `VICBOT_ALLOWED_HOSTS` — the page can be installed as an app and caches its shell for offline opening. Plain `http://100.x.y.z:7420` is a browser client only: service workers require a secure context ([`docs/pwa.md`](docs/pwa.md)). Telegram (above) needs no pairing code: its numeric chat allowlist is the authorisation, and it never gets full scope.
 
 Scopes:
 
