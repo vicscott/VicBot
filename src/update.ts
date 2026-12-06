@@ -152,10 +152,15 @@ export function pickReleaseAsset(
   return ranked[0]?.url ?? null;
 }
 
+/** A compiled installer has no git upstream, so it needs a release feed to discover new builds. */
+export const DEFAULT_RELEASE_REPO = "vicscott/VicBot";
+
 function releaseFeedUrl(): string | null {
   const custom = process.env.VICBOT_UPDATE_FEED_URL?.trim();
   if (custom && /^https?:\/\//i.test(custom)) return custom;
-  const repo = process.env.VICBOT_UPDATE_REPO?.trim();
+  // A packaged install has no `.git`; checking the public release feed is the only update channel
+  // it can use without extra configuration. A custom repo still wins.
+  const repo = process.env.VICBOT_UPDATE_REPO?.trim() || (COMPILED ? DEFAULT_RELEASE_REPO : "");
   if (repo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
     return `https://api.github.com/repos/${repo}/releases/latest`;
   }

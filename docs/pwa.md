@@ -166,6 +166,25 @@ devices, closed-tab recovery is not guaranteed, and the outbox's manual-retry ru
 - Every dialog has a sticky top-right close control. A long panel can be dismissed without scrolling
   to its footer; the existing footer actions remain in place.
 
+## Why a closed phone shows no update notification
+
+The phone shell is a Capacitor WebView around the same web UI. It receives the daemon's live SSE
+events only while the app is open and connected; iOS and Android suspend a backgrounded WebView.
+There is no APNs, FCM or Web Push registration in this build, so a task completion or software-update
+event cannot wake a closed app.
+
+A real push channel would need three separate pieces:
+
+- **PWA / desktop:** Web Push subscriptions, VAPID keys and payload encryption.
+- **iOS native:** an Apple Developer signing identity and an APNs-enabled app; the current unsigned
+  IPA is a sideload artifact and cannot receive APNs.
+- **Android native:** a Firebase project, `google-services.json` and FCM handling; the current APK
+  has none.
+
+Telegram is the supported out-of-app delivery path today (and WeChat/WeCom bridges for their
+networks). The **update** card and release link are durable in VicBot, so opening the app later still
+shows them; that is not an OS notification.
+
 ## Deliberately not included
 
 - **Web Push.** It needs subscription storage, VAPID keys, payload encryption and a policy for what
