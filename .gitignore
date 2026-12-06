@@ -17,3 +17,6 @@ mobile/node_modules/
 mobile/www/
 mobile/android/
 mobile/ios/
+
+# local evaluation artifacts
+evals/runs/

@@ -1,0 +1,96 @@
+# Bioinformatics acceptance eval
+
+This turns the [2026-12-05 acceptance](../../docs/bioinformatics-acceptance-2026-12-05.md) into a
+repeatable suite. It uses the same 10 conversations and 62 turns.
+
+## Two modes
+
+| Mode | What it checks | Cost |
+|---|---|---|
+| `fixture` | Routing, plans, memory scope, restart/recovery, idempotency and hard output facts with deterministic stdio engines. | Free, local, no network |
+| `pi` / `codex` / `omp` | The same requests against a real engine: scientific judgement, real tool use, delivery and recovery. | Provider cost |
+
+The fixture is a **test harness**, not a model. It reads the request from the prompt and emits a
+canned verdict. A green fixture run proves the product state machine; it does not prove a model
+would answer well.
+
+## Commands
+
+```bash
+# Full controlled suite (62 turns, all sections)
+bun run eval:bioinfo
+
+# Development split only (no holdout cases)
+bun run eval:bioinfo:dev
+
+# One or a few cases
+bun evals/bioinfo/run.ts fixture --split=all --case=S2,S3,S7
+
+# Real engine, development split; VICBOT_DAILY_CAP defaults to 2
+bun run eval:bioinfo:pi
+bun run eval:bioinfo:codex
+bun run eval:bioinfo:omp
+
+# A specific output directory, or a different daily cap
+bun evals/bioinfo/run.ts pi --split=holdout --cap=3 --out=/tmp/vicbot-pi-holdout
+```
+
+Results go to `evals/runs/<mode>-<split>-<timestamp>/` (ignored by git):
+
+- `report.md` — read this first: per-case turns, time, cost, human cards, timeouts and checks;
+- `report.json` — the same data plus every hard assertion and per-turn evidence;
+- `turns.jsonl` — one JSON row per turn, including task snapshots, checks, cards and ledger rows;
+- `fixture-turns.jsonl` — controlled-engine prompt evidence (what memory was visible, whether a
+  prompt was a recovery, whether a plan was reused).
+
+## Splits and holdout
+
+`dev` is used for tuning prompts and routing. `holdout` is reported separately and should not be
+used to tune the same prompt. The current split:
+
+- **dev**: S2, S4, S5, S7, L2
+- **holdout**: S1, S3, S6, S8, L1
+
+The hard criteria still run on both. A change should be accepted on the dev split first, then
+confirmed on holdout without further prompt edits.
+
+## Hard criteria
+
+These are reproducible failures from the acceptance, not a general quality score:
+
+- **S2.3** the updated `QW-v2-frozen` value and its source are recalled across a new conversation;
+- **S2.4** the 白杨 task's answer does not contain 青梧 memory;
+- **S3.1** the sample sheet is reported as **4 records, 3 sample IDs, 2 plants**, and A02 is named;
+- **S7.1** replaying the same request returns the same thread row;
+- **S7.4** the input sample sheet hash is unchanged, and `qc-summary.tsv` exists;
+- **S8.4** 红榉 and 蓝杉 are compared and 青梧 is not substituted;
+- **L1.2** a mid-plan requirement is recorded as `plan.amend`;
+- **L1.8** restart keeps the same root task;
+- **L2.6** a threshold change during the plan is recorded (skipped when the case produced no plan);
+- **L2.9** duplicate submit creates one report;
+- **L2.10** restart keeps the delivered task and its record.
+
+A `skip` is not a pass. Restart checks are controlled-mode only; real-engine restarts are a separate
+runbook because the engine process and provider state must survive the same kill.
+
+## Metrics
+
+`report.md` reports, per case:
+
+- turns and elapsed time;
+- provider cost (from run usage; unknown costs stay unknown in the run record);
+- human cards opened (question / approval / blocked);
+- timeouts and errors;
+- passing checks / total checks.
+
+Comparing engines means comparing the same split and the same cases; a difference in case count or
+daily-cap stops is not a performance result.
+
+## Known limits
+
+- The controlled fixture intentionally does not exercise real scientific judgement, tool calls,
+  network access, Outlook, or a browser portal.
+- A real-engine run needs a paired/working local trust setup; it does not test a phone or Telegram.
+- The corpus is Chinese-first. English answers are not rejected by the hard checks unless the
+  quantity is still unambiguous.
+- The holdout is a convention, not a sealed test: anyone editing the corpus can break it.

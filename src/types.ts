@@ -694,6 +694,62 @@ export type VEvent =
   | { kind: "context"; promptKind: PromptKind; chars: number; stableChars: number; cut: string[] }
   | { kind: "exit"; code: number | null };
 
+/** A deterministic handoff page built from the task ledger; no model call and no file reads beyond receipts. */
+export interface HandoffArtifact {
+  path: string;
+  exists: boolean;
+  sha256: string | null;
+  bytes: number | null;
+  source: "contract" | "check" | "event";
+}
+
+export interface HandoffCheck {
+  id: string;
+  kind: Check["kind"];
+  ok: boolean;
+  detail: string;
+  attempt: number;
+  ts: number;
+  sha256?: string | null;
+}
+
+export interface HandoffDecision {
+  at: number;
+  action: string;
+  detail: string;
+}
+
+export interface HandoffRemaining {
+  id: string;
+  key: string | null;
+  title: string;
+  goal: string;
+  status: Status;
+}
+
+export interface HandoffSheet {
+  taskId: string;
+  rootId: string;
+  title: string;
+  goal: string;
+  status: Status;
+  statusReason: string | null;
+  route: Route | null;
+  effort: Effort;
+  shape: Shape;
+  trust: Trust;
+  cwd: string;
+  updatedAt: number;
+  pause: TaskPause | null;
+  contract: Contract;
+  decisions: HandoffDecision[];
+  checks: HandoffCheck[];
+  artifacts: HandoffArtifact[];
+  remaining: HandoffRemaining[];
+  next: string;
+  markdown: string;
+}
+
 export interface StoredEvent {
   seq: number;
   taskId: string;

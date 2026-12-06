@@ -893,6 +893,26 @@ const schemas: Record<string, unknown> = {
     },
     ["taskId", "rootId", "answerTaskId", "answerPresent", "claims", "cited", "total", "exempt", "coverage", "markers", "unresolved", "note", "truncated"],
   ),
+  HandoffArtifact: closedObject(
+    { path: string(), exists: boolean(), sha256: nullable({ type: "string" }), bytes: nullable({ type: "integer" }), source: { type: "string", enum: ["contract", "check", "event"] } },
+    ["path", "exists", "sha256", "bytes", "source"],
+  ),
+  HandoffCheck: closedObject(
+    { id: string(), kind: string(), ok: boolean(), detail: string(), attempt: integer(), ts: integer(), sha256: nullable({ type: "string" }) },
+    ["id", "kind", "ok", "detail", "attempt", "ts"],
+  ),
+  HandoffDecision: closedObject({ at: integer(), action: string(), detail: string() }, ["at", "action", "detail"]),
+  HandoffRemaining: closedObject({ id: string(), key: nullable({ type: "string" }), title: string(), goal: string(), status: ref("Status") }, ["id", "key", "title", "goal", "status"]),
+  HandoffSheet: closedObject(
+    {
+      taskId: string(), rootId: string(), title: string(), goal: string(), status: ref("Status"), statusReason: nullable({ type: "string" }),
+      route: nullable(ref("Route")), effort: ref("Effort"), shape: ref("Shape"), trust: ref("Trust"), cwd: string(), updatedAt: integer(),
+      pause: { oneOf: [ref("TaskPause"), { type: "null" }] }, contract: ref("Contract"),
+      decisions: arr(ref("HandoffDecision")), checks: arr(ref("HandoffCheck")), artifacts: arr(ref("HandoffArtifact")),
+      remaining: arr(ref("HandoffRemaining")), next: string(), markdown: string(),
+    },
+    ["taskId", "rootId", "title", "goal", "status", "statusReason", "route", "effort", "shape", "trust", "cwd", "updatedAt", "pause", "contract", "decisions", "checks", "artifacts", "remaining", "next", "markdown"],
+  ),
   EvidenceTask: object(
     {
       id: string(),
@@ -2137,6 +2157,13 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     description: "The same UsageView scoped to the task's root conversation.",
     tag: "usage",
     response: ok("UsageView"),
+    errors: [404],
+  },
+  "GET /v1/tasks/{id}/handoff": {
+    summary: "Deterministic handoff sheet",
+    description: "A one-page handoff built from the task ledger: goal, confirmed decisions and plan changes, latest checks, artifact paths and SHA-256 receipts, unfinished branches, and the next step. It makes no model call, fetches nothing and writes nothing.",
+    tag: "tasks",
+    response: ok("HandoffSheet"),
     errors: [404],
   },
   "GET /v1/tasks/{id}/team": {

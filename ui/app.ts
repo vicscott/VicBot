@@ -51,7 +51,7 @@ import { initThreadIndex } from "./thread-index";
 import { initWatches } from "./watches";
 import { workState } from "./work-state";
 import type { Board, Team } from "../src/engine/team";
-import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, Task, TaskPause, ThreadContextView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
+import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, LedgerRow, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, HandoffSheet, Task, TaskPause, ThreadContextView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
 
 interface Detail {
   task: Task;
@@ -65,6 +65,7 @@ interface Detail {
   sessions: Session[];
   children: Task[];
   parent: Task | null;
+  ledger: LedgerRow[];
 }
 
 interface RestorePreview {
@@ -159,9 +160,15 @@ const els = {
   dCards: $("d-cards"),
   dClose: $<HTMLButtonElement>("d-close"),
   dMessage: $<HTMLButtonElement>("d-message"),
+  dHandoff: $<HTMLButtonElement>("d-handoff"),
   dTrust: $<HTMLButtonElement>("d-trust"),
   dBrowser: $<HTMLButtonElement>("d-browser"),
   dStop: $<HTMLButtonElement>("d-stop"),
+  handoff: $<HTMLDialogElement>("handoff"),
+  handoffMd: $("handoff-md"),
+  handoffCopy: $<HTMLButtonElement>("handoff-copy"),
+  handoffDownload: $<HTMLButtonElement>("handoff-download"),
+  handoffClose: $<HTMLButtonElement>("handoff-close"),
   tabs: $("tabs"),
   rawToggle: $<HTMLButtonElement>("raw-toggle"),
   pane: $("pane"),
@@ -3679,6 +3686,7 @@ function renderDetailMeta(): void {
   const nextTrust = task.trust === "read" ? "workspace" : "full";
   const canGrant = scope === "full" || (scope === "standard" && nextTrust === "workspace");
   const browserOff = state.meta?.capabilities?.browser?.enabled === false;
+  els.dHandoff.textContent = t("handoff");
   els.dStop.hidden = FINAL.includes(task.status) || !writable;
   els.dStop.textContent = task.status === "waiting_input" || task.status === "blocked" || task.status === "queued" ? t("cancelTask") : t("stop");
   els.dTrust.hidden = !dev || task.trust === "full" || !canGrant || (FINAL.includes(task.status) && task.status !== "done");
@@ -3710,7 +3718,7 @@ function renderTabs(): void {
   els.rawToggle.textContent = state.raw ? t("hideRawLog") : t("rawLog");
 }
 
-const TEAM_TABS = ["discussion", "board"];
+const TEAM_TABS = ["workorder", "discussion", "board"];
 
 let teamTimer: Timer | undefined;
 let teamDirty = false;
@@ -4279,6 +4287,71 @@ function renderPaneBody(): void {
   if (!d) return;
   const t = d.task;
   switch (state.tab) {
+    case "workorder": {
+      const zh = (cn: string, en: string) => (getLang() === "zh" ? cn : en);
+      const rows = d.ledger
+        .filter((row) => row.action === "plan.amend" || row.action === "plan.replan")
+        .slice(-6)
+        .map((row) => {
+          const detail = row.detail as Record<string, unknown>;
+          const text = typeof detail.text === "string" ? detail.text : typeof detail.reason === "string" ? detail.reason : JSON.stringify(detail);
+          return `${new Date(row.ts).toLocaleString()} · ${row.action} · ${String(text).slice(0, 240)}`;
+        });
+      const notes = d.notes.slice(-4).map((n) => `${n.status} · ${n.text.slice(0, 240)}`);
+      const checks = d.checks
+        .filter((c, i, all) => all.findIndex((x) => x.checkId === c.checkId) === i)
+        .slice(-12);
+      const artifacts = h("textarea", "json") as HTMLTextAreaElement;
+      artifacts.value = t.contract.artifacts.join("\n");
+      artifacts.rows = 4;
+      artifacts.spellcheck = false;
+      const save = h("button", "small primary", zh("保存交付物", "Save deliverables"));
+      const msg = h("p", "hint");
+      save.onclick = async () => {
+        const next = artifacts.value.split(/\n+/).map((x) => x.trim()).filter(Boolean);
+        try {
+          const updated = await send<Task>({ type: "contract", taskId: t.id, contract: { ...t.contract, artifacts: next } });
+          state.tasks.set(updated.id, updated);
+          d.task = updated;
+          msg.textContent = zh("已保存；从下一次运行开始使用。", "Saved; used from the next run.");
+          msg.className = "hint";
+        } catch (err) {
+          msg.textContent = (err as Error).message;
+          msg.className = "error";
+        }
+      };
+      const change = h("button", "small", zh("发送变更要求", "Send a change request"));
+      change.onclick = () => {
+        setTarget(t.id);
+        els.input.focus();
+        toast(zh("在输入框写明要改的目标或阈值；它会作为计划修订，已完成步骤保留。", "Write the new goal or threshold; it becomes a plan amendment and completed work is kept."));
+      };
+      const allow = [
+        `${zh("路由", "Route")}：${t.route ?? zh("未定", "unrouted")} · ${t.effort} · ${t.shape}`,
+        `${zh("权限", "Trust")}：${t.trust}`,
+        `${zh("浏览器", "Browser")}：${t.meta.browser === "1" ? zh("允许", "on") : zh("未开启", "off")}`,
+      ];
+      const listed = (title: string, xs: string[]) => section(title, xs.length ? list(xs) : h("p", "hint", zh("未声明。", "None declared.")));
+      const saveRow = h("div", "row");
+      saveRow.append(save);
+      const changeRow = h("div", "row");
+      changeRow.append(change);
+      els.pane.replaceChildren(
+        section(zh("目标", "Goal"), h("p", "", t.goal)),
+        section(zh("允许的操作", "Allowed operations"), list(allow)),
+        listed(zh("交付物（可编辑）", "Deliverables (editable)"), []),
+        artifacts,
+        saveRow,
+        msg,
+        listed(zh("完成检查", "Done when"), checks.map((c) => `${c.checkId} · ${c.kind} · ${c.ok ? zh("通过", "pass") : zh("未通过", "fail")} · ${c.detail.slice(0, 180)}`)),
+        listed(zh("约束", "Constraints"), t.contract.constraints),
+        listed(zh("最近的要求变更", "Recent requirement changes"), rows),
+        listed(zh("最近消息", "Recent messages"), notes),
+        changeRow,
+        h("p", "hint", zh("目标变化会作为计划修订记录；只追问会改变结果或权限的歧义。", "Goal changes are recorded as plan amendments; only ambiguity that changes the result or authority is asked back.")),
+      );
+      return;
+    }
     case "discussion": {
       const tm = state.team;
       if (!tm) return void els.pane.replaceChildren(h("p", "hint", "Loading…"));
@@ -5302,6 +5375,37 @@ async function stopTask(t: Task): Promise<void> {
     toast((err as Error).message);
   }
 }
+els.dHandoff.onclick = async () => {
+  const task = state.detail?.task;
+  if (!task) return;
+  try {
+    const sheet = await api<HandoffSheet>(`/v1/tasks/${task.id}/handoff`);
+    els.handoffMd.textContent = sheet.markdown;
+    els.handoff.showModal();
+  } catch (err) {
+    toast(t("handoffFailed", { why: (err as Error).message }));
+  }
+};
+els.handoffCopy.onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(els.handoffMd.textContent ?? "");
+    toast(t("copy"));
+  } catch {
+    toast("Copy failed; select the text instead.");
+  }
+};
+els.handoffDownload.onclick = () => {
+  const task = state.detail?.task;
+  if (!task) return;
+  const blob = new Blob([els.handoffMd.textContent ?? ""], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `vicbot-handoff-${task.id}.md`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
+els.handoffClose.onclick = () => els.handoff.close();
 els.dStop.onclick = () => state.detail && stopTask(state.detail.task);
 els.dBrowser.onclick = async () => {
   const d = state.detail;

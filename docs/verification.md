@@ -55,6 +55,23 @@ missing ones, so the person can see which files the pass inspected.
 The checks view shows the receipt next to the result. A model review remains a judgement; these
 receipts are the direct observation it judges against.
 
+## Handoff sheets
+
+`GET /v1/tasks/:id/handoff` and `vic handoff <id>` build one page from the task record: the goal,
+route/trust, confirmed decisions and `plan.amend`/`plan.replan` rows, the latest check result for
+each check, every declared artifact with its path, size and SHA-256 (including missing files), the
+unfinished plan branches, and the next step. The same text is available in the detail panel's
+**交接单** button.
+
+It is deterministic: no model call, no page fetch and no write. It is meant for an engine switch or a
+restart, and for a person who needs to know what was already accepted without replaying the whole
+conversation. A hash and a check receipt are observations, not proof that the artifact is correct.
+
+The **任务说明** tab is the editable counterpart: it shows the goal, allowed operations, editable
+deliverables, done-when checks, constraints, recent requirement changes and recent messages. Changing
+a goal is sent as a normal message so the existing plan-amendment path records it; changing the
+deliverables updates the contract for the next run.
+
 ## The brief a verdict belongs to
 
 Each worker and reviewer run stores a copy of the task's goal and contract when it starts

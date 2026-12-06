@@ -247,6 +247,7 @@
         <div id="d-banners"></div>
         <div class="actions">
           <button id="d-message" class="small">Message this task</button>
+          <button id="d-handoff" class="small">Handoff</button>
           <button id="d-trust" class="small">Grant more trust</button>
           <button id="d-browser" class="small">Browser</button>
           <button id="d-stop" class="small danger">Stop</button>
@@ -254,6 +255,7 @@
       </header>
       <div id="d-cards"></div>
       <nav class="tabs" id="tabs">
+        <button data-tab="workorder">任务说明</button>
         <button data-tab="discussion" class="on">Discussion</button>
         <button data-tab="board">Board</button>
         <button data-tab="timeline" class="raw" hidden>Timeline</button>
@@ -384,6 +386,17 @@
         <p id="paper-msg" class="hint"></p>
         <div id="paper-result"></div>
       </form>
+    </dialog>
+
+    <dialog id="handoff" aria-labelledby="handoff-title">
+      <h3 id="handoff-title">Handoff</h3>
+      <p class="hint" id="handoff-hint">Built from the task ledger. It does not call a model and does not change the task.</p>
+      <pre id="handoff-md" class="json handoff-md"></pre>
+      <div class="row">
+        <button type="button" id="handoff-copy" class="small primary">Copy</button>
+        <button type="button" id="handoff-download" class="small">Download .md</button>
+        <button type="button" id="handoff-close" class="small">Close</button>
+      </div>
     </dialog>
 
     <dialog id="mobile-share" aria-labelledby="mobile-share-title">

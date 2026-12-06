@@ -167,6 +167,12 @@ const DICT: Record<string, { zh: string; en: string }> = {
   progressActions: { zh: "{n} 次工具调用", en: "{n} tool call(s)" },
   progressThinkingLog: { zh: "模型诊断摘要", en: "Model diagnostic summary" },
   copy: { zh: "复制", en: "Copy" },
+  workOrder: { zh: "任务说明", en: "Work order" },
+  handoff: { zh: "交接单", en: "Handoff" },
+  handoffTitle: { zh: "任务交接单", en: "Task handoff" },
+  handoffHint: { zh: "由任务账本生成，不调用模型，不改变任务。", en: "Built from the task ledger. It does not call a model and does not change the task." },
+  handoffDownload: { zh: "下载 .md", en: "Download .md" },
+  handoffFailed: { zh: "无法生成交接单：{why}", en: "Could not build the handoff: {why}" },
   copied: { zh: "已复制", en: "Copied" },
   quote: { zh: "引用", en: "Quote" },
   showFull: { zh: "展开全文", en: "Show full answer" },
@@ -399,9 +405,15 @@ export function applyStaticI18n(): void {
   set("#install-btn", t("installApp"));
   set("#fb-side", t("feedback"));
   set("#settings-title", t("settings"));
+  set("#handoff-title", t("handoffTitle"));
+  set("#handoff-hint", t("handoffHint"));
+  set("#handoff-copy", t("copy"));
+  set("#handoff-download", t("handoffDownload"));
+  set("#handoff-close", t("close"));
   set('#settings-nav [data-settings="general"]', t("settingsGeneral"));
   set('#settings-nav [data-settings="engines"]', t("settingsEngines"));
   set("#engine-roles-title", t("settingsRolesTitle"));
+  set('#tabs button[data-tab="workorder"]', t("workOrder"));
   set('#settings-nav [data-settings="memory"]', t("settingsMemory"));
   set("#settings-preferences-title", t("settingsPreferences"));
   set("#settings-tools-title", t("settingsTools"));

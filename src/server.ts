@@ -40,6 +40,7 @@ import { answerCard, assignRoute, cancel, editContract, grantTrust, intake, refr
 import { snapshotDetail, SnapshotError } from "./engine/snapshot";
 import { previewRestore, RestoreBusyError } from "./engine/restore";
 import { team } from "./engine/team";
+import { handoffSheet } from "./engine/handoff-sheet";
 import { harnessHealth } from "./harness/health";
 import { harnesses, loadHarnesses, reloadHarnesses } from "./harness/registry";
 import { route as decide } from "./router";
@@ -854,6 +855,12 @@ export function routes(): Record<string, unknown> {
     "/v1/tasks/:id/team": api((req) => {
       if (!db().task(req.params.id!)) throw new HttpError(404, "no such task");
       return team(req.params.id!);
+    }),
+    /** A deterministic handoff page from the task ledger. Read-only; no model call. */
+    "/v1/tasks/:id/handoff": api((req) => {
+      const sheet = handoffSheet(req.params.id!);
+      if (!sheet) throw new HttpError(404, "no such task");
+      return sheet;
     }),
     /** Observed source URLs for the task's whole conversation. Read-only; a notify device may read it. */
     "/v1/tasks/:id/sources": api((req) => {

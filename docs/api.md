@@ -163,6 +163,7 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `GET /v1/thread?after=` | paired | Up to 300 thread rows after a cursor. |
 | `GET /v1/tasks` | paired | Up to 300 conversations, newest update first. |
 | `GET /v1/tasks/:id` | paired | Task, runs, events, checks, notes, cards, sessions, children, parent, ledger. |
+| `GET /v1/tasks/:id/handoff` | paired | Deterministic handoff sheet: decisions, latest checks, artifact hashes, unfinished branches, next step. No model call. |
 | `GET /v1/tasks/:id/snapshots/:runId` | paired | One run's workspace capture: captured paths and observed changes; never contents or hashes. |
 | `GET /v1/tasks/:id/snapshots/:runId/restore` | paired | Read-only restore preview: planned writes/deletes/directories, blob checks and blockers. Never writes. 409 while a task works in that folder; 429 when two previews already run; 503 during shutdown. |
 | `GET /v1/tasks/:id/usage` | paired | Spend scoped to the conversation root. |

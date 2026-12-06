@@ -2164,3 +2164,10 @@ html[data-edition="daily"][data-dev-mode="0"] #cwd { display: none; }
 #mobile-share li {
   overflow-wrap: anywhere;
 }
+
+.handoff-md {
+  max-height: min(65vh, 42rem);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

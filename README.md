@@ -141,7 +141,7 @@ What happens on its own:
 ```
 vic serve | doctor [--json] [--out file] | run <text> [--route r --effort e --cwd d --wait] | say <text> [--task id --new --interrupt]
 vic reframe <message id> new|<task>
-vic ls | show <id> | sources <id> | citations <id> | export <id> [--out file] [--format md|json|html|bibtex|ris] | cancel <id>
+vic ls | show <id> | handoff <id> [--json] | sources <id> | citations <id> | export <id> [--out file] [--format md|json|html|bibtex|ris] | cancel <id>
 vic snapshots <id> [--run id] [--json] | restore <id> --run id --preview
                                      captures and their observed changes; restore preview never writes
 vic watch ls | add <question> --daily|--weekly [--at 09:00] [--weekday mon] [--telegram] | sources <id> | pause|resume|telegram <id> on|off | rm <id>
@@ -206,7 +206,15 @@ The protocol, every manifest field, trust rules and a conformance checklist are 
 ```sh
 bun test          # the whole flow runs against the null harness (zero capabilities)
 bun run typecheck
+
+# Re-runnable 62-turn bioinformatics acceptance (controlled engines, no network)
+bun run eval:bioinfo            # all cases, including holdout
+bun run eval:bioinfo:dev        # development split only
+bun run eval:bioinfo:pi         # real pi engine, development split
 ```
+
+The eval harness and its hard criteria are described in
+[`evals/bioinfo/README.md`](evals/bioinfo/README.md).
 
 Notes:
 

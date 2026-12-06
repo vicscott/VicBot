@@ -16,7 +16,7 @@ import {
   weixinBotProblem,
   weixinBotSessionPath,
 } from "./weixin-bot-config";
-import type { Card, CitationView, LibraryView, MarketEntry, MarketPack, MarketView, MemorySearchView, MemoryView, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, SearchSnippetPart, SearchView, SnapshotRef, SourcesView, SystemView, Task, TemplateRow, UsageView, Watch, WatchSourceMemory, WatchView } from "./types";
+import type { Card, CitationView, HandoffSheet, LibraryView, MarketEntry, MarketPack, MarketView, MemorySearchView, MemoryView, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, SearchSnippetPart, SearchView, SnapshotRef, SourcesView, SystemView, Task, TemplateRow, UsageView, Watch, WatchSourceMemory, WatchView } from "./types";
 import type { RestorePreview } from "./engine/restore";
 
 const TOKEN = process.env.VICBOT_TOKEN;
@@ -100,6 +100,7 @@ const HELP = `vic — VicBot
   vic reframe <message id> new|<task>         move a message to a new or another conversation
   vic ls                             list tasks
   vic show <id>                      a task with its runs, checks and notes
+  vic handoff <id> [--json]          deterministic handoff page: decisions, checks, artifacts, remaining work
   vic snapshots <id> [--run id] [--json]
                                      workspace captures and what changed after each run
   vic restore <id> --run <run id> --preview [--json]
@@ -724,6 +725,12 @@ async function main(argv: string[]): Promise<void> {
       for (const c of d.checks) console.log(`  check ${c.checkId} ${c.ok ? "ok" : "FAILED"}: ${c.detail.split("\n")[0]}`);
       for (const n of d.notes) console.log(`  note ${n.id} ${n.status}: ${n.text.slice(0, 80)}`);
       if (d.task.result) console.log(`\n${d.task.result}`);
+      return;
+    }
+    case "handoff": {
+      if (!rest[0]) throw new Error("usage: vic handoff <task id> [--json]");
+      const sheet = await call<HandoffSheet>(`/v1/tasks/${rest[0]}/handoff`);
+      console.log(values.json ? JSON.stringify(sheet, null, 2) : sheet.markdown);
       return;
     }
     case "snapshots": {

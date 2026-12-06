@@ -1,6 +1,6 @@
 {
   "name": "vicbot",
-  "version": "1.3.2",
+  "version": "1.4.0",
   "private": true,
   "type": "module",
   "bin": {
@@ -13,7 +13,12 @@
     "package:windows": "bun scripts/package-windows.ts",
     "package:mobile:web": "bun scripts/build-mobile-web.ts",
     "test": "bun test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "eval:bioinfo": "bun evals/bioinfo/run.ts fixture --split=all",
+    "eval:bioinfo:dev": "bun evals/bioinfo/run.ts fixture --split=dev",
+    "eval:bioinfo:pi": "bun evals/bioinfo/run.ts pi --split=dev",
+    "eval:bioinfo:codex": "bun evals/bioinfo/run.ts codex --split=dev",
+    "eval:bioinfo:omp": "bun evals/bioinfo/run.ts omp --split=dev"
   },
   "devDependencies": {
     "@types/bun": "latest",
