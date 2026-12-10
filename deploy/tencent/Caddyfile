@@ -14,6 +14,34 @@ vicbot.dpdns.org {
 		reverse_proxy 127.0.0.1:8787
 	}
 
+	handle /wecom-kf {
+		reverse_proxy 127.0.0.1:17422 {
+			header_up Host {http.request.host}
+		}
+	}
+
+	handle /relay {
+		redir /relay/ 308
+	}
+
+	handle_path /relay/* {
+		handle / {
+			root * /opt/vicbot-hub/relay
+			header Cache-Control no-store
+			file_server
+		}
+		handle /v1/* {
+			header Cache-Control no-store
+			reverse_proxy 127.0.0.1:17420 {
+				header_up Host {http.request.host}
+				header_up X-VicBot-Relay 1
+			}
+		}
+		handle {
+			respond 404
+		}
+	}
+
 	handle_path /market/* {
 		root * /opt/vicbot-hub/market
 		file_server

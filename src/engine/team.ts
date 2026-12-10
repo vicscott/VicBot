@@ -6,6 +6,8 @@ import type { Budget, Card, Check, Run, Status, Task } from "../types";
 import { NEED_STATUS } from "./decisions";
 import { liveUsage } from "./budget";
 import { stripVerdict } from "./verdict";
+import { capabilityForTask } from "../capabilities/registry";
+import type { CapabilitySay } from "../capabilities/types";
 
 /**
  * What the bots on one conversation said to each other, and what they share. Both are read from the
@@ -18,16 +20,23 @@ export interface Say {
   text: string;
   tone: "plain" | "ok" | "bad" | "ask";
   taskId: string;
+  markdown?: boolean;
 }
 
 export interface Part {
   id: string;
   key: string;
   title: string;
+  /** Synthetic capability stages describe the root and cannot be opened as separate tasks. */
+  synthetic?: boolean;
   route: string | null;
   harness: string | null;
   status: Status;
   lead: string | null;
+  statusReason?: string | null;
+  attempts?: number;
+  checks?: string[];
+  cost?: number;
 }
 
 /** One task in the conversation, as observed from its rows — never a heartbeat or a simulated presence. */
@@ -93,6 +102,15 @@ export interface Board {
   /** Installed domain packs pinned on the root conversation, with the skills matched to its goal. */
   packs: { id: string; name: string; version: string; selectedVersion: string; skills: string[] }[];
   budget: { used: Budget; limit: Budget };
+  kind?: string;
+  language?: string;
+  progress?: { done: number; total: number; percent: number };
+  capabilityDelivery?: string;
+  capabilityMemory?: string | null;
+  capabilityInitialDeliverable?: string;
+  capabilityDoneWhen?: string;
+  capabilityScopeLabel?: string;
+  capabilityScope?: string;
 }
 
 export interface Team {
@@ -151,11 +169,33 @@ function checkText(c: Check): string {
       return `At least ${Math.round(c.minCoverage * 100)}% of cited URLs can be retrieved (reachability, not entailment)`;
     case "support":
       return `At least ${Math.round(c.minSupport * 100)}% of selected claims are supported by their cited pages (model-judged, not proof)`;
+    case "article-understanding":
+      return "The structured article understanding cites valid evidence and leaves unsupported gaps explicit";
+    case "article-brief":
+      return "The same structured brief is sent, saved in the Library and verified by recall";
+    case "capability":
+      return `${c.capability}: ${c.check}`;
     case "judge":
       return `A reviewer agrees: ${c.rubric}`;
     case "human":
       return `You approve: ${c.ask}`;
   }
+}
+
+function capabilityParts(capability: NonNullable<ReturnType<typeof capabilityForTask>>, root: Task, checks: Board["checks"]): Part[] {
+  const stages = capability.steps(root, checks);
+  const active = !["done", "failed", "cancelled", "blocked"].includes(root.status);
+  return stages.map((stage, index) => {
+    const stopped = root.status === "failed" || root.status === "done" ? "failed" : root.status === "cancelled" ? "cancelled" : "blocked";
+    const previousDone = stages.slice(0, index).every((entry) => entry.done);
+    const status: Status = stage.done ? "done" : stage.reason && !active ? stopped : !previousDone ? "queued" : active ? "working" : "queued";
+    const stageChecks = checks.filter((entry) => stage.checkIds?.includes(entry.id));
+    return {
+      id: `${root.id}:capability-${stage.key}`, key: stage.key, title: stage.title, synthetic: true, route: null, harness: root.harness,
+      status, lead: status === "done" ? null : stage.reason, statusReason: status === "done" ? null : stage.reason,
+      attempts: Math.max(0, ...stageChecks.map((entry) => entry.attempt)), checks: stageChecks.map((entry) => `${entry.ok ? "✓" : "✗"} ${entry.detail}`), cost: index === 0 ? root.cost : 0,
+    };
+  });
 }
 
 const TREE_CAP = 60;
@@ -225,6 +265,8 @@ export function team(id: string): Team {
   const start = store.task(id);
   if (!start) throw new Error(`no task ${id}`);
   const root = store.task(start.rootId) ?? start;
+  const capability = capabilityForTask(root);
+  const capabilityView = capability?.view?.(root);
   const { tasks, truncated } = tree(root);
   const says: Say[] = [];
   const bots = new Set<string>();
@@ -242,6 +284,11 @@ export function team(id: string): Team {
   for (const task of tasks) {
     const to = task.planKey ? `Chair · ${store.task(task.parentId ?? "")?.harness ?? ""}`.replace(/ · $/, "") : HOST;
     const evs = store.events(task.id);
+    const eventOffset = task.id === root.id
+      ? capability
+        ? Number(root.meta.capabilityEventOffset ?? root.meta.articleEventOffset ?? "0")
+        : root.meta.articleReading === "1" ? Number(root.meta.articleEventOffset ?? "0") : 0
+      : 0;
     const runs = store.runs(task.id);
     const cards = store.cards({ taskId: task.id });
     // A queued steer line is the person's message on its way in. If it was withdrawn, it never
@@ -250,7 +297,7 @@ export function team(id: string): Team {
     for (const { event } of evs) if (event.kind === "steer" && event.phase === "withdrawn") withdrawn.add(event.noteId);
     let current = worker(task, task.harness);
     let spoke = false;
-    for (const { ts, event: ev } of evs) {
+    for (const { ts, event: ev } of eventOffset ? evs.filter((event) => event.seq > eventOffset) : evs) {
       const add = (from: string, target: string, text: string, tone: Say["tone"] = "plain") => says.push({ ts, from, to: target, text, tone, taskId: task.id });
       switch (ev.kind) {
         case "user":
@@ -274,7 +321,10 @@ export function team(id: string): Team {
           if (ev.phase === "renewed") add("Chair", HOST, ev.swaps.map((swap) => swap.reason).join(" · "));
           break;
         case "check":
-          if (ev.check !== "judge") add(`${HOST} checks`, current, `${ev.ok ? "✓" : "✗"} ${ev.checkId}: ${clip(ev.detail, 240)}`, ev.ok ? "ok" : "bad");
+          if (ev.check !== "judge") {
+            const label = capability?.checkLabel?.(root, ev);
+            add(`${HOST} checks`, current, label || `${ev.ok ? "✓" : "✗"} ${ev.checkId}: ${clip(ev.detail, 240)}`, ev.ok ? "ok" : "bad");
+          }
           break;
         case "handoff":
           if (ev.phase === "failed") add(HOST, current, `Handoff refused: ${ev.reason}`, "bad");
@@ -285,6 +335,7 @@ export function team(id: string): Team {
           break;
         case "notice":
           if (ev.text.startsWith("Escalation:")) add(HOST, "a chair", ev.text.replace(/^Escalation:\s*/, "Escalating: "), "ask");
+          else if ((capability ? capability.notice?.(ev.text) : root.meta.articleReading === "1" && /(?:正文|出处|论文原文|Article evidence|paper was|Direct article retrieval)/i.test(ev.text))) add(HOST, current, ev.text);
           break;
       }
     }
@@ -304,7 +355,15 @@ export function team(id: string): Team {
     }
     for (const a of task.contract.artifacts) files.add(a);
     const latest = new Map<string, Board["checks"][number]>();
-    for (const c of store.checks(task.id)) latest.set(c.checkId, { taskId: task.id, id: c.checkId, ok: c.ok, detail: clip(c.detail, 200), attempt: c.attempt });
+    const checkOffset = task.id === root.id
+      ? capability
+        ? Number(root.meta.capabilityCheckOffset ?? root.meta.articleCheckOffset ?? "0")
+        : root.meta.articleReading === "1" ? Number(root.meta.articleCheckOffset ?? "0") : 0
+      : 0;
+    for (const c of store.checks(task.id)) {
+      if (checkOffset && c.id <= checkOffset) continue;
+      latest.set(c.checkId, { taskId: task.id, id: c.checkId, ok: c.ok, detail: clip(c.detail, 200), attempt: c.attempt });
+    }
     checks.push(...latest.values());
     const live = [...runs].reverse().find((r) => r.status === "running" || r.status === "queued") ?? null;
     const lastRun = runs.at(-1) ?? null;
@@ -381,15 +440,27 @@ export function team(id: string): Team {
     const point = pointOf(root.result);
     if (point) findings.unshift({ from: worker(root, root.harness), taskId: root.id, text: point });
   }
+  if (capability?.discussion) {
+    const discussion = capability.discussion(root, says.map((say) => ({ ...say, taskId: say.taskId ?? null })))
+      .filter((say): say is CapabilitySay & { taskId: string } => say.taskId !== null)
+      .map(({ taskId, ...say }) => ({ ...say, taskId }));
+    says.splice(0, says.length, ...discussion);
+  }
   // A waiting task without an open card has nowhere else to state why it waits. When it does have
   // one, the card is already the single need; do not relabel the same wait as an open question.
   const rootCard = store.cards({ taskId: root.id, open: true }).length > 0;
   if (!rootCard && ["waiting_input", "waiting_approval", "needs_route"].includes(root.status) && root.statusReason && !(root.status === "waiting_input" && answered.has(root.id))) open.push(root.statusReason);
   says.sort((a, b) => a.ts - b.ts || Number(b.from === YOU) - Number(a.from === YOU));
   needs.sort((a, b) => Number(b.important) - Number(a.important) || a.position - b.position || a.since - b.since || a.key.localeCompare(b.key));
-  const parts: Part[] = tasks
+  const parts: Part[] = capability ? capabilityParts(capability, root, checks) : tasks
     .filter((t) => t.parentId)
-    .map((t) => ({ id: t.id, key: t.planKey?.split(":").at(-1) ?? "handoff", title: t.title, route: t.route, harness: t.harness, status: t.status, lead: t.status === "done" ? pointOf(t.result) || null : t.statusReason }));
+    .map((t) => ({
+      id: t.id, key: t.planKey?.split(":").at(-1) ?? "handoff", title: t.title, route: t.route, harness: t.harness, status: t.status,
+      lead: t.status === "done" ? pointOf(t.result) || null : t.statusReason, statusReason: t.statusReason,
+      attempts: Math.max(0, ...checks.filter((entry) => entry.taskId === t.id).map((entry) => entry.attempt)),
+      checks: checks.filter((entry) => entry.taskId === t.id).map((entry) => `${entry.ok ? "✓" : "✗"} ${entry.detail}`),
+      cost: t.cost,
+    }));
   const live = liveUsage(runningRuns);
   const used = live
     ? {
@@ -402,7 +473,7 @@ export function team(id: string): Team {
     rootId: root.id,
     discussion: says,
     board: {
-      goal: root.meta.kind === "idea" ? (root.meta.idea ?? root.title) : root.goal,
+      goal: root.meta.kind === "idea" ? (root.meta.idea ?? root.title) : capabilityView?.goal ?? root.goal,
       status: root.status,
       route: root.route,
       effort: root.effort,
@@ -419,6 +490,17 @@ export function team(id: string): Team {
       checks,
       packs: packSummary(root),
       budget: { used, limit: root.budget },
+      ...(capabilityView ? {
+        kind: capabilityView.kind,
+        language: capabilityView.language,
+        progress: { done: parts.filter((part) => part.status === "done").length, total: parts.length, percent: Math.round(parts.filter((part) => part.status === "done").length / parts.length * 100) },
+        ...(capabilityView.delivery ? { capabilityDelivery: capabilityView.delivery } : {}),
+        ...(capabilityView.memory !== undefined ? { capabilityMemory: capabilityView.memory } : {}),
+        ...(capabilityView.initialDeliverable ? { capabilityInitialDeliverable: capabilityView.initialDeliverable } : {}),
+        ...(capabilityView.doneWhen ? { capabilityDoneWhen: capabilityView.doneWhen } : {}),
+        ...(capabilityView.scopeLabel ? { capabilityScopeLabel: capabilityView.scopeLabel } : {}),
+        ...(capabilityView.scope ? { capabilityScope: capabilityView.scope } : {}),
+      } : {}),
     },
   };
 }

@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sha256 } from "../src/auth";
+import { parsePluginManifest, parsePluginModelRequest, parsePluginOutput, parsePluginRequest, PLUGIN_PROTOCOL } from "../src/capabilities/protocol";
 import { buildBundle } from "../src/context/bundle";
 import { createTask } from "../src/engine/create";
 import { team } from "../src/engine/team";
@@ -13,6 +14,27 @@ import { pick, seedTemplates } from "../src/templates";
 import type { MarketEntry, MarketInstall, MarketPack } from "../src/types";
 
 const dirs: string[] = [];
+
+test("capability protocol pins version and restricts outputs to granted sources", () => {
+  const manifest = parsePluginManifest({ protocol: PLUGIN_PROTOCOL, id: "lab.read-notes", version: "1.0.0", name: "Reader", description: "Summarize supplied sources.", permissions: ["source.read", "memory.propose"] });
+  const input = {
+    protocol: PLUGIN_PROTOCOL, invocationId: "turn-01", plugin: { id: manifest.id, version: manifest.version },
+    input: { text: "Read this", language: "en" }, sources: [{ id: "excerpt", title: "Methods", text: "A brief excerpt." }],
+    grants: ["source.read", "memory.propose"],
+  };
+  const request = parsePluginRequest(input, manifest);
+  const output = {
+    protocol: PLUGIN_PROTOCOL as typeof PLUGIN_PROTOCOL, invocationId: "turn-01",
+    result: { text: "Summary", sourceIds: ["excerpt"] },
+    memory: [{ subject: "Methods", text: "A proposed memory", area: "research" as const, sourceId: "excerpt" }],
+  };
+  expect(parsePluginOutput(output, request)).toEqual(output);
+  expect(() => parsePluginOutput({ ...output, invocationId: "another" }, request)).toThrow();
+  expect(() => parsePluginOutput({ ...output, result: { ...output.result, sourceIds: ["ungranted"] } }, request)).toThrow();
+  expect(() => parsePluginOutput(output, parsePluginRequest({ ...input, grants: ["source.read"] }, manifest))).toThrow();
+  expect(() => parsePluginModelRequest({ protocol: PLUGIN_PROTOCOL, invocationId: "turn-01", callId: "m1", operation: "model.generate", prompt: "Summarize", sourceIds: [] }, request)).toThrow();
+  expect(() => parsePluginManifest({ ...manifest, harness: "pi" })).toThrow();
+});
 
 beforeEach(() => {
   useStore(new Store(":memory:"));

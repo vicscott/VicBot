@@ -71,6 +71,20 @@ if (platform !== "ios" && existsSync(androidDir)) {
       if (!manifest.includes("</activity>")) throw new Error("Could not find the Capacitor Android activity");
       manifest = manifest.replace("        </activity>", `${filters}\n        </activity>`);
     }
+    if (!manifest.includes('android:scheme="vicbot"')) {
+      manifest = manifest.replace("        </activity>", `            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="vicbot" android:host="connect" />
+            </intent-filter>
+        </activity>`);
+    }
+    if (!manifest.includes("android.permission.CAMERA")) {
+      manifest = manifest.replace("</manifest>", `    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+</manifest>`);
+    }
     writeFileSync(manifestPath, manifest);
     const javaDir = join(androidDir, "app", "src", "main", "java", ...appId.split("."));
     mkdirSync(javaDir, { recursive: true });
@@ -154,6 +168,19 @@ if (platform !== "android" && existsSync(iosDir)) {
     );
     if (!plist.includes("VicBotShareGroup")) {
       plist = plist.replace(/<\/dict>\s*<\/plist>\s*$/, `\t<key>VicBotShareGroup</key>\n\t<string>$(VICBOT_SHARE_GROUP)</string>\n</dict>\n</plist>\n`);
+    }
+    if (!plist.includes("NSCameraUsageDescription")) {
+      plist = plist.replace(/<\/dict>\s*<\/plist>\s*$/, `\t<key>NSCameraUsageDescription</key>
+	<string>Scan a VicBot pairing code. 扫描 VicBot 配对二维码。</string>
+</dict>
+</plist>
+`);
+    }
+    if (!plist.includes("<string>vicbot</string>")) {
+      const scheme = `<dict><key>CFBundleURLSchemes</key><array><string>vicbot</string></array></dict>`;
+      plist = plist.includes("CFBundleURLTypes")
+        ? plist.replace(/(<key>CFBundleURLTypes<\/key>\s*<array>)/, `$1\n\t\t${scheme}`)
+        : plist.replace(/<\/dict>\s*<\/plist>\s*$/, `\t<key>CFBundleURLTypes</key>\n\t<array>${scheme}</array>\n</dict>\n</plist>\n`);
     }
     writeFileSync(plistPath, plist);
   }

@@ -228,6 +228,11 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
+export function displayMathBody(line: string): string | null {
+  const match = /^\s*\$\$([\s\S]+?)\$\$\s*(?:…|\.\.\.)?\s*$/.exec(line);
+  return match?.[1] ?? null;
+}
+
 // ── Inline parser ────────────────────────────────────────────────────────
 
 // Order matters: inline code → inline math → bold → strikethrough → italic (*) → italic (_) → md link → task id → bare url
@@ -239,7 +244,9 @@ function looksLikeCurrency(inner: string): boolean {
   return /^\d[\d,.\s]*(?:k|m|b|usd|cny|rmb)?$/i.test(inner.trim());
 }
 
-export function inline(text: string, onTask?: (id: string) => void): DocumentFragment {
+type TaskLink = ((id: string) => void) & { label?: (id: string) => string };
+
+export function inline(text: string, onTask?: TaskLink): DocumentFragment {
   const frag = document.createDocumentFragment();
   let last = 0;
   for (const m of text.matchAll(INLINE)) {
@@ -284,8 +291,9 @@ export function inline(text: string, onTask?: (id: string) => void): DocumentFra
       frag.append(a);
     } else if (m[9]) {
       const a = el("a", "ptr");
-      a.textContent = m[9];
-      if (onTask) a.onclick = () => onTask(m[9]!.slice(1));
+      const taskId = m[9].slice(1);
+      a.textContent = onTask?.label?.(taskId) ?? m[9];
+      if (onTask) a.onclick = () => onTask(taskId);
       frag.append(a);
     } else if (m[10]) {
       const a = el("a");
@@ -342,10 +350,10 @@ export function markdown(text: string, onTask?: (id: string) => void): HTMLEleme
       continue;
     }
     // Block LaTeX math ($$...$$ single-line or multi-line)
-    const mathSingle = /^\s*\$\$(.+?)\$\$\s*$/.exec(line);
-    if (mathSingle) {
+    const mathSingle = displayMathBody(line);
+    if (mathSingle !== null) {
       const box = el("div", "math-block");
-      box.append(renderTexFragment(mathSingle[1]!));
+      box.append(renderTexFragment(mathSingle));
       root.append(box);
       i++;
       continue;
@@ -438,7 +446,9 @@ export function markdown(text: string, onTask?: (id: string) => void): HTMLEleme
       const l = lines[i]!;
       if (
         !l.trim() ||
-        /^(```|#{1,6}\s|\s*\$\$|\s*>|\s*(?:[-*+]|\d+[.)])\s)/.test(l) ||
+        /^(```|#{1,6}\s|\s*>|\s*(?:[-*+]|\d+[.)])\s)/.test(l) ||
+        displayMathBody(l) !== null ||
+        /^\s*\$\$\s*$/.test(l) ||
         (/^\s*\|.*\|\s*$/.test(l) && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1] ?? ""))
       ) {
         break;

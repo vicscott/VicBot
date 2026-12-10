@@ -13,7 +13,7 @@ import { VERSION } from "./config";
  * Storage. Bump `PWA_REVISION` when the shell or worker changes so old caches are dropped on
  * activation.
  */
-export const PWA_REVISION = 5;
+export const PWA_REVISION = 6;
 
 const CACHE = `vicbot-shell-${VERSION}-${PWA_REVISION}`;
 

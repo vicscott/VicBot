@@ -93,6 +93,8 @@ export function normalize(raw: unknown): Verdict | null {
             subject: cap(r.subject, 120),
             ...(visibility ? { visibility } : {}),
             ...(cap(r.project, 80) ? { project: cap(r.project, 80) } : {}),
+            ...(r.area === "research" || r.area === "life" || r.area === "general" ? { area: r.area } : {}),
+            ...(r.recall === false ? { recall: false } : {}),
           }]
         : [];
     });

@@ -279,4 +279,4 @@ library.
   statuses with no body persistence, exports and API scope.
 
 The suite uses an in-memory store and fake fetchers; it never touches the network or a real data
-directory. Total suite: 751 tests, 5,455 assertions.
+directory. Total suite: 1,078 tests, 7,788 assertions.

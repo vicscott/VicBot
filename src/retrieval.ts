@@ -32,6 +32,20 @@ export interface FetchedPage {
   title?: string | null;
   /** Optional DOI extracted from HTML academic meta tags (citation_doi / dc.identifier). */
   doi?: string | null;
+  /** Raw HTML for explicit article reads. Never persisted by a reachability-only check. */
+  html?: string | null;
+  /** Structured metadata parsed from the HTML head. */
+  metadata?: {
+    title: string | null;
+    authors: string[];
+    description: string | null;
+    publishedAt: string | null;
+    doi: string | null;
+    journal: string | null;
+    volume: string | null;
+    issue: string | null;
+    pages: string | null;
+  } | null;
   error: string | null;
   /** The URL policy refused before any request was made. */
   blocked: boolean;
@@ -200,10 +214,22 @@ function metaAttr(tag: string, name: string): string | null {
 
 /** Extract bounded title and DOI from HTML head metadata without storing raw markup. */
 export function extractHtmlMeta(html: string): { title: string | null; doi: string | null } {
+  return { title: extractHtmlMetadata(html).title, doi: extractHtmlMetadata(html).doi };
+}
+
+/** Academic and article metadata from one bounded head scan, without executing page scripts. */
+export function extractHtmlMetadata(html: string): NonNullable<FetchedPage["metadata"]> {
   const head = html.slice(0, 80_000);
   let citationTitle: string | null = null;
   let ogTitle: string | null = null;
   let doi: string | null = null;
+  let description: string | null = null;
+  let publishedAt: string | null = null;
+  let journal: string | null = null;
+  let volume: string | null = null;
+  let issue: string | null = null;
+  let pages: string | null = null;
+  const citationAuthors = new Set<string>();
   for (const m of head.matchAll(/<meta\b[^>]{1,1000}>/gi)) {
     const tag = m[0];
     const key = (metaAttr(tag, "name") ?? metaAttr(tag, "property") ?? "").trim().toLowerCase();
@@ -216,12 +242,37 @@ export function extractHtmlMeta(html: string): { title: string | null; doi: stri
     } else if (!doi && (key === "citation_doi" || key === "prism.doi" || key === "dc.identifier" || key === "dc.identifier.doi")) {
       const dm = /(10\.\d{4,9}\/[^\s"'<>]+)/i.exec(content);
       if (dm) doi = dm[1]!.replace(/[.,;:]+$/, "").toLowerCase();
+    } else if (key === "citation_author" || key === "dc.creator" || key === "dc.contributor.author" || key === "byl") {
+      const author = clip(htmlToText(content), 200);
+      if (author) citationAuthors.add(author);
+    } else if (!description && ["description", "og:description", "twitter:description", "dc.description"].includes(key)) {
+      description = clip(htmlToText(content), 2000) || null;
+    } else if (!publishedAt && ["citation_publication_date", "citation_date", "article:published_time", "date", "dc.date", "dcterms.date", "pubdate", "publishdate"].includes(key)) {
+      publishedAt = clip(htmlToText(content), 100) || null;
+    } else if (!journal && ["citation_journal_title", "dc.source", "dcterms.journal"].includes(key)) {
+      journal = clip(htmlToText(content), 300) || null;
+    } else if (!volume && key === "citation_volume") {
+      volume = clip(htmlToText(content), 50) || null;
+    } else if (!issue && key === "citation_issue") {
+      issue = clip(htmlToText(content), 50) || null;
+    } else if (!pages && ["citation_firstpage", "citation_lastpage", "citation_pages"].includes(key)) {
+      pages = clip(htmlToText(content), 100) || null;
     }
   }
   let pageTitle: string | null = null;
   const tm = /<title\b[^>]*>([\s\S]{1,1000}?)<\/title>/i.exec(head);
   if (tm) pageTitle = clip(htmlToText(tm[1]!), 300) || null;
-  return { title: citationTitle ?? ogTitle ?? pageTitle, doi };
+  return {
+    title: citationTitle ?? ogTitle ?? pageTitle,
+    doi,
+    authors: [...citationAuthors],
+    description,
+    publishedAt,
+    journal,
+    volume,
+    issue,
+    pages,
+  };
 }
 
 async function readCapped(res: Response, maxBytes: number): Promise<{ bytes: number; text: string }> {
@@ -309,7 +360,7 @@ export async function fetchPage(raw: string, deps: FetchDeps = {}): Promise<Fetc
       }
       const body = await readCapped(res, maxBytes);
       const isHtml = contentType.includes("html");
-      const meta = isHtml ? extractHtmlMeta(body.text) : null;
+      const metadata = isHtml ? extractHtmlMetadata(body.text) : null;
       const text = (isHtml ? htmlToText(body.text) : body.text.replace(/\s+/g, " ").trim()).slice(0, RETRIEVAL.maxTextChars);
       return {
         url: raw,
@@ -318,8 +369,9 @@ export async function fetchPage(raw: string, deps: FetchDeps = {}): Promise<Fetc
         contentType,
         bytes: body.bytes,
         text,
-        ...(meta?.title ? { title: meta.title } : {}),
-        ...(meta?.doi ? { doi: meta.doi } : {}),
+        ...(isHtml ? { html: body.text, metadata } : {}),
+        ...(metadata?.title ? { title: metadata.title } : {}),
+        ...(metadata?.doi ? { doi: metadata.doi } : {}),
         error: null,
         blocked: false,
       };

@@ -3,9 +3,10 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { LIMITS, MEMORY_DIR } from "../config";
 import { contentHash } from "../hash";
 import { redactCredentials } from "../log";
+import { conversationName } from "../conversation-name";
 import { stem, terms } from "../semantic";
 import { db, newId } from "../store";
-import type { MemoryChunk, MemoryEffectRow, MemoryHitView, MemoryIndexView, MemorySearchView, MemoryView, MemoryWrite, Task } from "../types";
+import type { MemoryArea, MemoryChunk, MemoryEffectRow, MemoryHitView, MemoryIndexView, MemoryOrigin, MemorySearchView, MemoryView, MemoryWrite, ShortMemoryView, Task } from "../types";
 
 const dir = () => process.env.VICBOT_MEMORY_DIR ?? MEMORY_DIR;
 const shortDir = (taskId: string) => join(dir(), "short", safe(taskId));
@@ -387,7 +388,7 @@ export function runPendingMemoryEffects(limit = 100): MemoryEffectReport {
 }
 
 export function ensureMemory(): void {
-  for (const sub of ["short", "long/notes", "archive"]) mkdirSync(join(dir(), sub), { recursive: true });
+  for (const sub of ["short", "long/notes", "archive", "conversations"]) mkdirSync(join(dir(), sub), { recursive: true });
   if (!existsSync(join(dir(), "long", "instructions.md"))) writeAtomic(join(dir(), "long", "instructions.md"), "# Standing instructions\n\n");
   if (!existsSync(join(dir(), "manifest.md"))) rebuildManifest();
 }
@@ -412,19 +413,28 @@ export function instructionsBody(): string {
 }
 
 export function progress(taskId: string): string {
-  return read(join(shortDir(taskId), "progress.md"));
+  return tail(shortText(taskId, "progress.md"), LIMITS.progressChars);
 }
 
 /** progress.md keeps its newest lines within the cap. */
 export function appendProgress(taskId: string, line: string): void {
   const path = join(shortDir(taskId), "progress.md");
-  const text = read(path) + `- ${new Date().toISOString().slice(0, 16)} ${line.replace(/\s+/g, " ").trim()}\n`;
+  const text = shortText(taskId, "progress.md") + `- ${new Date().toISOString().slice(0, 16)} ${line.replace(/\s+/g, " ").trim()}\n`;
   writeAtomic(path, tail(text, LIMITS.progressChars));
 }
 
 export function told(taskId: string, text: string): void {
   const line = `- ${new Date().toISOString().slice(0, 16)} ${redactCredentials(text.replace(/\s+/g, " ")).slice(0, 300)}\n`;
   enqueue({ kind: "append", target: join("short", safe(taskId), "told.md"), content: line, baseHash: null, source: taskId });
+}
+
+export function toldFor(taskId: string): string {
+  let text = read(join(shortDir(taskId), "told.md"));
+  for (const archive of shortArchives().get(safe(taskId)) ?? []) {
+    if (text.length >= LIMITS.factsChars) break;
+    text = read(join(archive, "told.md")) + text;
+  }
+  return tail(text, LIMITS.factsChars);
 }
 
 export interface LongNote {
@@ -441,6 +451,11 @@ export interface LongNote {
   project: string;
   projectLabel: string;
   visibility: "project" | "global";
+  area: MemoryArea;
+  origin: MemoryOrigin;
+  sourceRef: string | null;
+  recall: boolean;
+  corrects: string | null;
   version: number;
   /** An older flat file that predates stable ids and project metadata. */
   legacy: boolean;
@@ -466,8 +481,9 @@ function parseNote(fileId: string, raw: string): LongNote {
   const key = oneLine(meta.key ?? meta.title ?? fileId);
   const project = oneLine(meta.project ?? "general", 80) || "general";
   const visibilityRaw = meta.visibility;
-  const visibility: "project" | "global" =
-    visibilityRaw === "global" || project === "global" || project === "general" ? "global" : "project";
+  const visibility: "project" | "global" = visibilityRaw === "global" || visibilityRaw === undefined ? "global" : "project";
+  const area: MemoryArea = meta.area === "research" || meta.area === "life" ? meta.area : "general";
+  const origin: MemoryOrigin = ["person", "model", "plugin", "external"].includes(meta.origin ?? "") ? meta.origin as MemoryOrigin : "legacy";
   const version = Number.isInteger(Number(meta.version)) && Number(meta.version) > 0 ? Number(meta.version) : 1;
   return {
     id: /^mn_[a-z0-9-]+$/i.test(meta.id ?? "") ? meta.id! : fileId,
@@ -480,6 +496,11 @@ function parseNote(fileId: string, raw: string): LongNote {
     project,
     projectLabel: oneLine(meta.projectLabel ?? (project === "general" ? "General" : project), 80),
     visibility,
+    area,
+    origin,
+    sourceRef: meta.sourceRef || null,
+    recall: meta.recall !== "false",
+    corrects: meta.corrects || null,
     version,
     legacy: !meta.id || !meta.project || meta.visibility === undefined,
   };
@@ -551,7 +572,35 @@ export function chunksFor(note: LongNote): MemoryChunk[] {
 
 /** The facts recorded in one task's short memory, newest lines kept within the cap. */
 export function facts(taskId: string): string {
-  return tail(read(join(shortDir(taskId), "facts.md")).trim(), LIMITS.factsChars);
+  return tail(shortText(taskId, "facts.md").trim(), LIMITS.factsChars);
+}
+
+function shortText(taskId: string, file: string): string {
+  const live = join(shortDir(taskId), file);
+  if (existsSync(live)) return read(live);
+  for (const archive of shortArchives().get(safe(taskId)) ?? []) {
+    const path = join(archive, file);
+    if (existsSync(path)) return read(path);
+  }
+  return "";
+}
+
+let archiveIndex: { root: string; mtime: number; tasks: Map<string, string[]> } | null = null;
+
+function shortArchives(): Map<string, string[]> {
+  const root = join(dir(), "archive");
+  const modified = statSync(root, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  if (archiveIndex?.root === root && archiveIndex.mtime === modified) return archiveIndex.tasks;
+  const tasks = new Map<string, string[]>();
+  if (modified) for (const entry of readdirSync(root).sort().reverse()) {
+    const id = /^short-(.+)-\d+$/.exec(entry)?.[1];
+    if (!id) continue;
+    const paths = tasks.get(id) ?? [];
+    paths.push(join(root, entry));
+    tasks.set(id, paths);
+  }
+  archiveIndex = { root, mtime: modified, tasks };
+  return tasks;
 }
 
 /** A task sees its own facts and, for a child, the conversation root's facts. Both are labeled with their source. */
@@ -573,7 +622,7 @@ export function remember(taskId: string, w: MemoryWrite): string {
     enqueue({
       kind: "write",
       target: join("short", safe(taskId), "facts.md"),
-      content: tail((current ?? "") + stamped, LIMITS.factsChars),
+      content: tail((current ?? shortText(taskId, "facts.md")) + stamped, LIMITS.factsChars),
       baseHash: current === null ? null : contentHash(current),
       source: taskId,
     });
@@ -582,15 +631,18 @@ export function remember(taskId: string, w: MemoryWrite): string {
   const task = db().task(taskId);
   const inferred = task ? projectForTask(task) : { id: "general", label: "General" };
   const explicitProject = w.project ? projectIdForLabel(w.project) : null;
-  const visibility: "project" | "global" =
-    w.visibility === "global" || (!w.project && !w.visibility && inferred.id === "general") ? "global" : "project";
+  const visibility: "project" | "global" = w.visibility === "global" ? "global" : "project";
   const project = visibility === "global" ? "global" : (explicitProject?.id ?? inferred.id);
   const projectLabel = visibility === "global" ? "Global" : (explicitProject?.label ?? inferred.label);
   const key = identifier(w.key, 120);
   if (!key) return "";
   const title = key;
   const subject = identifier(w.subject ?? w.key, 120);
+  const area: MemoryArea = w.area === "research" || w.area === "life" ? w.area : "general";
+  const origin: MemoryOrigin = w.origin ?? "model";
+  const sourceRef = w.sourceRef?.trim().slice(0, 300) || taskId;
   const existing = longNotes().find((n) => n.key === key && n.project === project && n.visibility === visibility);
+  const corrects = w.scope === "long" ? (existing?.corrects ?? null) : null;
   // ASCII slugs keep their historical filename, so an external edit to an old note is still the
   // same note. CJK and other titles get a collision-free stable id rather than collapsing to "note".
   const simple = visibility === "global" && safe(key) === key && /^[a-z0-9][a-z0-9_-]{1,47}$/.test(key);
@@ -613,7 +665,7 @@ export function remember(taskId: string, w: MemoryWrite): string {
   enqueue({
     kind: "write",
     target: join("long", "notes", `${id}.md`),
-    content: `---\nid: ${id}\nkey: ${key}\ntitle: ${title}\nsubject: ${subject}\nproject: ${project}\nprojectLabel: ${projectLabel}\nvisibility: ${visibility}\nversion: ${version}\nupdated: ${new Date().toISOString()}\nsource: ${safe(taskId)}\n---\n${text}\n`,
+    content: `---\nid: ${id}\nkey: ${key}\ntitle: ${title}\nsubject: ${subject}\nproject: ${project}\nprojectLabel: ${projectLabel}\nvisibility: ${visibility}\narea: ${area}\norigin: ${origin}\nsourceRef: ${sourceRef}\nrecall: ${w.recall === false ? "false" : "true"}\ncorrects: ${corrects ?? ""}\nversion: ${version}\nupdated: ${new Date().toISOString()}\nsource: ${safe(taskId)}\n---\n${text}\n`,
     baseHash: current === null ? null : contentHash(current),
     source: taskId,
   });
@@ -763,8 +815,8 @@ function fingerprintOf(notes: LongNote[]): string {
  * Sync the derived index with the note files. The note files are the source of truth, so an edit
  * made outside VicBot (or a restored backup) is picked up on the next recall, not trusted blindly.
  */
-export function ensureMemoryIndex(force = false): MemoryIndexState {
-  const notes = longNotes().sort((a, b) => a.key.localeCompare(b.key));
+export function ensureMemoryIndex(force = false, currentNotes = longNotes()): MemoryIndexState {
+  const notes = currentNotes.slice().sort((a, b) => a.key.localeCompare(b.key));
   const chunks = notes.flatMap(chunksFor);
   const fingerprint = fingerprintOf(notes);
   const store = db();
@@ -821,8 +873,10 @@ export function projectIdForLabel(label: string): MemoryProject {
   return { id: `prj_${contentHash(`label\0${clean}`).slice(0, 16)}`, label: clean };
 }
 
-function noteVisible(note: LongNote, query: string, project?: MemoryProject): boolean {
-  if (note.visibility === "global" || note.project === "general" || note.project === "global") return true;
+function noteVisible(note: LongNote, query: string, project?: MemoryProject, areas?: MemoryArea[]): boolean {
+  if (!note.recall) return false;
+  if (areas?.length && note.area !== "general" && !areas.includes(note.area)) return false;
+  if (note.visibility === "global") return true;
   const lower = query.toLowerCase();
   // A person explicitly naming another stored project (or one of its notes) may compare it. This
   // is the only path that lets another project's body enter the prompt, and the name must appear
@@ -833,8 +887,8 @@ function noteVisible(note: LongNote, query: string, project?: MemoryProject): bo
   return note.project === project.id;
 }
 
-function visibleNotes(notes: LongNote[], query: string, project?: MemoryProject): LongNote[] {
-  return notes.filter((note) => noteVisible(note, query, project));
+function visibleNotes(notes: LongNote[], query: string, project?: MemoryProject, areas?: MemoryArea[]): LongNote[] {
+  return notes.filter((note) => noteVisible(note, query, project, areas));
 }
 
 interface MemoryCandidate {
@@ -909,18 +963,19 @@ function lexicalCandidates(notes: LongNote[], qTerms: string[], taken: Set<strin
  * arrive as labeled chunks with the terms that connected them. Context stays bounded: at most
  * `limit` notes, one excerpt each.
  */
-export function searchMemory(text: string, opts: { limit?: number; project?: MemoryProject } = {}): MemoryHit[] {
+export function searchMemory(text: string, opts: { limit?: number; project?: MemoryProject; areas?: MemoryArea[] } = {}): MemoryHit[] {
   const limit = Math.max(1, opts.limit ?? 3);
-  const exact = relevantNotes(text, limit, opts.project);
+  const currentNotes = longNotes();
+  const exact = relevantNotes(text, limit, opts.project, opts.areas, currentNotes);
   const hits: MemoryHit[] = exact.map((n) => ({ note: n, excerpt: n.text, why: "key or subject names this task", whole: true, ord: 0, chunks: 0 }));
 
   let state: MemoryIndexState | null = null;
   try {
-    state = ensureMemoryIndex();
+    state = ensureMemoryIndex(false, currentNotes);
   } catch {
     state = null;
   }
-  const notes = visibleNotes(state?.notes ?? longNotes(), text, opts.project);
+  const notes = visibleNotes(state?.notes ?? currentNotes, text, opts.project, opts.areas);
   const qTerms = [...new Set(terms(text))].slice(0, 32);
   if (!qTerms.length || hits.length >= limit) return hits;
 
@@ -985,7 +1040,7 @@ function tryIndex(): MemoryIndexState | null {
 
 export const MEMORY_VIEW_NOTES = 500;
 
-/** The read-only memory panel: every note's metadata, the catalog and the index status. */
+/** The memory panel: every note's metadata, provenance, recall controls and index status. */
 export function memoryView(): MemoryView {
   const state = tryIndex();
   const all = (state?.notes ?? longNotes()).slice().sort((a, b) => b.updated.localeCompare(a.updated) || a.key.localeCompare(b.key));
@@ -1004,24 +1059,32 @@ export function memoryView(): MemoryView {
       project: n.project,
       projectLabel: n.projectLabel,
       visibility: n.visibility,
+      area: n.area,
+      origin: n.origin,
+      sourceRef: n.sourceRef,
+      recall: n.recall,
+      corrects: n.corrects,
       version: n.version,
       legacy: n.legacy,
       conflict: conflicted.has(n.id),
       chars: n.text.length,
       chunks: chunksFor(n).length,
       excerpt: n.text.split("\n")[0]!.slice(0, 200),
+      text: n.text,
     })),
+    short: shortMemories(),
     index: indexView(state),
     chunking: { maxChars: CHUNK_MAX_CHARS, overlap: CHUNK_OVERLAP_CHARS },
     retrieval: { ...RETRIEVAL },
     conflicts,
     truncated: all.length > notes.length,
+    candidates: db().memoryCandidates(),
   };
 }
 
 /** The same recall a task gets, exposed for inspection. It never writes a note. */
-export function memorySearchView(query: string, limit = 5, project?: MemoryProject): MemorySearchView {
-  const hits: MemoryHitView[] = searchMemory(query, { limit, project }).map((h) => ({
+export function memorySearchView(query: string, limit = 5, project?: MemoryProject, areas?: MemoryArea[]): MemorySearchView {
+  const hits: MemoryHitView[] = searchMemory(query, { limit, project, areas }).map((h) => ({
     id: h.note.id,
     key: h.note.key,
     title: h.note.title,
@@ -1031,19 +1094,37 @@ export function memorySearchView(query: string, limit = 5, project?: MemoryProje
     project: h.note.project,
     projectLabel: h.note.projectLabel,
     visibility: h.note.visibility,
+    area: h.note.area,
+    origin: h.note.origin,
+    sourceRef: h.note.sourceRef,
+    recall: h.note.recall,
     version: h.note.version,
     whole: h.whole,
     ord: h.ord,
     chunks: h.chunks,
     why: h.why,
     excerpt: h.excerpt,
+    text: h.note.text,
   }));
-  return { query, hits, index: indexView(tryIndex()) };
+  const lower = query.trim().toLowerCase();
+  const library = lower ? (() => {
+    const { libraryView } = require("../library") as typeof import("../library");
+    return libraryView(query).items.slice(0, 12).map((item) => ({
+      id: item.id,
+      title: item.title,
+      url: item.url,
+      doi: item.doi ?? item.articlePaper?.doi ?? null,
+      taskId: item.taskId,
+      rootId: item.rootId,
+      origin: item.origin,
+    }));
+  })() : [];
+  return { query, hits, library, index: indexView(tryIndex()) };
 }
 
 /** A bounded catalog for the prompt. The full note text is injected only when recall selects it. */
-export function memoryCatalog(maxChars = 2400, project?: MemoryProject): string {
-  const notes = visibleNotes(longNotes(), "", project).sort((a, b) => b.updated.localeCompare(a.updated) || a.key.localeCompare(b.key));
+export function memoryCatalog(maxChars = 2400, project?: MemoryProject, areas?: MemoryArea[]): string {
+  const notes = visibleNotes(longNotes(), "", project, areas).sort((a, b) => b.updated.localeCompare(a.updated) || a.key.localeCompare(b.key));
   const head = [
     "## Long-term memory",
     `${notes.length} note(s) in long/notes/. Recall is automatic: a note whose key or subject strongly names this task is included whole; otherwise the closest passages are included as labeled chunks.`,
@@ -1060,6 +1141,47 @@ export function memoryCatalog(maxChars = 2400, project?: MemoryProject): string 
   const more = notes.length - lines.length;
   if (more > 0) lines.push(`- (+${more} more; older notes are still searched by content)`);
   return [head, ...lines].join("\n");
+}
+
+function shortEntry(taskId: string): ShortMemoryView | null {
+  const task = db().task(taskId);
+  const factsText = facts(taskId);
+  const progressText = tail(progress(taskId), LIMITS.progressChars);
+  const toldText = tail(toldFor(taskId), LIMITS.factsChars);
+  if (!task && !factsText && !progressText && !toldText) return null;
+  return {
+    taskId,
+    title: task ? conversationName(task) : "",
+    goal: task?.goal ?? "",
+    status: task?.status ?? "cancelled",
+    updatedAt: task?.updatedAt ?? 0,
+    facts: factsText,
+    factsExcerpt: oneLine(factsText, 240),
+    progress: progressText,
+    told: toldText,
+    state: (() => {
+      try {
+        const { readConversationState } = require("../conversation-state") as typeof import("../conversation-state");
+        return readConversationState(taskId);
+      } catch {
+        return null;
+      }
+    })(),
+  };
+}
+
+/** Short memory is read live from each task directory, never from the derived long-note index. */
+export function shortMemories(): ShortMemoryView[] {
+  const live = shortTasks().map(({ taskId }) => shortEntry(taskId)).filter((entry): entry is ShortMemoryView => entry !== null);
+  const seen = new Set(live.map((entry) => entry.taskId));
+  for (const id of shortArchives().keys()) {
+    if (seen.has(id) || !db().task(id)) continue;
+    const entry = shortEntry(id);
+    if (!entry) continue;
+    seen.add(id);
+    live.push(entry);
+  }
+  return live.sort((a, b) => b.updatedAt - a.updatedAt || b.taskId.localeCompare(a.taskId));
 }
 
 function nameWords(text: string): string[] {
@@ -1096,11 +1218,11 @@ function nameScore(text: string, words: Set<string>, runs: string[], note: LongN
 }
 
 /** Long notes whose key or subject names the task; full text, not only the index line. */
-export function relevantNotes(text: string, limit = 3, project?: MemoryProject): LongNote[] {
+export function relevantNotes(text: string, limit = 3, project?: MemoryProject, areas?: MemoryArea[], notes = longNotes()): LongNote[] {
   const lower = text.toLowerCase();
   const runs = nameWords(lower);
   const words = new Set(runs);
-  return visibleNotes(longNotes(), text, project)
+  return visibleNotes(notes, text, project, areas)
     .map((n) => ({ n, score: nameScore(lower, words, runs, n) }))
     .filter((x) => x.score > 0)
     .sort((a, b) => b.score - a.score || b.n.updated.localeCompare(a.n.updated) || a.n.key.localeCompare(b.n.key))
@@ -1115,6 +1237,7 @@ export function archiveShort(taskId: string): boolean {
   const to = join(dir(), "archive", `short-${safe(taskId)}-${Date.now()}`);
   mkdirSync(dirname(to), { recursive: true });
   renameSync(from, to);
+  archiveIndex = null;
   return true;
 }
 

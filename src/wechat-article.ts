@@ -1,4 +1,11 @@
 import { clip, normalizeUrl, oneLine, scanUrls } from "./urls";
+import { decodeJsString } from "./js-literal";
+import { decodeHtml } from "./html-literal";
+import { parseArticleContent } from "./article-parser";
+import type { ArticleRecord } from "./types";
+
+export { decodeJsString } from "./js-literal";
+export { decodeHtml } from "./html-literal";
 
 /**
  * Best-effort reading of a public WeChat article. This is deliberately narrow: only
@@ -100,6 +107,10 @@ export interface WechatArticle {
   paperUrl: string | null;
   fetched: boolean;
   note: string | null;
+  /** Structured page extraction. Raw HTML stays internal and is stripped from API replies. */
+  record?: ArticleRecord;
+  text?: string;
+  html?: string;
 }
 
 export interface ArticleFetchDeps {
@@ -132,37 +143,6 @@ export function wechatArticleUrls(text: string): string[] {
     if (url && isWechatArticleUrl(url) && !out.includes(url)) out.push(url);
   }
   return out;
-}
-
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: " ",
-  hellip: "…",
-  mdash: "—",
-  ndash: "–",
-  rsquo: "’",
-  lsquo: "‘",
-  rdquo: "”",
-  ldquo: "“",
-};
-
-export function decodeHtml(raw: string): string {
-  return raw.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (all, body: string) => {
-    const key = body.toLowerCase();
-    if (key.startsWith("#x")) {
-      const n = Number.parseInt(key.slice(2), 16);
-      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : all;
-    }
-    if (key.startsWith("#")) {
-      const n = Number.parseInt(key.slice(1), 10);
-      return Number.isFinite(n) && n >= 0 && n <= 0x10ffff ? String.fromCodePoint(n) : all;
-    }
-    return NAMED_ENTITIES[key] ?? all;
-  });
 }
 
 function stripTags(raw: string): string {
@@ -274,73 +254,6 @@ function paperFromUrl(raw: string): string | null {
   return isPaperHost(host) ? raw : null;
 }
 
-const JS_SIMPLE_ESCAPES: Record<string, string> = {
-  b: "\b",
-  f: "\f",
-  n: "\n",
-  r: "\r",
-  t: "\t",
-  v: "\v",
-  "0": "\0",
-  "\\": "\\",
-  "'": "'",
-  '"': '"',
-  "/": "/",
-};
-
-/** Decode a JavaScript string literal without eval; malformed escapes stay literal. */
-function decodeJsString(raw: string): string {
-  let out = "";
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (ch !== "\\") {
-      out += ch;
-      continue;
-    }
-    const next = raw[i + 1];
-    if (next === undefined) break;
-    if (next === "x") {
-      const hex = raw.slice(i + 2, i + 4);
-      if (/^[0-9a-f]{2}$/i.test(hex)) {
-        out += String.fromCharCode(Number.parseInt(hex, 16));
-        i += 3;
-        continue;
-      }
-    } else if (next === "u") {
-      if (raw[i + 2] === "{") {
-        const end = raw.indexOf("}", i + 3);
-        const hex = end > 0 ? raw.slice(i + 3, end) : "";
-        const codePoint = /^[0-9a-f]{1,6}$/i.test(hex) ? Number.parseInt(hex, 16) : Number.NaN;
-        if (Number.isFinite(codePoint) && codePoint <= 0x10ffff) {
-          out += String.fromCodePoint(codePoint);
-          i = end;
-          continue;
-        }
-      } else {
-        const hex = raw.slice(i + 2, i + 6);
-        if (/^[0-9a-f]{4}$/i.test(hex)) {
-          out += String.fromCharCode(Number.parseInt(hex, 16));
-          i += 5;
-          continue;
-        }
-      }
-    } else if (next >= "0" && next <= "7") {
-      let digits = next;
-      for (let k = i + 2; k < raw.length && k < i + 4 && raw[k]! >= "0" && raw[k]! <= "7"; k++) digits += raw[k];
-      out += String.fromCharCode(Number.parseInt(digits, 8));
-      i += digits.length;
-      continue;
-    } else if (next === "\r" || next === "\n") {
-      if (next === "\r" && raw[i + 2] === "\n") i += 1;
-      i += 1;
-      continue;
-    }
-    out += JS_SIMPLE_ESCAPES[next] ?? next;
-    i += 1;
-  }
-  return out;
-}
-
 function decodeIfUrlEncoded(raw: string): string | null {
   if (!/%[0-9a-f]{2}/i.test(raw)) return null;
   try {
@@ -439,6 +352,11 @@ export async function readWechatArticle(url: string, deps: ArticleFetchDeps = {}
   } catch (err) {
     return empty(`could not read the article (${(err as Error).message})`);
   }
+  return wechatArticleFromHtml(html, current);
+}
+
+/** Parse an already-fetched WeChat page without another request or executing page scripts. */
+export function wechatArticleFromHtml(html: string, current: string): WechatArticle {
   const body = bodyHtml(html);
   const text = bodyText(body);
   const title = pageTitle(html);
@@ -449,19 +367,53 @@ export async function readWechatArticle(url: string, deps: ArticleFetchDeps = {}
     (!title && chromeOnly.test(text.trim())) ||
     (text.includes("参数错误") && text.length < 160);
   if (looksStub) {
-    return empty("WeChat returned an error or unavailable stub page");
+    return {
+      url: current,
+      title: null,
+      excerpt: "",
+      paperUrl: null,
+      fetched: false,
+      note: "WeChat returned an error or unavailable stub page",
+    };
   }
   const description = metaContent(html, "og:description") ?? metaContent(html, "description");
   const cleanExcerpt = chromeOnly.test(oneLine(description || text)) ? "" : clip(oneLine(description || text), MAX_EXCERPT);
   const source = sourcePaperFromHtml(html, current);
   const links = linksIn(body, current);
-  const paperUrl = findPaperLink(source ? [{ url: source, label: "阅读原文" }, ...links] : links, text);
+  const parsed = parseArticleContent(html, current);
+  const paperUrl = findPaperLink(source ? [{ url: source, label: "阅读原文" }, ...links] : links, text)
+    ?? (parsed.record.paper?.doi ? `https://doi.org/${parsed.record.paper.doi}` : null)
+    ?? (parsed.record.paper?.arxiv ? `https://arxiv.org/abs/${parsed.record.paper.arxiv}` : null);
+  if (paperUrl) {
+    parsed.record.paper ??= {
+      doi: null,
+      pmid: null,
+      arxiv: null,
+      title: null,
+      authors: [],
+      year: null,
+      venue: null,
+      type: "url",
+      url: paperUrl,
+      volume: null,
+      issue: null,
+      pages: null,
+      firstAuthor: null,
+      correspondingAuthors: [],
+      affiliations: [],
+      firstAffiliation: null,
+    };
+    parsed.record.paper.url = paperUrl;
+  }
   return {
     url: current,
-    title: title ? clip(title, 200) : null,
-    excerpt: cleanExcerpt,
+    title: parsed.record.metadata.title ? clip(parsed.record.metadata.title, 200) : title ? clip(title, 200) : null,
+    excerpt: cleanExcerpt || parsed.record.content.excerpt,
     paperUrl,
     fetched: true,
     note: null,
+    record: parsed.record,
+    text: parsed.text,
+    html,
   };
 }

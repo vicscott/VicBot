@@ -1,4 +1,6 @@
+import { networkInterfaces } from "node:os";
 import { EXTRA_HOSTS, HOST, PORT, TIMERS } from "./config";
+import { RELAY_HEADER, relayConfig } from "./daemon/relay";
 import type { Actor } from "./engine/tasks";
 import { db, newId } from "./store";
 import { closeStreams } from "./streams";
@@ -9,7 +11,12 @@ const LOOPBACK_IPS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
 const LOOPBACK_HOSTS = [`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`];
 
 export function allowedHosts(): string[] {
-  return [...new Set([...LOOPBACK_HOSTS, `${HOST}:${PORT}`, ...EXTRA_HOSTS])];
+  const endpoints = HOST === "0.0.0.0" || HOST === "::"
+    ? Object.values(networkInterfaces()).flatMap((rows) => (rows ?? []).map((row) => row.address))
+    : [HOST];
+  const relay = relayConfig();
+  return [...new Set([...LOOPBACK_HOSTS, ...endpoints.map((host) => `${host.includes(":") ? `[${host}]` : host}:${PORT}`),
+    ...EXTRA_HOSTS, ...(relay ? [new URL(relay.url).host] : [])])];
 }
 
 export function sha256(text: string): string {
@@ -40,8 +47,13 @@ export function redeemPairCode(code: string, name: string): { device: Device; to
     failedPairs.push(now);
     throw new Error("that code is wrong, used or expired");
   }
+  return issueDevice(name, scope as Scope);
+}
+
+export function issueDevice(name: string, scope: Scope): { device: Device; token: string } {
+  const now = Date.now();
   const token = `vb_${randomCode(40, ALNUM)}`;
-  const device: Device = { id: newId("d_"), name: name.trim().slice(0, 60) || "device", scope: scope as Scope, createdAt: now, lastSeen: now, revoked: false };
+  const device: Device = { id: newId("d_"), name: name.trim().slice(0, 60) || "device", scope, createdAt: now, lastSeen: now, revoked: false };
   db().addDevice(device, sha256(token));
   db().ledger({ taskId: null, runId: null, action: "device.pair", initiator: "person", device: device.id, detail: { name: device.name, scope } });
   return { device, token };
@@ -95,13 +107,14 @@ function fromProviders(req: Request, ip: string | null): Actor | null {
  * from a loopback address with a loopback Host header. Everything else needs a paired device token.
  */
 export function authenticate(req: Request, ip: string | null): Actor | null {
+  const relayed = req.headers.has(RELAY_HEADER);
   const host = req.headers.get("host") ?? "";
-  if (ip && LOOPBACK_IPS.has(ip) && LOOPBACK_HOSTS.includes(host) && process.env.VICBOT_LOCAL_TRUST !== "0") return { device: "local", scope: "full" };
+  if (!relayed && ip && LOOPBACK_IPS.has(ip) && LOOPBACK_HOSTS.includes(host) && process.env.VICBOT_LOCAL_TRUST !== "0") return { device: "local", scope: "full" };
   const header = req.headers.get("authorization");
-  const token = header?.startsWith("Bearer ") ? header.slice(7) : new URL(req.url).searchParams.get("token");
-  if (!token) return fromProviders(req, ip);
+  const token = header?.startsWith("Bearer ") ? header.slice(7) : relayed ? null : new URL(req.url).searchParams.get("token");
+  if (!token) return relayed ? null : fromProviders(req, ip);
   const device = db().deviceByToken(sha256(token));
-  if (!device || device.revoked) return fromProviders(req, ip);
+  if (!device || device.revoked) return relayed ? null : fromProviders(req, ip);
   const last = seen.get(device.id) ?? 0;
   if (Date.now() - last > 60_000) {
     seen.set(device.id, Date.now());

@@ -162,7 +162,7 @@ async function waitInput(page, expected, ms = 10_000) {
 async function ready(page, base) {
   await page.goto(base, { waitUntil: "domcontentloaded" });
   await page.locator("#input").waitFor({ state: "visible" });
-  await page.locator("#task-list li.home").waitFor({ state: "visible" });
+  await page.locator("#nav-list li.home").waitFor({ state: "visible" });
 }
 
 async function contextWithToken(token) {
@@ -297,16 +297,19 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
     }
 
     // 3. Destinations keep separate drafts; switching does not move text.
-    await page.locator("#task-list li.home").click();
+    await page.locator("#nav-list li.home").click();
     await waitInput(page, "home draft text");
     await page.locator("#task-list li").filter({ hasText: title }).first().click();
     await waitInput(page, "conversation draft");
     console.log("ok  Home and each conversation keep separate drafts");
 
     // 4. New conversation keeps its route and survives reload with ?new=1.
-    await page.locator("#task-list li.new-conv:not(.home)").click();
+    await page.locator("#nav-list li.new-conv:not(.home)").click();
     await page.locator("#input").fill("new draft");
+    await page.locator("#params-btn").click();
+    await page.locator("#params").waitFor({ state: "visible" });
     await page.locator('#route-seg button[data-route="explore"]').click();
+    await page.locator("#params-btn").click();
     await Bun.sleep(400);
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator("#input").waitFor({ state: "visible" });
@@ -334,7 +337,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
     await second.reload({ waitUntil: "domcontentloaded" });
     await second.locator("#input").waitFor({ state: "visible" });
     await waitInput(second, "");
-    await second.locator("#task-list li.home").click();
+    await second.locator("#nav-list li.home").click();
     await waitInput(second, "");
     console.log("ok  sending clears the stored draft instead of resurrecting it");
 
@@ -375,7 +378,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
           throw new Error("the delayed send never reached the daemon request");
         }),
       ]);
-      await second.locator("#task-list li.home").click();
+      await second.locator("#nav-list li.home").click();
       await second.locator("#input").fill("shared words");
       await waitInput(second, "shared words");
       release();
@@ -395,7 +398,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
 
     // 6c. The same race while the durable outbox write itself is still running. Both destinations
     // hold identical text, and the old cleanup would have cleared the one opened meanwhile.
-    await second.locator("#task-list li.home").click();
+      await second.locator("#nav-list li.home").click();
     await second.locator("#input").fill("queue race text");
     await Bun.sleep(400);
     await second.locator("#task-list li").filter({ hasText: title }).first().click();
@@ -427,7 +430,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
     });
     await second.locator("#send").click();
     await Bun.sleep(150);
-    await second.locator("#task-list li.home").click();
+    await second.locator("#nav-list li.home").click();
     await waitInput(second, "queue race text");
     await waitForPeople(base, tokenA, "queue race text", 1);
     await Bun.sleep(800);
@@ -505,7 +508,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
           throw new Error("the failing direct send never reached the daemon request");
         }),
       ]);
-      await page.locator("#task-list li.home").click();
+      await page.locator("#nav-list li.home").click();
       await page.locator("#input").fill("home after failure");
       await waitInput(page, "home after failure");
       release();
@@ -513,7 +516,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
       assert((await page.locator("#input").inputValue()) === "home after failure", "a failed send wrote into the destination opened meanwhile");
       await page.locator("#task-list li").filter({ hasText: title }).first().click();
       await waitInput(page, "failure across navigation");
-      await page.locator("#task-list li.home").click();
+      await page.locator("#nav-list li.home").click();
       await waitInput(page, "home after failure");
       assert((await personRows(base, tokenA, "failure across navigation")).length === 0, "the failed direct send reached the daemon");
       console.log("ok  a direct send that fails after navigation restores its origin draft only");

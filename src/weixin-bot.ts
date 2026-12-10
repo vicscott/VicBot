@@ -10,6 +10,7 @@ import type { Card } from "./types";
 import { clip, oneLine } from "./urls";
 import type { WechatArticle } from "./wechat-article";
 import { wechatInbox, type WechatIntakeResult } from "./wechat-intake";
+import { articleReportLines } from "./article-report";
 import { cleanSocialShareText, clipUtf8 } from "./wecom-kf";
 import {
   DEFAULT_WEIXIN_BOT_API,
@@ -448,6 +449,7 @@ function formatIntake(r: WechatIntakeResult): string {
     `${r.alreadySaved ? "知识库已有记录" : "已存入知识库"}：${clip(oneLine(r.item.title || r.item.url), 120)}`,
     r.item.url,
   ];
+  if (r.article) lines.push(...articleReportLines(r.item));
   if (r.matches.length) {
     lines.push("", `相关文献（${r.matches.length}）：`);
     for (const m of r.matches.slice(0, 3)) {
@@ -455,6 +457,7 @@ function formatIntake(r: WechatIntakeResult): string {
     }
   }
   if (r.task) lines.push("", `已启动简报任务 #${r.task.id}，完成后会发回这里。`);
+  if (r.understandingTask) lines.push("", `已启动文章内容理解任务 #${r.understandingTask.id}，完成后会发回这里。`);
   return lines.join("\n");
 }
 
@@ -590,6 +593,11 @@ export async function handleWeixinBotMessage(
           bindTarget(state, rootId, target);
           rememberTarget(cfg, rootId, target);
         }
+        if (r.understandingTask) {
+          const rootId = r.understandingTask.rootId ?? r.understandingTask.id;
+          bindTarget(state, rootId, target);
+          rememberTarget(cfg, rootId, target);
+        }
         reply = formatIntake(r);
       }
     } else if (!cfg.chat) {
@@ -601,6 +609,11 @@ export async function handleWeixinBotMessage(
       );
       if (r.task) {
         const rootId = r.task.rootId ?? r.task.id;
+        bindTarget(state, rootId, target);
+        rememberTarget(cfg, rootId, target);
+      }
+      if (r.understandingTask) {
+        const rootId = r.understandingTask.rootId ?? r.understandingTask.id;
         bindTarget(state, rootId, target);
         rememberTarget(cfg, rootId, target);
       }

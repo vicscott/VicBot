@@ -12,6 +12,7 @@ import { envelope, escapeMarkers } from "./envelope";
 import { workerLibraryBlock } from "../engine/library-intent";
 import { parseRoutingKeywords } from "../engine/lexicon";
 import { CUSTOM_CWD_META, taskWorkspaceFiles } from "../engine/workspace-index";
+import { conversationState, conversationStateText, readConversationState } from "../conversation-state";
 
 /** The harness-neutral context for one turn. `stable` never contains ids or the clock. */
 export interface Bundle {
@@ -63,6 +64,15 @@ function memoryHitText(hit: MemoryHit): string {
   return envelope("memory-note", hit.note.key, `### ${hit.note.subject} (${hit.note.key})${title} · ${scope} · v${hit.note.version}\n${where} · ${why}\n\n${hit.excerpt}`);
 }
 
+function recallAreas(task: Task): ("research" | "life" | "general")[] {
+  const requested = `${task.title}\n${task.goal}`;
+  const life = /(?:续租|租房|房东|旅行|机票|酒店|健身|食谱|家人|生活|lease|landlord|flight|hotel|workout|recipe)/iu.test(requested);
+  if (life) return ["life", "general"];
+  const research = task.meta.research === "1" || task.meta.kind === "article" || /(?:论文|文献|科研|研究|实验|数据集|paper|research|study|dataset|experiment)/iu.test(requested);
+  if (research) return ["research", "general"];
+  return ["research", "life", "general"];
+}
+
 /**
  * Memory is context, not part of the task. Recalled catalog entries, facts and notes are model- or
  * person-authored text from earlier turns, so they are enveloped and cannot forge a verdict or close
@@ -72,18 +82,27 @@ function memoryHitText(hit: MemoryHit): string {
  */
 function memoryBlock(task: Task, latestRequest?: string): string {
   const project = projectForTask(task);
-  const catalog = memoryCatalog(2400, project).trim();
+  const areas = recallAreas(task);
+  const root = db().task(task.rootId) ?? task;
+  const snapshot = readConversationState(root.id) ?? conversationState(root);
+  const state = conversationStateText(snapshot);
   const standing = instructions().trim().slice(0, LIMITS.instructionsChars);
   const factsText = factsFor(task).trim();
-  const noteText = searchMemory(`${task.title}\n${latestRequest ?? task.goal}`, { limit: 3, project }).map(memoryHitText).join("\n\n");
+  const resumeOnly = Boolean(latestRequest && /^(?:继续(?:吧|做|上次的任务)?|接着做(?:吧)?|接着上次做|(?:please )?(?:continue|go on|keep going))[。.!！\s]*$/iu.test(latestRequest.trim()) &&
+    (factsText || snapshot.deliverable || snapshot.progress || snapshot.pending.length));
+  const catalog = resumeOnly ? "" : memoryCatalog(2400, project, areas).trim();
+  const hits = resumeOnly ? [] : searchMemory(`${task.title}\n${latestRequest ?? task.goal}`, { limit: 3, project, areas });
+  const noteText = hits.map(memoryHitText).join("\n\n");
+  for (const hit of hits) db().event(task.id, null, { kind: "memory", action: "recall", id: hit.note.id, key: hit.note.key, origin: hit.note.origin, area: hit.note.area, source: hit.note.source, reason: hit.why });
   return [
     catalog ? envelope("memory-catalog", "catalog", catalog, 2400) : "",
-    noteText ? "Long notes are project-scoped by default. A `remember` entry may set `visibility: \"global\"` for person-wide facts, or `project` when this thread covers more than one project." : "",
+    "Keep agreed constraints and pending steps in short memory. Suggest long memory for durable preferences, decisions, reusable methods, and supported findings. The host sends long suggestions for review. Skip secrets, guesses, small talk, transcripts, and duplicates. Use global visibility only for person-wide facts.",
     // Standing instructions are written by the person through the profile API, not recalled by
     // the model. Keep them as guidance, but still escape protocol markers.
     standing ? `## Standing instructions from the person\n${escapeMarkers(standing)}` : "",
     factsText ? `## Facts from this conversation\n${envelope("memory-facts", task.id, factsText, LIMITS.factsChars)}` : "",
     noteText ? `## Long-term notes that match this task\n${noteText}` : "",
+    state ? `## Conversation state (host-maintained)\n${envelope("conversation-state", root.id, state, LIMITS.factsChars)}` : "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -111,6 +130,12 @@ function checksText(task: Task): string {
           return `- ${c.id} (retrieval): at least ${Math.round(c.minCoverage * 100)}% of cited URLs must return a 2xx response; pages are fetched from the host, but support is not judged`;
         case "support":
           return `- ${c.id} (support): a reviewer reads bounded excerpts from cited pages and must mark at least ${Math.round(c.minSupport * 100)}% of selected claims supported; model-judged, not proof`;
+        case "article-understanding":
+          return `- ${c.id} (article evidence): the structured JSON reading uses only supplied evidence ids, cites every factual claim, and records missing information as gaps`;
+        case "article-brief":
+          return `- ${c.id} (article delivery): the authoritative brief is saved and searchable in the Library, and recall is verified by its key, title, DOI and content`;
+        case "capability":
+          return `- ${c.id} (${c.capability}:${c.check}): the registered capability verifies this acceptance check`;
         case "judge":
           return `- ${c.id} (independent review): ${c.rubric.slice(0, 200)}`;
         case "human":
@@ -210,14 +235,19 @@ export function buildBundle(input: BundleInput): Bundle {
     // Inject long-term memory into `volatile` (not `stable`/`memory`) so the cacheable system
     // prefix stays byte-identical across triage turns while direct replies still see profile/notes.
     const project = projectForTask(task);
-    const catalog = memoryCatalog(1800, project).trim();
+    const catalog = memoryCatalog(1800, project, recallAreas(task)).trim();
+    const root = db().task(task.rootId) ?? task;
+    const state = conversationStateText(readConversationState(root.id) ?? conversationState(root));
     const hasLongNotes = Boolean(catalog && !catalog.includes("- (none yet)"));
     const recallText = input.latestRequest ?? task.goal;
-    const recalled = hasLongNotes ? searchMemory(recallText, { limit: 2, project }).map(memoryHitText).join("\n\n") : "";
+    const recalledHits = hasLongNotes ? searchMemory(recallText, { limit: 2, project, areas: recallAreas(task) }) : [];
+    for (const hit of recalledHits) db().event(task.id, null, { kind: "memory", action: "recall", id: hit.note.id, key: hit.note.key, origin: hit.note.origin, area: hit.note.area, source: hit.note.source, reason: hit.why });
+    const recalled = recalledHits.map(memoryHitText).join("\n\n");
     const factsText = factsFor(task).trim();
     const triageMem = [
       hasLongNotes ? envelope("memory-catalog", "catalog", catalog, 1800) : "",
       recalled ? `## Long-term notes matching this message\n${recalled}` : "",
+      state ? `## Current conversation state\n${envelope("conversation-state", root.id, state, LIMITS.factsChars)}` : "",
       factsText ? `## Facts from this conversation\n${envelope("memory-facts", task.id, factsText, 1200)}` : "",
     ]
       .filter(Boolean)
@@ -300,7 +330,7 @@ export function buildBundle(input: BundleInput): Bundle {
   });
   // A delta prompt does not resend the system prefix, so facts written after the first turn would
   // otherwise never reach a preamble-style harness. Send the bounded fact sheet with every delta.
-  const deltaMemory = input.kind === "delta" && factsFor(task).trim() ? envelope("memory-facts", task.id, factsFor(task).trim(), LIMITS.factsChars) : "";
+  const deltaMemory = input.kind === "delta" && workerPrompt ? mem : "";
   const fitted = fitContext([{ name: "memory", text: mem, cutOrder: 0, keep: "head" }, ...sections], input.maxChars ?? LIMITS.contextChars);
   const [memSection, ...rest] = fitted.sections;
   // Pack guidance is working context for a worker. It must never reach a reviewer, judge, support

@@ -1,24 +1,26 @@
 # VicBot product roadmap
 
-Status: 2026-11-28. This document is the canonical plan. `docs/vicbot-design.html` is the original
+Status: 2026-12-10. This document is the canonical plan. `docs/vicbot-design.html` is the original
 design record and is stale in places (for example it still lists a closed `HarnessId`); read it for
 intent, not for current behaviour.
 
 ## The product bar
 
-A mature VicBot is one you can leave running: installed as a service, reachable from your phone and
-laptop, extendable with your own harness, and honest about what was verified. It keeps the founding
-constraints: one host, local-first, no mandatory cloud, no multi-tenant accounts, and the worker never
-reports done unchecked.
+A mature VicBot is a personal memory assistant for researchers: it remembers what you did, why you
+decided it, and where to continue, so you spend less time finding material and repeating background.
+It is installed as a service, reachable from your phone and laptop, extendable with your own harness,
+and honest about what was verified. It keeps the founding constraints: one host, local-first, no
+mandatory cloud, no multi-tenant accounts, and the worker never reports done unchecked.
 
 ## The core points
 
 Every feature is judged by the same core questions, with capabilities delivered through plugins
 around them:
 
-1. **Memory.** What is durable, what is recalled, and why did it match? The library, long-term notes
-   and exact lexical recall are the memory. A record is never silently rewritten by a later ledger
-   change.
+1. **Memory.** Can you remember, retrieve, continue and correct independently of a task type or
+   executor? Short-term state records where a conversation stopped; long-term notes and the Library
+   record available material and its provenance. The host owns commits, scope and revisions. A
+   record is never silently rewritten by a later ledger change.
 2. **Context.** What exactly enters a worker's prompt, in what order, with what label and bound? The
    context bundle is explicit and provenance is preserved: person-provided, observed, recalled or
    page text. No adapter may inject unbounded or unlabelled text.
@@ -28,8 +30,10 @@ around them:
 4. **A durable task.** What survives a client disconnect, a daemon restart or a retry? Tasks and
    their evidence live in the daemon's store; events are idempotent; a report remains readable even
    when its delivery channel does not.
-5. **Capabilities as plugins.** Research, the daily assistant, and a harness are features around the
-   core, not new cores. A bridge (web, CLI, Telegram, WeChat) is transport: it authenticates,
+5. **Capabilities as plugins.** Article reading and life workflows are features around the memory and
+   task cores, not new cores. A capability declares recognition, permissions, preparation, delivery,
+   steps and memory candidates; the host approves, executes, commits and delivers. A bridge (web,
+   CLI, Telegram, WeChat) is transport: it authenticates,
    normalizes a message, calls the same intake or task engine at a bounded scope, and delivers a
    report. It does not get its own memory, its own task store, or full trust.
 
@@ -38,10 +42,11 @@ scope until the design changes explicitly.
 
 ## Priority: research first, daily work second
 
-VicBot is built for research and daily work, in that order. Research sets the bar: an answer is only as
-good as its sources, so research work must be source-grounded, traceable and reviewable, and it may run
-long. Daily work — capture, reminders, briefs, a needs-you inbox — is second and should reuse the same
-conversations, timers, files and verification rather than grow a second product surface.
+VicBot is built around the research and life context its owner accumulates. Research sets the bar for
+evidence: an answer is only as good as its sources, so research work must be source-grounded,
+traceable and reviewable, and it may run long. Daily work — capture, reminders, briefs, a needs-you
+inbox — reuses the same memory, conversations, timers, files and verification rather than growing a
+second product surface.
 
 What research-first changes in the plan:
 
@@ -169,10 +174,20 @@ Daily-work features follow once the research core is trustworthy; they share the
 - Review is fail-closed: no reviewer blocks with a card, a reviewer without a verdict fails the check,
   the same-harness fallback is labeled, command and retrieval checks need a full-scope device, and the
   dollar ceiling is enforced during a run ([verification.md](verification.md)).
-- Memory is file-based with provenance: accepted answers write dated short facts and one-file long
-  notes tagged with their source task; the bundle carries the task's and root's facts and up to three
-  recalled notes; a key/subject match arrives whole, other relevant notes arrive as labeled chunks
-  from a derived FTS5 index, and model-authored memory waits for acceptance ([memory.md](memory.md)).
+- Memory is a host-owned core with provenance: dated short facts and a rebuildable conversation state
+  survive archiving and executor changes; long notes carry person/model/plugin/external origin,
+  source references, project/global scope, research/life/general area and recall controls. The host
+  commits accepted model/plugin candidates, while an explicit “remember…” saves the person's words
+  immediately. Corrections retain local revision history and replace later recall. The bundle carries
+  task/root facts, conversation state and up to three recalled notes, including newly recalled memory
+  in preamble delta turns. Memory browsing, correction, control and revision routes are available;
+  the Board shows what an answer used ([memory.md](memory.md)).
+- Article reading is the first built-in business capability (`src/capabilities/article-reading.ts`):
+  it declares network/Library/memory permissions and owns recognition, preparation, structured
+  delivery, stages and memory candidates. The generic engine owns approval, execution, acceptance,
+  memory commits and reporting. A temporary life capability exercises the same protocol and generic
+  Board fields in automated tests; a permanent life plugin remains future work
+  ([papers.md](papers.md#read-and-remember-from-chat)).
 - Spend is read-only and honest: delta usage is validated at the adapter boundary, every completed run
   records reported / unreported / legacy-unknown status and any rejected values, and one roll-up counts
   each run once at its conversation root. "Today" is the host-local day by run end; running and
@@ -211,7 +226,7 @@ Daily-work features follow once the research core is trustworthy; they share the
   `$VICBOT_HOME/harness`. A compiled build runs snapshot jobs in a child process, and the PDF and
   browser helpers are internal subcommands. A macOS/Bun smoke test builds and boots it outside the
   checkout; Linux and Windows builds are not exercised ([daemon.md](daemon.md#single-file-build)).
-- 751 tests pass on macOS with Bun 1.4.2 (`bun test`, `bun run typecheck`).
+- 1,078 tests pass on macOS with Bun 1.4.2 (`bun test`, `bun run typecheck`).
 
 ## Workstreams
 
@@ -428,14 +443,14 @@ Delivered (see [verification.md](verification.md)):
 - **Per-run cost ceiling.** The dollar share of the root budget is enforced from `usage` events during a
   run, alongside tool calls and minutes; the root is charged for review runs too.
 - **Windows checks.** Checks pick `/bin/sh -c` on POSIX and `%ComSpec% /d /s /c` on Windows at run time.
-- **Memory provenance and chunked recall.** The bundle reads the task's short facts and the
-  conversation root's (labeled `From #<task>`), long notes carry the task that wrote them, and a note
-  whose key or subject matches arrives in full. Other relevant notes arrive as one bounded chunk with
-  the shared terms named, selected from a derived SQLite FTS5 index over 900-character chunks with
-  CJK bigrams; `manifest.json` records chunking, retrieval rules, note hashes and index status, and
-  the index is refreshed when a note file changes. Model-authored memory is written only after the
-  task is accepted (`src/wake/memory.ts`, `src/store.ts`, `src/context/bundle.ts`,
-  `docs/memory.md`). See [memory.md](memory.md).
+- **Memory core and chunked recall.** The host maintains short facts plus a rebuildable conversation
+  state, merging archived facts/progress/told notes when restoring a stale snapshot. Long notes carry
+  provenance, source references, area, scope and recall controls; corrections replace the current
+  body and retain local history. The bundle includes current state and newly recalled notes even in
+  preamble delta turns. Key/subject matches arrive whole; other notes arrive as bounded FTS5 chunks
+  with shared terms named. Model/plugin writes wait for acceptance, while explicit person memory is
+  committed by the host (`src/memory-commit.ts`, `src/conversation-state.ts`,
+  `src/wake/memory.ts`, `src/context/bundle.ts`, `docs/memory.md`).
 - **Usage honesty and spend view.** Usage messages are deltas. Values are validated before they reach
   the transcript, run totals or budget: finite, non-negative, and bounded per message. A malformed
   message stops the run and blocks the task, so a rejected amount can never reduce spend, poison a
@@ -558,15 +573,16 @@ seat-based billing.
 | 1 (this) | Lock, drain, health, service print, plugin user dir + example + spec, roadmap | `bun test` green; exactly one owner under simultaneous starts; SIGTERM exits 0 and restarts; docs reviewed |
 | 2 | PWA + push groundwork + `/v1` contract; Telegram bridge delivered (long poll, allowlist, reports, cards) | Installable on iOS/Android over a private network; a completed task reaches a locked phone; API doc builds; Telegram exercised against a real bot |
 | 3 | Research core: observed source ledger, harness-reported source events, evidence bundle, claim-level citation extraction, retrieval and model-judged support checks, a bounded deep-research shape with three vetted plan templates selected deterministically and pinned per task, bounded sub-question fan-out for general plans pinned in task meta, standing watches with a prior-report baseline, pairwise cited-source/coverage diff, bounded source memory across recent runs and per-watch durable Telegram delivery, and a URL-level saved-source library with BibTeX/RIS export delivered; support calibration, selector/fan-out calibration, page-content change detection, PDF bundle export, OCR and file-export policy remain | A deep-research request runs its selected template (or its pinned sub-question split) and ends in a cited, reviewed synthesis; a watch starts a fresh cited run on schedule, compares with the previous accepted report, shows what cited sources and coverage changed and which sources recur, return or are absent, and can deliver its report to allowlisted Telegram chats; opt-in checks can fail a weakly cited or unsupported answer; support calibration still open |
-| 4 | Verification, authority and cost decisions — review fail-closed, scope rules, per-run cost ceiling, Windows shell, memory provenance, usage honesty, the spend view and the optional host-wide daily guard delivered; workspace capture and restore preview delivered, restore apply remains | A review that cannot run never passes; command checks need full scope; a run stops at its dollar ceiling; only accepted answers write memory; spend is readable and missing usage is never shown as free |
+| 4 | Verification, authority and cost decisions — review fail-closed, scope rules, per-run cost ceiling, Windows shell, host-owned memory with provenance/corrections/recall controls, usage honesty, the spend view and the optional host-wide daily guard delivered; workspace capture and restore preview delivered, restore apply remains | A review that cannot run never passes; command checks need full scope; a run stops at its dollar ceiling; accepted model/plugin answers and explicit person memory follow separate commit rules; corrections control later recall; spend is readable and missing usage is never shown as free |
 | 5 | Plugin kit (`init`, conformance), reload, add/remove, failover, research harness examples | A generated starter passes conformance, and a third-party plugin loads without editing the repo |
-| 6 | Daily work: inbox, capture/reminders, routines, usage view, doctor, snapshot restore preview | Each has a test and a UI entry point; no cloud dependency |
+| 6 | Daily work: inbox, capture/reminders, routines, usage view, doctor, snapshot restore preview; personal-memory continuation/correction core and article-reading capability delivered | A week-old continuation through a new entry point restores the right state and source, allows correction, and keeps research/life/project scope; article and life capabilities reuse the same host-owned memory and Board contract |
 | 7 | Compiled binary + CI matrix + upgrades | Binary boots with no source tree on all three OSes; CI green; upgrade/rollback documented |
 
 Slices 3 and 4 are both prerequisites for unattended research. Their cores are now in: sources are
 reported and exported, claim sentences carry their citations, an opt-in support check reads bounded
-excerpts, a review or support check that cannot run never passes, and only accepted answers write
-memory, and spend is readable with missing usage labeled instead of estimated. Support calibration,
+excerpts, a review or support check that cannot run never passes, and model/plugin memory follows
+host-owned acceptance and correction rules, and spend is readable with missing usage labeled instead
+of estimated. Support calibration,
 editing safety remain before unattended research is safe to leave running; the optional daily guard
 covers the recorded-spend stop, within its documented reporting limits.
 
@@ -585,8 +601,10 @@ covers the recorded-spend stop, within its documented reporting limits.
 | Telegram bridge | Allowlist/refusal, commands, framing, cards, report forwarding, splitting, PDF/text documents through the attachment store with bounded download, preflight size/type checks and ownership checks; mocked API, automated | Voice/photo/audio input, a real bot token, real Telegram delivery, rate limits, large live downloads, restart replay against the live API |
 | Verification, cost, authority | Fail-closed review and blocked card, verdictless review failure, per-run cost ceiling, contract scope guard, platform shell selection; automated | A Windows host, a provider-side invoice |
 | Usage and spend | Delta summing and missing-versus-zero cost in `execute`, present-but-non-numeric cost rejected rather than masked as unknown at the stdio and pi adapters, stop-and-block on negative/non-finite/implausibly large values, mid-run persistence of reporting flags and issues, one-count-per-run root attribution with child and review runs, scoped query before the scan limit, run-end local-day boundary, running/legacy/cost-unknown/partial/truncation labels, notify-scope API and 404, meta capability; automated. Browser run on an isolated daemon: empty and one-run Spend dialog (reported zero), Board spend section matching the dialog, 200s on both usage routes, no console errors | Real provider bills, long histories near the 20,000-run scan cap, browser rendering of legacy and cost-unknown records |
-| Memory provenance and RAG | Dated short facts read back per task/root, source tags in the manifest, exact key/subject matching with the whole note in the bundle, acceptance-only writes; automated | Relevance quality on a large real note library, long-run caps |
-| Long-term memory chunks | 900-character chunks with overlap and boundary splitting, FTS5 BM25 over stems and CJK bigrams, content-only recall with shared-term reasons, exact-match whole notes, bounded prompt catalog, `manifest.json` with hashes/chunk counts/index status, refresh after an external edit, fallback scan when the index is unreadable or empty, unrelated-note exclusion, read-only `GET /v1/memory` and `/v1/memory/search`, `vic memory`, paper recall through the same chunk index with whole-note-plus-best-chunk scoring, title/DOI candidates and a chunk-positioned excerpt; automated plus a daemon run across a restart | A large real note library, trained local embeddings, synonym recall, index cost at thousands of notes |
+| Memory provenance and RAG | Dated short facts read back per task/root, host-owned conversation state restored from archived facts/progress/told notes, provenance and source references, project/global and research/life/general isolation, corrections and recall controls with revisions, explicit-person versus accepted-model/plugin commit timing, newly recalled notes in preamble delta turns, exact key/subject matching with the whole note in the bundle; automated | Relevance quality on a large real note library, long-run caps, a week-old real-user continuation through another entry point |
+| Long-term memory chunks | 900-character chunks with overlap and boundary splitting, FTS5 BM25 over stems and CJK bigrams, content-only recall with shared-term reasons, exact-match whole notes, bounded prompt catalog, `manifest.json` with hashes/chunk counts/index status, refresh after an external edit, fallback scan when the index is unreadable or empty, unrelated-note exclusion, browse/search plus correction/control/revision routes, `vic memory`, paper recall through the same chunk index with whole-note-plus-best-chunk scoring, title/DOI candidates and a chunk-positioned excerpt; automated plus a daemon run across a restart | A large real note library, trained local embeddings, synonym recall, index cost at thousands of notes |
+| Conversation ownership | Composer shortcuts limited to strong clues, post-send ownership from complete requests and current candidate state, pinned locate choices, old conversations beyond 30 days, explicit destination/new-task precedence, direct-reply attachment moves, new-task citation without merging; automated | Real-model judgment on ambiguous multi-conversation histories |
+| Capability boundary | Article recognition/preparation/delivery/steps/reporting through the capability protocol, host-owned memory commits, generic Board work-order fields, temporary life capability exercising the same contract; automated | A permanent installable life capability, third-party capability loading and real-model article replay |
 | Claim citations | Sentence extraction, inline links/URLs, answer-defined markers, unresolved markers, code/table/CJK handling, root-answer view, opt-in check reaching the rework path, contract validation, route and evidence export; automated | Splitter quality on real long answers; support is a separate opt-in gate, and this view stays extraction |
 | Deep research | Phrase detection and overrides, three vetted templates with deterministic selection and stored-key pinning, plan bounds/independence/validity, explicit 2–3 item sub-question extraction and pinned fan-out with single/4+/code/quote/source fallbacks, part citation gates, synthesis receiving part envelopes, parent citations + review, general, fan-out and comparison done end to end under the null harness; automated | Real web searches and model-written reports, selector/fan-out quality on hard or outline-style questions, source-quality scoring |
 | Standing watches | Local next-run calculation, exactly-once catch-up, overlap skip, pause/resume/remove, API routes and 404s, `allowEmpty`/no-change citations, prior-report baseline selection (newest accepted only, bounded, untrusted), first-run behaviour, pairwise cited-source/coverage diff with failed and blocked runs excluded, bounded source memory (recurrence, absence, returns, first/last run), per-watch delivery opt-in and legacy migration, durable per-chat outbox, allowlist/private-chat enforcement, retry/backoff with token redaction, replay idempotency, disabled/deleted watches, blocked reports, the Telegram source-memory line, one due watch end to end under the null harness; automated | A watch firing against real web sources over weeks, a live Telegram bot and delivery over real networks, timezone/DST changes, semantic or page-content change detection, PWA push |

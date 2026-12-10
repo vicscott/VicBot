@@ -6,6 +6,8 @@ import { retrievalCheck, type PageFetcher } from "../retrieval";
 import { LIMITS } from "../config";
 import { drainStream, killTree, spawnTree } from "../daemon/children";
 import type { ArtifactReceipt, Check, CheckReceipt, Task } from "../types";
+import { articleBriefCheck, articleEvidenceCheck } from "../article-understanding";
+import { capabilityCheck } from "../capabilities/registry";
 
 export interface CheckOutcome {
   check: Check;
@@ -241,6 +243,12 @@ export async function runDeterministic(task: Task, check: Check, opts: Determini
     }
     case "retrieval":
       return { check, ...(await retrievalCheck(task, check, opts.fetchPage)) };
+    case "article-understanding":
+      return { check, ...articleEvidenceCheck(task) };
+    case "article-brief":
+      return { check, ...(capabilityCheck(task, check.kind) ?? articleBriefCheck(task)) };
+    case "capability":
+      return { check, ...(capabilityCheck(task, check.check, check.check) ?? { ok: false, detail: "the task's capability cannot run this check" }) };
     default:
       return null;
   }

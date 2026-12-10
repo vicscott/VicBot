@@ -1,9 +1,11 @@
 # Memory
 
-VicBot keeps a small, file-based memory so a conversation can carry facts forward without replaying
-old transcripts. Everything lives under `$VICBOT_HOME/memory/` and is readable and editable with a
-text editor. The SQLite database holds task/run records and a **derived** lexical index of long
-notes; the note files remain the source of truth and the index can always be rebuilt.
+VicBot is a personal memory assistant for researchers: it records what you did, why you decided
+something, and where to continue next. It keeps a small, file-based memory so a conversation can
+carry facts forward without replaying old transcripts. Everything lives under
+`$VICBOT_HOME/memory/` and is readable and editable with a text editor. The SQLite database holds
+task/run records and a **derived** lexical index of long notes; the note files remain the source of
+truth and the index can always be rebuilt.
 
 ## What is stored
 
@@ -13,7 +15,9 @@ notes; the note files remain the source of truth and the index can always be reb
 | `short/<task>/facts.md` | accepted answers, ideas | Short facts for one conversation, one dated line each. |
 | `short/<task>/progress.md` | the engine | What the task is doing, for the next turn's context. |
 | `short/<task>/told.md` | the engine | Messages you sent while it was busy. |
-| `long/notes/<key>.md` | accepted answers | One long fact per file, with frontmatter. |
+| `long/notes/<id>.md` | accepted answers, you, capabilities | One long fact per file, with provenance and recall controls. |
+| `conversations/<task>.json` | the host | Rebuildable objective, current focus, decisions, progress, pending steps and latest deliverable. |
+| `long/history/<id>.md` | the host | Previous local versions and revision records; never fed into recall. |
 | `manifest.md` | derived | The human index of long notes; rebuilt from the files, never edited by hand. |
 | `manifest.json` | derived | The machine catalog: chunking, retrieval policy, note hashes/chunk counts, index status. |
 
@@ -25,12 +29,23 @@ key: abcd-access
 subject: abcd-cohort
 updated: 2026-11-27T09:12:44.000Z
 source: t3f9c1a2
+project: general
+projectLabel: General
+visibility: project
+area: research
+origin: model
+sourceRef: source:abcd-access
+recall: true
+version: 1
 ---
 The ABCD cohort requires a Data Use Certification signed by the institution's signing official.
 ```
 
-`source` is the task that wrote the note, so a note can always be traced back to the conversation
-that produced it. The manifest shows it too:
+`source` is the task that wrote the note, and `sourceRef` can point to a message or Library
+record. Together they trace a note back to its origin. `origin` distinguishes `person` (your own
+words), `model` (an accepted inference), `plugin` (a capability's checked extraction), `external`
+(imported material) and `legacy` (an older note without that label). `area` is `research`, `life` or
+`general`; it controls which requests may recall the note. The manifest shows the source too:
 
 ```
 - abcd-access [abcd-cohort] (from #t3f9c1a2): The ABCD cohort requires a Data Use Certification…
@@ -73,7 +88,9 @@ The context bundle's `# Memory` section is assembled in this order:
 2. the standing instructions;
 3. this task's short facts, and for a child task also the conversation root's facts, each block
    labeled `From #<task>`;
-4. up to three recalled notes. A note is included **whole** only when the task title or goal contains
+4. the host-maintained conversation state: objective, current focus, recent requests, queued or
+   waiting steps, agreed facts, progress, messages already sent and linked sources;
+5. up to three recalled notes. A note is included **whole** only when the task title or goal contains
    its complete key or subject name, shares at least two distinctive name terms, or matches an
    exact one-word name. Generic words such as `paper`, `study`, `review`, `notes` or `method` do not
    qualify by themselves, so an unrelated `paper-*` note cannot consume the three note slots merely
@@ -108,6 +125,11 @@ leak into each other's prompts. When no project is named, a custom working folde
 fallback; an unfiled conversation uses `general`. The scope and version of every recalled note are
 printed in its envelope (`青梧 · v2`), so a wrong scope is visible rather than silent.
 
+Research and life are separate recall areas. A research request can use research and general notes;
+a life request can use life and general notes. An undirected request can use all three areas, but a
+project-scoped note still has to pass its project check. A note with `recall: false` remains visible
+in Memory but is excluded from recall and prompts.
+
 `memoryView()` reports **legacy key conflicts**: two notes in the same project that share a key but
 have different stable ids. They are listed with their ids instead of being merged, because the old
 files do not say which body is current. Resolve them by editing the note files; the next recall
@@ -123,20 +145,29 @@ appear at least twice, which keeps generic words from filling the recall slots.
 
 Recall and triage use the **latest person request**, not the opening goal, so a follow-up in a long
 conversation does not keep recalling the first turn's project. A delta prompt (a continuing
-preamble-style session that does not resend the system prefix) carries the bounded short facts after
-the first turn, because otherwise a new constraint written between turns would never reach the
-model.
+preamble-style session that does not resend the system prefix) carries newly recalled long notes,
+the bounded short facts and the refreshed conversation state, so a new constraint or restored
+memory actually reaches the executor.
 
 ## When memory is written
 
-Model-authored memory is stored only after an answer is accepted:
+The host owns memory commits. After task acceptance, useful short-term facts can be written to the
+conversation. Long-term suggestions from models and plugins are stored in the memory inbox with
+source, domain and visibility:
 
-- a gate pass settles the task `done`, then writes the verdict's `remember` entries;
-- approving a card writes the memory from the last accepted verdict;
+- a gate pass settles the task `done`, then processes the verdict's `remember` entries;
+- review in **Settings → Memory → Memory inbox** can accept, edit, or dismiss a suggestion;
 - a rework, block or failure writes nothing.
 
-Ideas you share are the exception: when VicBot keeps an idea, it saves your idea text itself (a
-platform action, not a model claim), which is why it can offer "Explore it" later.
+Pending and dismissed suggestions are excluded from recall. Propose durable preferences, confirmed
+decisions, reusable methods and evidence-backed findings. Keep one-turn logistics in short memory.
+An explicit `/idea` saves the person's idea immediately.
+
+An explicit request such as “记住……” commits your own words immediately as `origin: person`, with
+the project, area and scope shown in Memory. Model candidates stay staged until acceptance; a failed
+or reworked answer does not turn them into facts. Capability candidates carry `origin: plugin` and
+a source reference such as `library:<id>`. Corrections are also person-authored and become the
+authoritative version used by later recall.
 
 The files written for an accepted message are journaled with it. For an ordinary message carrying
 an id, the daemon records the exact `told.md` line and any idea note — memory directory, path,
@@ -167,17 +198,25 @@ that the backlog could not be read); a journal read failure is reported without 
 A rejected answer therefore cannot seed a fact that later tasks treat as true. This matters more for
 research than for convenience: a note's provenance is only useful if the note was actually reviewed.
 
+Reading a shared article prepares a structured brief in the Library and puts a suggested memory in
+the inbox. Explicit “remember this article” requests write the structured note through the host,
+then verify recall by key, title, DOI and distinctive content. Library and the chat brief say
+**已记忆 / Remembered** after those checks pass. A request to only save or summarize skips the
+memory suggestion.
+
 ## Honest limits
 
-- Facts and notes are **model-authored and unverified**. They record what an accepted answer said,
-  not something VicBot checked. Source URLs belong in the evidence ledger, not in memory.
+- Notes retain their provenance. Model notes are unverified claims; person notes preserve your
+  words; plugin notes are extracted candidates that still need the capability's evidence checks.
+  Source URLs and claims also belong in the evidence ledger; memory makes them findable later.
 - Recall is lexical (FTS5 BM25 over stems and CJK bigrams), not a trained semantic embedding.
   Synonyms with no shared stem ("glia" versus "astrocyte") can still be missed, and a single generic
   shared word is not enough to pull a note in or to load its name whole. A task sees at most three
   notes, one chunk each for content matches.
 - Chunks are derived, not authored: a chunk shown to the model is an exact slice of the note file,
   with no summarization. `manifest.json` is a catalog and status report, not a second memory.
-- A long note overwrites the same key. There is no history and no merge; the previous text is gone.
+- A long note replaces the same key within one project and visibility. Earlier versions are kept in
+  local history, while only the current body enters recall.
 - Short facts append until the cap, then the oldest lines are dropped. Promoting a durable fact to a
   long note is deliberate.
 - Nothing deletes a long note. The keeper archives a finished task's short memory; it also reports
@@ -192,11 +231,31 @@ research than for convenience: a note's provenance is only useful if the note wa
 
 ## Inspecting and editing
 
+In the web app, open **Settings → Memory**. Long-term notes and each conversation's short-term
+memory are listed immediately; search is optional. Expand an entry to read its full text, filter
+the loaded entries locally, or open the source conversation. Long-term index chunks are derived
+slices of a note, not additional memories. Short-term memory is deliberately separate: `facts.md`,
+`progress.md` and `told.md` belong to one conversation and are read live rather than inserted into
+the long-note FTS5 index. Finished conversations' short directories stay available for 14 days,
+then the keeper moves them to `memory/archive/`. Archived facts, progress and told notes still merge
+with any live files; when a snapshot is stale, they rebuild the conversation state. Restoring a
+lost executor session therefore does not erase what had already been agreed or sent.
+
+Long-note controls let you **Correct** the text, change its **research/life/general** area, move it
+between **project** and **global** scope, or stop it from being used for recall while keeping it
+browsable. **Revisions** lists corrections and control changes. Re-enabling recall makes the current
+version eligible again; it does not restore a superseded body.
+
 Run `vic memory` for the catalog and index status, or `vic memory "retrieval evidence"` to see the
 same recall a task receives: each hit says whether it was a whole note or a chunk and which terms
-connected it. `vic keeper` reports the newest skipped journal rows with their reasons and how many
-effects are still waiting to be replayed. Paired devices can read `GET /v1/memory` and
-`GET /v1/memory/search?q=`; both are read-only ([api.md](api.md)).
+connected it. `GET /v1/memory` returns the browse view, including full long-note bodies, provenance,
+recall controls and live or archived short memory; `GET /v1/memory/search?q=` returns the same
+recall a task receives, including the full source note and Library pointers. Those two routes are
+read-only. `POST /v1/memory/{id}/correct` replaces a note with your corrected text,
+`POST /v1/memory/{id}/control` changes recall/scope/area, and `GET /v1/memory/{id}/revisions` reads
+the revision list. Correction and control writes require standard scope. `vic keeper` reports the
+newest skipped journal rows with their reasons and how many effects are still waiting to be replayed
+([api.md](api.md)).
 
 Read `$VICBOT_HOME/memory/manifest.md` for the human index, `manifest.json` for chunk counts and
 index status, and the note files themselves for the facts. Editing `long/instructions.md` is the

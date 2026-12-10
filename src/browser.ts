@@ -278,7 +278,7 @@ export function formatSnapshot(snapshot: RawSnapshot, opts: { act: boolean; maxC
     const frame = snapshot.frames[fi]!;
     const text = frame.text.trim();
     if (text) {
-      const room = Math.min(5000, max - used);
+      const room = Math.min(opts.maxChars ? 40_000 : 5000, max - used);
       if (room >= 200) {
         const piece = text.slice(0, room);
         used += piece.length;
@@ -404,6 +404,8 @@ export interface ActionContext {
   grant: BrowserGrant | null;
   /** A device action names its task in the body; a grant's task is fixed. */
   origin: "grant" | "device";
+  /** Larger read-only snapshots for host-side article recovery. */
+  snapshotChars?: number;
 }
 
 function text(v: unknown, field: string, max: number): string {
@@ -634,7 +636,7 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
       }
     }
     const snapshot = await session.driver.snapshot();
-    const formatted = formatSnapshot(snapshot, { act: ctx.act });
+    const formatted = formatSnapshot(snapshot, { act: ctx.act, ...(ctx.snapshotChars ? { maxChars: ctx.snapshotChars } : {}) });
     if (startHandoff) {
       session.handoff = { reason: startHandoff, requestedAt: Date.now(), url: handoffPageUrl(snapshot.url), title: oneLine(snapshot.title, 200) };
       note = `Manual handoff active: ${startHandoff}. The browser is visible and agent actions are paused. Ask the person to complete the step directly in that window; do not ask them to paste a password, one-time code or payment data into chat. Ask for a human verdict, then wait for the person to press the paired UI "I've completed it" action. Do not run resume from this run; after they confirm, run \`status\` and continue only when the structured handoff is null.`;

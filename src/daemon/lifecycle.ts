@@ -1,4 +1,4 @@
-import { TIMERS } from "../config";
+import { COMPILED, TIMERS } from "../config";
 import { abortScans, interrupted, live } from "../engine/live";
 import { closeDb } from "../store";
 import { stopTimers } from "../wake/timers";
@@ -103,7 +103,7 @@ export function restartDaemon(reason: string): void {
   afterStop = () => {
     // 75 (EX_TEMPFAIL) is a failed exit, so KeepAlive/Restart=on-failure starts the new code.
     if (managed) return 75;
-    const child = Bun.spawn([process.execPath, ...process.argv.slice(1)], {
+    const child = Bun.spawn([process.execPath, ...(COMPILED ? ["serve"] : process.argv.slice(1))], {
       cwd: process.cwd(),
       env: { ...process.env, VICBOT_WAIT_LOCK_MS: "30000" },
       stdio: ["ignore", "inherit", "inherit"],

@@ -21,7 +21,7 @@ import {
   wechatSender,
 } from "../src/wechat";
 import { safeWechatError, wechatConfig, wechatProblem, wechatReady, type WechatConfig } from "../src/wechat-config";
-import { findPaperLink, readWechatArticle } from "../src/wechat-article";
+import { findPaperLink, readWechatArticle, wechatArticleFromHtml } from "../src/wechat-article";
 import { wechatInbox } from "../src/wechat-intake";
 import { ensureMemory } from "../src/wake/memory";
 import type { WechatArticle } from "../src/wechat-article";
@@ -252,7 +252,7 @@ test("an article without a paper link is saved as a post and starts no briefing"
     readArticle: true,
   });
   const text = await replyText(res);
-  expect(text).toContain("No paper link found");
+  expect(text).toContain("No paper link was selected");
   expect(db().tasks()).toEqual([]);
   const saved = db().savedSources(10)[0]!;
   expect(saved.url).toBe(url);
@@ -284,6 +284,72 @@ test("a paper link elsewhere in the forwarded text is saved instead of the artic
   expect(saved.url).toBe(paperUrl);
   expect(saved.url).not.toBe(articleUrl);
   expect(saved.title).toBe(article.title);
+});
+
+test("a parsed article with a direct paper link saves evidence and starts separate tasks", async () => {
+  const c = cfg({ readArticles: true });
+  const url = "https://mp.weixin.qq.com/s/structured-paper";
+  const html = `<html><head>
+      <meta property="og:title" content="公众号文章标题">
+      <meta name="citation_title" content="A real paper title">
+      <meta name="citation_author" content="Ada Lovelace">
+      <meta name="citation_doi" content="10.1234/structured">
+      </head><body><div id="js_content">
+      <h1>研究问题</h1><p>研究探讨证据选择能否改善检索回答的准确性和可靠性。</p>
+      <h1>方法</h1><p>研究使用公开问答数据集比较两种检索方法，并报告准确率。</p>
+      <h1>结果</h1><p>新方法将准确率从百分之六十提高到百分之七十五。</p>
+      <h1>结论</h1><p>证据选择能够改善检索质量，但结论仍需外部验证。</p>
+      <a href="https://doi.org/10.1234/structured">阅读原文</a>
+      </div></body></html>`;
+  const article = await readWechatArticle(url, {
+    fetch: (async () => new Response(html, { headers: { "content-type": "text/html" } })) as unknown as typeof fetch,
+  });
+  expect(c.readArticles).toBe(true);
+  const result = await wechatInbox(url, { allowCatalog: false }, PAPER_ACTOR, {
+    article: async () => article,
+    readArticle: true,
+    lookup: {
+      request: async () => { throw new Error("a direct paper URL must not need recovery"); },
+      lookupHost: async () => [{ address: "public-ip" }],
+    },
+  });
+  expect(result.paperFound).toBe(true);
+  expect(result.item.articlePaper?.title).toBe("A real paper title");
+  expect(result.item.articleEvidence?.length).toBeGreaterThanOrEqual(4);
+  expect(result.item.articleMetadata?.title).toBe("公众号文章标题");
+  expect(result.understandingTask?.meta.articleUnderstanding).toBe(result.item.id);
+  expect(result.task).not.toBeNull();
+  expect(db().savedSource(result.item.id)?.articleEvidence?.length).toBeGreaterThanOrEqual(4);
+});
+
+test("a standard-scope article skips catalog requests when paper recovery is needed", async () => {
+  const url = "https://mp.weixin.qq.com/s/no-catalog";
+  const parsed = wechatArticleFromHtml(`<html><head><meta property="og:title" content="单细胞测序质量控制综述"></head><body><div id="js_content"><p>本文讨论单细胞测序质量控制、空间转录组和数据校正方法。</p></div></body></html>`, url);
+  let calls = 0;
+  const result = await wechatInbox(url, { brief: false }, PAPER_ACTOR, {
+    article: async () => parsed,
+    readArticle: true,
+    lookup: { request: async () => { calls += 1; throw new Error("no catalog request expected"); } },
+  });
+  expect(calls).toBe(0);
+  expect(result.paperFound).toBe(false);
+  expect(result.item.articleRecovery?.reason).toContain("skipped");
+  expect(result.item.articleRecovery?.queries.some((query) => query.startsWith("topic:"))).toBe(true);
+  expect(parsed.record?.metadata.title).toBe("单细胞测序质量控制综述");
+});
+
+test("opted-in title recovery needs full scope even when explicit identifier lookup is allowed", async () => {
+  const url = "https://mp.weixin.qq.com/s/recovery-scope";
+  const parsed = wechatArticleFromHtml(`<html><head><meta property="og:title" content="A recovery scope test"></head><body><div id="js_content"><p>This article has enough body text to recover but no academic metadata.</p></div></body></html>`, url);
+  let calls = 0;
+  const lookup = { request: async () => { calls += 1; return new Response("unexpected"); } };
+  const skipped = await wechatInbox(url, { brief: false, allowCatalog: true }, PAPER_ACTOR, { article: async () => parsed, readArticle: true, lookup });
+  expect(calls).toBe(0);
+  expect(skipped.recoveryStatus).toBe("not_found");
+  expect(skipped.item.articleRecovery?.reason).toContain("full scope");
+  const recovered = await wechatInbox(url, { brief: false, allowRecovery: true }, { device: "test", scope: "full" }, { article: async () => parsed, readArticle: true, lookup });
+  expect(calls).toBeGreaterThan(0);
+  expect(recovered.item.articleRecovery?.queries.length).toBeGreaterThan(0);
 });
 
 test("a read WeChat card keeps its Chinese title, commentary and tags", async () => {

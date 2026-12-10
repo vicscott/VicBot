@@ -1,6 +1,8 @@
 # 企业微信·微信客服接入指南（WeCom Customer Service Bridge）
 
-通过企业微信官方的 **微信客服（`kf.weixin.qq.com`）**，微信用户可以直接在微信里打开或置顶「VicBot」，像和好友聊天一样：
+微信扫码后会打开「VicBot」的微信客服会话。之后可以从微信客服的历史会话进入。微信的普通好友通讯录由个人账号的加好友流程管理。
+
+绑定后，你可以：
 
 - 直接发送文字提问或下发任务（共享 VicBot 宿主机记忆、知识库与日常/工作数据）；
 - 在客服对话里粘贴公众号文章、小红书笔记等链接；微信转发列表能否选择客服会话需要在手机上单独验证；
@@ -19,7 +21,7 @@
    - **Token** → `VICBOT_WECOM_TOKEN`
    - **EncodingAESKey**（43 位）→ `VICBOT_WECOM_AES_KEY`
 3. 在「接待人员」设置中将该客服账号切换为 **通过 API 接待**。
-4. 在后台生成客服链接 / 二维码，用微信扫码即可在微信内打开「VicBot」聊天窗口（可置顶或添加到微信浮窗/常用聊天）。
+4. 将此客服账号的 `open_kfid` 写入 `VICBOT_WECOM_PAIR_ACCOUNT`。VicBot 会向微信申请带一次性参数的专用绑定链接。
 
 ---
 
@@ -49,7 +51,7 @@ ingress:
 
 ## 3. 配置环境变量并启动 VicBot
 
-先以**发现模式（白名单为空）**启动 VicBot，用来获取你自己的 `external_userid`：
+把配置放在 `$VICBOT_HOME/wecom-kf.env`，限制为当前用户可读（`chmod 600`）。同名环境变量优先。
 
 ```bash
 export VICBOT_WECOM_CORP_ID="wwxxxxxxxxxxxxxxxx"
@@ -57,23 +59,21 @@ export VICBOT_WECOM_CORP_SECRET="your_kf_secret"
 export VICBOT_WECOM_TOKEN="your_callback_token"
 export VICBOT_WECOM_AES_KEY="your_43_char_encoding_aes_key"
 export VICBOT_WECOM_PUBLIC_HOST="bot.example.com"
+export VICBOT_WECOM_PAIR_ACCOUNT="wkxxxxxxxx"
+export VICBOT_WECOM_OPEN_KFIDS="wkxxxxxxxx"
 ```
 
-启动 VicBot 后，到微信客服后台填写回调 URL：`https://bot.example.com/wecom-kf`，点击保存验证（GET 校验自动完成）。
+启动 VicBot 后，在微信客服后台填写回调地址 `https://bot.example.com/wecom-kf`，保存时企业微信会验证 Token 和 EncodingAESKey。如果使用腾讯云 Relay，在主机设置 `VICBOT_RELAY_SSH`，在客服配置设置 `VICBOT_WECOM_RELAY_PORT=17422`。腾讯云 Caddy 将 `/wecom-kf` 转到此独立隧道。
 
-接着在微信里打开 VicBot 客服窗口，发送任意消息或 `/id`：
-- 发现模式下，VicBot 会直接回复你的 `external_userid`（例如 `wmxxxxxxxx`）且不会执行任何任务；
-- 将其填入白名单后重启 VicBot 即可开始使用：
-
-```bash
-export VICBOT_WECOM_USERS="wmxxxxxxxx"
+```sh
+vicbot wecom-kf pair
+vicbot wecom-kf status
+vicbot wecom-kf unbind
 ```
 
-如果是面向外部客户的公开客服部署（不预填白名单），可显式开启：
+也可以在 VicBot 的「设置 → 设备管理 → 微信客服」点「生成微信绑定二维码」。用自己的微信扫码并进入客服会话。二维码五分钟内可绑定一次。生成新码会作废上一张未使用的码。每个客服账号保留一个扫码绑定，重新扫码会替换原绑定。绑定完成后，发送一条消息即可开始聊天。
 
-```bash
-export VICBOT_WECOM_OPEN=1
-```
+如果暂时无法保存回调配置，可以为单人绑定启用 `VICBOT_WECOM_POLL_OWNER=1`。VicBot 通过微信客服官方接口读取绑定事件和已绑定微信的新消息。定时读取通常需要等约 30 秒，收到正常回调时优先使用回调。
 
 ---
 
@@ -89,6 +89,9 @@ export VICBOT_WECOM_OPEN=1
 | `VICBOT_WECOM_USERS` | 否 | 空（发现模式） | 逗号分隔的允许 `external_userid` 白名单 |
 | `VICBOT_WECOM_OPEN` | 否 | `0` | 设为 `1` 允许所有客户以 `standard` 权限对话 |
 | `VICBOT_WECOM_OPEN_KFIDS` | 否 | 空（全部） | 逗号分隔的 `open_kfid` 过滤列表 |
+| `VICBOT_WECOM_PAIR_ACCOUNT` | 扫码绑定必填 | 空 | 接受扫码绑定的客服账号 `open_kfid` |
+| `VICBOT_WECOM_RELAY_PORT` | 腾讯云 Relay 接入必填 | 空 | 独立的云端回环端口，默认 Caddy 部署使用 `17422` |
+| `VICBOT_WECOM_POLL_OWNER` | 否 | `0` | 启用单人绑定的消息轮询备用通道 |
 | `VICBOT_WECOM_WELCOME` | 否 | 空 | 用户进入会话时自动发送的欢迎语（`enter_session` 事件） |
 | `VICBOT_WECOM_CHAT` | 否 | `1` | `1` = 普通消息按日常对话/任务处理；`0` = 默认按资料/论文收录处理 |
 | `VICBOT_WECOM_READ_ARTICLES` | 否 | `0` | 设为 `1` 允许自动抓取转发的 `mp.weixin.qq.com` 文章正文 |

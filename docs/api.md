@@ -70,9 +70,14 @@ SHA-256 hash. Send it as:
 Authorization: Bearer vb_…
 ```
 
-The scheme text and the single space are case-sensitive. For `EventSource` and other clients that
-cannot set headers, `?token=vb_…` is accepted on every guarded route. If both are present, the header
-wins. Tokens do not expire; revoke a device to invalidate one.
+The scheme text and the single space are case-sensitive. Legacy direct clients can use
+`?token=vb_…` when they cannot set headers. Relay requires the Authorization header, including for
+SSE. Tokens do not expire. Revoke a device to invalidate one.
+
+A full-scope client can use `GET /v1/devices/direct` to check the direct-connect username and
+`POST /v1/devices/direct` to set the account with `username` and `password`. For a direct
+connection, `POST /v1/devices/login` exchanges those credentials and an optional device `name`
+for a standard-scope token. Relay uses `POST /v1/devices/pair` with a one-time code instead.
 
 The Host allowlist and the non-GET Origin rule are checked before authentication. A bad Host or Origin
 is a plain-text `403` (`Bad host` / `Bad origin`) and is not JSON.
@@ -159,8 +164,13 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `GET /v1/openapi.json` | open | This contract. |
 | `GET /v1/meta` | paired | Version, actor, harness probe/runtime health, mapping, bounds, capability flags (`telegram`, `wechat`). |
 | `POST /v1/harness/reload` | full | Re-scan and re-probe plugins; publishes atomically. |
+| `GET /v1/harness/settings` | paired | Disabled harness ids, worker route/effort preferences and role defaults. |
+| `PUT /v1/harness/settings` | full | Set or clear one worker route/effort preference. |
+| `GET /v1/harness/roles` | paired | The same engine settings, including worker, chair, verify and tune role defaults. |
+| `PUT /v1/harness/roles` | full | Set or clear one role-level engine preference. |
 | `GET /v1/stream` | paired | SSE; see above. |
 | `GET /v1/thread?after=` | paired | Up to 300 thread rows after a cursor. |
+| `GET /v1/thread/page?anchor=&before=&conversation=` | paired | One bounded page of older visible rows, oldest first; default 40, maximum 200. |
 | `GET /v1/tasks` | paired | Up to 300 conversations, newest update first. |
 | `GET /v1/tasks/:id` | paired | Task, runs, events, checks, notes, cards, sessions, children, parent, ledger. |
 | `GET /v1/tasks/:id/handoff` | paired | Deterministic handoff sheet: decisions, latest checks, artifact hashes, unfinished branches, next step. No model call. |
@@ -181,11 +191,13 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `GET /v1/library?q=&tag=` | paired | Saved sources with tag counts. |
 | `POST /v1/library` | standard | Save a URL and optional catalog metadata; URL/DOI dedupe. |
 | `POST /v1/library/lookup` | standard* | One-box paper lookup. *A non-URL query needs full. |
+| `GET /v1/library/:id/article` | paired | Saved article/paper metadata, candidates, exact evidence, structured understanding and bounded text. Read-only; never fetches. Missing id returns `404`. |
+| `POST /v1/library/:id/article/understand` | standard | Start or reuse the evidence-checked article-understanding task from saved excerpts. `force:true` starts fresh. Never fetches the page again. |
 | `GET /v1/library/export?format=` | paired | BibTeX/RIS attachment; never fetches. |
 | `POST /v1/library/:id/update` | standard | Edit fields; blank clears, metadata becomes manual. |
 | `POST /v1/library/:id/delete` | standard | Delete the saved row only. |
 | `POST /v1/library/:id/check` | full | One guarded fetch; stores status, not the page. |
-| `POST /v1/papers` | standard* | Forward a post: save one record, recall related rows and notes, optionally start a briefing. Memory notes come from the chunk index and are quoted as their best-matching chunk (`ord`/`chunks`). A WeChat article link is not fetched by default; set `VICBOT_WECHAT_READ_ARTICLES=1` to read the page. Only a DOI, arXiv id or publisher link makes it a paper. *A DOI or arXiv catalog lookup needs full; the identifier URL still saves on standard. |
+| `POST /v1/papers` | standard* | Forward a post: save one record, recall related rows and notes, optionally start a briefing. A WeChat article link is not fetched by default; set `read:true` or `VICBOT_WECHAT_READ_ARTICLES=1` to read it. A read extracts separate article/paper metadata and exact evidence, searches title/keywords/topics for a missing paper, keeps uncertain candidates visible, and starts an evidence-checked content-understanding task when excerpts exist. Only a strong title match without a competing equally strong candidate is auto-selected; an article byline is not a paper author. *An explicit DOI/arXiv lookup is part of standard paper intake; speculative article-recovery provider requests need full scope. |
 | `GET /v1/attachments` | paired | Unclaimed files. |
 | `POST /v1/attachments` | standard | Raw upload; name in `x-vicbot-name`. |
 | `GET /v1/attachments/search?q=` | paired | FTS5 search with snippets. |
@@ -198,8 +210,11 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `POST /v1/market/:id/enable` | standard | Enable/disable for future tasks. |
 | `GET /v1/templates` | paired | Frozen template versions and pass counts. |
 | `GET /v1/profile` | paired | Standing instructions text. |
-| `GET /v1/memory` | paired | Long-term memory catalog, every note's metadata and the derived FTS5 index status. Read-only. |
-| `GET /v1/memory/search?q=` | paired | The exact recall a task bundle receives: whole note on a key/subject match, otherwise the best chunk with the shared terms named. Local; no model call or network. |
+| `GET /v1/memory` | paired | Browse up to 500 long notes with full text, provenance, scope and recall controls, plus every conversation's live or archived short facts, progress and queued-message notes and the derived FTS5 index status. Read-only. |
+| `GET /v1/memory/search?q=` | paired | The exact recall a task bundle receives: whole note on a key/subject match, otherwise the best chunk with the shared terms named and the full source note. Local; no model call or network. |
+| `POST /v1/memory/:id/correct` | standard | Replace a long note with corrected text, mark it person-authored, re-enable recall and preserve the previous local version. |
+| `POST /v1/memory/:id/control` | standard | Change `recall`, `visibility` (`project`/`global`) or `area` (`research`/`life`/`general`) without changing the note body. Omitted fields stay unchanged. |
+| `GET /v1/memory/:id/revisions` | paired | Read correction, recall, scope and area revisions, newest first. Historical bodies stay on the host and are not recalled. |
 | `GET /v1/watches` | paired | Watches plus report diffs. |
 | `POST /v1/watches` | full | Create a standing research watch. |
 | `GET /v1/watches/:id/sources` | paired | Bounded cited-source memory. |
@@ -230,11 +245,12 @@ reload or a restart.
 workspace, or `false` to opt out explicitly, including when the daemon default is on; `snapshot`
 toggles the flag for future runs of an existing task.
 
-`preview` also returns `related`: up to three conversations that match the composed text, with the
-conversation a `say` would continue first. `reason` is `similar`, `followup`, `quote` or `mention`;
-`score` is a relative match strength from literal overlap and the conversation's learned topic terms, not a literal share of terms;
-an explicit new conversation, a message inside a conversation, a reminder and a bare acknowledgment
-return an empty list.
+`preview` returns `related` only for strong clues such as an explicit title, filename or quoted
+message. It is a composer shortcut, not an ownership decision: `say` runs a separate post-send
+decision over the complete message and the candidates' current state. An explicit conversation,
+a message sent inside an open conversation, or an explicit new conversation wins. A locate response
+pins the offered candidates so the answer cannot select a conversation that was not shown. Old
+conversations remain eligible regardless of age; ordinary drafts do not need a guessed match score.
 
 Every variant accepts an optional `id`. Retrying with the same id from the same device returns the
 stored prior result without running the action again. Ids are kept without a TTL, so use a fresh UUID
@@ -249,7 +265,9 @@ names them.
 There is no generic page token. Each collection states its bound in the schema or description:
 
 - tasks and thread rows: 300 per request; page the thread with `after` (the SSE replay uses `cursor`,
-  is separate from GET pagination, and covers at most 500 rows)
+  is separate from GET pagination, and covers at most 500 rows). For older history, use
+  `GET /v1/thread/page`: `anchor` is the exclusive oldest row id already loaded, `before` defaults to
+  40 and is capped at 200, and `olderId` is the next anchor. Suppressed rows are omitted.
 - cards: 200
 - attachments: 100 unclaimed, 20 per conversation, 10 per message
 - sources: 500 per conversation, scanning at most 60 tasks
@@ -261,8 +279,10 @@ There is no generic page token. Each collection states its bound in the schema o
 - library: 2,000 rows; the dialog renders 200
 - decision queue: 200 open cards, 300 waiting tasks, 500 manual decisions
 - watch source memory: 50 recent completed runs, 50 listed sources
-- long-term memory: 500 notes in `GET /v1/memory` (`truncated` when cut), a 2,400-character prompt
-  catalog, and at most 5 recalled notes per search
+- long-term memory: 500 notes with full text in `GET /v1/memory` (`truncated` when cut), a
+  2,400-character prompt catalog, and at most 5 recalled notes per search. Short memory is read
+  from each conversation directory and its latest archive, then returned separately with the
+  rebuildable conversation state; it is not chunk-indexed.
 - usage: 20,000 scanned runs; `truncated` and `scannedRuns` say when the scan hit the cap. The
   daily guard scans the same bound, marks its own `cap.truncated` and refuses new runs while it is
   truncated, because it cannot prove headroom from an incomplete total

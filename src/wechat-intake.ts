@@ -1,5 +1,10 @@
+import { emptyArticleRecord, storeArticleContent } from "./article-store";
+import { articleRecoveryQueries, recoverArticlePaper, needsArticleRecovery } from "./article-recovery";
+import { startArticleUnderstanding } from "./article-understanding";
 import type { Actor } from "./engine/tasks";
+import { updateArticleSource } from "./library";
 import type { LookupDeps } from "./lookup";
+import type { ArticleResolutionStatus, SavedSource, Task } from "./types";
 import { paperInbox, parseForwarded, type ForwardedPost, type PaperIntakeOptions, type PaperIntakeResult } from "./papers";
 import { clip, normalizeUrl, oneLine, scanUrls } from "./urls";
 import { isWechatArticleUrl, readWechatArticle, wechatArticleUrls, type WechatArticle } from "./wechat-article";
@@ -8,14 +13,17 @@ import { wechatReadArticles } from "./wechat-config";
 /**
  * Paper intake with one extra step for WeChat. A forwarded article is fetched best-effort; if it
  * exposes a DOI, arXiv id or publisher link, that paper is saved and briefed with the article page
- * text as labeled context. If it does not, the article itself is saved as a post without a paper
- * briefing. Non-WeChat posts take the ordinary path with no extra network call.
+ * text as labeled context. If it does not, structured article extraction, explicit candidate
+ * recovery and content understanding still run. Non-WeChat posts take the ordinary path.
  */
 
 export interface WechatIntakeResult extends PaperIntakeResult {
   article: WechatArticle | null;
-  /** False means the article was saved but no paper link was found, so no briefing was started. */
+  /** False means no paper link was found in the page; the article itself was still saved and read. */
   paperFound: boolean;
+  /** Content-understanding task, separate from the paper briefing. */
+  understandingTask: Task | null;
+  recoveryStatus: ArticleResolutionStatus | null;
 }
 
 export interface WechatIntakeDeps {
@@ -162,20 +170,94 @@ export async function wechatInbox(
   const articleUrl = wechatArticleUrls(raw)[0];
   if (!articleUrl) {
     const result = await paperInbox(raw, opts, actor, { lookup: deps.lookup });
-    return { ...result, article: null, paperFound: true };
+    return { ...result, article: null, paperFound: true, understandingTask: null, recoveryStatus: null };
+  }
+
+  const wantsRead = deps.readArticle ?? wechatReadArticles();
+  let article = wantsRead ? await (deps.article ? deps.article(articleUrl) : readWechatArticle(articleUrl)) : null;
+  let record = article?.record ?? emptyArticleRecord();
+  if (!article?.record) {
+    record.metadata = {
+      ...record.metadata,
+      title: titleFromRaw(raw) ?? titleFromPage(article),
+      description: clip(oneLine(raw.replace(TITLE_URL, " ").replace(/^Title\s*[:：].*$/im, "")), 1000) || article?.excerpt || null,
+      source: article?.fetched ? "page" : "forwarded_card",
+    };
+  } else if (titleFromRaw(raw) && titleFromRaw(raw) !== record.metadata.title) {
+    record.metadata.description ||= titleFromRaw(raw);
+  }
+  if (wantsRead && needsArticleRecovery(record)) {
+    if (opts.allowRecovery ?? actor.scope === "full") {
+      record.recovery = await recoverArticlePaper(record, deps.lookup ?? {});
+    } else {
+      record.recovery = {
+        status: "not_found",
+        queries: articleRecoveryQueries(record),
+        candidates: [],
+        selected: null,
+        reason: "Article search was skipped because recovery needs full scope. The article was still saved; explicit DOI/arXiv intake can use standard scope.",
+      };
+    }
+  }
+  if (record.recovery.selected && !article?.paperUrl) {
+    const selected = record.recovery.selected;
+    record.paper = {
+      doi: selected.doi,
+      pmid: null,
+      arxiv: null,
+      title: selected.title,
+      authors: selected.authors,
+      year: selected.year,
+      venue: selected.venue,
+      type: selected.kind,
+      url: selected.url,
+      volume: null,
+      issue: null,
+      pages: null,
+      firstAuthor: null,
+      correspondingAuthors: [],
+      affiliations: [],
+      firstAffiliation: null,
+    };
   }
 
   // Article pages are crawler-disallowed and fetching them is an explicit opt-in. A forwarded card
   // can still carry a paper link in its text; the page is read only with `readArticle: true` or the
   // `/read` command.
-  const wantsRead = deps.readArticle ?? wechatReadArticles();
-  const article = wantsRead ? await (deps.article ? deps.article(articleUrl) : readWechatArticle(articleUrl)) : null;
   const title = titleFromRaw(raw) ?? titleFromPage(article);
+
+  async function finishArticle(result: PaperIntakeResult): Promise<{ item: SavedSource; understandingTask: Task | null }> {
+    let item = result.item;
+    const artifacts = article?.record && article.text !== undefined
+      ? storeArticleContent(item.id, article.text ?? record.content.excerpt, article.html ?? "", article.url)
+      : null;
+    item = updateArticleSource(item.id, {
+      articleMetadata: record.metadata,
+      articlePaper: record.paper,
+      articleEvidence: record.evidence,
+      articleRecovery: record.recovery,
+      ...(record.evidence.length ? { articleUnderstanding: record.understanding } : {}),
+      ...(artifacts ? { articleContentPath: artifacts.textPath } : {}),
+    });
+    let understandingTask: Task | null = null;
+    if (opts.brief !== false && item.articleEvidence?.length) {
+      understandingTask = startArticleUnderstanding(item, actor, { cwd: opts.cwd, effort: opts.effort }).task;
+      item = updateArticleSource(item.id, { understandingTaskId: understandingTask.id });
+    }
+    return { item, understandingTask };
+  }
 
   if (article?.paperUrl) {
     const text = intakeText(title, article.url, raw, article, { paperUrl: article.paperUrl, alsoKnown: [articleUrl] });
     const result = await paperInbox(text, { ...opts, article, wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" }, actor, { lookup: deps.lookup });
-    return { ...result, article, paperFound: true };
+    const finished = await finishArticle(result);
+    return {
+      ...result,
+      ...finished,
+      article: { ...article, record },
+      paperFound: true,
+      recoveryStatus: record.recovery.status,
+    };
   }
 
   // The article page may be unavailable, but the forwarded card or text may still carry a paper
@@ -203,15 +285,43 @@ export async function wechatInbox(
       actor,
       { lookup: deps.lookup },
     );
-    return { ...result, article, paperFound: true };
+    const finished = await finishArticle(result);
+    return {
+      ...result,
+      ...finished,
+      article: article ? { ...article, record } : null,
+      paperFound: true,
+      recoveryStatus: record.recovery.status,
+    };
+  }
+
+  if (record.recovery.selected) {
+    const selected = record.recovery.selected;
+    const text = intakeText(title, articleUrl, raw, article, { paperUrl: selected.url, detail: "(paper found by title/topic recovery; verify this candidate)" });
+    const result = await paperInbox(
+      text,
+      { ...opts, article: article ? { ...article, record } : undefined, wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" },
+      actor,
+      { lookup: deps.lookup },
+    );
+    const finished = await finishArticle(result);
+    return { ...result, ...finished, article: article ? { ...article, record } : null, paperFound: true, recoveryStatus: record.recovery.status };
   }
 
   const text = intakeText(title, articleUrl, raw, article);
   const result = await paperInbox(
     text,
-    { ...opts, brief: false, ...(article ? { article } : {}), wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" },
+    { ...opts, brief: false, ...(article ? { article: { ...article, record } } : {}), wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" },
     actor,
     { lookup: deps.lookup },
   );
-  return { ...result, article, paperFound: false };
+  const finished = await finishArticle(result);
+  if (!article) article = { url: articleUrl, title: record.metadata.title, excerpt: record.metadata.description ?? "", paperUrl: null, fetched: false, note: "Article page not read; only forwarded-card metadata is available.", record };
+  return {
+    ...result,
+    ...finished,
+    article: { ...article, record },
+    paperFound: false,
+    recoveryStatus: record.recovery.status,
+  };
 }

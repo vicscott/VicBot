@@ -1,3 +1,8 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { parseEnv } from "node:util";
+import { HOME } from "./config";
+
 /**
  * Enterprise WeChat Customer Service (企业微信·微信客服, kf.weixin.qq.com) callback configuration.
  *
@@ -32,6 +37,9 @@ export interface WecomKfConfig {
    * accounts under the same CorpID are ignored.
    */
   openKfIds: Set<string>;
+  pairAccount?: string;
+  relayPort?: number;
+  pollOwner?: boolean;
   /**
    * Explicit opt-in for customer-facing deployments: allow any external_userid to chat at
    * standard scope without pre-listing them in VICBOT_WECOM_USERS. Off by default (fail-closed).
@@ -59,6 +67,9 @@ export const WECOM_ENV_KEYS = [
   "VICBOT_WECOM_API",
   "VICBOT_WECOM_USERS",
   "VICBOT_WECOM_OPEN_KFIDS",
+  "VICBOT_WECOM_PAIR_ACCOUNT",
+  "VICBOT_WECOM_RELAY_PORT",
+  "VICBOT_WECOM_POLL_OWNER",
   "VICBOT_WECOM_OPEN",
   "VICBOT_WECOM_WELCOME",
   "VICBOT_WECOM_ALLOW_PUBLIC_BIND",
@@ -70,6 +81,7 @@ export type WecomKfProblem = string | null;
 
 const DEFAULT_PORT = 7422;
 const DEFAULT_PATH = "/wecom-kf";
+let warnedUnreadableConfig = false;
 
 function port(raw: string | undefined): number {
   const n = Number(raw ?? DEFAULT_PORT);
@@ -101,28 +113,42 @@ function privateBindHost(raw: string): boolean {
 
 /** Returns a config when any core WeCom KF variable is set, or null when unconfigured. */
 export function wecomKfConfig(): WecomKfConfig | null {
-  const corpId = process.env.VICBOT_WECOM_CORP_ID?.trim() ?? "";
-  const token = process.env.VICBOT_WECOM_TOKEN?.trim() ?? "";
+  let saved: ReturnType<typeof parseEnv> = {};
+  try {
+    saved = parseEnv(readFileSync(join(HOME, "wecom-kf.env"), "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" && !warnedUnreadableConfig) {
+      warnedUnreadableConfig = true;
+      console.warn("WeCom KF: could not read wecom-kf.env; using environment variables.");
+    }
+  }
+  const get = (key: typeof WECOM_ENV_KEYS[number]) => process.env[key] ?? saved[key];
+  const corpId = get("VICBOT_WECOM_CORP_ID")?.trim() ?? "";
+  const token = get("VICBOT_WECOM_TOKEN")?.trim() ?? "";
   if (!corpId && !token) return null;
-  const path = process.env.VICBOT_WECOM_PATH?.trim() || DEFAULT_PATH;
-  const welcome = process.env.VICBOT_WECOM_WELCOME?.trim() || null;
+  const path = get("VICBOT_WECOM_PATH")?.trim() || DEFAULT_PATH;
+  const welcome = get("VICBOT_WECOM_WELCOME")?.trim() || null;
+  const relayPort = get("VICBOT_WECOM_RELAY_PORT")?.trim();
   return {
     corpId,
-    corpSecret: process.env.VICBOT_WECOM_CORP_SECRET?.trim() ?? "",
+    corpSecret: get("VICBOT_WECOM_CORP_SECRET")?.trim() ?? "",
     token,
-    aesKey: process.env.VICBOT_WECOM_AES_KEY?.trim() ?? "",
-    publicHost: process.env.VICBOT_WECOM_PUBLIC_HOST?.trim().toLowerCase() ?? "",
-    callbackHost: process.env.VICBOT_WECOM_CALLBACK_HOST?.trim() || "127.0.0.1",
-    callbackPort: port(process.env.VICBOT_WECOM_CALLBACK_PORT),
+    aesKey: get("VICBOT_WECOM_AES_KEY")?.trim() ?? "",
+    publicHost: get("VICBOT_WECOM_PUBLIC_HOST")?.trim().toLowerCase() ?? "",
+    callbackHost: get("VICBOT_WECOM_CALLBACK_HOST")?.trim() || "127.0.0.1",
+    callbackPort: port(get("VICBOT_WECOM_CALLBACK_PORT")),
     path: path.startsWith("/") ? path : `/${path}`,
-    api: (process.env.VICBOT_WECOM_API ?? "https://qyapi.weixin.qq.com").replace(/\/$/, ""),
-    users: csv(process.env.VICBOT_WECOM_USERS),
-    openKfIds: csv(process.env.VICBOT_WECOM_OPEN_KFIDS),
-    open: flag(process.env.VICBOT_WECOM_OPEN, false),
+    api: (get("VICBOT_WECOM_API") ?? "https://qyapi.weixin.qq.com").replace(/\/$/, ""),
+    users: csv(get("VICBOT_WECOM_USERS")),
+    openKfIds: csv(get("VICBOT_WECOM_OPEN_KFIDS")),
+    pairAccount: get("VICBOT_WECOM_PAIR_ACCOUNT")?.trim() || undefined,
+    relayPort: relayPort ? Number(relayPort) : undefined,
+    pollOwner: flag(get("VICBOT_WECOM_POLL_OWNER")),
+    open: flag(get("VICBOT_WECOM_OPEN"), false),
     welcome: welcome ? welcome.slice(0, 500) : null,
-    allowPublicBind: flag(process.env.VICBOT_WECOM_ALLOW_PUBLIC_BIND, false),
-    readArticles: flag(process.env.VICBOT_WECOM_READ_ARTICLES, false),
-    chat: flag(process.env.VICBOT_WECOM_CHAT, true),
+    allowPublicBind: flag(get("VICBOT_WECOM_ALLOW_PUBLIC_BIND"), false),
+    readArticles: flag(get("VICBOT_WECOM_READ_ARTICLES"), false),
+    chat: flag(get("VICBOT_WECOM_CHAT"), true),
   };
 }
 
@@ -136,6 +162,13 @@ export function wecomKfProblem(cfg: WecomKfConfig | null = wecomKfConfig()): Wec
   if (!cfg.publicHost) return "VICBOT_WECOM_PUBLIC_HOST is required for the Host check";
   if (!/^[a-z0-9.-]+(?::[0-9]+)?$/.test(cfg.publicHost)) return "VICBOT_WECOM_PUBLIC_HOST must be a hostname, optionally with a port";
   if (!/^\/[A-Za-z0-9_./-]{1,118}$/.test(cfg.path)) return "VICBOT_WECOM_PATH must be a short path such as /wecom-kf";
+  if (cfg.pairAccount && (!/^wk[A-Za-z0-9_-]+$/.test(cfg.pairAccount) || (cfg.openKfIds.size && !cfg.openKfIds.has(cfg.pairAccount)))) {
+    return "VICBOT_WECOM_PAIR_ACCOUNT must be an allowed open_kfid";
+  }
+  if (cfg.pollOwner && !cfg.pairAccount) return "VICBOT_WECOM_POLL_OWNER requires VICBOT_WECOM_PAIR_ACCOUNT";
+  if (cfg.relayPort !== undefined && (!Number.isInteger(cfg.relayPort) || cfg.relayPort < 1024 || cfg.relayPort > 65535)) {
+    return "VICBOT_WECOM_RELAY_PORT must be between 1024 and 65535";
+  }
   if (!cfg.allowPublicBind && !privateBindHost(cfg.callbackHost)) {
     return "VICBOT_WECOM_CALLBACK_HOST must be loopback or a private address; set VICBOT_WECOM_ALLOW_PUBLIC_BIND=1 to override";
   }
@@ -149,7 +182,7 @@ export function wecomKfConfigured(): boolean {
 
 export function wecomKfReady(): boolean {
   const cfg = wecomKfConfig();
-  return !!cfg && !wecomKfProblem(cfg) && (cfg.open || cfg.users.size > 0);
+  return !!cfg && !wecomKfProblem(cfg) && (cfg.open || cfg.users.size > 0 || !!cfg.pairAccount);
 }
 
 /** Never let CorpSecret, callback Token, AES key or access tokens leak into logs. */

@@ -15,8 +15,6 @@ export { terms } from "./lexicon";
 export const FRAMING = {
   /** A follow-up phrase attaches to the last conversation only if it was touched this recently. */
   followupWindowMs: 30 * 60_000,
-  /** Conversations older than this are not considered at all. */
-  horizonMs: 30 * 24 * 60 * 60_000,
   /** Share of the message's terms found in a conversation to call it the same topic. */
   similar: 0.4,
   /** Below `similar` but above this, the conversation is offered as an alternative. */
@@ -205,8 +203,8 @@ export interface Candidate {
 export function candidates(now = Date.now(), message = ""): Candidate[] {
   const store = db();
   const roots = store
-    .tasks(200)
-    .filter((t) => !t.parentId && t.status !== "cancelled" && !t.meta.mergedInto && now - t.updatedAt < FRAMING.horizonMs);
+    .rootTasks()
+    .filter((t) => t.status !== "cancelled" && !t.meta.mergedInto);
   const words = framingTerms(message);
   const messageIds = new Set(strongIdentifiers(message));
   const recentCount = Math.ceil(FRAMING.candidates / 2);
@@ -262,6 +260,32 @@ export function candidates(now = Date.now(), message = ""): Candidate[] {
   });
 }
 
+/** Matching state comes from the host snapshot, not an executor's private session. */
+export interface RoutingStateMatch {
+  task: Task;
+  score: number;
+  reason: string;
+}
+
+export function conversationStateMatches(text: string, limit = 4): RoutingStateMatch[] {
+  const { conversationState, readConversationState } = require("../conversation-state") as typeof import("../conversation-state");
+  const words = [...new Set(framingTerms(text))].filter((word) => word.length >= 2);
+  if (!words.length) return [];
+  return db().rootTasks().filter((task) => task.status !== "cancelled" && !task.meta.mergedInto).flatMap((task) => {
+    const title = task.title.toLowerCase();
+    const named = title.length >= 4 && text.toLowerCase().includes(title);
+    const basic = terms([task.title, task.goal, (task.result ?? "").slice(0, 600), ...parseRoutingKeywords(task.meta)].join("\n"), { short: true });
+    if (!named && words.filter((word) => basic.has(word)).length < 2) return [];
+    const state = readConversationState(task.id) ?? conversationState(task);
+    if (!state) return [];
+    const haystack = [state.objective, state.currentFocus, ...state.recentRequests, ...state.pending, ...state.sources.map((source) => `${source.title ?? ""} ${source.doi ?? ""} ${source.url}`)].join("\n");
+    const available = new Set(terms(haystack, { short: true }));
+    const shared = words.filter((word) => available.has(word));
+    if (!named && shared.length < 2) return [];
+    return [{ task, score: (named ? 100 : 0) + shared.length, reason: named ? "会话标题与本轮对象一致" : "当前目标或最近讨论一致" }];
+  }).sort((a, b) => b.score - a.score || b.task.updatedAt - a.task.updatedAt).slice(0, limit);
+}
+
 export interface FrameInput {
   text: string;
   /** The conversation the quoted message belongs to. */
@@ -272,6 +296,8 @@ export interface FrameInput {
   configured?: boolean;
   /** The person chose "New conversation": the message starts its own task whatever it says. */
   fresh?: boolean;
+  /** Composer preview: strong identifiers only, never a guessed destination. */
+  preview?: boolean;
   now?: number;
 }
 
@@ -351,7 +377,24 @@ function decideRanked(text: string, { scored, recent }: Ranking): Decision {
   return frame("new", "", "new", Math.round((1 - (best?.score ?? 0)) * 100) / 100, best && best.score >= FRAMING.maybe ? best.c.task.id : null);
 }
 
-const match = (task: Task, score: number, reason: RelatedMatch["reason"], touched = task.updatedAt): RelatedMatch => ({ task, score, reason, touched });
+const match = (task: Task, score: number, reason: RelatedMatch["reason"], touched = task.updatedAt, hint?: string): RelatedMatch => ({ task, score, reason, touched, ...(hint ? { hint } : {}) });
+
+function previewMatches(text: string, pool: Candidate[]): RelatedMatch[] {
+  const ids = new Set(strongIdentifiers(text));
+  const explicitTitle = text.replace(/https?:\/\/\S+/gu, " ").trim();
+  return pool.flatMap((candidate) => {
+    const { task } = candidate;
+    const stored = parseRoutingKeywords(task.meta);
+    const files = taskWorkspaceFiles(task);
+    const names = [task.title, ...files, ...stored];
+    const fileHit = [...ids].find((id) => strongIdentifiers(names.join("\n")).includes(id));
+    if (fileHit) return [match(task, 1, "similar", candidate.touched, `文件名或标识符「${fileHit}」相同`)];
+    if (explicitTitle.length >= 6 && explicitTitle.toLowerCase().includes(task.title.toLowerCase())) {
+      return [match(task, 1, "similar", candidate.touched, "消息中出现了会话标题")];
+    }
+    return [];
+  }).sort((a, b) => b.touched - a.touched).slice(0, FRAMING.related);
+}
 
 function relatedMatches(text: string, ranking: Ranking, decision: Decision): RelatedMatch[] {
   // A bare acknowledgment does not need an invitation to open a conversation.
@@ -392,6 +435,11 @@ export function analyzeFrame(input: FrameInput, pool?: Candidate[]): FrameAnalys
   const usable = (t: Task | null): t is Task => !!t && t.status !== "cancelled" && !t.meta.mergedInto;
   if (input.fresh) return { decision: frame("new", "", "chosen", 1), related: [] };
   if (NEW.test(text)) return { decision: frame("new", "", "asked-new", 1), related: [] };
+  if (input.preview) {
+    const quoted = input.quoteTask ? conversationOf(input.quoteTask) : null;
+    const quoteMatch = quoted && usable(quoted) ? [match(quoted, 1, "quote", conversationTouched(quoted), "引用消息来自这段会话；只有点选才会续接")] : [];
+    return { decision: frame("new", "", "new", 1), related: [...quoteMatch, ...previewMatches(text, pool ?? candidates(now, text))].slice(0, FRAMING.related) };
+  }
   if (input.quoteTask) {
     const t = conversationOf(input.quoteTask);
     if (usable(t)) return { decision: frame("continue", t.id, "quote", 1), related: [match(t, 1, "quote", conversationTouched(t))] };

@@ -191,6 +191,21 @@ async function closeDialog(id) {
   }, id);
 }
 
+async function openSettings() {
+  await p().locator("#settings-btn").click();
+  await waitDialog("settings");
+}
+
+async function setInterfaceMode(mode) {
+  await openSettings();
+  await p().locator("#appearance-btn").click();
+  await waitDialog("appearance");
+  await p().locator(`#mode-seg button[data-mode="${mode}"]`).click();
+  await p().waitForFunction((value) => document.documentElement.dataset.devMode === (value === "dev" ? "1" : "0"), mode);
+  await p().locator("#appearance-close").click();
+  await waitDialog("appearance", false);
+}
+
 async function bodyText() {
   return p().locator("body").innerText();
 }
@@ -243,12 +258,12 @@ async function errorCount() {
 async function seed(base, token) {
   // Pin route and effort so intake runs the harness instead of stopping at the route card.
   const say = (text) => api(base, "/v1/events", { method: "POST", token, body: { type: "say", text, route: "explore", effort: "quick" } });
-  await say("audit human ask #null:human");
-  await waitFor(async () => (await api(base, "/v1/cards?open=1", { token })).some((c) => String(c.body).includes("Pick A or B")), "the human card");
   await say("audit long answer #null:long");
   await waitFor(async () => (await api(base, "/v1/tasks", { token })).some((t) => t.title.includes("audit long answer") && t.status === "done"), "the long answer task");
   await say("audit cite answer #null:cite");
   await waitFor(async () => (await api(base, "/v1/tasks", { token })).some((t) => t.title.includes("audit cite answer") && t.status === "done"), "the cited answer task");
+  await say("audit human ask #null:human");
+  await waitFor(async () => (await api(base, "/v1/cards?open=1", { token })).some((c) => String(c.body).includes("Pick A or B")), "the human card");
 
   await api(base, "/v1/events", { method: "POST", token, body: { type: "decision-add", title: "Audit decision alpha", detail: "first audit decision", options: ["Yes", "No"] } });
   await api(base, "/v1/events", { method: "POST", token, body: { type: "decision-add", title: "Audit decision beta", detail: "second audit decision", options: [] } });
@@ -306,6 +321,7 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Status button opens system health, Refresh, Close", async () => {
+    await openSettings();
     await page.locator("#status-btn").click();
     await waitDialog("system");
     await waitText("#system-body", /Storage/, 10_000);
@@ -319,6 +335,7 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("About you opens, saves, closes", async () => {
+    await openSettings();
     await page.locator("#profile-btn").click();
     await waitDialog("profile");
     await page.locator("#profile-text").fill("Audit profile text.");
@@ -330,6 +347,7 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Devices opens, New pairing code, Revoke, Close", async () => {
+    await openSettings();
     await page.locator("#devices-btn").click();
     await waitDialog("devices");
     await page.locator("#new-code").click();
@@ -343,38 +361,29 @@ async function runChecks(base, token, seeded) {
     await waitDialog("devices", false);
   });
 
-  await check("Appearance presets, ranges, image choose/remove, Reset, Close", async () => {
+  await check("Appearance theme, language, mode, Reset, Close", async () => {
+    await openSettings();
     await page.locator("#appearance-btn").click();
     await waitDialog("appearance");
-    await page.locator("#appearance-presets button", { hasText: "Nebula" }).click();
-    await page.waitForFunction(() => document.querySelector("#appearance-presets button.on .backdrop-name")?.textContent === "Nebula");
-    await page.locator("#appearance-dim").evaluate((el) => {
-      el.value = "70";
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await page.waitForFunction(() => document.getElementById("appearance-dim-out")?.textContent === "70%");
-    await page.locator("#appearance-blur").evaluate((el) => {
-      el.value = "8";
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await page.waitForFunction(() => document.getElementById("appearance-blur-out")?.textContent === "8 px");
-    const chooser = await Promise.all([
-      page.waitForEvent("filechooser"),
-      page.locator("#appearance label.file-button").click(),
-    ]).then(([c]) => c);
-    // Use a real screenshot: Chrome's decoder rejects some byte-valid 1x1 fixtures.
-    const png = await page.screenshot({ type: "png" });
-    await chooser.setFiles({ name: "audit-pixel.png", mimeType: "image/png", buffer: png });
-    await page.waitForFunction(() => {
-      const t = document.getElementById("appearance-msg")?.textContent ?? "";
-      return /Background set|too detailed|cannot prepare|Choose a PNG|larger than/.test(t);
-    }, null, { timeout: 15_000 });
-    const appearanceMsg = await page.locator("#appearance-msg").innerText();
-    assert(/Background set/.test(appearanceMsg), `image was not applied: ${appearanceMsg}`);
-    await page.locator("#appearance-remove").waitFor({ state: "visible" });
-    await page.locator("#appearance-remove").click();
-    await page.locator("#appearance-remove").waitFor({ state: "hidden" });
+    await page.locator('#theme-seg button[data-theme="dark"]').click();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "dark");
+    await openSettings();
+    await page.locator("#appearance-btn").click();
+    await waitDialog("appearance");
+    await page.locator('#theme-seg button[data-theme="light"]').click();
+    await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+    await page.locator('#lang-seg button[data-lang="zh"]').click();
+    await page.waitForFunction(() => document.querySelector("#appearance h3")?.textContent === "外观和语言");
+    await page.waitForFunction(() => !!document.querySelector("#brand-home .logo") && document.querySelector("#brand-home .name")?.textContent === "VicBot");
+    await page.locator('#lang-seg button[data-lang="en"]').click();
+    await page.locator('#mode-seg button[data-mode="dev"]').click();
+    await page.waitForFunction(() => document.documentElement.dataset.devMode === "1");
+    await page.locator('#mode-seg button[data-mode="simple"]').click();
+    await page.waitForFunction(() => document.documentElement.dataset.devMode === "0");
     await page.locator("#appearance-reset").click();
+    await page.waitForFunction(() => !document.documentElement.dataset.theme);
     await page.locator("#appearance-close").click();
     await waitDialog("appearance", false);
   });
@@ -383,7 +392,7 @@ async function runChecks(base, token, seeded) {
     await page.locator("#search-btn").click();
     await waitDialog("search");
     await page.locator("#search-q").fill("audit long");
-    await page.locator("#search-go").click();
+    await page.locator("#search-q").press("Enter");
     await page.waitForFunction(() => document.querySelectorAll("#search-results button").length > 0 ||
       /message|conversation/i.test(document.querySelector("#search-msg")?.textContent ?? ""));
     const hits = await page.locator("#search-results button").count();
@@ -397,9 +406,9 @@ async function runChecks(base, token, seeded) {
     await waitDialog("search", false);
   });
 
-  await check("Home message Quote action, partial selection, quote clear", async () => {
-    await page.locator("#task-list li.home").click();
-    await page.waitForFunction(() => document.getElementById("head-title")?.textContent === "Home");
+  await check("Conversation message Quote action, partial selection, quote clear", async () => {
+    await page.locator("#task-list li", { hasText: "audit long answer" }).first().click();
+    await page.waitForFunction(() => /audit long answer/.test(document.getElementById("head-title")?.textContent ?? ""));
     const quote = page.locator("#thread li button", { hasText: "Quote" }).first();
     await page.locator("#thread li", { hasText: "Quote" }).first().hover();
     await quote.click();
@@ -435,6 +444,8 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Digest Show full answer / Show summary toggle", async () => {
+    await page.locator("#task-list li", { hasText: "audit long answer" }).first().click();
+    await page.waitForFunction(() => /audit long answer/.test(document.getElementById("head-title")?.textContent ?? ""));
     const toggle = page.locator("#thread button", { hasText: /Show full answer/ }).first();
     await toggle.click();
     await page.waitForFunction(() => /Show (summary|less)/.test(document.querySelector("#thread .r-more")?.textContent ?? ""));
@@ -442,12 +453,12 @@ async function runChecks(base, token, seeded) {
     await page.waitForFunction(() => /Show full answer/.test(document.querySelector("#thread .r-more")?.textContent ?? ""));
   });
 
-  await check("Home conversation tag opens its conversation", async () => {
-    const tag = page.locator("#thread li.conv-tag button").first();
-    if (await tag.count()) {
-      await tag.click();
-      await page.waitForFunction(() => /In #/.test(document.getElementById("target")?.textContent ?? ""));
-    }
+  await check("Home dashboard recent conversation opens its conversation", async () => {
+    await page.locator("#nav-list li.home").click();
+    await page.waitForFunction(() => document.getElementById("head-title")?.textContent === "Home");
+    const row = page.locator("#thread .home-task-row", { hasText: "audit long answer" }).first();
+    await row.click();
+    await page.waitForFunction(() => /audit long answer/.test(document.getElementById("head-title")?.textContent ?? ""));
   });
 
   await check("Task row opens a conversation; Details shows the task panel", async () => {
@@ -465,10 +476,12 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Detail Message this task", async () => {
+    await setInterfaceMode("dev");
     await openLongDetail();
     await page.locator("#d-message").click();
-    await page.waitForFunction(() => /In #/.test(document.getElementById("target")?.textContent ?? ""));
+    await page.waitForFunction(() => document.getElementById("composer")?.classList.contains("to-task"));
     assert(/Follow up here/.test(await page.locator("#input").getAttribute("placeholder") ?? ""), "composer did not switch to follow-up mode");
+    await openLongDetail();
   });
 
   await check("Detail Grant more trust", async () => {
@@ -604,6 +617,7 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Watches: add, pause, resume, delete, Close", async () => {
+    await openSettings();
     await page.locator("#watches-btn").click();
     await waitDialog("watches");
     await waitText("#watch-list", /audit watch question/);
@@ -630,6 +644,7 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Market: search, tag, discipline, install, disable, enable, remove, Close", async () => {
+    await openSettings();
     await page.locator("#market-btn").click();
     await waitDialog("market");
     await page.waitForFunction(() => document.querySelectorAll("#market-list .market-item").length > 0, null, { timeout: 10_000 });
@@ -708,17 +723,19 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Paper inbox: Save only and Save & brief + Open briefing", async () => {
+    await openSettings();
     await page.locator("#paper-btn").click();
     await waitDialog("paper");
     await page.locator("#paper-close").click();
     await waitDialog("paper", false);
+    await openSettings();
     await page.locator("#paper-btn").click();
     await waitDialog("paper");
     await page.locator("#paper-text").fill("Audit saved post https://example.com/audit-post-one");
     await page.locator("#paper-save-only").click();
     await waitText("#paper-msg", /Saved|Already saved/, 12_000);
     await page.waitForFunction(() => /saved/.test(document.querySelector("#paper-result")?.textContent ?? ""));
-    await page.locator("#paper-text").fill("Audit briefing post https://arxiv.org/abs/2401.12345");
+    await page.locator("#paper-text").fill("Audit briefing post https://example.com/audit-briefing-post");
     await page.locator("#paper-brief").click();
     await page.waitForFunction(() => /Briefing .* started/.test(document.querySelector("#paper-result")?.textContent ?? ""), null, { timeout: 15_000 });
     const open = page.locator("#paper-result button", { hasText: "Open briefing" });
@@ -732,6 +749,7 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Files: open, search, download, delete, Close", async () => {
+    await openSettings();
     await page.locator("#files-btn").click();
     await waitDialog("files");
     await waitText("#files-list", /audit-unclaimed\.txt/);
@@ -747,6 +765,7 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Spend opens and closes", async () => {
+    await openSettings();
     await page.locator("#usage-btn").click();
     await waitDialog("usage");
     await page.waitForFunction(() => {
@@ -761,19 +780,22 @@ async function runChecks(base, token, seeded) {
 
   await check("Composer New conversation, route and effort segments, target clear", async () => {
     await page.locator("#task-list li", { hasText: "audit long answer" }).first().click();
-    await page.waitForFunction(() => /In #/.test(document.getElementById("target")?.textContent ?? ""));
+    await page.waitForFunction(() => document.getElementById("composer")?.classList.contains("to-task"));
     await page.locator("#target-clear").click();
     await page.waitForFunction(() => document.getElementById("head-title")?.textContent === "New conversation");
+    await page.locator("#params-btn").click();
+    await page.locator("#params").waitFor({ state: "visible" });
     await page.locator('#route-seg button[data-route="explore"]').click();
     await page.waitForFunction(() => document.querySelector('#route-seg button[data-route="explore"]')?.classList.contains("on"));
     await page.locator('#effort-seg button[data-effort="quick"]').click();
     await page.waitForFunction(() => document.querySelector('#effort-seg button[data-effort="quick"]')?.classList.contains("on"));
-    await page.locator("#task-list li.home").click();
+    await page.locator("#params-btn").click();
+    await page.locator("#nav-list li.home").click();
     await page.waitForFunction(() => document.getElementById("head-title")?.textContent === "Home");
   });
 
   await check("Composer attach button uploads a file chip; send creates a conversation", async () => {
-    await page.locator("#task-list li", { hasText: "New conversation" }).click();
+    await page.locator("#nav-list li.new-conv:not(.home)").click();
     const chooser = await Promise.all([page.waitForEvent("filechooser"), page.locator("#attach-btn").click()]).then(([c]) => c);
     const notePath = join(home, "audit-attached.txt");
     writeFileSync(notePath, "an attached audit note\n");
@@ -782,7 +804,7 @@ async function runChecks(base, token, seeded) {
     await page.locator("#input").fill("audit attached message");
     await page.locator("#send").click();
     await page.waitForFunction(() => /audit attached message/.test(document.querySelector("#thread")?.textContent ?? ""), null, { timeout: 15_000 });
-    await page.waitForFunction(() => /In #/.test(document.getElementById("target")?.textContent ?? ""), null, { timeout: 15_000 });
+    await page.waitForFunction(() => document.getElementById("composer")?.classList.contains("to-task"), null, { timeout: 15_000 });
   });
 
   await check("Task attachments Download and Remove in the Board", async () => {
@@ -800,7 +822,7 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Offline banner Retry", async () => {
-    await page.locator("#task-list li.home").click();
+    await page.locator("#nav-list li.home").click();
     await page.evaluate(() => window.dispatchEvent(new Event("offline")));
     await page.locator("#offline-banner").waitFor({ state: "visible", timeout: 10_000 });
     await page.locator("#offline-retry").click();
@@ -808,7 +830,7 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Outbox: offline queue, Discard, Retry", async () => {
-    await page.locator("#task-list li.home").click();
+    await page.locator("#nav-list li.home").click();
     await context.setOffline(true);
     try {
       await page.locator("#input").fill("audit offline discard probe");
@@ -842,7 +864,7 @@ async function runChecks(base, token, seeded) {
   });
 
   await check("Outbox Copy text on a blocked message", async () => {
-    await page.locator("#task-list li.home").click();
+    await page.locator("#nav-list li.home").click();
     await page.locator("#input").fill("");
     // Seed the blocked state a cross-device identity mismatch produces, so the conditional
     // "Copy text" action is exercised rather than only counted.
@@ -900,7 +922,10 @@ async function runChecks(base, token, seeded) {
     const code = await api(base, "/v1/devices/code", { method: "POST", token, body: { scope: "notify" } });
     const paired = await api(base, "/v1/devices/pair", { method: "POST", body: { code: code.code, name: "audit notify" } });
     const nc = await browser.newContext({ viewport: { width: 1440, height: 1100 } });
-    await nc.addInitScript(({ t }) => localStorage.setItem("vicbot.token", t), { t: paired.token });
+    await nc.addInitScript(({ t }) => {
+      localStorage.setItem("vicbot.token", t);
+      localStorage.setItem("vicbot.devMode", "1");
+    }, { t: paired.token });
     const np = await nc.newPage();
     try {
       await np.goto(base, { waitUntil: "domcontentloaded" });
@@ -917,7 +942,7 @@ async function runChecks(base, token, seeded) {
       await np.locator("#pane textarea.json").waitFor({ state: "visible", timeout: 15_000 });
       assert((await np.locator("#pane button", { hasText: "Save contract" }).count()) === 0, "notify device was offered Save contract");
       assert(!(await np.locator("#pane textarea.json").isEditable()), "notify device could edit the contract");
-      await np.locator("#task-list li.home").click();
+      await np.locator("#nav-list li.home").click();
       await np.waitForFunction(() => document.getElementById("head-title")?.textContent === "Home");
       assert((await np.locator("#thread .frame button").count()) === 0, "notify device was offered message-move buttons");
       assert((await np.locator('#thread li.activity .a-actions button', { hasText: /Stop|Cancel/ }).count()) === 0, "notify device was offered the activity Stop button");
@@ -1005,7 +1030,10 @@ async function main() {
   await pg.locator("#pair-code").fill(uiCode);
   await pg.locator("#pair-name").fill("audit browser");
   await pg.locator("#pair-go").click();
+  await openSettings();
   await pg.locator("#status-btn").waitFor({ state: "visible", timeout: 15_000 });
+  await pg.locator("#settings-close").click();
+  await waitDialog("settings", false);
   await waitDialog("pair", false);
   const browserToken = await pg.evaluate(() => localStorage.getItem("vicbot.token"));
   assert(browserToken, "pairing did not store a token");

@@ -5,8 +5,8 @@ This deployment is intentionally small: Caddy on ports 80/443, a Bun telemetry c
 `/opt/vicbot-hub/market`. The checked-in site name is `vicbot.dpdns.org`; change it in the Caddyfile
 for another domain.
 
-It does **not** expose the VicBot daemon. The main daemon stays on the machine that owns the
-workspace and runs the harness.
+The VicBot daemon stays on the machine that owns the workspace and runs the harness. The optional
+Relay forwards authenticated mobile requests over a reverse SSH tunnel.
 
 ## Layout
 
@@ -20,6 +20,8 @@ workspace and runs the harness.
     catalog.json
     index.html
     packs/<id>/pack.json
+  relay/
+    index.html
 /etc/vicbot-hub/telemetry.env
 /var/lib/vicbot-telemetry/telemetry.db
 ```
@@ -41,10 +43,25 @@ service and Caddyfile:
 
 ```sh
 sudo install -m 0644 deploy/tencent/vicbot-telemetry.service /etc/systemd/system/vicbot-telemetry.service
+sudo install -D -m 0644 deploy/tencent/relay/index.html /opt/vicbot-hub/relay/index.html
 sudo install -m 0644 deploy/tencent/Caddyfile /etc/caddy/Caddyfile
 sudo systemctl daemon-reload
 sudo systemctl enable --now vicbot-telemetry caddy
 ```
+
+## Mobile Relay
+
+On the daemon host, verify the SSH host key and configure unattended SSH authentication. Start
+VicBot with `VICBOT_RELAY_SSH=ubuntu@relay.example.com` using your server's SSH host. It forwards the cloud server's
+`127.0.0.1:17420` to the daemon and reconnects after a network interruption. Keep port `17420` on
+cloud loopback. Caddy serves the pairing page at `/relay/` and proxies `/relay/v1/` over HTTPS.
+Each listener accommodates one daemon. If you change `VICBOT_RELAY_PORT` or `VICBOT_RELAY_URL`,
+update the Caddy upstream or site name to match. `VICBOT_RELAY_IDENTITY` can select an SSH key.
+When installing a daemon service, set the same Relay environment variables at service installation.
+
+On the host, open **Devices** and generate a standard-scope pairing code. The Relay link and
+QR carry a single-use code in the URL fragment. Paste the link or scan the code in the app.
+The direct connection password is configured independently in **Devices**.
 
 Create `/etc/vicbot-hub/telemetry.env` with root-only permissions:
 

@@ -5,6 +5,7 @@ import { bus } from "./bus";
 import { HOME } from "./config";
 import { statusSummary } from "./engine/host";
 import { wechatInbox } from "./wechat-intake";
+import { articleReportLines } from "./article-report";
 import { oneLine } from "./urls";
 import { answerCard, intake, type Actor } from "./engine/tasks";
 import { db } from "./store";
@@ -134,8 +135,8 @@ const HELP = `VicBot
 Send a message to start or continue a conversation. It is framed exactly like the web composer.
 Send a PDF, Markdown, text, CSV or JSON document with an optional caption to attach it to the task.
 
-/paper <post>  save a paper from a forwarded post, recall related records, and start a briefing
-/paper save <post>  save and recall without a briefing
+/paper <post>  save a paper/article, recall related records, and start a briefing or article understanding
+/paper save <post>  save and recall without starting a briefing or content understanding
                reply /paper to a message to use that message's text
 /status  what is running
 /id      this chat's id
@@ -220,7 +221,8 @@ async function handlePaperCommand(state: TelegramState, chatId: string, text: st
     if (r.article) {
       lines.push(`WeChat article: ${r.article.url}`);
       if (!r.article.fetched) lines.push(`Article read: ${r.article.note ?? "could not read the article"}`);
-      if (!r.paperFound) lines.push("No paper link found in the article; the article was saved without a briefing.");
+      lines.push(...articleReportLines(r.item));
+      if (!r.paperFound) lines.push("No paper link was selected; the article metadata and available evidence were saved.");
     }
     if (r.lookupNote) lines.push(`Note: ${r.lookupNote}`);
     if (r.matches.length) {
@@ -235,6 +237,11 @@ async function handlePaperCommand(state: TelegramState, chatId: string, text: st
       state.current.set(chatId, r.task.id);
       state.rootChat.set(r.task.rootId, chatId);
       lines.push("", `Briefing #${r.task.id} started; I'll report here.`);
+    }
+    if (r.understandingTask) {
+      state.current.set(chatId, r.understandingTask.id);
+      state.rootChat.set(r.understandingTask.rootId, chatId);
+      lines.push("", `Article understanding #${r.understandingTask.id} started; I'll report here.`);
     }
     await send(chatId, lines.join("\n"));
     if (r.task) await forwardCards(state, chatId, r.task.rootId, send);

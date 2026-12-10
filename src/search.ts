@@ -1,6 +1,7 @@
 import { db, type TaskHitRow, type ThreadHitRow } from "./store";
+import { conversationName } from "./conversation-name";
 import { librarySourceLabel, librarySourceText, librarySourcesMatchingTerms } from "./engine/library-intent";
-import type { SearchSnippetPart, SearchView, Status, Task, ThreadContextView } from "./types";
+import type { SearchSnippetPart, SearchView, Status, Task, ThreadContextView, ThreadPageView } from "./types";
 
 /**
  * Local search over conversations, messages and saved Library sources.
@@ -20,6 +21,7 @@ export const SEARCH_MAX_LIMIT = 25;
 export const SEARCH_CONTEXT_BEFORE = 30;
 export const SEARCH_CONTEXT_AFTER = 30;
 export const SEARCH_CONTEXT_MAX = 100;
+export const THREAD_PAGE_MAX = 200;
 
 const SNIPPET_RADIUS = 60;
 
@@ -153,10 +155,11 @@ function hitSnippet(row: { snippetRaw: string; goal: string }, terms: string[], 
   return parts.length ? parts : plainSnippet(row.goal, terms);
 }
 
-function conversationHits(rows: TaskHitRow[], limit: number, terms: string[], indexed: boolean) {
+function conversationHits(rows: TaskHitRow[], limit: number, terms: string[], indexed: boolean, display: Map<string, string>) {
   return rows.slice(0, limit).map((row) => ({
     id: row.id,
     title: row.title || "(untitled conversation)",
+    displayName: display.get(row.id),
     status: row.status as Status,
     updatedAt: row.updatedAt,
     latestRowId: db().latestThreadId(row.id),
@@ -164,7 +167,7 @@ function conversationHits(rows: TaskHitRow[], limit: number, terms: string[], in
   }));
 }
 
-function messageHits(rows: ThreadHitRow[], limit: number, terms: string[], indexed: boolean) {
+function messageHits(rows: ThreadHitRow[], limit: number, terms: string[], indexed: boolean, display: Map<string, string>) {
   return rows.slice(0, limit).map(({ row, snippetRaw, conversationId, conversationTitle, conversationStatus }) => ({
     rowId: row.id,
     ts: row.ts,
@@ -172,6 +175,7 @@ function messageHits(rows: ThreadHitRow[], limit: number, terms: string[], index
     kind: row.kind,
     conversationId,
     conversationTitle,
+    displayName: conversationId ? display.get(conversationId) : undefined,
     conversationStatus: conversationStatus as Status | null,
     snippet: indexed ? splitSnippet(snippetRaw) : plainSnippet(row.text, terms),
   }));
@@ -204,6 +208,11 @@ export function searchView(q: string, limitRaw?: string | number | null): Search
 
   const conversationRows = indexed ? db().searchTaskFts(buildSearchMatch(terms), fetch) : db().searchTaskLike(patterns, fetch);
   const messageRows = indexed ? db().searchThreadFts(buildSearchMatch(terms), fetch) : db().searchThreadLike(patterns, fetch);
+  const displayIds = new Set([
+    ...conversationRows.slice(0, limit).map((row) => row.id),
+    ...messageRows.slice(0, limit).flatMap((row) => row.conversationId ? [row.conversationId] : []),
+  ]);
+  const display = new Map(db().tasksByIds([...displayIds]).map((task) => [task.id, conversationName(task)]));
   const library = librarySourcesMatchingTerms(terms, limit);
 
   const notes: string[] = [];
@@ -216,8 +225,8 @@ export function searchView(q: string, limitRaw?: string | number | null): Search
   return {
     query,
     limit,
-    conversations: conversationHits(conversationRows, limit, terms, indexed),
-    messages: messageHits(messageRows, limit, terms, indexed),
+    conversations: conversationHits(conversationRows, limit, terms, indexed, display),
+    messages: messageHits(messageRows, limit, terms, indexed, display),
     library: libraryHits(library.items, terms),
     truncated: conversationRows.length > limit || messageRows.length > limit || library.truncated,
     note: notes.length ? notes.join(" ") : null,
@@ -229,6 +238,30 @@ function intIn(raw: string | null, fallback: number, min: number, max: number, l
   const n = Number(raw);
   if (!Number.isFinite(n)) throw new SearchError(400, `${label} must be a number`);
   return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+function pageInt(raw: string | null, fallback: number, min: number, max: number, label: string): number {
+  if (raw === null || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < min || n > max) {
+    throw new SearchError(400, `${label} must be an integer between ${min} and ${max}`);
+  }
+  return n;
+}
+
+/** One older page. `anchor` is the exclusive oldest id already loaded; zero starts at the newest rows. */
+export function threadPage(params: URLSearchParams): ThreadPageView {
+  const before = pageInt(params.get("before"), 40, 1, THREAD_PAGE_MAX, "before");
+  const anchor = pageInt(params.get("anchor"), 0, 0, Number.MAX_SAFE_INTEGER, "anchor");
+  if (params.has("after") || params.has("afterId")) throw new SearchError(400, "after is not supported; anchor is the exclusive oldest loaded id");
+  const conversationId = params.get("conversation") ?? params.get("task");
+  const taskIds = conversationId ? db().conversationTaskIds(conversationId) : null;
+  const older = db().threadBefore(anchor || Number.MAX_SAFE_INTEGER, taskIds, before);
+  const ids = new Set<string>(conversationId ? [conversationId] : []);
+  for (const row of older.rows) if (row.taskId) ids.add(row.taskId);
+  for (const task of db().tasksByIds([...ids])) if (task.rootId) ids.add(task.rootId);
+  const tasks = db().tasksByIds([...ids]);
+  return { rows: older.rows, tasks, before, hasOlder: older.hasOlder, olderId: older.hasOlder ? older.rows[0]?.id ?? null : null, conversationId };
 }
 
 /** Rows around one message, with the tasks a client needs to resolve its conversation. */

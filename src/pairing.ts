@@ -1,5 +1,6 @@
 import { networkInterfaces } from "node:os";
 import { EXTRA_HOSTS, HOST, PORT } from "./config";
+import { relayConfig } from "./daemon/relay";
 import type { PairingAddress, PairingOffer } from "./types";
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost", "0:0:0:0:0:0:0:1"]);
@@ -43,6 +44,7 @@ export interface PairingAddressOptions {
   port?: number;
   extraHosts?: string[];
   publicUrl?: string | null;
+  relayUrl?: string | null;
   interfaces?: ReturnType<typeof networkInterfaces>;
 }
 
@@ -62,6 +64,7 @@ export function pairingAddresses(opts: PairingAddressOptions = {}): { addresses:
   const add = (raw: string, label: string, kind: PairingAddress["kind"], note: string | null = null) => {
     const parsed = originOf(raw);
     if (!parsed) return;
+    if (kind === "relay") parsed.url = raw;
     const existing = candidates.get(parsed.url);
     if (existing) return;
     candidates.set(parsed.url, {
@@ -74,6 +77,7 @@ export function pairingAddresses(opts: PairingAddressOptions = {}): { addresses:
     });
   };
 
+  add(opts.relayUrl ?? relayConfig()?.url ?? "", "Relay", "relay");
   add(publicUrl, "公网 / 代理地址", "public", "使用 VICBOT_PUBLIC_URL 配置的 HTTPS 地址");
   for (const entry of extra) add(entry, "允许的主机", "allowed", "来自 VICBOT_ALLOWED_HOSTS");
   const bound = host.trim();
@@ -92,13 +96,13 @@ export function pairingAddresses(opts: PairingAddressOptions = {}): { addresses:
   }
 
   const addresses = [...candidates.values()].sort((a, b) => {
-    const score = (x: PairingAddress) => (x.reachable ? 4 : 0) + (x.secure ? 2 : 0) + (x.kind === "public" ? 2 : x.kind === "allowed" ? 1 : 0);
+    const score = (x: PairingAddress) => (x.reachable ? 4 : 0) + (x.secure ? 2 : 0) + (x.kind === "relay" ? 3 : x.kind === "public" ? 2 : x.kind === "allowed" ? 1 : 0);
     return score(b) - score(a) || (a.reachable === b.reachable ? 0 : a.reachable ? -1 : 1) || a.url.localeCompare(b.url);
   });
   const loopbackOnly = (wildcard === false && isLoopbackHost(bound) && !addresses.some((a) => a.reachable)) || (!addresses.some((a) => a.reachable) && !opts.requestUrl);
   const warning = loopbackOnly
     ? "主机当前只监听本机地址，手机无法直接连接。请用 Tailscale/HTTPS 代理地址，或设置 VICBOT_HOST=0.0.0.0（或局域网 IP）后重启，再生成新的配对码。"
-    : addresses.some((a) => a.reachable && !a.secure)
+    : !addresses.some((a) => a.reachable && a.secure) && addresses.some((a) => a.reachable)
       ? "这是 HTTP 地址，手机浏览器可以使用；若要在 iPhone/Android 上安装成应用，需要 HTTPS。"
       : null;
   return { addresses, warning };

@@ -25,6 +25,39 @@ async function freePort(): Promise<number> {
   return port;
 }
 
+test("CLI start, status and stop manage one background daemon across invocations", async () => {
+  const testHome = home();
+  const port = await freePort();
+  const env = {
+    ...process.env,
+    VICBOT_HOME: testHome,
+    VICBOT_PORT: String(port),
+    VICBOT_HOST: "127.0.0.1",
+    VICBOT_LOCAL_TRUST: "1",
+    VICBOT_RELAY_SSH: "",
+    VICBOT_HARNESSES: "null",
+  };
+  delete (env as NodeJS.ProcessEnv).VICBOT_URL;
+  const command = async (...args: string[]) => {
+    const child = Bun.spawn([process.execPath, join(ROOT, "src/cli.ts"), ...args], { cwd: ROOT, env, stdout: "pipe", stderr: "pipe" });
+    const [exit, output, error] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(exit, error).toBe(0);
+    return output;
+  };
+  try {
+    expect(await command("--help")).toContain("vicbot start");
+    const results = await Promise.all([command("start"), command("start")]);
+    const { pid } = await healthy(port);
+    expect(results.every((output) => output.includes(`PID ${pid}`))).toBe(true);
+    expect(JSON.parse(await command("status", "--json")).pid).toBe(pid);
+    expect(await command("stop")).toContain("已停止");
+    expect(JSON.parse(await command("status", "--json")).state).toBe("stopped");
+    expect(await command("stop")).toContain("已停止");
+  } finally {
+    await command("stop");
+  }
+});
+
 function daemon(dataDir: string, port: number, harness = "null", extraEnv: Record<string, string> = {}): ReturnType<typeof Bun.spawn> {
   const child = Bun.spawn([process.execPath, join(ROOT, "src/cli.ts"), "serve"], {
     cwd: ROOT,

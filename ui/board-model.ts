@@ -1,4 +1,36 @@
 import type { Board, Team } from "../src/engine/team";
+import { articleLanguage, type ArticleLanguage } from "../src/article-brief";
+import type { Task } from "../src/types";
+
+export function linkReadingGoal(task: Pick<Task, "goal" | "meta" | "route">, language: ArticleLanguage) {
+  const { meta } = task;
+  const reading = meta.capability === "article-reading" || meta.articleReading === "1";
+  const original = meta.triageOriginal?.trim();
+  if (!reading && (meta.capability || task.route !== "explore" || original !== task.goal.trim())) return null;
+
+  const lines = (original ?? "").split(/\r?\n/u);
+  const sharedCard = meta.actorDevice?.startsWith("wecom-kf:") && lines.length <= 3 &&
+    lines.slice(0, -1).every((line) => line.trim() && !/https?:\/\//iu.test(line));
+  const candidate = reading ? meta.articleUrl : lines.length === 1 || sharedCard ? lines.at(-1)?.trim() : null;
+  if (!candidate || !/^https?:\/\/[^\s<>"'`]+$/iu.test(candidate)) return null;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (url.username || url.password) return null;
+
+  const storedLanguage = meta.capabilityLanguage ?? meta.articleLanguage;
+  const zh = (storedLanguage === "zh" || storedLanguage === "en"
+    ? storedLanguage : articleLanguage(meta.articleRequest ?? original ?? task.goal, language)) === "zh";
+  const goal = meta.articleDelivery === "save"
+    ? zh ? "阅读链接内容，将要点和出处保存到知识库。" : "Read the link and save its key points and source to the Library."
+    : meta.articleDelivery === "summarize"
+      ? zh ? "阅读并理解链接内容，整理要点并回复。" : "Read and understand the linked content, then reply with a summary."
+      : zh ? "阅读并理解链接内容，总结后回复，并按记忆设置收录要点。" : "Read and understand the linked content, reply with a summary, and use your memory settings to retain key points.";
+  return { goal, url: url.href, zh, legacy: !reading };
+}
 
 /**
  * A long-running daemon keeps its server code in memory while Bun rebuilds the page bundle from
@@ -38,6 +70,15 @@ export function normalizeTeam(tm: Team): Team {
     checks: list(board.checks, "checks", malformed),
     packs: list(board.packs, "packs", malformed),
     budget: board.budget as Board["budget"],
+    progress: board.progress as Board["progress"],
+    kind: board.kind,
+    language: board.language,
+    capabilityDelivery: board.capabilityDelivery,
+    capabilityMemory: board.capabilityMemory,
+    capabilityInitialDeliverable: board.capabilityInitialDeliverable,
+    capabilityDoneWhen: board.capabilityDoneWhen,
+    capabilityScopeLabel: board.capabilityScopeLabel,
+    capabilityScope: board.capabilityScope,
     __malformed: malformed,
   };
   return {

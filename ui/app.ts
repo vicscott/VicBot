@@ -1,7 +1,8 @@
 import { stepOf, type Step } from "../src/progress";
-import { digest } from "../src/digest";
+import { digest, firstSentence } from "../src/digest";
 import { capSummary } from "../src/usage-format";
 import { copyToClipboard, inline, markdown } from "./markdown";
+import { conversationName } from "../src/conversation-name";
 import { applyStaticI18n, getLang, isDevMode, onUiPrefsChange, routeLabel, statusLabel, t, timeBucketKey } from "./i18n";
 import {
   applyEditionAttr,
@@ -14,13 +15,12 @@ import {
   normalizeDirPath,
   onEditionChange,
   projectLabel,
-  removeSavedProject,
   setActiveProject,
   setEdition,
   taskMatchesEdition,
   type Edition,
 } from "./edition";
-import { boardProblem, liveTotals, normalizeTeam, sourceState, type LiveUsage } from "./board-model";
+import { boardProblem, linkReadingGoal, liveTotals, normalizeTeam, sourceState, type LiveUsage } from "./board-model";
 import {
   checkOutboxIdentity,
   createOutboxItem,
@@ -41,9 +41,12 @@ import { initAppearance } from "./appearance";
 import { initDecisions } from "./decisions";
 import { initFeedback } from "./feedback";
 import { initShell } from "./shell";
-import { initLibrary } from "./library";
+import { initLibrary, openLibrarySource } from "./library";
 import { initMarket } from "./market";
 import { initMobileShare, type SharedItem } from "./mobile-share";
+import { initMobileConnect } from "./mobile-connect";
+import { relayStream } from "./relay-stream";
+import { connectionBase, RELAY_PATH } from "../src/connection";
 import { initPanelResize } from "./panel-resize";
 import { initSettings, type EngineView } from "./settings";
 import { initSystem } from "./system";
@@ -51,7 +54,7 @@ import { initThreadIndex } from "./thread-index";
 import { initWatches } from "./watches";
 import { workState } from "./work-state";
 import type { Board, Team } from "../src/engine/team";
-import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, LedgerRow, PairingOffer, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, HandoffSheet, Task, TaskPause, ThreadContextView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
+import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, LedgerRow, PairingOffer, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, HandoffSheet, Task, TaskPause, ThreadContextView, ThreadPageView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
 
 interface Detail {
   task: Task;
@@ -114,9 +117,9 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 const els = {
   editionSeg: $("edition-seg"),
   workProjects: $("work-projects"),
-  workCwdForm: $<HTMLFormElement>("work-cwd-form"),
-  workCwdInput: $<HTMLInputElement>("work-cwd-input"),
   workProjectList: $<HTMLUListElement>("work-project-list"),
+  navList: $<HTMLUListElement>("nav-list"),
+  brandHome: $<HTMLButtonElement>("brand-home"),
   workBar: $("work-bar"),
   workBarActive: $("work-bar-active"),
   workBarName: $("work-bar-name"),
@@ -304,14 +307,6 @@ const els = {
   decisionsClose: $<HTMLButtonElement>("decisions-close"),
   appearanceBtn: $<HTMLButtonElement>("appearance-btn"),
   appearance: $<HTMLDialogElement>("appearance"),
-  appearancePresets: $("appearance-presets"),
-  appearanceFile: $<HTMLInputElement>("appearance-file"),
-  appearanceRemove: $<HTMLButtonElement>("appearance-remove"),
-  appearanceImageNote: $("appearance-image-note"),
-  appearanceDim: $<HTMLInputElement>("appearance-dim"),
-  appearanceDimOut: $<HTMLOutputElement>("appearance-dim-out"),
-  appearanceBlur: $<HTMLInputElement>("appearance-blur"),
-  appearanceBlurOut: $<HTMLOutputElement>("appearance-blur-out"),
   appearanceMsg: $("appearance-msg"),
   appearanceReset: $<HTMLButtonElement>("appearance-reset"),
   appearanceClose: $<HTMLButtonElement>("appearance-close"),
@@ -396,6 +391,8 @@ const state = {
   touched: new Map<string, number>(),
   flash: null as string | null,
   quote: null as Quote | null,
+  /** A composer shortcut locks this send to a conversation without opening it. */
+  sendTarget: null as string | null,
   filter: "all" as "active" | "all" | "done",
   selected: null as string | null,
   detail: null as Detail | null,
@@ -452,6 +449,14 @@ const state = {
   libraryLookup: null as PaperLookupResult | null,
   /** Number of newest rows shown on Home before offering "Show older messages". */
   homeLimit: 40,
+  /** Next older cursor for the open view; null means the beginning is loaded. */
+  historyOlderId: null as number | null,
+  historyBusy: false,
+  /** Whether the initial 300-row feed may have older rows, and its oldest loaded id. */
+  threadTruncated: false,
+  oldestLoadedId: null as number | null,
+  /** Message nodes are rebuilt only when their row, language or conversation context changes. */
+  threadKey: "",
 };
 
 // ── plumbing ─────────────────────────────────────────────────────────────
@@ -463,25 +468,16 @@ const isNativeShell = (): boolean =>
   location.protocol === "ionic:" ||
   location.protocol === "file:";
 
-function normalizeServerUrl(raw: string): string {
-  const trimmed = raw.trim().replace(/\/+$/, "");
-  if (!trimmed) return "";
-  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
-  const u = new URL(withProto);
-  if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("Only http:// or https:// URLs are supported");
-  return u.origin;
-}
-
-function serverBase(): string {
+function savedServerBase(): string {
   try {
-    const saved = localStorage.getItem(SERVER_URL_KEY)?.trim().replace(/\/+$/, "") ?? "";
-    if (!saved) return "";
-    const u = new URL(saved);
-    return u.protocol === "http:" || u.protocol === "https:" ? u.origin : "";
+    return connectionBase(localStorage.getItem(SERVER_URL_KEY) ?? "");
   } catch {
     return "";
   }
 }
+
+const activeServerBase = savedServerBase();
+const serverBase = () => activeServerBase;
 
 function apiUrl(path: string): string {
   const base = serverBase();
@@ -489,7 +485,22 @@ function apiUrl(path: string): string {
   return `${base}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
-const token = () => localStorage.getItem("vicbot.token");
+const token = () => savedServerBase() === activeServerBase ? localStorage.getItem("vicbot.token") : null;
+
+window.addEventListener("storage", (event) => {
+  if ((event.key === SERVER_URL_KEY || event.key === null) && savedServerBase() !== activeServerBase) location.reload();
+});
+
+function changeConnection(base: string, credential: string | null): void {
+  saveDraftNow();
+  source?.close();
+  localStorage.removeItem("vicbot.token");
+  if (base) localStorage.setItem(SERVER_URL_KEY, base);
+  else localStorage.removeItem(SERVER_URL_KEY);
+  if (credential) localStorage.setItem("vicbot.token", credential);
+  history.replaceState(null, "", location.pathname);
+  location.reload();
+}
 
 class ApiError extends Error {
   constructor(message: string, readonly status: number) {
@@ -507,7 +518,7 @@ async function authFetch(path: string, init: RequestInit = {}, usedToken?: strin
   const headers = new Headers(init.headers);
   const used = usedToken === undefined ? token() : usedToken;
   if (used) headers.set("authorization", `Bearer ${used}`);
-  const res = await fetch(apiUrl(path), { ...init, headers });
+  const res = await fetch(apiUrl(path), { ...init, headers, ...(used ? { redirect: "error" as const } : {}) });
   if (res.status === 401) {
     try {
       await res.body?.cancel();
@@ -582,6 +593,24 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text?: strin
   return el;
 }
 
+function uiIcon(name: "brand" | "home" | "plus" | "folder" | "close", className = ""): SVGSVGElement {
+  const paths = {
+    brand: "m5 6 7 12 7-12",
+    home: "M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1Z",
+    plus: "M12 5v14M5 12h14",
+    folder: "M3.5 7.5V6a1.5 1.5 0 0 1 1.5-1.5h5l2 2h7A1.5 1.5 0 0 1 20.5 8v9a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 17Z",
+    close: "m6 6 12 12M18 6 6 18",
+  };
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("class", `ui-icon${className ? ` ${className}` : ""}`);
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", paths[name]);
+  svg.append(path);
+  return svg;
+}
+
 function ago(ts: number): string {
   const s = Math.max(0, (Date.now() - ts) / 1000);
   if (s < 60) return "now";
@@ -599,7 +628,7 @@ function linked(text: string): DocumentFragment {
   const frag = document.createDocumentFragment();
   for (const part of text.split(/(#t[0-9a-f]{10})/)) {
     if (/^#t[0-9a-f]{10}$/.test(part)) {
-      const a = h("a", "ptr", part);
+      const a = h("a", "ptr", isDevMode() ? part : conversationLabel(part.slice(1)));
       a.onclick = () => select(part.slice(1));
       frag.append(a);
     } else frag.append(document.createTextNode(part));
@@ -1242,7 +1271,7 @@ els.usageBtn.onclick = async () => {
 els.usageClose.onclick = () => els.usage.close();
 function toast(text: string): void {
   const li = h("li", "host status");
-  li.append(h("span", "error", text));
+  li.append(h("span", "error", displayReferences(text)));
   els.thread.append(li);
   els.thread.scrollTop = els.thread.scrollHeight;
 }
@@ -1283,10 +1312,9 @@ async function ensureOutboxStore(): Promise<OutboxStore | null> {
 }
 
 function outboxTarget(): string {
-  if (state.view) {
-    const task = state.tasks.get(state.view);
-    return `#${state.view}${task ? ` · ${task.title.slice(0, 70)}` : ""}`;
-  }
+  const chosen = state.sendTarget ? state.tasks.get(state.sendTarget) : null;
+  if (chosen) return conversationLabel(chosen.id);
+  if (state.view) return conversationLabel(state.view);
   return state.fresh ? "New conversation" : "Home · VicBot decides where this goes";
 }
 
@@ -1778,11 +1806,21 @@ async function retryOutboxItem(id: string, canNavigate: () => boolean = () => tr
 }
 
 // ── conversations ────────────────────────────────────────────────────────
-// A conversation is a root task with everything said about it. Home shows every message, grouped by conversation.
+// A conversation is a root task with everything said about it. Home is the start page; threads open one conversation at a time.
 
 const rootId = (taskId: string) => state.tasks.get(taskId)?.rootId ?? taskId;
+function conversationLabel(id: string): string {
+  const task = state.tasks.get(id);
+  const root = task ? state.tasks.get(task.rootId) ?? task : null;
+  return root ? conversationName(root, getLang()) : getLang() === "zh" ? "会话" : "Conversation";
+}
+
+function displayReferences(text: string): string {
+  return isDevMode() ? text : text.replace(/#?\bt[0-9a-f]{10}\b/gi, (id) => conversationLabel(id.replace(/^#/, "")));
+}
+
 const convOf = (row: ThreadRow): string | null => (row.taskId ? rootId(row.taskId) : null);
-const visible = (t: Task) => !t.meta?.mergedInto;
+const visible = (t: Task) => !t.meta?.mergedInto && !(t.role === "triage" && t.meta.triageDone !== "1");
 const atHome = () => state.view === null && !state.fresh;
 /** Whether a message belongs on screen in the current view. */
 const shows = (row: ThreadRow) => {
@@ -1792,6 +1830,7 @@ const shows = (row: ThreadRow) => {
   if (!conv) return !isWorkEdition();
   const root = state.tasks.get(conv);
   if (!root) return !isWorkEdition();
+  if (root.role === "triage" && root.meta.triageDone !== "1") return false;
   return taskMatchesEdition(root, getEdition(), getActiveProject());
 };
 
@@ -1800,7 +1839,7 @@ function lastTouched(id: string): number {
 }
 
 function sameRelated(a: RelatedConversationView[], b: RelatedConversationView[]): boolean {
-  return a.length === b.length && a.every((x, i) => x.id === b[i]!.id && x.title === b[i]!.title && x.status === b[i]!.status && x.touched === b[i]!.touched && x.score === b[i]!.score && x.reason === b[i]!.reason);
+  return a.length === b.length && a.every((x, i) => x.id === b[i]!.id && x.title === b[i]!.title && x.status === b[i]!.status && x.touched === b[i]!.touched && x.score === b[i]!.score && x.reason === b[i]!.reason && x.hint === b[i]!.hint);
 }
 
 function setRelated(items: RelatedConversationView[]): void {
@@ -1812,10 +1851,9 @@ function setRelated(items: RelatedConversationView[]): void {
 }
 
 function relatedReason(item: RelatedConversationView): string {
-  if (item.reason === "followup") return "recent follow-up";
-  if (item.reason === "quote") return "quoted conversation";
-  if (item.reason === "mention") return "mentioned conversation";
-  return item.score > 0 ? `${Math.max(1, Math.round(item.score * 100))}% topic match` : "related";
+  if (getLang() !== "zh") return item.reason === "quote" ? "Quoted conversation" : "Related topic or file";
+  if (item.reason === "quote") return "引用来自这段会话";
+  return item.hint || "相关主题或文件";
 }
 
 function renderRelated(): void {
@@ -1827,27 +1865,30 @@ function renderRelated(): void {
     els.relatedOptions.replaceChildren();
     return;
   }
-  const many = state.related.length > 1;
-  els.relatedLead.textContent = many ? "Possible conversations" : "Related conversation";
-  els.relatedHint.textContent = many ? "Open one to continue there, or send from Home." : "Open it to continue there, or send from Home.";
+  const zh = getLang() === "zh";
+  els.relatedLead.textContent = zh ? "可能相关的会话" : "Possibly related";
+  els.relatedHint.textContent = zh ? "点选可指定去向。直接发送时由 VicBot 判断。" : "Pick a conversation, or send and let VicBot decide.";
   els.relatedOptions.replaceChildren(
     ...state.related.map((item) => {
       const b = h("button", "related-option");
       b.type = "button";
-      b.title = `Open #${item.id} · ${item.title}. Your Home draft comes with you.`;
-      b.append(h("span", "related-title", item.title || `#${item.id}`), h("span", "related-meta", `#${item.id} · ${relatedReason(item)} · ${ago(item.touched)}`));
-      b.onclick = () => void openRelated(item.id);
+      const label = state.tasks.has(item.id) ? conversationLabel(item.id) : displayReferences(item.title);
+      b.title = label;
+      b.append(h("span", "related-title", label), h("span", "related-meta", `${relatedReason(item)} · ${ago(item.touched)}`));
+      b.onclick = () => {
+        state.sendTarget = item.id;
+        state.relatedDismissedText = els.input.value.trim();
+        renderRelated();
+        updateComposer();
+        scheduleDraftSave();
+        toast(zh ? `将发送到「${label}」` : `Will send to ${label}`);
+      };
       return b;
     }),
   );
 }
 
-async function openRelated(id: string): Promise<void> {
-  if (!(await ensureTaskLoaded(id))) return;
-  openConversation(id, { keepDetail: true, carryDraft: true });
-}
-
-function openConversation(id: string | null, opts: { flash?: boolean; keepDetail?: boolean; fresh?: boolean; carryDraft?: boolean } = {}): void {
+function openConversation(id: string | null, opts: { flash?: boolean; keepDetail?: boolean; fresh?: boolean; carryDraft?: boolean; historyLoaded?: boolean } = {}): void {
   const priorDraftKey = activeDraftKey;
   if (draftOpened) saveDraftNow();
   // The window note belongs to the conversation that was opened from a search hit.
@@ -1866,7 +1907,10 @@ function openConversation(id: string | null, opts: { flash?: boolean; keepDetail
   }
   if (state.contextNote && state.contextNote.conv !== id) state.contextNote = null;
   state.view = id;
+  state.sendTarget = null;
   state.fresh = !id && !!opts.fresh;
+  state.historyOlderId = id ? null : state.threadTruncated ? state.oldestLoadedId : null;
+  state.homeLimit = 40;
   activeDraftKey = draftKey(state.view, state.fresh);
   state.relatedDismissedText = "";
   setRelated([]);
@@ -1896,6 +1940,7 @@ function openConversation(id: string | null, opts: { flash?: boolean; keepDetail
   renderList();
   renderHead();
   renderThread(true);
+  if (id && !opts.historyLoaded) void loadLatestConversation(id);
   updateComposer();
   if (draftReady) restoreDraft(activeDraftKey);
   els.input.focus();
@@ -1937,31 +1982,13 @@ function renderEditionUi(): void {
 
   const projects = collectProjects(state.tasks.values(), getSavedProjects());
   const listItems: HTMLElement[] = [];
-  if (projects.length > 0) {
-    const allLi = h("li", `work-project-item${!activeDir ? " sel" : ""}`);
-    const totalTasks = projects.reduce((sum, p) => sum + p.taskCount, 0);
-    allLi.append(h("span", "wp-name", t("workAllProjects")), h("span", "wp-count", String(totalTasks)));
-    allLi.onclick = () => {
-      setActiveProject("", { save: false });
-      openConversation(null);
-    };
-    listItems.push(allLi);
-  }
   for (const proj of projects) {
     const selected = normalizeDirPath(activeDir) === proj.path;
     const li = h("li", `work-project-item${selected ? " sel" : ""}`);
     li.title = proj.path;
-    li.append(h("span", "wp-name", `📁 ${proj.label}`), h("span", "wp-count", String(proj.taskCount)));
-    if (proj.saved && proj.taskCount === 0) {
-      const rm = h("button", "wp-rm", "×") as HTMLButtonElement;
-      rm.type = "button";
-      rm.title = "Remove saved folder";
-      rm.onclick = (e) => {
-        e.stopPropagation();
-        removeSavedProject(proj.path);
-      };
-      li.append(rm);
-    }
+    const name = h("span", "wp-name");
+    name.append(uiIcon("folder", "wp-icon"), h("span", "wp-label", proj.label));
+    li.append(name, h("span", "wp-count", String(proj.taskCount)));
     li.onclick = () => {
       setActiveProject(proj.path, { save: true });
       els.cwd.value = proj.path;
@@ -1976,7 +2003,7 @@ function renderEditionUi(): void {
     };
     listItems.push(li);
   }
-  if (!listItems.length) listItems.push(h("li", "work-project-empty", t("workNoProjects")));
+  if (!listItems.length) listItems.push(h("li", "work-project-empty", t("workNoProjectsShort")));
   els.workProjectList.replaceChildren(...listItems);
 
   els.workBarNeedTitle.textContent = t("workNeedDirTitle");
@@ -2001,6 +2028,18 @@ function renderList(): void {
   const dev = isDevMode();
   const edition = getEdition();
   const activeDir = getActiveProject();
+  const home = h("li", `new-conv home ${atHome() ? "sel" : ""}`);
+  home.append(uiIcon("home", "nav-icon"), h("span", "t", t("home")));
+  const hostUnread = state.unread.get("") ?? 0;
+  if (hostUnread && edition === "daily") home.append(h("span", "unread", String(hostUnread)));
+  home.title = t("homeTarget");
+  home.onclick = () => openConversation(null);
+  const fresh = h("li", `new-conv ${state.fresh ? "sel" : ""}`);
+  fresh.append(uiIcon("plus", "nav-icon"), h("span", "t", edition === "work" ? t("workNewTask") : t("newConv")));
+  fresh.title = edition === "work" ? t("workPlaceholder") : t("freshPlaceholder");
+  fresh.onclick = startFresh;
+  els.navList.replaceChildren(home, fresh);
+
   const all = [...state.tasks.values()].filter(visible);
   const relatedOrder = new Map(state.related.map((item, index) => [item.id, index]));
   const shown = all.filter(
@@ -2020,17 +2059,7 @@ function renderList(): void {
       if (ai !== undefined || bi !== undefined) return ai === undefined ? 1 : bi === undefined ? -1 : ai - bi;
       return lastTouched(b.id) - lastTouched(a.id);
     });
-  const home = h("li", `new-conv home ${atHome() ? "sel" : ""}`);
-  home.append(h("span", "plus", edition === "work" ? "📁" : "⌂"), h("span", "t", edition === "work" ? (activeDir ? projectLabel(activeDir) : t("editionWork")) : t("home")));
-  const hostUnread = state.unread.get("") ?? 0;
-  if (hostUnread && edition === "daily") home.append(h("span", "unread", String(hostUnread)));
-  home.title = edition === "work" ? (activeDir || t("workNeedDirTitle")) : t("homeTarget");
-  home.onclick = () => openConversation(null);
-  const fresh = h("li", `new-conv ${state.fresh ? "sel" : ""}`);
-  fresh.append(h("span", "plus", "＋"), h("span", "t", edition === "work" ? t("workNewTask") : t("newConv")));
-  fresh.title = edition === "work" ? t("workPlaceholder") : t("freshPlaceholder");
-  fresh.onclick = startFresh;
-  const items: HTMLElement[] = [home, fresh];
+  const items: HTMLElement[] = [];
   const add = (task: Task, depth: number) => {
     const conv = depth === 0;
     const relation = conv ? state.related.find((item) => item.id === task.id) : undefined;
@@ -2054,7 +2083,7 @@ function renderList(): void {
     if (dev && task.shape !== "single") sub.append(h("span", "", task.shape));
     const when = h("span", "when", ago(lastTouched(task.id)));
     const unread = conv ? (state.unread.get(task.id) ?? 0) : 0;
-    li.append(h("span", `dot ${task.status}`), h("span", "t", task.title), unread ? h("span", "unread", String(unread)) : when, sub);
+    li.append(h("span", `dot ${task.status}`), h("span", "t", conv ? conversationLabel(task.id) : displayReferences(task.title)), unread ? h("span", "unread", String(unread)) : when, sub);
     const last = !FINAL.includes(task.status) ? activity.get(rootId(task.id))?.steps.at(-1) : undefined;
     if (last && conv) li.append(h("span", "now", last.text));
     items.push(li);
@@ -2062,14 +2091,14 @@ function renderList(): void {
   };
   let lastBucket: string | null = null;
   for (const task of roots) {
-    const bucket = relatedOrder.has(task.id) ? "related" : timeBucketKey(lastTouched(task.id));
+    const bucket = relatedOrder.has(task.id) ? "related" : "recent";
     if (bucket !== "related" && bucket !== lastBucket) {
-      items.push(h("li", "list-group", t(bucket)));
+      items.push(h("li", "list-group", t("recentConversations")));
       lastBucket = bucket;
     }
     add(task, 0);
   }
-  if (items.length === 2) items.push(h("li", "sub empty", state.filter === "active" ? t("nothingRunning") : edition === "work" ? t("workNoConvs") : t("noConvs")));
+  if (!items.length) items.push(h("li", "sub empty", state.filter === "active" ? t("nothingRunning") : edition === "work" ? t("workNoConvs") : t("noConvs")));
   els.list.replaceChildren(...items);
 }
 
@@ -2108,7 +2137,7 @@ function renderHead(): void {
   const work = isWorkEdition();
   const activeDir = getActiveProject();
   els.headTitle.textContent = task
-    ? task.title
+    ? conversationLabel(task.id)
     : state.fresh
       ? work
         ? t("workNewTask")
@@ -2121,7 +2150,7 @@ function renderHead(): void {
   if (task) {
     els.headSub.textContent = isDevMode()
       ? `#${task.id} · ${statusLabel(task.status)}${task.harness ? ` · ${task.harness}` : ""}`
-      : `${statusLabel(task.status)}${task.route && task.role !== "triage" ? ` · ${routeLabel(task.route)}` : ""}${isWorkTask(task) ? ` · 📁 ${projectLabel(task.cwd)}` : ""}`;
+      : `${statusLabel(task.status)}${task.route && task.role !== "triage" ? ` · ${routeLabel(task.route)}` : ""}${isWorkTask(task) ? ` · ${projectLabel(task.cwd)}` : ""}`;
   } else if (work) {
     els.headSub.textContent = activeDir ? `${activeDir} · ${t("sharedMemory")}` : t("workNeedDirTitle");
   } else {
@@ -2165,8 +2194,8 @@ function cardNode(card: Card): HTMLElement {
     box.append(h("div", "ct", "Needs your answer"));
     box.append(h("div", "cb", card.body));
   } else {
-    box.append(h("div", "ct", card.title));
-    if (card.body && card.kind !== "contradiction") box.append(h("div", "cb", card.body));
+    box.append(h("div", "ct", displayReferences(card.title)));
+    if (card.body && card.kind !== "contradiction") box.append(h("div", "cb", displayReferences(card.body)));
     else if (card.body) box.append(h("div", "cb", card.body.split("\n").slice(0, -1).join("\n")));
   }
   if (card.status !== "open") {
@@ -2200,7 +2229,7 @@ function cardNode(card: Card): HTMLElement {
     row.append(b);
   }
   box.append(row);
-  if (card.kind === "question" || card.kind === "approval") {
+  if (card.kind === "question" || card.kind === "approval" && card.data?.triageLocate !== "1") {
     box.append(h("p", "hint", "Answers are recorded in this conversation and sent to the bot. Do not paste passwords or one-time codes."));
   }
   return box;
@@ -2215,10 +2244,10 @@ async function answer(card: Card, option: string | null, text: string): Promise<
   }
 }
 
-const onTask = (id: string) => {
+const onTask = Object.assign((id: string) => {
   if (state.tasks.has(id) && rootId(id) !== state.view) openConversation(rootId(id));
   void select(id);
-};
+}, { label: (id: string) => isDevMode() ? `#${id}` : conversationLabel(id) });
 
 /** The selected text inside a message, if the person selected part of it. */
 function selectionIn(node: HTMLElement): string {
@@ -2325,7 +2354,8 @@ function renderSearch(view: SearchView): void {
     groups.push(h("h4", "", "Conversations"));
     const ul = h("ul", "search-list");
     for (const c of view.conversations) {
-      ul.append(searchNode(`#${c.id} · ${c.title}`, `${c.status.replace(/_/g, " ")} · updated ${ago(c.updatedAt)}`, c.snippet, () => void openSearchHit(null, c.id, c.latestRowId)));
+      const label = state.tasks.has(c.id) ? conversationLabel(c.id) : c.displayName ?? conversationName({ title: c.title, createdAt: 0 }, getLang());
+      ul.append(searchNode(label, `${statusLabel(c.status)} · ${ago(c.updatedAt)}`, c.snippet, () => void openSearchHit(null, c.id, c.latestRowId)));
     }
     groups.push(ul);
   }
@@ -2353,7 +2383,7 @@ function renderSearch(view: SearchView): void {
     groups.push(h("h4", "", "Messages"));
     const ul = h("ul", "search-list");
     for (const m of view.messages) {
-      const conv = m.conversationId ? `#${m.conversationId}${m.conversationTitle ? ` · ${m.conversationTitle}` : ""}` : "Home";
+      const conv = m.conversationId && state.tasks.has(m.conversationId) ? conversationLabel(m.conversationId) : m.displayName ?? (m.conversationId ? conversationName({ title: m.conversationTitle ?? "", createdAt: 0 }, getLang()) : t("home"));
       ul.append(searchNode(conv, `${m.author === "person" ? "You" : "VicBot"} · ${ago(m.ts)} · message ${m.rowId}`, m.snippet, () => void openSearchHit(m.rowId, m.conversationId)));
     }
     groups.push(ul);
@@ -2430,7 +2460,8 @@ async function loadContextAt(rowId: number, conversationId: string | null): Prom
     hasNewer: ctx.hasNewer,
     newerId: ctx.newerId,
   };
-  openConversation(ctx.conversationId);
+  openConversation(ctx.conversationId, { historyLoaded: true });
+  if (ctx.conversationId) state.historyOlderId = ctx.hasOlder ? ctx.rows[0]?.id ?? null : null;
   requestAnimationFrame(() => jumpTo(rowId, ctx.conversationId));
 }
 
@@ -2493,16 +2524,21 @@ const WHY: Partial<Record<FrameReason, string>> = {
 function frameText(row: ThreadRow): string | null {
   const f = row.frame!;
   const conv = convOf(row);
-  const title = conv ? (state.tasks.get(conv)?.title ?? "") : "";
-  const name = conv ? `#${conv}${title ? ` ${title.length > 36 ? `${title.slice(0, 35)}…` : title}` : ""}` : "";
+  const name = conv ? conversationLabel(conv) : "";
   const alt = f.alt && state.tasks.get(f.alt);
+  if (getLang() === "zh") {
+    if (f.reason === "split") return "已另开会话";
+    if (f.reason === "merged") return `已移到「${name}」`;
+    if (f.decision === "continue") return `已续接「${name}」`;
+    return f.decision === "new" && alt ? `已另开会话，可能与「${conversationLabel(alt.id)}」相关` : null;
+  }
   if (f.reason === "split") return atHome() ? `Split into its own conversation, ${name}` : "Split into its own conversation";
   if (f.reason === "merged") return atHome() ? `Moved to ${name}` : "Moved here";
   const why = WHY[f.reason];
-  if (f.decision === "continue") return why ? (atHome() ? `Went to ${name}: ${why}` : `Continued here: ${why}`) : null;
+  if (f.decision === "continue") return why || f.resume ? `Continued ${name}` : null;
   if (f.decision !== "new") return null;
   if (why) return `New conversation, ${why}`;
-  return f.reason === "new" && alt ? `New conversation. Related to #${f.alt} ${alt.title}?` : null;
+  return f.reason === "new" && alt ? `New conversation. Related to ${conversationLabel(alt.id)}?` : null;
 }
 
 function frameChip(row: ThreadRow): HTMLElement | null {
@@ -2512,7 +2548,21 @@ function frameChip(row: ThreadRow): HTMLElement | null {
   const text = frameText(row);
   if (!text) return null;
   const chip = h("div", "frame");
-  chip.append(h("span", "", `↪ ${text}`));
+  const heading = h("span", "", text);
+  const resume = f.resume;
+  const recap = resume ? h("dl", "resume-card") : null;
+  if (recap && resume) {
+    const zh = getLang() === "zh";
+    for (const [label, value] of [
+      [zh ? "上次结论" : "Last conclusion", resume.conclusion ?? (zh ? "暂无记录" : "None recorded")],
+      [zh ? "待确认事项" : "Pending", resume.pending.join(zh ? "、" : " · ") || (zh ? "暂无记录" : "None recorded")],
+      [zh ? "本轮处理" : "This turn", resume.next],
+    ]) {
+      if (value) recap.append(h("dt", "", label ?? ""), h("dd", "", displayReferences(value)));
+    }
+  }
+  chip.append(heading);
+  if (recap) chip.append(recap);
   const move = (to: string, label: string) => {
     const b = h("button", "small ghost", label);
     b.onclick = async (e) => {
@@ -2529,10 +2579,65 @@ function frameChip(row: ThreadRow): HTMLElement | null {
       }
     };
     chip.append(b);
+    return b;
   };
   if (state.meta?.you.scope !== "notify") {
-    if (f.decision !== "new") move("new", "Make it a new task");
-    if (alt && f.alt !== f.taskId) move(f.alt!, `Move to #${f.alt}`);
+    if (f.decision !== "new") {
+      const split = move("new", getLang() === "zh" ? "另开会话" : "Start a new conversation");
+      split.dataset.reframe = "new";
+      if (f.reason === "followup" || f.reason === "similar" || f.reason === "context") {
+        const other = h("button", "small ghost", getLang() === "zh" ? "改到其他会话" : "Move to another conversation") as HTMLButtonElement;
+        other.type = "button";
+        other.dataset.reframe = "pick";
+        other.onclick = (event) => {
+          event.stopPropagation();
+          const picker = h("div", "frame-picker");
+          picker.setAttribute("role", "dialog");
+          picker.setAttribute("aria-label", getLang() === "zh" ? "选择其他会话" : "Choose another conversation");
+          const choices = [...state.tasks.values()].filter((task) => task.id === task.rootId && !task.meta.mergedInto && task.status !== "cancelled" && task.id !== f.taskId).sort((left, right) => lastTouched(right.id) - lastTouched(left.id));
+          const input = h("input") as HTMLInputElement;
+          input.type = "search";
+          input.placeholder = getLang() === "zh" ? "搜索会话标题或目标" : "Search conversation titles or goals";
+          input.setAttribute("aria-label", input.placeholder);
+          const options = h("div", "frame-picker-options");
+          const renderChoices = () => {
+            const query = input.value.trim().toLowerCase();
+            const matches = choices.filter((task) => !query || `${task.title}\n${task.goal}`.toLowerCase().includes(query));
+            options.replaceChildren(...(matches.length ? matches.slice(0, 30).map((task) => {
+              const option = h("button", "frame-picker-option") as HTMLButtonElement;
+              option.type = "button";
+              option.textContent = conversationLabel(task.id);
+              option.onclick = () => {
+                picker.remove();
+                void (async () => {
+                  try {
+                    const result = await send<{ row?: ThreadRow }>({ type: "reframe", rowId: row.id, to: task.id });
+                    if (result.row) {
+                      state.rows.set(result.row.id, result.row);
+                      if (atHome()) renderThread();
+                      landed(convOf(result.row));
+                    }
+                  } catch (err) {
+                    toast((err as Error).message);
+                  }
+                })();
+              };
+              return option;
+            }) : [h("p", "hint", getLang() === "zh" ? "没有匹配的会话。" : "No matching conversation.")]));
+          };
+          input.oninput = renderChoices;
+          const close = h("button", "small ghost", getLang() === "zh" ? "关闭" : "Close") as HTMLButtonElement;
+          close.type = "button";
+          close.onclick = () => picker.remove();
+          picker.append(input, options, close);
+          renderChoices();
+          chip.replaceChildren(heading, ...(recap ? [recap] : []), picker, other, split);
+          input.focus();
+        };
+        chip.append(other);
+      }
+    }
+    if (alt && f.alt !== f.taskId) move(alt.id, `${getLang() === "zh" ? "移到" : "Move to "}${conversationLabel(alt.id)}`);
   }
   return chip;
 }
@@ -2654,6 +2759,314 @@ function viewRows(): ThreadRow[] {
   return [...state.rows.values()].filter((r) => r.delivery !== "suppressed" && shows(r)).sort((a, b) => a.id - b.id);
 }
 
+interface RenderedThreadEntry {
+  row: ThreadRow;
+  node: HTMLElement;
+}
+
+type ThreadRenderEntry = RenderedThreadEntry | { tag: string; node: HTMLElement } | { note: string };
+
+const threadNodes = new Map<number, HTMLElement>();
+let threadRenderEntries: ThreadRenderEntry[] = [];
+let threadLeading: HTMLElement[] = [];
+let threadTrailing: HTMLElement[] = [];
+const THREAD_PAGE_SIZE = 40;
+const olderMore = h("li", "load-more");
+const olderMoreButton = h("button", "small ghost") as HTMLButtonElement;
+olderMoreButton.type = "button";
+olderMoreButton.onclick = () => void showOlderThread();
+olderMore.append(olderMoreButton);
+
+let viewAnimation = 0;
+let renderedViewKey = "";
+
+function currentViewKey(): string {
+  return `${getLang()}:${isDevMode() ? 1 : 0}:${getEdition()}:${getActiveProject()}:${state.view ?? ""}:${state.fresh ? 1 : 0}`;
+}
+
+function animateView(view: HTMLElement): void {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const animation = ++viewAnimation;
+  view.classList.remove("view-enter");
+  void view.offsetWidth;
+  view.classList.add("view-enter");
+  window.setTimeout(() => {
+    if (viewAnimation === animation) view.classList.remove("view-enter");
+  }, 360);
+}
+
+function renderedRowNode(row: ThreadRow): HTMLElement | null {
+  let node = threadNodes.get(row.id) ?? null;
+  if (!node) {
+    node = threadNode(row);
+    if (node) threadNodes.set(row.id, node);
+  }
+  return node;
+}
+
+function renderedThreadEntries(rows: ThreadRow[], taskView: Task | null, pending: Activity[], after: Map<number, Activity>): ThreadRenderEntry[] {
+  const entries: ThreadRenderEntry[] = [];
+  let lastTagEntry: string | null = null;
+  if (taskView && !rows.some((row) => row.author === "person")) {
+    const li = h("li", "person");
+    li.append(h("div", "p-text", taskView.goal));
+    entries.push({ node: li, row: { id: -1 } as ThreadRow });
+  }
+  for (const row of rows) {
+    const conv = convOf(row);
+    if (atHome() && conv && conv !== lastTagEntry) {
+      const tag = convTag(conv);
+      entries.push({ tag: conv, node: tag });
+    }
+    lastTagEntry = conv;
+    const note = state.contextNote;
+    const mine = !atHome() && note && note.conv === state.view ? note : null;
+    if (mine && row.id === mine.firstId && mine.hasOlder && typeof mine.olderId === "number" && !state.rows.has(mine.olderId)) {
+      entries.push({ note: "… older messages in this conversation are not loaded." });
+    }
+    const node = renderedRowNode(row);
+    if (node) entries.push({ row, node });
+    const a = after.get(row.id);
+    if (a) entries.push({ row, node: a.el });
+    if (mine && row.id === mine.lastId && mine.hasNewer && typeof mine.newerId === "number" && !state.rows.has(mine.newerId)) {
+      entries.push({ note: "… messages between this window and the newest loaded ones are not loaded; the latest appear below." });
+    }
+  }
+  for (const a of pending) {
+    if (!taskView) {
+      entries.push({ row: { id: -1 } as ThreadRow, node: a.el });
+      continue;
+    }
+    const anchor = anchorOf(rows).anchor;
+    const at = anchor === undefined ? entries.length : entries.findIndex((entry) => "row" in entry && entry.row.id === anchor) + 1;
+    entries.splice(at < 0 ? entries.length : at, 0, { row: { id: -1 } as ThreadRow, node: a.el });
+  }
+  return entries;
+}
+
+function threadEntryNode(entry: ThreadRenderEntry): HTMLElement {
+  if ("tag" in entry) return entry.node;
+  if ("note" in entry) return h("li", "context-note", entry.note);
+  return entry.node;
+}
+
+function sameRow(a: ThreadRow, b: ThreadRow): boolean {
+  return a.text === b.text && a.ts === b.ts && a.author === b.author && a.kind === b.kind && a.delivery === b.delivery && a.taskId === b.taskId && a.cardId === b.cardId && a.pointer === b.pointer && JSON.stringify(a.quote) === JSON.stringify(b.quote) && JSON.stringify(a.frame) === JSON.stringify(b.frame) && JSON.stringify(a.attachments) === JSON.stringify(b.attachments);
+}
+
+function sameEntry(a: ThreadRenderEntry, b: ThreadRenderEntry): boolean {
+  if ("note" in a || "note" in b) return "note" in a && "note" in b && a.note === b.note;
+  if ("tag" in a || "tag" in b) return "tag" in a && "tag" in b && a.tag === b.tag;
+  if (a.row.id <= 0 || b.row.id <= 0) return a.node === b.node;
+  return a.row.id === b.row.id && sameRow(a.row, b.row) && a.node === b.node;
+}
+
+function currentThreadKey(): string {
+  const task = state.view ? state.tasks.get(state.view) : null;
+  return `${getLang()}:${isDevMode() ? 1 : 0}:${state.view ?? ""}:${state.fresh ? 1 : 0}:${state.sending ? 1 : 0}:${task?.goal ?? ""}:${state.contextNote ? `${state.contextNote.firstId}/${state.contextNote.lastId}/${state.contextNote.hasOlder}/${state.contextNote.hasNewer}` : ""}`;
+}
+
+function refreshRenderedThreadRow(row: ThreadRow): void {
+  const node = threadNodes.get(row.id);
+  if (!node) return;
+  const entry = threadRenderEntries.find((item) => "row" in item && item.row.id === row.id);
+  if (entry && "row" in entry && sameRow(entry.row, row)) return;
+  const updated = threadNode(row);
+  if (!updated) return;
+  threadNodes.set(row.id, updated);
+  node.replaceWith(updated);
+  if (entry && "row" in entry) entry.node = updated;
+}
+
+function hiddenOlderRows(): number {
+  return atHome() ? Math.max(0, viewRows().filter((row) => !isRedundantStartedRow(row)).length - state.homeLimit) : 0;
+}
+
+function updateOlderMore(hidden: number): void {
+  const available = hidden > 0 || state.historyOlderId !== null;
+  olderMore.hidden = !available;
+  olderMoreButton.disabled = state.historyBusy || !available;
+  olderMoreButton.textContent = t("showOlder", { n: hidden || THREAD_PAGE_SIZE });
+  olderMoreButton.setAttribute("aria-busy", String(state.historyBusy));
+}
+
+function mergeThreadPage(page: ThreadPageView): void {
+  for (const task of page.tasks) {
+    const have = state.tasks.get(task.id);
+    if (!have || task.updatedAt >= have.updatedAt) state.tasks.set(task.id, task);
+  }
+  for (const row of page.rows) {
+    state.rows.set(row.id, row);
+    state.lastThread = Math.max(state.lastThread, row.id);
+    const conv = convOf(row);
+    if (conv) state.touched.set(conv, Math.max(state.touched.get(conv) ?? 0, row.ts));
+  }
+}
+
+/** A conversation outside the initial feed opens on its newest page, not an empty shell. */
+async function loadLatestConversation(id: string): Promise<void> {
+  try {
+    const page = await api<ThreadPageView>(`/v1/thread/page?before=${THREAD_PAGE_SIZE}&conversation=${encodeURIComponent(id)}`);
+    if (state.view !== id) return;
+    mergeThreadPage(page);
+    const loaded = viewRows().filter((row) => convOf(row) === id);
+    state.historyOlderId = page.hasOlder ? loaded[0]?.id ?? null : null;
+    renderThread(false);
+  } catch (err) {
+    if (state.view === id) toast(`${t("settingsRequestFailed")} ${(err as Error).message}`);
+  }
+}
+
+/** Reveal locally held rows first; only then ask the daemon for another bounded page. */
+async function showOlderThread(): Promise<void> {
+  if (state.historyBusy) return;
+  const hidden = hiddenOlderRows();
+  if (!hidden && state.historyOlderId === null) return;
+  const view = state.view;
+  const fresh = state.fresh;
+  const cursor = state.historyOlderId;
+  state.historyBusy = true;
+  updateOlderMore(hidden);
+  try {
+    if (hidden) {
+      state.homeLimit += Math.min(THREAD_PAGE_SIZE, hidden);
+    } else if (cursor !== null) {
+      const page = await api<ThreadPageView>(`/v1/thread/page?before=${THREAD_PAGE_SIZE}&anchor=${cursor}${view ? `&conversation=${encodeURIComponent(view)}` : ""}`);
+      if (view !== state.view || fresh !== state.fresh) return;
+      mergeThreadPage(page);
+      state.historyOlderId = page.hasOlder ? page.olderId : null;
+      if (atHome()) state.homeLimit += page.rows.length || THREAD_PAGE_SIZE;
+    }
+    renderThread(false);
+  } catch (err) {
+    toast(`${t("settingsRequestFailed")} ${(err as Error).message}`);
+  } finally {
+    state.historyBusy = false;
+    updateOlderMore(hiddenOlderRows());
+  }
+}
+
+/** Prepend a pure older-page expansion without touching any existing message node. */
+function prependThreadEntries(entries: ThreadRenderEntry[], stick: boolean): boolean {
+  const oldFirst = threadRenderEntries.find((entry) => "row" in entry);
+  if (!oldFirst || "note" in oldFirst) return false;
+  const oldFirstIndex = threadRenderEntries.indexOf(oldFirst);
+  const at = entries.findIndex((entry) => sameEntry(entry, oldFirst));
+  if (at < 0 || entries.length - at !== threadRenderEntries.length) return false;
+  for (let i = 0; i < threadRenderEntries.length; i++) {
+    if (!sameEntry(threadRenderEntries[i]!, entries[at + i]!)) {
+      return false;
+    }
+  }
+  const previous = oldFirstIndex > 0 ? threadRenderEntries[oldFirstIndex - 1] : undefined;
+  const incoming = at > 0 ? entries[at - 1] : undefined;
+  const sharedBoundary = previous && "tag" in previous && incoming && "tag" in incoming && previous.tag === incoming.tag;
+  const count = sharedBoundary ? at - 1 : at;
+  const before = sharedBoundary && previous && "tag" in previous ? previous.node : oldFirst.node;
+  const top = oldFirst.node.getBoundingClientRect().top;
+  const fragment = document.createDocumentFragment();
+  for (const entry of entries.slice(0, count)) fragment.append(threadEntryNode(entry));
+  before.before(fragment);
+  threadRenderEntries = [...entries.slice(0, count), ...threadRenderEntries];
+  if (!stick) els.thread.scrollTop += oldFirst.node.getBoundingClientRect().top - top;
+  return true;
+}
+
+/** Reconcile only changed rows. Existing Markdown, disclosures and activity cards stay intact. */
+function reconcileThread(entries: ThreadRenderEntry[], rebuild: boolean): void {
+  if (rebuild) {
+    els.thread.replaceChildren(...threadLeading, ...entries.map(threadEntryNode), ...threadTrailing);
+    threadRenderEntries = entries;
+    return;
+  }
+  const old = threadRenderEntries;
+  let prefix = 0;
+  while (prefix < old.length && prefix < entries.length) {
+    const a = old[prefix]!;
+    const b = entries[prefix]!;
+    if ("row" in a && "row" in b && a.row.id === b.row.id && sameRow(a.row, b.row)) {
+      if (a.node !== b.node) {
+        const current = els.thread.children[prefix];
+        if (current) current.replaceWith(b.node);
+      }
+      prefix++;
+      continue;
+    }
+    if ("tag" in a && "tag" in b && a.tag === b.tag) {
+      refreshConvTag(a.node, a.tag);
+      b.node = a.node;
+      prefix++;
+      continue;
+    }
+    if ("note" in a && "note" in b && a.note === b.note) {
+      prefix++;
+      continue;
+    }
+    break;
+  }
+  if (prefix === old.length && prefix === entries.length) {
+    for (const node of threadLeading) if (!node.isConnected) els.thread.prepend(node);
+    for (const node of threadTrailing) if (!node.isConnected) els.thread.append(node);
+    return;
+  }
+  let oldEnd = old.length;
+  let newEnd = entries.length;
+  while (oldEnd > prefix && newEnd > prefix) {
+    const a = old[oldEnd - 1]!;
+    const b = entries[newEnd - 1]!;
+    if ("row" in a && "row" in b && a.row.id === b.row.id && sameRow(a.row, b.row)) {
+      oldEnd--;
+      newEnd--;
+      continue;
+    }
+    if ("tag" in a && "tag" in b && a.tag === b.tag) {
+      refreshConvTag(a.node, a.tag);
+      b.node = a.node;
+      oldEnd--;
+      newEnd--;
+      continue;
+    }
+    if ("note" in a && "note" in b && a.note === b.note) {
+      oldEnd--;
+      newEnd--;
+      continue;
+    }
+    break;
+  }
+  const focus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const focusedRow = focus?.closest<HTMLElement>("[data-row]")?.dataset.row;
+  const focusedId = focus?.id;
+  const focusedCard = focus?.closest<HTMLElement>("[data-card-row]")?.dataset.cardRow;
+  const firstEntry = old[0];
+  const firstNode = firstEntry && !("note" in firstEntry) ? firstEntry.node : null;
+  const firstTop = firstNode?.getBoundingClientRect().top;
+  const selection = window.getSelection();
+  const ranges = selection && !selection.isCollapsed && focus ? [...Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i).cloneRange())] : [];
+  const fragment = document.createDocumentFragment();
+  for (let i = prefix; i < newEnd; i++) fragment.append(threadEntryNode(entries[i]!));
+  const children = [...els.thread.children];
+  const retainedEntry = old[oldEnd];
+  const retainedNext = retainedEntry && !("note" in retainedEntry) ? retainedEntry.node : null;
+  const offset = threadLeading.length;
+  for (let i = prefix; i < oldEnd; i++) children[offset + i]?.remove();
+  const before = retainedNext?.isConnected ? retainedNext : threadTrailing.find((node) => node.isConnected) ?? null;
+  if (before) els.thread.insertBefore(fragment, before);
+  else els.thread.append(fragment);
+  if (focus && (focusedId || focusedCard) && !focus.isConnected) {
+    const target = focusedId ? document.getElementById(focusedId) : focusedCard ? els.thread.querySelector<HTMLElement>(`[data-card-row="${focusedCard}"] button, [data-card-row="${focusedCard}"] input, [data-card-row="${focusedCard}"] select`) : null;
+    target?.focus({ preventScroll: true });
+  }
+  if (firstTop !== undefined && firstNode?.isConnected) {
+    const moved = firstNode.getBoundingClientRect().top - firstTop;
+    if (moved) els.thread.scrollTop += moved;
+  }
+  selection?.removeAllRanges();
+  for (const range of ranges) selection?.addRange(range);
+  threadRenderEntries = entries;
+  for (const node of threadLeading) if (!node.isConnected) els.thread.prepend(node);
+  for (const node of threadTrailing) if (!node.isConnected) els.thread.append(node);
+}
+
 /** The row a conversation's progress card follows: the "Started #…" reply to its current turn, or the turn itself. */
 function anchorOf(rows: ThreadRow[]): { turn: ThreadRow | null; anchor: number | undefined } {
   const turn = turnStart(rows);
@@ -2664,15 +3077,22 @@ function anchorOf(rows: ThreadRow[]): { turn: ThreadRow | null; anchor: number |
 
 /** Home's label above a run of messages from one conversation; a click opens it. */
 function convTag(id: string): HTMLElement {
-  const t = state.tasks.get(id);
   const li = h("li", "conv-tag");
   li.dataset.conv = id;
-  const b = h("button", "ghost small");
-  b.append(h("span", `dot ${t?.status ?? ""}`), h("span", "", `#${id}${t ? ` · ${t.title}` : ""}`));
-  b.title = "Open this conversation";
-  b.onclick = () => openConversation(id);
-  li.append(b);
+  const button = h("button", "ghost small") as HTMLButtonElement;
+  button.type = "button";
+  button.title = "Open this conversation";
+  button.onclick = () => openConversation(id);
+  li.append(button);
+  refreshConvTag(li, id);
   return li;
+}
+
+function refreshConvTag(node: HTMLElement, id: string): void {
+  const task = state.tasks.get(id);
+  const button = node.querySelector<HTMLButtonElement>("button");
+  if (!button) return;
+  button.replaceChildren(h("span", `dot ${task?.status ?? ""}`), h("span", "", conversationLabel(id)));
 }
 
 /** The conversation of the last message on screen in Home, so a live message knows whether it needs a label. */
@@ -2701,12 +3121,104 @@ function welcomeNode(): HTMLElement {
   const startRow = h("div", "welcome-starts");
   startRow.append(...buttons);
   li.append(
-    h("span", "welcome-mark", work ? "📁" : "V"),
+    uiIcon(work ? "folder" : "brand", "welcome-mark"),
     h("h2", "welcome-title", work ? t("workWelcomeTitle") : t("welcomeTitle")),
     h("p", "welcome-sub", work ? t("workWelcomeSub") : isDevMode() ? t("welcomeSubDev") : t("welcomeSubSimple")),
     startRow,
   );
   return li;
+}
+
+function conversationPreview(task: Task): string {
+  const latest = viewRows()
+    .filter((row) => convOf(row) === task.id && (row.author === "host" || !task.result))
+    .at(-1);
+  if (latest?.kind === "status") {
+    const step = activity.get(task.id)?.steps.at(-1)?.text ?? activity.get(task.id)?.steps.at(-1)?.chinese;
+    if (step) return step;
+  }
+  const text = latest?.text ?? task.result ?? task.goal;
+  return displayReferences(text
+    .replace(/^[^\n]*#[tt][0-9a-f]{10}[^\n]*\n?/, "")
+    .replace(/```[\s\S]*?```/g, " [code] ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[#*_`>]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim());
+}
+
+function homeTaskRow(task: Task, kind: "active" | "attention" | "recent"): HTMLButtonElement {
+  const attention = kind === "attention";
+  const running = ["working", "verifying", "queued"].includes(task.status);
+  const button = h("button", `home-task-row ${kind}`) as HTMLButtonElement;
+  button.type = "button";
+  button.dataset.task = task.id;
+  button.setAttribute("aria-label", `${t("homeContinue")} ${conversationLabel(task.id)}`);
+  const main = h("span", "home-task-main");
+  const heading = h("span", "home-task-heading");
+  heading.append(h("span", `dot ${task.status}`), h("strong", "", conversationLabel(task.id)));
+  const preview = conversationPreview(task);
+  if (preview && (kind === "recent" || running || attention)) main.append(heading, h("span", "home-task-preview", preview));
+  else main.append(heading);
+  const side = h("span", "home-task-side");
+  side.append(h("time", "", ago(lastTouched(task.id))), h("span", "home-task-open", t("homeContinue")));
+  button.append(main, side);
+  button.title = task.goal;
+  button.onclick = () => openConversation(task.id);
+  return button;
+}
+
+function homeSection(title: string, count: number | null, rows: HTMLElement[], empty: string): HTMLElement {
+  const section = h("section", "home-section");
+  const head = h("div", "home-section-head");
+  const heading = h("h3");
+  heading.append(document.createTextNode(title));
+  if (count !== null) heading.append(h("span", "home-count", String(count)));
+  head.append(heading);
+  if (rows.length) {
+    const list = h("div", "home-task-list");
+    list.append(...rows);
+    section.append(head, list);
+  } else {
+    section.append(head, h("p", "home-empty", empty));
+  }
+  return section;
+}
+
+function homeDashboardNode(): HTMLElement {
+  const page = h("li", "host home-dashboard");
+  const inner = h("div", "home-canvas");
+  const intro = h("header", "home-intro");
+  intro.append(
+    h("div", "home-kicker", t("homeKicker")),
+    h("h2", "welcome-title", t("welcomeTitle")),
+    h("p", "welcome-sub", isWorkEdition() ? t("workWelcomeSub") : t("welcomeSubSimple")),
+  );
+  const tasks = [...state.tasks.values()]
+    .filter((task) => visible(task) && (!task.parentId || !state.tasks.has(task.parentId)) && taskMatchesEdition(task, getEdition(), getActiveProject()))
+    .sort((a, b) => lastTouched(b.id) - lastTouched(a.id));
+  const active = tasks.filter((task) => !FINAL.includes(task.status));
+  const attention = active.filter((task) => ["waiting_input", "waiting_approval", "needs_route", "blocked"].includes(task.status));
+  const recent = tasks.filter((task) => FINAL.includes(task.status)).slice(0, 5);
+  inner.append(intro);
+  const locating = [...state.cards.values()].filter((card) => card.status === "open" && card.data?.triageLocate === "1");
+  const pendingLocate = [...state.tasks.values()].some((task) => task.role === "triage" && task.meta.triageLocating === "1");
+  if (locating.length) {
+    const panel = h("section", "home-locating");
+    panel.append(h("h3", "", getLang() === "zh" ? "正在定位会话" : "Locating the conversation"), h("p", "hint", getLang() === "zh" ? "消息还没有归入新会话。请选择续接原会话，或另开会话并引用旧资料。" : "Your message has not started a new conversation yet. Choose an earlier conversation or start a new one that cites the old material."));
+    panel.append(...locating.map(cardNode));
+    inner.append(panel);
+  } else if (pendingLocate || [...state.tasks.values()].some((task) => task.role === "triage" && task.meta.triageDone !== "1" && task.meta.triageAllowFrame === "1" && !FINAL.includes(task.status))) {
+    const panel = h("section", "home-locating");
+    panel.append(h("h3", "", getLang() === "zh" ? "正在定位会话…" : "Locating the conversation…"), h("p", "hint", getLang() === "zh" ? "VicBot 正在核对旧会话的目标、讨论对象和待续步骤；确认前不会另建会话。" : "VicBot is checking earlier goals, current topics and pending steps. It will not create a new conversation before deciding."));
+    inner.append(panel);
+  }
+  if (attention.length) inner.append(homeSection(t("homeNeedsYou"), attention.length, attention.map((task) => homeTaskRow(task, "attention")), t("homeNoAttention")));
+  if (active.length) inner.append(homeSection(t("homeActive"), Math.min(active.length, 4), active.slice(0, 4).map((task) => homeTaskRow(task, "active")), t("homeNoActive")));
+  if (recent.length) inner.append(homeSection(t("recentConversations"), null, recent.map((task) => homeTaskRow(task, "recent")), t("noConvs")));
+  if (!attention.length && !active.length && !recent.length) inner.append(homeSection(t("recentConversations"), null, [], t("noConvs")));
+  page.append(inner);
+  return page;
 }
 
 /** Hide redundant `Started #t...` status chatter once that task has finished and delivered its report. */
@@ -2718,80 +3230,82 @@ function isRedundantStartedRow(row: ThreadRow): boolean {
 }
 
 function renderThread(toBottom = false): void {
+  if (atHome()) {
+    const wasDashboard = els.thread.classList.contains("home-view");
+    const stick = toBottom || (wasDashboard && els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 200);
+    const key = currentThreadKey();
+    const switching = currentViewKey() !== renderedViewKey;
+    threadNodes.clear();
+    threadRenderEntries = [];
+    threadLeading = [];
+    threadTrailing = [];
+    const dashboard = homeDashboardNode();
+    const trailing: HTMLElement[] = [];
+    if (state.sending) trailing.push(sendingNode());
+    if (draftNotices.length) trailing.push(...draftNotices.splice(0).map((notice) => h("li", "host status draft-notice", notice)));
+    threadTrailing = trailing;
+    els.thread.classList.add("home-view");
+    const existing = els.thread.querySelector<HTMLElement>(":scope > .home-dashboard");
+    if (existing) existing.replaceWith(dashboard);
+    else els.thread.replaceChildren(dashboard, ...trailing);
+    for (const node of threadTrailing) if (!node.isConnected) els.thread.append(node);
+    threadIndexUi.refresh();
+    if (stick) els.thread.scrollTop = els.thread.scrollHeight;
+    state.threadKey = key;
+    renderedViewKey = currentViewKey();
+    if (switching) animateView(els.thread);
+    return;
+  }
+  els.thread.classList.remove("home-view");
   const stick = toBottom || els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 200;
+  const key = currentThreadKey();
+  const rebuild = key !== state.threadKey;
+  const switching = currentViewKey() !== renderedViewKey;
   const allRows = viewRows().filter((r) => !isRedundantStartedRow(r));
-  const hiddenCount = atHome() && allRows.length > state.homeLimit ? allRows.length - state.homeLimit : 0;
+  if (rebuild) {
+    threadNodes.clear();
+    threadRenderEntries = [];
+    threadLeading = [];
+    threadTrailing = [];
+  }
+  const hiddenCount = hiddenOlderRows();
   const rows = hiddenCount > 0 ? allRows.slice(hiddenCount) : allRows;
-  const nodes: HTMLElement[] = [];
-  if (hiddenCount > 0) {
-    const moreLi = h("li", "load-more");
-    const moreBtn = h("button", "small ghost", t("showOlder", { n: hiddenCount })) as HTMLButtonElement;
-    moreBtn.type = "button";
-    moreBtn.onclick = () => {
-      const prevHeight = els.thread.scrollHeight;
-      const prevTop = els.thread.scrollTop;
-      state.homeLimit += 60;
-      renderThread(false);
-      els.thread.scrollTop = prevTop + (els.thread.scrollHeight - prevHeight);
-    };
-    moreLi.append(moreBtn);
-    nodes.push(moreLi);
-  }
-  const taskView = state.view ? state.tasks.get(state.view) : null;
-  if (taskView && !rows.some((r) => r.author === "person")) {
-    const li = h("li", "person");
-    li.append(h("div", "p-text", taskView.goal));
-    nodes.push(li);
-  }
+  const taskView = state.view ? state.tasks.get(state.view) ?? null : null;
   const live: { a: Activity; turn: ThreadRow | null }[] = [];
   const after = new Map<number, Activity>();
   const pending: Activity[] = [];
-  const place = (conv: Task, own: ThreadRow[]) => {
+  const place = (conv: Task) => {
     const a = ensureActivity(conv);
-    const { turn, anchor } = anchorOf(own);
+    const { turn, anchor } = anchorOf(rows.filter((row) => convOf(row) === conv.id));
     live.push({ a, turn });
     if (anchor !== undefined) after.set(anchor, a);
     else pending.push(a);
   };
-  if (taskView) place(taskView, rows);
-  else if (atHome())
-    for (const c of state.tasks.values()) {
-      const pending = activity.get(c.id)?.pendingAt ?? 0;
-      if (c.rootId !== c.id || !visible(c) || (FINAL.includes(c.status) && !pending)) continue;
-      place(c, rows.filter((r) => convOf(r) === c.id));
-    }
-  lastTag = null;
-  for (const row of rows) {
-    const conv = convOf(row);
-    if (atHome() && conv && conv !== lastTag) nodes.push(convTag(conv));
-    if (atHome()) lastTag = conv;
-    const note = state.contextNote;
-    const mine = !atHome() && note && note.conv === state.view ? note : null;
-    // Only a known adjacent id can prove a gap. A daemon that omits it (or a malformed response)
-    // must not make the shell claim messages are missing.
-    if (mine && row.id === mine.firstId && mine.hasOlder && typeof mine.olderId === "number" && !state.rows.has(mine.olderId)) {
-      nodes.push(h("li", "context-note", "… older messages in this conversation are not loaded."));
-    }
-    const n = threadNode(row);
-    if (n) nodes.push(n);
-    const a = after.get(row.id);
-    if (a) nodes.push(a.el);
-    if (mine && row.id === mine.lastId && mine.hasNewer && typeof mine.newerId === "number" && !state.rows.has(mine.newerId)) {
-      nodes.push(h("li", "context-note", "… messages between this window and the newest loaded ones are not loaded; the latest appear below."));
-    }
-  }
-  if (taskView) nodes.splice(Math.min(1, nodes.length), 0, ...pending.map((a) => a.el));
-  else nodes.push(...pending.map((a) => a.el));
-  if (state.sending) nodes.push(sendingNode());
-  if (atHome() && !rows.length) nodes.push(welcomeNode());
-  if (state.fresh) nodes.push(welcomeNode());
-  els.thread.replaceChildren(...nodes);
+  if (taskView) place(taskView);
+  const entries = renderedThreadEntries(rows, taskView, pending, after);
+  updateOlderMore(hiddenCount);
+  threadLeading = [olderMore];
+  const trailing: HTMLElement[] = [];
+  if (state.sending) trailing.push(sendingNode());
+  if (draftNotices.length) trailing.push(...draftNotices.splice(0).map((notice) => h("li", "host status draft-notice", notice)));
+  if (state.fresh) trailing.push(welcomeNode());
+  if (!rebuild) for (const node of threadTrailing) if (!trailing.includes(node)) node.remove();
+  threadTrailing = trailing;
+  state.threadKey = key;
+  renderedViewKey = currentViewKey();
+  const prepended = !rebuild && prependThreadEntries(entries, stick);
+  if (!prepended) reconcileThread(entries, rebuild);
+  else updateOlderMore(hiddenCount);
+  const lastTagEntry = [...entries].reverse().find((entry) => "row" in entry && entry.row.id > 0);
+  lastTag = lastTagEntry && "row" in lastTagEntry ? convOf(lastTagEntry.row) : null;
   for (const { a, turn } of live) {
     a.turnAt = turn?.ts ?? 0;
+    if (!a.el.isConnected) continue;
     renderActivity(a);
   }
   if (stick) els.thread.scrollTop = els.thread.scrollHeight;
   threadIndexUi.refresh();
+  if (switching) animateView(els.thread);
 }
 
 /** A 2xx body must look like a real thread row before we treat the send as resolved. */
@@ -2844,6 +3358,12 @@ function addThread(row: ThreadRow, toBottom = false): void {
   state.rows.set(row.id, row);
   state.lastThread = Math.max(state.lastThread, row.id);
   const conv = convOf(row);
+  if (atHome()) {
+    if (conv) state.touched.set(conv, Math.max(state.touched.get(conv) ?? 0, row.ts));
+    renderThread();
+    renderListSoon();
+    return;
+  }
   if (conv && row.author === "host" && (row.kind === "report" || row.kind === "say" || row.kind === "card")) {
     const a = activity.get(conv);
     if (a && row.id >= a.pendingAfterRow) {
@@ -2851,7 +3371,10 @@ function addThread(row: ThreadRow, toBottom = false): void {
     }
   }
   if (conv) state.touched.set(conv, Math.max(state.touched.get(conv) ?? 0, row.ts));
-  if (known) return renderThread(toBottom);
+  if (known) {
+    refreshRenderedThreadRow(row);
+    return;
+  }
   if (!shows(row)) {
     if (row.author === "host" && row.delivery !== "suppressed" && (row.kind === "report" || row.kind === "card" || row.kind === "say")) state.unread.set(conv ?? "", (state.unread.get(conv ?? "") ?? 0) + 1);
     renderListSoon();
@@ -2862,6 +3385,7 @@ function addThread(row: ThreadRow, toBottom = false): void {
   if (row.author === "host" && row.kind === "status" && /^Started #/.test(row.text)) return renderThread();
   const node = threadNode(row);
   if (!node) return;
+  threadNodes.set(row.id, node);
   if (atHome() && conv && conv !== lastTag) els.thread.append(convTag(conv));
   if (atHome()) lastTag = conv;
   els.thread.append(node);
@@ -2879,6 +3403,7 @@ function upsertCard(card: Card): void {
     else state.detail.cards.unshift(card);
     renderDetailCards();
   }
+  if (card.data?.triageLocate === "1" || card.data?.triageConfirm === "1") renderThread();
 }
 
 // ── live progress ────────────────────────────────────────────────────────
@@ -2887,6 +3412,9 @@ interface Activity {
   taskId: string;
   el: HTMLElement;
   steps: (Step & { chinese: string | null; child: boolean; ts: number })[];
+  renderedSteps: number;
+  rendered: boolean;
+  renderedTurnAt: number;
   lastAt: number;
   /** When the current turn started; only its steps are shown. */
   turnAt: number;
@@ -2937,7 +3465,7 @@ const FINISHED_PHASE: Partial<Record<Task["status"], string>> = {
 function ensureActivity(t: Task): Activity {
   let a = activity.get(t.id);
   if (!a) {
-    a = { taskId: t.id, el: h("li", "activity"), steps: [], lastAt: t.updatedAt, turnAt: 0, pendingAt: 0, pendingAfterRow: 0, pendingFromUpdatedAt: 0, loaded: false };
+    a = { taskId: t.id, el: h("li", "activity"), steps: [], renderedSteps: 0, rendered: false, renderedTurnAt: 0, lastAt: t.updatedAt, turnAt: 0, pendingAt: 0, pendingAfterRow: 0, pendingFromUpdatedAt: 0, loaded: false };
     activity.set(t.id, a);
     void loadActivity(a);
   }
@@ -2981,6 +3509,7 @@ function track(taskId: string, se: StoredEvent): void {
 function renderActivity(a: Activity): void {
   const task = state.tasks.get(a.taskId);
   if (!task) return;
+  const previousSteps = a.renderedTurnAt === a.turnAt ? a.renderedSteps : 0;
   const final = FINAL.includes(task.status);
   // A waiting root is still working while a child runs. A just-accepted message also stays live
   // until the task stream confirms it, so a delayed event cannot make the phone look idle.
@@ -3000,11 +3529,17 @@ function renderActivity(a: Activity): void {
   if (!busy && ((final && !steps.length && a.loaded) || task.status === "needs_route" || (task.status === "waiting_input" && !steps.length))) {
     a.el.className = "activity none";
     a.el.replaceChildren();
+    a.rendered = false;
+    a.renderedSteps = 0;
+    a.renderedTurnAt = 0;
     return;
   }
   a.el.className = `activity ${busy ? "live" : `ended ${task.status}`}${pending ? " pending" : ""}`;
+  const firstEntry = busy && !a.rendered;
+  if (firstEntry) a.el.classList.add("activity-enter");
   if (pending) a.el.setAttribute("aria-live", "polite");
   else a.el.removeAttribute("aria-live");
+  const progress = previousSteps > 0 && steps.length > previousSteps;
   const head = h("div", "a-head");
   head.append(h("span", `dot ${busy ? "working" : task.status}`));
   if (busy) head.append(workDots());
@@ -3037,8 +3572,10 @@ function renderActivity(a: Activity): void {
       more.onclick = () => select(task.id);
       list.append(more);
     }
-    for (const s of steps.slice(-SHOWN_STEPS)) {
+    const firstAnimated = Math.max(0, steps.length - SHOWN_STEPS, previousSteps);
+    for (const [index, s] of steps.slice(-SHOWN_STEPS).entries()) {
       const li = h("li", `a-step ${s.tone}`);
+      if (firstAnimated + index >= previousSteps && (firstEntry || progress)) li.classList.add("step-enter");
       li.append(h("span", "a-ic"), document.createTextNode(`${s.child ? "↳ " : ""}${s.text}`));
       list.append(li);
     }
@@ -3060,6 +3597,9 @@ function renderActivity(a: Activity): void {
     nodes.push(row);
   }
   a.el.replaceChildren(...nodes);
+  a.renderedSteps = steps.length;
+  a.renderedTurnAt = a.turnAt;
+  a.rendered = true;
 }
 
 async function loadActivity(a: Activity): Promise<void> {
@@ -3111,6 +3651,7 @@ function captureDraft(): { draft: ComposerDraft | null; tooLarge: boolean } {
       browser: state.fresh ? els.browser.checked : false,
       ...(state.fresh && els.browser.checked && els.browserWindow.checked ? { browserMode: "headful" } : {}),
       snapshot: state.fresh ? els.snapshot.checked : false,
+      sendTarget: state.sendTarget,
       updatedAt: Date.now(),
     },
     tooLarge: false,
@@ -3186,6 +3727,11 @@ async function reconcileDraftFiles(key: string, expected: DraftFile[], restoreGe
 
 function restoreDraft(key: string): void {
   const d = drafts.get(key);
+  state.sendTarget = d?.sendTarget ?? null;
+  if (state.sendTarget) {
+    const target = state.tasks.get(state.sendTarget);
+    if (!target || target.status === "cancelled" || target.meta.mergedInto) state.sendTarget = null;
+  }
   draftRestoreGeneration += 1;
   if (draftAttachNoticeKey !== key) {
     draftAttachNotice = "";
@@ -3256,7 +3802,7 @@ function setQuote(q: Quote | null): void {
   state.quote = q;
   els.quote.hidden = !q;
   if (q) {
-    const where = !state.fresh && q.taskId && rootId(q.taskId) !== state.view ? ` · #${rootId(q.taskId)} (your message goes to that conversation)` : "";
+    const where = !state.fresh && q.taskId && rootId(q.taskId) !== state.view ? ` · #${rootId(q.taskId)}（引用资料，不决定会话归属）` : "";
     els.quoteWho.textContent = `Quoting ${q.author === "person" ? "yourself" : "VicBot"}${where}`;
     els.quoteText.textContent = q.text.length > 280 ? `${q.text.slice(0, 279)}…` : q.text;
   }
@@ -3267,14 +3813,17 @@ function setQuote(q: Quote | null): void {
 
 function updateComposer(): void {
   const task = state.view ? state.tasks.get(state.view) : null;
+  const chosen = state.sendTarget ? state.tasks.get(state.sendTarget) : null;
   const work = isWorkEdition();
   const activeDir = getActiveProject();
   els.form.classList.toggle("to-task", !!task);
   els.form.classList.toggle("fresh", state.fresh || (work && !task));
-  els.target.textContent = task
+  els.target.textContent = chosen
+    ? (getLang() === "zh" ? `将发送到「${conversationLabel(chosen.id)}」` : `Send to ${conversationLabel(chosen.id)}`)
+    : task
     ? isDevMode()
       ? `In #${task.id} · ${task.title}`
-      : task.title
+      : conversationLabel(task.id)
     : work
       ? activeDir
         ? t("workTarget", { dir: projectLabel(activeDir) })
@@ -3282,8 +3831,8 @@ function updateComposer(): void {
       : state.fresh
         ? t("newConv")
         : t("homeTarget");
-  els.targetClear.textContent = work ? t("workNewTaskPlus") : t("newConvPlus");
-  els.targetClear.hidden = state.fresh;
+  els.targetClear.textContent = chosen ? "清除会话目标" : work ? t("workNewTaskPlus") : t("newConvPlus");
+  els.targetClear.hidden = state.fresh && !chosen;
   const showNewControls = state.fresh || (work && !task);
   for (const el of [els.routeSeg, els.effortSeg, els.browserWrap, els.snapshotWrap, els.cwd]) el.hidden = !showNewControls;
   els.browserWindowWrap.hidden = !showNewControls || !els.browser.checked;
@@ -3305,6 +3854,27 @@ function updateComposer(): void {
 function startFresh(): void {
   openConversation(null, { fresh: true });
 }
+
+function clearSendTargetOrStartFresh(): void {
+  if (!state.sendTarget) return startFresh();
+  state.sendTarget = null;
+  state.relatedDismissedText = "";
+  updateComposer();
+  renderRelated();
+  scheduleDraftSave();
+}
+
+els.targetClear.onclick = () => {
+  if (state.sendTarget) {
+    state.sendTarget = null;
+    state.relatedDismissedText = "";
+    updateComposer();
+    renderRelated();
+    scheduleDraftSave();
+    return;
+  }
+  startFresh();
+};
 
 function setTarget(id: string | null): void {
   openConversation(id ? rootId(id) : null, { keepDetail: true });
@@ -3448,7 +4018,7 @@ async function submit(): Promise<void> {
   if (work && !state.view && !workCwd) {
     toast(t("workNeedDirToast"));
     if (!els.workBarEmpty.hidden) els.workBarInput.focus();
-    else els.workCwdInput.focus();
+    else els.workProjects.scrollIntoView({ block: "nearest" });
     return;
   }
   if (work && workCwd && workCwd !== getActiveProject()) setActiveProject(workCwd, { save: true });
@@ -3471,6 +4041,11 @@ async function submit(): Promise<void> {
           ...(files ? { attachments: files } : {}),
         }
       : { type: "say", text, ...(q ? { quote: q } : {}), ...(files ? { attachments: files } : {}) };
+  if (state.sendTarget) {
+    payload.taskId = rootId(state.sendTarget);
+    delete payload.fresh;
+    delete payload.context;
+  }
   const attachmentNames = state.pendingFiles.filter((f) => sentKeys.has(f.key)).map((f) => f.name);
   const draft = els.input.value;
   const originKey = activeDraftKey;
@@ -3502,6 +4077,7 @@ async function submit(): Promise<void> {
           discardActiveDraft();
         }
         if (state.quote === quote) setQuote(null);
+        if (state.sendTarget === payload.taskId) state.sendTarget = null;
         state.pendingFiles = state.pendingFiles.filter((f) => !sentKeys.has(f.key));
         renderAttachRow();
         scheduleDraftSave();
@@ -3565,6 +4141,7 @@ async function submit(): Promise<void> {
       // The composer stays editable during a send; do not clear a state the person changed since.
       if (els.interrupt.checked === interrupt) els.interrupt.checked = false;
       if (state.quote === quote) setQuote(null);
+      if (state.sendTarget === payload.taskId) state.sendTarget = null;
       state.pendingFiles = state.pendingFiles.filter((f) => !sentKeys.has(f.key));
       renderAttachRow();
       // A draft typed during the send belongs to the next message; only discard an empty composer
@@ -3597,6 +4174,18 @@ async function submit(): Promise<void> {
 // ── detail ───────────────────────────────────────────────────────────────
 
 let selectSeq = 0;
+let panelAnimation = 0;
+let detailTrigger: HTMLElement | null = null;
+
+function animatePanel(): void {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const animation = ++panelAnimation;
+  els.detail.classList.add("detail-enter");
+  window.setTimeout(() => {
+    if (panelAnimation === animation) els.detail.classList.remove("detail-enter");
+  }, 240);
+}
+
 async function select(id: string | null): Promise<void> {
   const seq = ++selectSeq;
   state.selected = id;
@@ -3615,6 +4204,9 @@ async function select(id: string | null): Promise<void> {
     boardRoot = null;
     els.detail.hidden = true;
     document.body.classList.remove("with-detail");
+    syncNarrowPanels();
+    if (detailTrigger?.isConnected) detailTrigger.focus({ preventScroll: true });
+    detailTrigger = null;
     return;
   }
   state.sourcesUnavailable = false;
@@ -3630,6 +4222,7 @@ async function select(id: string | null): Promise<void> {
       api<UsageView>(`/v1/tasks/${id}/usage`).catch(() => null),
       state.attachEnabled ? api<AttachmentsView>(`/v1/tasks/${id}/attachments`).catch(() => null) : Promise.resolve(null),
     ]);
+    if (seq !== selectSeq) return;
     state.detail = detail;
     state.team = normalizeTeam(team);
     state.sources = sources;
@@ -3642,9 +4235,16 @@ async function select(id: string | null): Promise<void> {
     return;
   }
   if (seq !== selectSeq) return;
+  const focused = document.activeElement;
+  if (narrow.matches && els.detail.hidden && focused instanceof HTMLElement && host.contains(focused)) {
+    detailTrigger = focused;
+  }
   els.detail.hidden = false;
   document.body.classList.add("with-detail");
+  animatePanel();
   renderDetail();
+  syncNarrowPanels();
+  if (narrow.matches && !els.detail.inert) els.dClose.focus({ preventScroll: true });
 }
 
 function pauseSummary(pause: TaskPause): string {
@@ -3661,7 +4261,7 @@ function renderDetailMeta(): void {
   const task = d.task;
   const totals = liveTotals(task, d.live);
   els.dDot.className = `dot ${task.status}`;
-  els.dTitle.textContent = dev ? `#${task.id} ${task.title}` : task.title;
+  els.dTitle.textContent = dev ? `#${task.id} ${task.title}` : task.rootId === task.id ? conversationLabel(task.id) : displayReferences(task.title);
   const meta: (string | Node)[] = [statusLabel(task.status)];
   if (dev) {
     if (task.route) meta.push(`${task.route} · ${task.effort} · ${task.shape}`);
@@ -3796,7 +4396,7 @@ function sayNode(say: Team["discussion"][number], here: string): HTMLElement {
     head.append(a);
   }
   const body = h("div", "say-text");
-  body.append(inline(say.text, onTask));
+  body.append(say.markdown ? markdown(say.text, onTask) : inline(say.text, onTask));
   bubble.append(head, body);
   li.append(avatar, bubble);
   return li;
@@ -3837,6 +4437,12 @@ function checkLabel(c: Check): string {
       return `at least ${Math.round(c.minCoverage * 100)}% of cited URLs retrieved (max ${c.maxPages ?? 8})`;
     case "support":
       return `at least ${Math.round(c.minSupport * 100)}% of claims supported by cited pages (max ${c.maxClaims ?? 6} claims, ${c.maxPages ?? 8} pages; model judgment)`;
+    case "article-understanding":
+      return "structured article reading cites only the supplied evidence and keeps gaps explicit";
+    case "article-brief":
+      return "the same structured brief is sent, saved in the Library and verified by recall";
+    case "capability":
+      return `${c.capability}: ${c.check}`;
     case "judge":
       return c.rubric;
     case "human":
@@ -3844,51 +4450,73 @@ function checkLabel(c: Check): string {
   }
 }
 
-function citationNode(c: ClaimRef): HTMLElement {
-  const li = h("li", `claim-item ${c.noChange ? "exempt" : c.cited ? "cited" : "uncited"}`);
-  const head = h("div", "claim-head");
-  const flag = c.noChange ? "no change" : c.cited ? "cited" : "uncited";
-  head.append(h("span", `src-flag ${c.noChange ? "exempt" : c.cited ? "cited" : "bad"}`, flag));
-  if (c.via) head.append(h("span", "src-flag", c.via === "link" ? "inline link" : c.via === "marker" ? "marker" : "bare URL"));
+function citationNode(c: ClaimRef, zh: boolean, openClaims: Set<string>): HTMLElement {
+  const li = h("li", "claim-item");
+  const detail = h("details", "claim-detail");
+  detail.dataset.claim = `${c.id}:${c.text}`;
+  detail.open = openClaims.has(detail.dataset.claim);
+  const head = h("summary", "claim-head");
+  const flag = c.noChange ? (zh ? "未计入统计" : "Excluded") : c.cited ? (zh ? "有引用" : "Cited") : (zh ? "无引用" : "Uncited");
+  const preview = firstSentence(c.text).replace(/https?:\/\/\S+/giu, "").replace(/[*_`]/g, "").trim();
+  head.append(h("span", "claim-preview", preview || (zh ? "查看论点" : "View claim")), h("span", `src-flag ${c.noChange ? "" : c.cited ? "cited" : "bad"}`, flag));
+  const body = h("div", "claim-body");
   const text = h("div", "claim-text");
   text.append(inline(c.text, onTask));
-  li.append(head, text);
+  body.append(text);
   if (c.sources.length) {
     const src = h("p", "claim-src");
     for (const url of c.sources) {
       const href = safeHttpUrl(url);
       if (href) {
-        const a = h("a", "", url);
+        const a = h("a", "", new URL(href).hostname);
         a.href = href;
+        a.title = url;
         a.target = "_blank";
         a.rel = "noreferrer noopener";
         src.append(a);
       } else src.append(document.createTextNode(url));
-      src.append(document.createTextNode(" "));
     }
-    li.append(src);
-  } else li.append(h("p", "claim-why", c.reason));
+    body.append(src);
+  }
+  if (c.markers.some((marker) => !marker.url)) {
+    body.append(h("p", "hint", zh ? "有引用编号找不到对应来源。" : "A citation marker has no matching source."));
+  }
+  detail.append(head, body);
+  li.append(detail);
   return li;
 }
 
-function renderCitations(c: CitationView): HTMLElement {
+function renderCitations(c: CitationView, zh: boolean, previous: HTMLDetailsElement | null): HTMLElement {
+  const fold = h("details", "bd-collapse bd-cite-fold");
+  fold.open = previous?.open ?? false;
+  const openClaims = new Set(Array.from(previous?.querySelectorAll<HTMLDetailsElement>(".claim-detail[open]") ?? [], (detail) => detail.dataset.claim ?? ""));
+  const summary = h("summary");
+  const count = h("span", "claim-count", c.total ? (zh ? `${c.cited}/${c.total} 条有引用` : `${c.cited}/${c.total} cited`) : (zh ? "暂无可统计的论点" : "No counted claims"));
+  summary.append(h("span", "claim-title", zh ? "论点与引用" : "Claims and citations"), count);
   const box = h("div", "bd-cites");
-  const top = h("div", "cov-line");
-  top.append(h("span", "cov-num", `${c.cited}/${c.total}${c.exempt ? ` · ${c.exempt} no-change` : ""}`), h("span", "", c.total ? `${Math.round(c.coverage * 100)}% of claims cite a source` : "no counted claims yet"));
-  const bar = h("div", "cov-bar");
-  const fill = h("div", "cov-fill");
-  fill.style.width = `${Math.round(c.coverage * 100)}%`;
-  bar.append(fill);
-  box.append(top, bar, h("p", "hint", c.note));
-  if (c.claims.length) {
-    box.append(list(c.claims.slice(0, 50).map(citationNode), "claim-list"));
-    if (c.claims.length > 50) box.append(h("p", "hint", `Showing the first 50 of ${c.claims.length} claims; the export carries them all.`));
+  if (!c.answerPresent) {
+    box.append(h("p", "hint", zh ? "回答生成后可查看引用。" : "Citations will be available once there is an answer."));
+  } else if (c.claims.length) {
+    box.append(h("p", "hint", zh ? "这里统计引用位置。来源是否支持论点仍需核实。" : "This counts where citations appear. Check each source to see whether it supports the claim."));
+    if (c.unresolved) box.append(h("p", "hint", zh ? `${c.unresolved} 处引用编号缺少对应来源。` : `${c.unresolved} citation marker(s) have no matching source.`));
+    box.append(list(c.claims.slice(0, 50).map((claim) => citationNode(claim, zh, openClaims)), "claim-list"));
+    if (c.claims.length > 50) box.append(h("p", "hint", zh ? `显示前 50 条。可在「来源与下载」导出已记录的 ${c.claims.length} 条。` : `Showing the first 50. Export all ${c.claims.length} recorded claims under Sources and downloads.`));
+    if (c.truncated) box.append(h("p", "hint", zh ? "引用扫描已达到上限。" : "The citation scan reached its limit."));
+  } else {
+    box.append(h("p", "hint", zh ? "回答里暂无可列出的论点。" : "There are no claims to list in this answer."));
   }
-  if (c.unresolved) {
-    const missing = [...new Set(c.markers.filter((m) => !m.url).map((m) => m.marker))];
-    if (missing.length) box.append(h("p", "hint", `Markers with no Sources entry: ${missing.map((m) => `[${m}]`).join(", ")}`));
-  }
-  return section(`Claim citations (${c.cited}/${c.total})`, box);
+  fold.append(summary, box);
+  return fold;
+}
+
+function linkGoalNode(reading: NonNullable<ReturnType<typeof linkReadingGoal>>): HTMLElement {
+  const box = h("div", "bd-goal");
+  const link = h("a", "src-title", reading.zh ? "打开原链接" : "Open original link");
+  link.href = reading.url;
+  link.target = "_blank";
+  link.rel = "noreferrer noopener";
+  box.append(h("div", "", reading.goal), link);
+  return box;
 }
 
 const usd = (n: number) => (n === 0 ? "$0" : n >= 1 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`);
@@ -3996,20 +4624,25 @@ function rosterNode(r: Board["roster"][number]): HTMLElement {
   return li;
 }
 
-function needNode(n: Board["needs"][number]): HTMLElement {
+function needNode(n: Board["needs"][number], zh = getLang() === "zh"): HTMLElement {
   const li = h("li", `bd-need-row${n.important ? " important" : ""}`);
   const btn = h("button", "bd-need") as HTMLButtonElement;
   btn.type = "button";
   btn.title = `Open #${n.taskId}`;
   const head = h("div", "bd-need-head");
   if (n.important) head.append(h("span", "bd-need-star", "★"));
-  head.append(h("b", "", n.title), h("span", "bd-need-label", n.label.replace(/_/g, " ")));
+  head.append(h("b", "", n.title), h("span", "bd-need-label", zh ? (n.source === "card" ? "待处理" : "等待中") : n.label.replace(/_/g, " ")));
   btn.append(head);
   if (n.detail) btn.append(h("div", "bd-need-meta", n.detail));
-  btn.append(h("div", "bd-need-meta", `${n.who} · #${n.taskId} · since ${clock(n.since)}`));
+  btn.append(h("div", "bd-need-meta", `${n.who} · #${n.taskId} · ${zh ? "等待始于" : "since"} ${clock(n.since)}`));
   btn.onclick = () => select(n.taskId);
   li.append(btn);
   return li;
+}
+
+function capabilityStatusLabel(status: string, zh = true): string {
+  if (!zh) return status === "done" ? "Done" : status === "working" ? "In progress" : status === "verifying" ? "Checking" : status === "failed" ? "Failed" : status === "blocked" ? "Paused" : status === "cancelled" ? "Cancelled" : "Waiting";
+  return status === "done" ? "完成" : status === "working" ? "执行中" : status === "verifying" ? "核验中" : status === "failed" ? "失败" : status === "blocked" ? "暂停" : status === "cancelled" ? "已取消" : "等待";
 }
 
 function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | null, usage: UsageView | null, sourcesUnavailable = false): HTMLElement[] {
@@ -4020,23 +4653,37 @@ function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | n
   if (problem) throw new Error(problem);
   const root = state.tasks.get(tm.rootId);
   const out: HTMLElement[] = [];
-  const goal = h("div", "bd-goal");
-  goal.append(inline(b.goal.length > 500 ? `${b.goal.slice(0, 499)}…` : b.goal, onTask));
+  const capability = Boolean(b.kind);
+  const reading = root ? linkReadingGoal(root, getLang()) : null;
+  const zh = capability ? b.language !== "en" : reading?.zh ?? getLang() === "zh";
+  const goal = reading ? linkGoalNode(reading) : h("div", "bd-goal");
+  if (!reading) goal.append(inline(b.goal.length > 500 ? `${b.goal.slice(0, 499)}…` : b.goal, onTask));
   const line = h("div", "bd-line");
-  line.append(h("span", `dot ${b.status}`), h("span", "", [b.status.replace(/_/g, " "), b.route && `${b.route} · ${b.effort}`, b.owner && `on ${b.owner}`].filter(Boolean).join(" · ")));
-  out.push(section("Goal", goal, line, b.truncated ? h("p", "hint", "The board's 60-task scan stopped before the whole tree; deeper tasks are not shown here.") : null));
+  line.append(h("span", `dot ${b.status}`), h("span", "", [capability ? capabilityStatusLabel(b.status, zh) : statusLabel(b.status), b.route && `${b.route} · ${b.effort}`, b.owner && `${zh ? "执行者" : "Executor"}: ${b.owner}`].filter(Boolean).join(" · ")));
   if (b.needs.length) {
-    const queue = h("button", "small ghost", "Open decision queue") as HTMLButtonElement;
+    const queue = h("button", "small ghost", zh ? "打开待决策队列" : "Open decision queue") as HTMLButtonElement;
     queue.type = "button";
     queue.onclick = decisionsUi.open;
-    out.push(section(`Needs you (${b.needs.length})`, list(b.needs.map(needNode), "bd-needs"), h("p", "hint", "The queue order and stars are yours; they are never sent to a model or counted as evidence."), state.meta?.capabilities?.decisions ? queue : null));
+    out.push(section(zh ? `等待你处理 (${b.needs.length})` : `Needs you (${b.needs.length})`, list(b.needs.map((need) => needNode(need, zh)), "bd-needs"), h("p", "hint", zh ? "队列顺序和星标由你管理，不会发送给模型，也不作为证据。" : "The queue order and stars are yours; they are never sent to a model or counted as evidence."), state.meta?.capabilities?.decisions ? queue : null));
   }
+  if (capability && b.progress) {
+    const progress = h("div", "bd-progress");
+    const bar = h("div", "bd-progress-bar");
+    const fill = h("div", "bd-progress-fill");
+    fill.style.width = `${b.progress.percent}%`;
+    bar.append(fill);
+    progress.append(h("div", "bd-progress-label", zh ? `总体进度 · ${b.progress.done}/${b.progress.total} 步完成` : `Overall progress · ${b.progress.done}/${b.progress.total} steps complete`), bar);
+    out.push(section(zh ? "任务看板" : "Task board", progress));
+  }
+  const stepsAt = out.length;
+  if (!capability) out.push(section(zh ? "目标" : "Goal", goal, line,
+    b.truncated ? h("p", "hint", zh ? "看板扫描达到 60 个任务上限，更深层任务未显示。" : "The board's 60-task scan stopped before the whole tree; deeper tasks are not shown here.") : null));
   const result = root?.result?.replace(/<verdict>[\s\S]*?<\/verdict>/g, "").trim();
   if (result && b.status === "done") {
     const body = h("div", "bd-answer");
     const glance = digestNode(result);
-    body.append(glance ?? markdown(result, onTask));
-    const more = glance ? h("button", "small ghost r-more", "Show full answer") : null;
+    body.append(capability ? markdown(result, onTask) : glance ?? markdown(result, onTask));
+    const more = !capability && glance ? h("button", "small ghost r-more", "Show full answer") : null;
     if (more) {
       let open = false;
       more.onclick = () => {
@@ -4045,59 +4692,66 @@ function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | n
         more.textContent = open ? "Show summary" : "Show full answer";
       };
     }
-    out.push(section("Answer", body, more));
+    out.push(section(zh ? "结果" : "Answer", body, more));
+    const recalled = state.detail?.events.filter((row) => row.event.kind === "memory" && row.event.action === "recall").map((row) => row.event as Extract<VEvent, { kind: "memory" }>).filter((event) => event.action === "recall") ?? [];
+    if (recalled.length) {
+      const origin = (value: string) => value === "person" ? (zh ? "用户原话" : "your words") : value === "plugin" ? (zh ? "插件提取" : "plugin") : value === "model" ? (zh ? "模型推断" : "model inference") : value === "external" ? (zh ? "外部资料" : "external") : (zh ? "旧记录" : "legacy");
+      out.push(section(zh ? "本次用到了什么" : "What this answer used", list(recalled.map((event) => `**${event.key}** · ${origin(event.origin)} · ${event.area}${event.source ? ` · ${zh ? "来源" : "source"} #${event.source}` : ""}${event.reason ? ` · ${event.reason}` : ""}`))));
+    }
   }
+  const detailsAt = out.length;
+  let stepSection: HTMLElement | null = null;
   const citationsRelevant = Boolean(
     root?.web ||
       root?.meta?.research === "1" ||
       root?.contract?.acceptance?.some((c) => c.kind === "citations" || c.kind === "retrieval" || c.kind === "support") ||
       (cites && cites.cited > 0),
   );
-  if (cites && citationsRelevant) {
-    out.push(renderCitations(cites));
-  } else if (cites && isDevMode()) {
-    const det = h("details", "bd-collapse");
-    det.append(h("summary", "", t("citationsCollapsed")), renderCitations(cites));
-    out.push(det);
+  if (cites && ((citationsRelevant && !capability) || isDevMode())) {
+    const previous = boardRoot === tm.rootId ? els.pane.querySelector<HTMLDetailsElement>(".bd-cite-fold") : null;
+    out.push(renderCitations(cites, zh, previous));
   }
   const src = h("div", "bd-src");
   if (sources.length) {
     src.append(list(sources.slice(0, 100).map(sourceNode), "src-list"));
-    if (sources.length > 100) src.append(h("p", "hint", `Showing the first 100 of ${sources.length}. The export carries up to the 500-source cap.`));
+    if (sources.length > 100) src.append(h("p", "hint", zh ? `仅显示前 100 条，共 ${sources.length} 条；导出最多包含 500 条。` : `Showing the first 100 of ${sources.length}. The export carries up to the 500-source cap.`));
   } else if (srcState === "unavailable") {
-    src.append(h("p", "hint", "The source ledger is not available in the running daemon because the page is newer than the server. Restart VicBot, then reload this page. Until then, this is not evidence that nothing was read."));
+    src.append(h("p", "hint", zh ? "运行中的服务不支持来源记录，页面可能比服务更新。请重启 VicBot 并刷新；在恢复前，不能据此判断没有读取来源。" : "The source ledger is not available in the running daemon because the page is newer than the server. Restart VicBot, then reload this page. Until then, this is not evidence that nothing was read."));
   } else if (view?.toolCalls) {
     // Do not turn tool activity into citations: a tool call is not a URL record, and its input is
     // summarized. Say what the record shows and what it cannot support.
-    src.append(h("p", "hint", `The record shows ${view.toolCalls} tool call${view.toolCalls === 1 ? "" : "s"}${view.tasksTruncated ? " in the scanned tasks" : ""}, but none emitted a source URL. Tool activity is not a citation, and summarized tool output is not proof that nothing was read.`));
-  } else src.append(h("p", "hint", "No source URLs were recorded in this conversation. The tool log is summarized, so absence is not proof that nothing was read."));
-  if (view?.tasksTruncated) src.append(h("p", "hint", "This conversation has more than 60 tasks; sources from the rest were not scanned."));
-  if (view?.truncated) src.append(h("p", "hint", "The source ledger hit its 500-source cap; the export has the same cap."));
+    src.append(h("p", "hint", zh ? `记录显示已调用 ${view.toolCalls} 次工具${view.tasksTruncated ? "（仅统计已扫描任务）" : ""}，但没有记录来源网址。工具调用不等于引用，摘要日志也不能证明没有读取内容。` : `The record shows ${view.toolCalls} tool call${view.toolCalls === 1 ? "" : "s"}${view.tasksTruncated ? " in the scanned tasks" : ""}, but none emitted a source URL. Tool activity is not a citation, and summarized tool output is not proof that nothing was read.`));
+  } else src.append(h("p", "hint", zh ? "本会话没有记录来源网址。工具日志经过摘要，因此没有记录不等于没有读取。" : "No source URLs were recorded in this conversation. The tool log is summarized, so absence is not proof that nothing was read."));
+  if (view?.tasksTruncated) src.append(h("p", "hint", zh ? "本会话超过 60 个任务，其余任务的来源未扫描。" : "This conversation has more than 60 tasks; sources from the rest were not scanned."));
+  if (view?.truncated) src.append(h("p", "hint", zh ? "来源记录达到 500 条上限，导出也使用同一上限。" : "The source ledger hit its 500-source cap; the export has the same cap."));
   const hasCompleteSource = sources.some((s) => !s.partial);
-  if (sources.length && !hasCompleteSource) src.append(h("p", "hint", "A bibliography export needs at least one complete URL; every recorded URL here was truncated."));
+  if (sources.length && !hasCompleteSource) src.append(h("p", "hint", zh ? "文献导出至少需要一条完整网址；这里记录的网址均被截断。" : "A bibliography export needs at least one complete URL; every recorded URL here was truncated."));
   const downloads: HTMLElement[] = [];
   // The same stale daemon that lacks the ledger also lacks the evidence download; do not offer a
   // button that can only 404.
   if (srcState !== "unavailable") {
-    const md = h("button", "small ghost", "Export .md");
+    const md = h("button", "small ghost", zh ? "导出 .md" : "Export .md");
     md.onclick = () => void downloadEvidence(tm.rootId, "md");
-    const json = h("button", "small ghost", "Export .json");
+    const json = h("button", "small ghost", zh ? "导出 .json" : "Export .json");
     json.onclick = () => void downloadEvidence(tm.rootId, "json");
-    const copy = h("button", "small ghost", "Reading copy");
-    copy.title = "Print-ready HTML of the answer, citations, sources and checks; print it to PDF.";
+    const copy = h("button", "small ghost", zh ? "阅读版" : "Reading copy");
+    copy.title = zh ? "可打印的 HTML，包含回答、引用、来源和检查；可打印为 PDF。" : "Print-ready HTML of the answer, citations, sources and checks; print it to PDF.";
     copy.onclick = () => void downloadEvidence(tm.rootId, "html");
     downloads.push(md, json, copy);
     // A bibliography needs at least one complete URL; truncated rows stay in the ledger but are not
     // exported as citations that cannot resolve.
     if (hasCompleteSource) {
-      const bib = h("button", "small ghost", "Export .bib");
+      const bib = h("button", "small ghost", zh ? "导出 .bib" : "Export .bib");
       bib.onclick = () => void downloadEvidence(tm.rootId, "bibtex");
-      const ris = h("button", "small ghost", "Export .ris");
+      const ris = h("button", "small ghost", zh ? "导出 .ris" : "Export .ris");
       ris.onclick = () => void downloadEvidence(tm.rootId, "ris");
       downloads.push(bib, ris);
     }
   }
-  out.push(section(`Sources (${sources.length})`, src, ...downloads));
+  const sourceDetails = h("details", "bd-collapse");
+  sourceDetails.open = !capability;
+  sourceDetails.append(h("summary", "", zh ? `来源与下载 (${sources.length})` : `Sources and downloads (${sources.length})`), section(zh ? `来源 (${sources.length})` : `Sources (${sources.length})`, src, ...downloads));
+  out.push(sourceDetails);
   if (state.attachEnabled) {
     const box = h("div", "bd-src att-list");
     const files = state.taskFiles?.attachments ?? [];
@@ -4110,12 +4764,12 @@ function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | n
             head.append(h("span", "att-name", a.name), h("span", `att-status ${a.status}`, attachStatus(a)));
             li.append(head, h("div", "att-meta", `${fmtBytes(a.bytes)} · ${new Date(a.createdAt).toLocaleDateString()}${a.error ? ` · ${a.error}` : ""}`));
             const actions = h("div", "att-actions");
-            const dl = h("button", "small ghost", "Download");
+            const dl = h("button", "small ghost", zh ? "下载" : "Download");
             dl.type = "button";
             dl.onclick = () => void downloadAttachment(a.id, a.name);
             actions.append(dl);
             if (canWriteFiles()) {
-              const rm = h("button", "small ghost", "Remove");
+              const rm = h("button", "small ghost", zh ? "移除" : "Remove");
               rm.type = "button";
               rm.onclick = () => void removeAttachmentFromStore(a.id, a.name);
               actions.append(rm);
@@ -4126,21 +4780,21 @@ function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | n
           "att-list",
         ),
       );
-      if (state.taskFiles?.truncated) box.append(h("p", "hint", `Showing the first ${files.length} of this conversation's files.`));
+      if (state.taskFiles?.truncated) box.append(h("p", "hint", zh ? `仅显示前 ${files.length} 个文件。` : `Showing the first ${files.length} of this conversation's files.`));
     } else {
-      box.append(h("p", "hint", "No files attached to this conversation. Attach one from the composer; content is person-provided and untrusted, never a source or evidence."));
+      box.append(h("p", "hint", zh ? "本会话没有附件。可从输入框添加；附件由你提供，属于不可信内容，不自动视为来源或证据。" : "No files attached to this conversation. Attach one from the composer; content is person-provided and untrusted, never a source or evidence."));
     }
-    out.push(section(`Attachments (${files.length})`, box));
+    out.push(section(zh ? `附件 (${files.length})` : `Attachments (${files.length})`, box));
   }
-  if (b.roster.length) {
+  if (!capability && b.roster.length) {
     out.push(section(`Bots and parts (${b.roster.length})`, list(b.roster.map(rosterNode), "bd-roster"), h("p", "hint", "Observed from task rows and the run record: task status, recorded run state, last visible step. “No run” means no run is active, not that a process is alive; an old step can stay visible.")));
   } else if (b.bots.length) {
     // An older daemon sends only names. Keep that answer usable instead of hiding it.
     const chips = h("div", "bd-bots");
     for (const x of b.bots) chips.append(h("span", "chip", x));
-    out.push(section("Bots on this", chips));
+    out.push(section(zh ? "执行者" : "Bots on this", chips));
   }
-  if (b.packs.length) {
+  if (!capability && b.packs.length) {
     const chips = h("div", "bd-bots");
     for (const pack of b.packs) {
       const changed = !!pack.selectedVersion && pack.selectedVersion !== pack.version;
@@ -4154,25 +4808,52 @@ function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | n
   if (b.parts.length) {
     const rows = b.parts.map((p) => {
       const li = h("li", "bd-part");
-      li.append(h("span", `dot ${p.status}`), h("b", "", p.key), h("span", "bd-pt", p.title), h("span", "bd-ph", [p.route, p.harness, p.status.replace(/_/g, " ")].filter(Boolean).join(" · ")));
-      if (p.lead) {
+      const head = h("div", "bd-part-head");
+      head.append(h("span", `dot ${p.status}`), h("b", "", capability ? p.title : p.key), h("span", "bd-part-status", capability ? capabilityStatusLabel(p.status, zh) : statusLabel(p.status)));
+      if (!capability) head.append(h("span", "bd-ph", [p.route, p.harness].filter(Boolean).join(" · ")));
+      li.append(head);
+      if (p.statusReason || p.lead) {
         const lead = h("div", "bd-lead");
-        lead.append(inline(p.lead, onTask));
+        lead.append(inline(p.statusReason ?? p.lead ?? "", onTask));
         li.append(lead);
       }
-      li.onclick = () => select(p.id);
+      if (p.attempts || p.checks?.length || p.cost) {
+        const detail = h("details", "bd-part-detail");
+        detail.append(h("summary", "", zh ? "执行详情" : "Execution details"));
+        detail.append(h("p", "hint", [p.harness ? `${zh ? "执行者" : "Executor"}: ${p.harness}` : "", typeof p.attempts === "number" ? `${zh ? "检查次数" : "Check attempts"}: ${p.attempts}` : "", p.cost ? `${zh ? "费用" : "Cost"}: $${p.cost.toFixed(4)}` : ""].filter(Boolean).join(" · ")));
+        if (p.checks?.length) detail.append(list(p.checks));
+        li.append(detail);
+      }
+      if (!(capability && p.synthetic)) {
+        li.onclick = (event) => {
+          if ((event.target as HTMLElement).closest("details")) return;
+          select(p.id);
+        };
+      }
       return li;
     });
-    out.push(section(`Parts (${b.parts.length})`, list(rows)));
+    stepSection = section(capability ? (zh ? "执行步骤" : "Steps") : `Parts (${b.parts.length})`, list(rows));
+    if (!capability) out.push(stepSection);
   }
-  if (b.findings.length) out.push(section("Agent claims (not evidence)", list(b.findings.map((f) => `**${f.from}:** ${f.text}`)), h("p", "hint", "What bots concluded or flagged. Assess them against the recorded sources and check results above; sources can be unverified harness claims, and model checks are judgement, not proof.")));
-  if (b.open.length) out.push(section("Open questions", list(b.open)));
-  out.push(section("Done when", b.doneWhen.length ? list(b.doneWhen) : h("p", "hint", "No checks: the worker's own pass is enough.")));
-  if (b.checks.length) out.push(section("Checks (latest attempt each)", list(b.checks.map((c) => `${c.ok ? "✓" : "✗"} **${c.id}**${c.attempt > 1 ? ` (try ${c.attempt})` : ""}: ${c.detail}`), "checks")));
-  if (b.files.length) out.push(section("Files", list(b.files.map((f) => `\`${f}\``))));
+  if (!capability && b.findings.length) out.push(section("Agent claims (not evidence)", list(b.findings.map((f) => `**${f.from}:** ${f.text}`)), h("p", "hint", "What bots concluded or flagged. Assess them against the recorded sources and check results above; sources can be unverified harness claims, and model checks are judgement, not proof.")));
+  if (!capability && b.open.length) out.push(section("Open questions", list(b.open)));
+  if (!capability) {
+    out.push(section("Done when", b.doneWhen.length ? list(b.doneWhen) : h("p", "hint", "No checks: the worker's own pass is enough.")));
+    if (b.checks.length) out.push(section("Checks (latest attempt each)", list(b.checks.map((c) => `${c.ok ? "✓" : "✗"} **${c.id}**${c.attempt > 1 ? ` (try ${c.attempt})` : ""}: ${c.detail}`), "checks")));
+    if (b.files.length) out.push(section("Files", list(b.files.map((f) => `\`${f}\``))));
+  }
   const u = b.budget;
-  if (u?.used && u?.limit) out.push(section("Budget", h("p", "hint", `${u.used.toolCalls}/${u.limit.toolCalls} tool calls · ${u.used.minutes.toFixed(1)}/${u.limit.minutes} min · $${u.used.cost.toFixed(2)}/$${u.limit.cost.toFixed(2)}`)));
-  if (usage) out.push(renderSpend(usage));
+  if (u?.used && u?.limit) out.push(section(zh ? "预算" : "Budget", h("p", "hint", zh ? `${u.used.toolCalls}/${u.limit.toolCalls} 次工具调用 · ${u.used.minutes.toFixed(1)}/${u.limit.minutes} 分钟 · $${u.used.cost.toFixed(2)}/$${u.limit.cost.toFixed(2)}` : `${u.used.toolCalls}/${u.limit.toolCalls} tool calls · ${u.used.minutes.toFixed(1)}/${u.limit.minutes} min · $${u.used.cost.toFixed(2)}/$${u.limit.cost.toFixed(2)}`)));
+  if (usage && !capability) out.push(renderSpend(usage));
+  if (capability) {
+    const details = out.splice(detailsAt);
+    if (details.length) {
+      const fold = h("details", "bd-collapse");
+      fold.append(h("summary", "", zh ? "来源与执行记录" : "Sources and execution records"), ...details);
+      out.push(fold);
+    }
+    if (stepSection) out.splice(stepsAt, 0, stepSection);
+  }
   return out;
 }
 
@@ -4185,6 +4866,7 @@ const toolRows = new Map<string, HTMLElement>();
 
 function eventNode(se: StoredEvent): HTMLElement | null {
   const ev: VEvent = se.event;
+  const zh = getLang() === "zh";
   switch (ev.kind) {
     case "user":
       return h("li", "ev-user", ev.text);
@@ -4276,6 +4958,14 @@ function eventNode(se: StoredEvent): HTMLElement | null {
     case "usage":
     case "exit":
       return null;
+    case "triage":
+      return ev.phase === "locating" ? h("li", "ev-notice", zh ? "正在定位会话…" : "Locating the conversation…") : null;
+    case "memory": {
+      const source = ev.source ? ` · ${zh ? "来源" : "source"} ${ev.source}` : "";
+      if (ev.action === "recall") return h("li", "ev-meta", `${zh ? "本次用到记忆" : "Memory used"}：${ev.key} · ${ev.origin} · ${ev.area}${source}${ev.reason ? ` · ${ev.reason}` : ""}${ev.count ? ` ×${ev.count}` : ""}`);
+      const action = ev.action === "correct" ? zh ? "已更正记忆" : "Memory corrected" : ev.action === "commit" ? zh ? "已保存记忆" : "Memory saved" : zh ? "已更新召回设置" : "Memory recall updated";
+      return h("li", "ev-meta", `${action}：${ev.key} · ${ev.origin} · ${ev.area}${source}`);
+    }
   }
 }
 
@@ -4309,6 +4999,7 @@ function renderPaneBody(): void {
   switch (state.tab) {
     case "workorder": {
       const zh = (cn: string, en: string) => (getLang() === "zh" ? cn : en);
+      const reading = linkReadingGoal(t, getLang());
       const rows = d.ledger
         .filter((row) => row.action === "plan.amend" || row.action === "plan.replan")
         .slice(-6)
@@ -4346,18 +5037,42 @@ function renderPaneBody(): void {
         els.input.focus();
         toast(zh("在输入框写明要改的目标或阈值；它会作为计划修订，已完成步骤保留。", "Write the new goal or threshold; it becomes a plan amendment and completed work is kept."));
       };
+      const changeRow = h("div", "row");
+      changeRow.append(change);
       const allow = [
         `${zh("路由", "Route")}：${t.route ?? zh("未定", "unrouted")} · ${t.effort} · ${t.shape}`,
         `${zh("权限", "Trust")}：${t.trust}`,
         `${zh("浏览器", "Browser")}：${t.meta.browser === "1" ? zh("允许", "on") : zh("未开启", "off")}`,
       ];
       const listed = (title: string, xs: string[]) => section(title, xs.length ? list(xs) : h("p", "hint", zh("未声明。", "None declared.")));
+      if (t.meta.capability || t.meta.articleReading === "1") {
+        const capabilityZh = reading?.zh ?? (t.meta.capabilityLanguage === "zh" || t.meta.capabilityLanguage === "en"
+          ? t.meta.capabilityLanguage === "zh"
+          : t.meta.articleLanguage ? t.meta.articleLanguage === "zh" : getLang() === "zh");
+        const fields: [string, string][] = [
+          [capabilityZh ? "目标" : "Goal", t.meta.capabilityGoal ?? t.meta.articleGoal ?? t.goal],
+          [capabilityZh ? "初始交付物" : "Initial deliverable", t.meta.capabilityInitialDeliverable ?? t.meta.articleInitialDeliverable ?? (t.meta.articleDelivery === "save" ? capabilityZh ? "一份结构化文章速览" : "A structured article brief" : t.meta.articleDelivery === "summarize" ? capabilityZh ? "一份简短的中文速览" : "A concise brief" : capabilityZh ? "一份简短的中文论文速览" : "A concise paper brief")],
+          [capabilityZh ? "怎样算完成" : "Done when", t.meta.capabilityDoneWhen ?? t.meta.articleDoneWhen ?? (t.meta.articleDelivery === "save" ? capabilityZh ? "核对出处、保存结构化信息" : "Verify provenance and save the structured reading" : t.meta.articleDelivery === "summarize" ? capabilityZh ? "核对论文出处、发出速览、保存到知识库" : "Verify the paper, send the brief, and save it in the Library" : capabilityZh ? "核对论文出处、发出速览、确认已保存" : "Verify the paper, send the brief, and confirm it was saved")],
+          [t.meta.capabilityScopeLabel ?? (t.meta.articleReading === "1" ? capabilityZh ? "阅读范围" : "Reading scope" : capabilityZh ? "工作范围" : "Scope"), t.meta.capabilityScope ?? t.meta.articleReadScope ?? (capabilityZh ? "文章直接引用的论文，以及理解结论所需的数据和补充材料" : "Papers directly cited by the article, plus data and supplements needed to understand the conclusions")],
+        ];
+        const completed = t.status === "done" ? (capabilityZh ? "已完成" : "Done") : t.status === "cancelled" ? (capabilityZh ? "已取消" : "Cancelled") : t.status === "blocked" ? (capabilityZh ? "已暂停" : "Blocked") : capabilityZh ? "进行中" : "In progress";
+        els.pane.replaceChildren(
+          section(capabilityZh ? "目标" : "Goal", reading ? linkGoalNode(reading) : h("p", "", fields[0]![1])),
+          section(capabilityZh ? "初始交付物" : "Initial deliverable", h("p", "", fields[1]![1])),
+          section(capabilityZh ? "怎样算完成" : "Done when", h("p", "", fields[2]![1])),
+          section(fields[3]![0], h("p", "", fields[3]![1])),
+          section(capabilityZh ? "当前状态" : "Status", h("p", "", `${completed} · ${t.harness ?? "VicBot"}${t.statusReason ? ` · ${t.statusReason}` : ""}`)),
+          changeRow,
+          h("p", "hint", capabilityZh ? "工具调用和内部检查保留在原始日志；结果会同步到聊天和任务看板。" : "Tool calls and internal checks stay in the raw log. The result is shared across chat and the board."),
+        );
+        return;
+      }
       const saveRow = h("div", "row");
       saveRow.append(save);
-      const changeRow = h("div", "row");
-      changeRow.append(change);
       els.pane.replaceChildren(
-        section(zh("目标", "Goal"), h("p", "", t.goal)),
+        reading
+          ? section(reading.zh ? "目标" : "Goal", linkGoalNode(reading), h("p", "hint", reading.zh ? "这条旧任务的记忆收录状态未知。" : "Memory status is unknown for this older task."))
+          : section(zh("目标", "Goal"), h("p", "", t.goal)),
         section(zh("允许的操作", "Allowed operations"), list(allow)),
         listed(zh("交付物（可编辑）", "Deliverables (editable)"), []),
         artifacts,
@@ -4375,9 +5090,10 @@ function renderPaneBody(): void {
     case "discussion": {
       const tm = state.team;
       if (!tm) return void els.pane.replaceChildren(h("p", "hint", "Loading…"));
+      const zh = tm.board.kind ? tm.board.language !== "en" : getLang() === "zh";
       const ol = h("ol", "disc");
       for (const say of tm.discussion) ol.append(sayNode(say, t.id));
-      els.pane.replaceChildren(tm.discussion.length ? ol : h("p", "hint", "Nobody has said anything yet."), h("p", "hint", "Reconstructed from the run record, not a live transcript: routing, plans, results, reviews and your notes. Tool calls are in the progress card and the raw log."));
+      els.pane.replaceChildren(tm.discussion.length ? ol : h("p", "hint", zh ? "暂时没有可显示的对话记录。" : "Nobody has said anything yet."), h("p", "hint", zh ? "按任务记录重建，不是实时逐字转录：显示你的消息、进展、待回答问题与最终结果。工具调用和内部交接在原始日志。" : "Reconstructed from the run record, not a live transcript: routing, plans, results, reviews and your notes. Tool calls are in the progress card and the raw log."));
       els.pane.scrollTop = els.pane.scrollHeight;
       return;
     }
@@ -4632,7 +5348,7 @@ function onMessage(m: BusMessage): void {
         renderActivitySoon(rootId(m.taskId));
       }
       // Tool and notice lines become the roster's "last step"; refresh when they settle, not on start.
-      const teamChange = ["run", "check", "route", "handoff", "steer", "source", "verdict", "limit", "status", "user", "notice", "usage", "claim", "discussion"].includes(ev.kind) || ev.kind === "tool";
+      const teamChange = ["run", "check", "route", "handoff", "steer", "source", "verdict", "limit", "status", "user", "notice", "usage", "claim", "discussion", "memory", "triage"].includes(ev.kind) || ev.kind === "tool";
       if (state.detail && rootId(m.taskId) === rootId(state.detail.task.id) && teamChange) refreshTeam();
       if (m.event.event.kind === "tool" && m.event.event.phase === "start") renderListSoon();
       if (state.detail?.task.id !== m.taskId) return;
@@ -4755,7 +5471,7 @@ function refreshDetail(): Promise<void> {
   });
 }
 
-let source: EventSource | null = null;
+let source: Pick<EventSource, "readyState" | "close"> | null = null;
 const decisionsUi = initDecisions({
   els,
   state,
@@ -4807,7 +5523,8 @@ function signedOut(expectedToken: string | null = token()): void {
       toast("This device is no longer paired.");
     }
   }
-  showPair();
+  if (isNativeShell()) mobileConnect?.show();
+  else showPair();
 }
 
 /** Probe the API before reconnecting so a revoked token does not retry the stream forever. */
@@ -4953,32 +5670,42 @@ function connect(): void {
     clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
   }
-  const tok = token();
-  const es = new EventSource(apiUrl(`/v1/stream?cursor=${state.lastThread}${tok ? `&token=${encodeURIComponent(tok)}` : ""}`));
-  source = es;
-  es.onopen = () => {
-    if (source !== es) return;
+  const path = `/v1/stream?cursor=${state.lastThread}`;
+  let stream: NonNullable<typeof source>;
+  const opened = () => {
+    if (source !== stream) return;
     setReachable(true);
     if (missedWhileDown) catchUp();
   };
-  es.onmessage = (e) => {
-    if (source !== es) return;
+  const message = (data: string) => {
+    if (source !== stream) return;
     // A malformed or newer-than-this-page message must not kill the stream handler.
     try {
-      onMessage(JSON.parse(e.data as string) as BusMessage);
+      onMessage(JSON.parse(data) as BusMessage);
     } catch (err) {
       console.warn("ignored stream message", err);
     }
   };
-  es.onerror = () => {
-    if (source !== es) return;
+  const failed = () => {
+    if (source !== stream) return;
     missedWhileDown = true;
     els.conn.classList.remove("on");
     els.conn.title = "Reconnecting…";
-    es.close();
+    stream.close();
     source = null;
     scheduleReconnect();
   };
+  const tok = token();
+  if (serverBase().endsWith(RELAY_PATH)) {
+    stream = relayStream((signal) => authFetch(path, { signal }, tok), { open: opened, message, error: failed });
+  } else {
+    const events = new EventSource(apiUrl(`${path}${tok ? `&token=${encodeURIComponent(tok)}` : ""}`));
+    events.onopen = opened;
+    events.onmessage = (event) => message(event.data as string);
+    events.onerror = failed;
+    stream = events;
+  }
+  source = stream;
 }
 
 els.offlineRetry.onclick = () => {
@@ -4998,7 +5725,7 @@ function showPair(): void {
   if (!els.pair.open) els.pair.showModal();
 }
 
-els.authPair.onclick = () => showPair();
+els.authPair.onclick = () => isNativeShell() ? mobileConnect?.show() : showPair();
 
 els.pairGo.onclick = async (e) => {
   e.preventDefault();
@@ -5039,7 +5766,7 @@ async function renderDevices(): Promise<void> {
 
 initWatches({ els, state, h, api, safeHttpUrl, setPanelError, openConversation });
 
-initLibrary({ els, state, h, api, authFetch, setPanelError, safeHttpUrl, k, openConversation, rootId });
+initLibrary({ els, state, h, api, authFetch, setPanelError, safeHttpUrl, k, openConversation, rootId, markdown });
 els.libraryImportBtn.onclick = () => {
   els.library.close();
   els.paperBtn.click();
@@ -5047,7 +5774,12 @@ els.libraryImportBtn.onclick = () => {
 
 // ── remote host connection (mobile / standalone desktop) ─────────────────
 
+const mobileConnect = isNativeShell()
+  ? initMobileConnect(() => !!serverBase() && !!token(), changeConnection)
+  : null;
+
 function showHostConnect(): void {
+  if (mobileConnect) return mobileConnect.show();
   els.hostUrl.value = serverBase();
   els.hostCode.value = "";
   if (!els.hostDevice.value) els.hostDevice.value = isNativeShell() ? "VicBot Mobile" : navigator.platform || "Browser";
@@ -5058,16 +5790,12 @@ function showHostConnect(): void {
 
 els.hostBtn.onclick = showHostConnect;
 els.hostConnectClose.onclick = () => els.hostConnect.close();
-els.hostConnectClear.onclick = async () => {
-  localStorage.removeItem(SERVER_URL_KEY);
-  els.hostConnect.close();
-  await boot();
-};
+els.hostConnectClear.onclick = () => changeConnection("", null);
 els.hostConnectGo.onclick = async () => {
   els.hostConnectMsg.textContent = t("hostStatusTesting");
   let base: string;
   try {
-    base = normalizeServerUrl(els.hostUrl.value);
+    base = connectionBase(els.hostUrl.value);
     if (!base) throw new Error(t("hostUrlPlaceholder"));
   } catch (err) {
     els.hostConnectMsg.textContent = (err as Error).message;
@@ -5081,31 +5809,24 @@ els.hostConnectGo.onclick = async () => {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ code, name: deviceName }),
+        redirect: "error",
       });
       const pairData = (await pairRes.json().catch(() => ({}))) as { token?: string; error?: string };
       if (!pairRes.ok || !pairData.token) throw new Error(pairData.error ?? pairRes.statusText);
-      localStorage.setItem("vicbot.token", pairData.token);
-      localStorage.setItem(SERVER_URL_KEY, base);
-      els.hostConnectMsg.textContent = t("hostStatusOk");
-      els.hostConnect.close();
-      await boot();
+      changeConnection(base, pairData.token);
       return;
     }
     const headers: Record<string, string> = {};
-    const existing = token();
+    const existing = base === (serverBase() || location.origin) ? token() : null;
     if (existing) headers.authorization = `Bearer ${existing}`;
-    const probe = await fetch(`${base}/v1/meta`, { headers });
+    const probe = await fetch(`${base}/v1/meta`, { headers, redirect: "error" });
     if (probe.status === 401) {
-      localStorage.setItem(SERVER_URL_KEY, base);
       els.hostConnectMsg.textContent = t("hostStatusNeedPair");
       els.hostCode.focus();
       return;
     }
     if (!probe.ok) throw new Error(`HTTP ${probe.status}`);
-    localStorage.setItem(SERVER_URL_KEY, base);
-    els.hostConnectMsg.textContent = t("hostStatusOk");
-    els.hostConnect.close();
-    await boot();
+    changeConnection(base, existing);
   } catch (err) {
     els.hostConnectMsg.textContent = `${t("hostStatusErr")} (${(err as Error).message})`;
   }
@@ -5125,7 +5846,6 @@ onUiPrefsChange(() => {
 const applyWorkDir = (raw: string): void => {
   const dir = setActiveProject(raw, { save: true });
   if (!dir) return;
-  els.workCwdInput.value = "";
   els.workBarInput.value = "";
   els.cwd.value = dir;
   const cur = state.view ? state.tasks.get(state.view) : null;
@@ -5155,11 +5875,7 @@ els.editionSeg.onclick = (e) => {
     updateComposer();
   }
 };
-
-els.workCwdForm.onsubmit = (e) => {
-  e.preventDefault();
-  applyWorkDir(els.workCwdInput.value);
-};
+els.brandHome.onclick = () => openConversation(null);
 
 els.workBarEmpty.onsubmit = (e) => {
   e.preventDefault();
@@ -5281,17 +5997,110 @@ els.updateCheckBtn.onclick = async () => {
   }
 };
 applyStaticI18n();
+const directAccount = $<HTMLDetailsElement>("direct-account");
+const directAccountUser = $<HTMLInputElement>("direct-account-user");
+const directAccountPassword = $<HTMLInputElement>("direct-account-password");
+const directAccountSave = $<HTMLButtonElement>("direct-account-save");
+const directAccountStatus = $("direct-account-status");
+const deviceText = (en: string, zh: string) => getLang() === "zh" ? zh : en;
+const wecomBinding = $<HTMLDetailsElement>("wecom-kf-binding");
+const wecomStatus = $("wecom-kf-status");
+const wecomPair = $<HTMLButtonElement>("wecom-kf-pair");
+const wecomQr = $<HTMLImageElement>("wecom-kf-qr");
+const wecomPairPath = "/v1/wecom-kf/pair";
+let wecomWatch: ReturnType<typeof setTimeout> | undefined;
+
+async function showWecomStatus(offerExpiresAt?: number): Promise<void> {
+  const info = await api<{ enabled: boolean; bound: boolean; expiresAt: number | null }>(wecomPairPath);
+  if (!els.devices.open) return;
+  wecomBinding.hidden = !info.enabled;
+  if (!info.enabled) return;
+  if (offerExpiresAt && info.expiresAt === offerExpiresAt) {
+    wecomWatch = setTimeout(() => {
+      void showWecomStatus(offerExpiresAt).catch((err) => { wecomStatus.textContent = panelErrorText(err); });
+    }, 3_000);
+    return;
+  }
+  wecomQr.hidden = true;
+  wecomQr.removeAttribute("src");
+  wecomStatus.textContent = info.bound
+    ? deviceText("WeChat is linked. Send a message in the VicBot customer service chat.", "微信已绑定。现在可以在 VicBot 客服会话里发消息。")
+    : deviceText("Scan a pairing code with WeChat to link your account.", "生成二维码后，用微信扫一扫绑定。");
+}
+
+wecomPair.onclick = async () => {
+  clearTimeout(wecomWatch);
+  wecomPair.disabled = true;
+  try {
+    const offer = await api<{ qrDataUrl: string; expiresAt: number }>(wecomPairPath, {});
+    if (!els.devices.open) return;
+    wecomQr.src = offer.qrDataUrl;
+    wecomQr.hidden = false;
+    wecomStatus.textContent = deviceText(`Scan with WeChat and open the chat by ${clock(offer.expiresAt)}.`, `请用微信扫一扫，并在 ${clock(offer.expiresAt)} 前打开 VicBot 客服会话。`);
+    await showWecomStatus(offer.expiresAt);
+  } catch (error) {
+    wecomStatus.textContent = panelErrorText(error);
+  } finally {
+    wecomPair.disabled = false;
+  }
+};
+els.devices.addEventListener("close", () => clearTimeout(wecomWatch));
 els.devicesBtn.onclick = async () => {
   els.codeOut.textContent = "";
   els.pairOffer.hidden = true;
   els.devices.showModal();
-  await renderDevices();
+  wecomBinding.hidden = true;
+  wecomBinding.open = false;
+  wecomBinding.querySelector("summary")!.textContent = deviceText("WeChat Customer Service", "微信客服");
+  wecomPair.textContent = deviceText("Generate WeChat QR code", "生成微信绑定二维码");
+  wecomQr.alt = deviceText("WeChat pairing QR code", "微信绑定二维码");
+  void showWecomStatus().catch(() => { wecomBinding.hidden = true; });
+  directAccount.hidden = true;
+  directAccount.open = false;
+  directAccountPassword.value = "";
+  directAccountStatus.textContent = "";
+  directAccount.querySelector("summary")!.textContent = deviceText("Direct connection account", "手机直连账号");
+  directAccount.querySelector(".hint")!.textContent = deviceText("Use this account in the mobile app. The password needs 12–256 characters.", "在手机 App 选择直连时使用。密码需要 12–256 个字符。");
+  const labels = directAccount.querySelectorAll("label span");
+  labels[0]!.textContent = deviceText("Username", "用户名");
+  labels[1]!.textContent = deviceText("Password", "密码");
+  directAccountSave.textContent = deviceText("Save account", "保存账号");
+  void api<{ username: string | null; addresses?: string[] }>("/v1/devices/direct").then(({ username, addresses }) => {
+    directAccountUser.value = username ?? "";
+    $("direct-account-addresses").replaceChildren(
+      ...(addresses?.length
+        ? addresses.map((address) => h("li", "", address))
+        : [h("li", "hint", deviceText("Use Relay or start the host on a LAN address to connect directly.", "当前没有直连地址。可以使用 Relay，或让主机监听局域网地址后再直连。"))]),
+    );
+    directAccount.hidden = false;
+  }).catch((err) => {
+    if (!(err instanceof ApiError && err.status === 404)) toast(panelErrorText(err));
+  });
+  try { await renderDevices(); } catch (err) { toast(panelErrorText(err)); }
+};
+directAccountSave.onclick = async () => {
+  const username = directAccountUser.value.trim();
+  const password = directAccountPassword.value;
+  if (!username || password.length < 12 || password.length > 256) {
+    directAccountStatus.textContent = deviceText("Enter a username and a password of 12–256 characters.", "请填写用户名，并使用 12–256 个字符的密码。");
+    return;
+  }
+  directAccountSave.disabled = true;
+  try {
+    await api("/v1/devices/direct", { username, password });
+    directAccountPassword.value = "";
+    directAccountStatus.textContent = deviceText("Account saved. You can now sign in on your phone.", "账号已保存，可以在手机上登录。");
+  } catch (err) {
+    directAccountStatus.textContent = panelErrorText(err);
+  } finally {
+    directAccountSave.disabled = false;
+  }
 };
 els.newCode.onclick = async () => {
   els.newCode.disabled = true;
   try {
     const r = await api<PairingOffer>("/v1/devices/code", { scope: els.codeScope.value });
-    els.codeOut.textContent = `${r.code} (until ${clock(r.expiresAt)})`;
+    els.codeOut.textContent = deviceText(`${r.code} · expires at ${clock(r.expiresAt)}`, `${r.code} · ${clock(r.expiresAt)} 失效`);
     els.pairOffer.hidden = false;
     els.pairUrl.textContent = r.pairUrl ?? t("pairNoLink");
     els.pairQr.hidden = !r.qrDataUrl;
@@ -5354,7 +6163,7 @@ els.profileSave.onclick = async () => {
   }
 };
 
-initAppearance(els, h);
+initAppearance(els);
 initSettings({
   request: (path, method, body) => apiRequest(path, {
     method,
@@ -5364,6 +6173,13 @@ initSettings({
   host: () => state.meta
     ? { scope: state.meta.you.scope, engines: state.meta.harness ?? state.meta.harnesses ?? [], mapping: state.meta.mapping }
     : null,
+  openConversation: (id) => {
+    void ensureTaskLoaded(id).then((loaded) => {
+      if (loaded) openConversation(rootId(id));
+    });
+  },
+  openMessage: (id, conversationId) => void openSearchHit(id, conversationId),
+  openLibrary: (id) => openLibrarySource(id),
 });
 
 // ── wiring ───────────────────────────────────────────────────────────────
@@ -5384,7 +6200,7 @@ els.input.oninput = () => {
   preview();
   scheduleDraftSave();
 };
-els.targetClear.onclick = startFresh;
+els.targetClear.onclick = clearSendTargetOrStartFresh;
 els.relatedDismiss.onclick = () => {
   state.relatedDismissedText = els.input.value.trim();
   renderRelated();
@@ -5531,7 +6347,7 @@ setInterval(() => {
 }, 1000);
 
 async function boot(): Promise<void> {
-  if (isNativeShell() && !serverBase()) {
+  if (isNativeShell() && (!serverBase() || !token())) {
     showHostConnect();
     return;
   }
@@ -5548,6 +6364,10 @@ async function boot(): Promise<void> {
       const conv = convOf(row);
       if (conv) state.touched.set(conv, Math.max(state.touched.get(conv) ?? 0, row.ts));
     }
+    state.threadTruncated = thread.length === 300;
+    state.oldestLoadedId = thread[0]?.id ?? null;
+    state.historyOlderId = state.threadTruncated ? state.oldestLoadedId : null;
+    state.homeLimit = 40;
     renderHostControls();
     if (meta.capabilities?.decisions) void decisionsUi.load();
     if (meta.you.scope === "full") {
@@ -5585,8 +6405,7 @@ const threadIndexUi = initThreadIndex({
     if (!atHome()) return "";
     const conv = convOf(row);
     if (!conv) return "";
-    const title = state.tasks.get(conv)?.title;
-    return `#${conv}${title ? ` · ${title}` : ""}`;
+    return conversationLabel(conv);
   },
   jumpTo,
 });
@@ -5652,9 +6471,21 @@ els.snapshot.onchange = scheduleDraftSave;
 
 const navBtn = $<HTMLButtonElement>("nav-btn");
 const narrow = window.matchMedia("(max-width: 980px)");
+const sidebar = $("sidebar");
+const host = $("host");
+function syncNarrowPanels(): void {
+  const nav = document.body.classList.contains("nav-open");
+  sidebar.inert = narrow.matches && !nav;
+  host.inert = narrow.matches && (nav || !els.detail.hidden);
+  els.detail.inert = narrow.matches && nav;
+}
 function setNav(open: boolean): void {
+  const restoreFocus = !open && sidebar.contains(document.activeElement);
   document.body.classList.toggle("nav-open", open);
   navBtn.setAttribute("aria-expanded", String(open));
+  if (restoreFocus) navBtn.focus();
+  syncNarrowPanels();
+  if (open) sidebar.querySelector<HTMLElement>("button:not([hidden])")?.focus({ preventScroll: true });
 }
 navBtn.onclick = () => setNav(!document.body.classList.contains("nav-open"));
 $("scrim").onclick = () => setNav(false);
@@ -5668,6 +6499,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && document.body.classList.contains("nav-open")) setNav(false);
 });
 narrow.addEventListener("change", () => setNav(false));
+syncNarrowPanels();
 if (!/Mac|iPhone|iPad/.test(navigator.platform)) els.searchBtn.querySelector("kbd")?.replaceChildren("Ctrl K");
 
 window.addEventListener("pagehide", saveDraftNow);
@@ -5744,7 +6576,7 @@ if (isNativeShell()) initMobileShare({
   destinations: () => [...state.tasks.values()]
     .filter((task) => task.id === task.rootId && !task.meta.mergedInto && task.status !== "cancelled")
     .sort((left, right) => right.updatedAt - left.updatedAt)
-    .map((task) => ({ id: task.id, title: task.title || `#${task.id}` })),
+    .map((task) => ({ id: task.id, title: conversationLabel(task.id) })),
   queue: queueMobileShare,
   notify: toast,
 });

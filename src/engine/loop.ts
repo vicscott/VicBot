@@ -18,7 +18,7 @@ import { remember } from "../wake/memory";
 import { parallelPlanReader } from "../wake/queue";
 import { watchBaselineExtra } from "../watch";
 import { changedArtifacts, takeBaseline, type Baseline } from "./baseline";
-import { briefChanged, captureBrief } from "./brief";
+import { articleRequestCurrent, briefChanged, captureBrief } from "./brief";
 import { charge, remaining } from "./budget";
 import { propose } from "./contract";
 import { DISCUSSION_META, renderDiscussionRecord } from "./discussion";
@@ -54,10 +54,16 @@ import { sessionDir, strictResume } from "./session";
 import { settle } from "./settle";
 import type { CaptureResult } from "./snapshot";
 import { captureSnapshotAsync, observeChangesAsync } from "./snapshot-async";
-import { actorFromTask, buildTriageContextText, collectTriageCandidates, isWechatUrl, resolveDispatchPlan, resolveTriageTarget, upgradeTargetTask } from "./triage";
+import { actorFromTask, buildTriageContextText, collectTriageCandidates, isWechatUrl, pinnedTriageCandidates, resolveDispatchPlan, resolveTriageTarget, upgradeTargetTask } from "./triage";
+import { commitMemory, commitPersonMemory, commitStagedMemory, memoryProposalDecision, personMemoryRequest, stageMemory } from "../memory-commit";
+import { explicitlyRememberArticle } from "../article-reading";
+import { conversationResume, conversationState } from "../conversation-state";
+import { conversationName } from "../conversation-name";
 import { clearVerdict, readVerdict, stripVerdict } from "./verdict";
 import { verify } from "./verify";
 import { CUSTOM_CWD_META, findWorkspaceMatches, isWorkspaceEmpty } from "./workspace-index";
+import { failArticleUnderstanding } from "../article-understanding";
+import { capabilityForTask, capabilityReady, capabilityRequestId, recognizeCapability, resetCapabilityRequest } from "../capabilities/registry";
 
 const OPEN: Status[] = STATUSES.filter((s) => s !== "cancelled");
 const DISCUSSION_RECORD_CHARS = 46_000;
@@ -223,6 +229,27 @@ export async function wake(taskId: string, batch: InboxEvent[]): Promise<void> {
   }
   if (!work.length || !task.route || task.status === "waiting_child") return;
   const start = work.find((e) => e.kind === "start");
+  const ctx: TurnCtx = { notes: [], extra: [], initiator: "engine" };
+  const capability = capabilityForTask(task);
+  const capabilityId = capabilityRequestId(task);
+  if ((start || work.some((event) => event.kind === "note")) && capabilityReady(task)) {
+    try {
+      if (!capability) return;
+      const prepared = await capability.prepare(task);
+      const latest = store.task(task.id);
+      if (!latest || capabilityRequestId(latest) !== capabilityId || latest.status === "cancelled") return;
+      task = prepared.task;
+      task = store.patchTask(task.id, { meta: { ...task.meta, capabilityPrepared: "1" } }) ?? task;
+      if (prepared.context) ctx.extra.push(prepared.context);
+    } catch (err) {
+      const why = (err as Error).message;
+      const latest = store.task(task.id);
+      if (!latest || capabilityRequestId(latest) !== capabilityId || latest.status === "cancelled") return;
+      db().event(task.id, null, { kind: "error", text: why });
+      settle(task.id, "blocked", why);
+      return;
+    }
+  }
   const rework = work.find((e) => e.kind === "rework");
   const discussion = planDiscussion(task);
   const recovering = work.some((e) => e.kind === "recover");
@@ -234,7 +261,6 @@ export async function wake(taskId: string, batch: InboxEvent[]): Promise<void> {
   // had reached a run. The start is still useful for its context blocks, but it must not choose the
   // work purpose again: the task already ran, and boot recovery is a continue with a restart note.
   const startIntent = !recovering || (start?.payload.chair && task.meta[PLAN_REPLAN_META]) ? start : undefined;
-  const ctx: TurnCtx = { notes: [], extra: [], initiator: "engine" };
   for (const e of work) {
     if (typeof e.payload.initiator === "string") ctx.initiator = e.payload.initiator;
     if (e.kind === "answer") ctx.extra.push({ name: `answer-${e.id}`, text: `Answer to "${String(e.payload.ask ?? "your question")}":\n${String(e.payload.text ?? e.payload.option ?? "")}`, source: "person" });
@@ -447,10 +473,11 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
       const candidates = task.meta.triageAllowFrame === "1" ? collectTriageCandidates(task.goal, task.id) : [];
       const candidateIds = candidates.map((c) => c.id);
       if (candidateIds.length || task.meta.triageCandidates) {
-        const patched = store.patchTask(task.id, { meta: { ...task.meta, triageCandidates: JSON.stringify(candidateIds) } });
+        const patched = store.patchTask(task.id, { meta: { ...task.meta, triageCandidates: JSON.stringify(candidateIds), triageCandidateViews: JSON.stringify(candidates) } });
         if (patched) task = patched;
       }
       extraForTurn.push({ name: "triage-context", text: buildTriageContextText(task, candidates), source: "engine" });
+      db().event(task.id, null, { kind: "triage", phase: "locating" });
     }
     const template = pick(role);
     const ask = isTriage
@@ -474,7 +501,11 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
       remaining: remaining(root),
       attachments: promptsForTurn(root.id),
       browser: browserCapable,
-      maxChars: discussion || participant ? LIMITS.contextChars + DISCUSSION_RECORD_CHARS : undefined,
+      maxChars: discussion || participant
+        ? LIMITS.contextChars + DISCUSSION_RECORD_CHARS
+        : task.meta.capability
+          ? LIMITS.contextChars + 40_000
+          : undefined,
     });
     const proj = project(bundle, h.manifest);
     // The run row is written only when the capture succeeds and the task moves to working. Other-
@@ -725,7 +756,10 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
     kick();
   };
 
-  if (interrupted.delete(task.id) || after.status === "cancelled") return endRun(after.status === "cancelled" ? "cancelled" : "interrupted");
+  const replacedArticle = !!run.brief?.articleRequestId && !articleRequestCurrent(run.brief, after);
+  if (interrupted.delete(task.id) || after.status === "cancelled" || replacedArticle) {
+    return endRun(after.status === "cancelled" ? "cancelled" : replacedArticle ? "replaced" : "interrupted");
+  }
   const browserHandoff = browserEnabled(task) ? browserView().sessions.find((session) => session.taskId === task.id)?.handoff : null;
   if (browserHandoff) {
     endRun("browser-handoff");
@@ -808,6 +842,7 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
 
 async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseline: Baseline | null, final: string, synthesis = false): Promise<void> {
   const store = db();
+  if (!articleRequestCurrent(run.brief, store.task(task.id) ?? task)) return;
   if (task.meta[DISCUSSION_META.participant]) return acceptDiscussionMessage(task, run, v);
   if (origin === "chair") {
     if (task.meta[DISCUSSION_ROUND_REVIEW]) return concludeDiscussionRound(task, run, v);
@@ -920,14 +955,24 @@ export function attachTriageToTarget(
   validTarget: Task,
   plan: ReturnType<typeof resolveDispatchPlan>,
   actor: { device: string; scope: string },
-  opts: { runId?: string | null; personRowId?: number | null; latestAsk: string; libraryReply?: string | null; note?: string | null },
+  opts: { runId?: string | null; personRowId?: number | null; latestAsk: string; libraryReply?: string | null; note?: string | null; notice?: string | null },
 ): void {
   const store = db();
+  const resume = opts.personRowId ? conversationResume(validTarget, opts.latestAsk) : undefined;
   const row = opts.personRowId ? store.threadRow(opts.personRowId) : null;
   const files = row?.attachments ?? [];
   const moved = files.length ? moveForTask(files, validTarget.id, task.rootId, "") : [];
+  const pendingMemory = task.meta.pendingMemory;
   const nextMeta: Record<string, string> = { ...task.meta, mergedInto: validTarget.id, triageMode: "dispatch" };
   delete nextMeta.pendingTriagePlan;
+  delete nextMeta.triageLocating;
+  delete nextMeta.pendingMemory;
+  if (pendingMemory) {
+    try {
+      const pending = JSON.parse(pendingMemory) as { writes?: import("../types").MemoryWrite[]; origin?: import("../types").MemoryOrigin; sourceRef?: string };
+      stageMemory(validTarget, pending.writes ?? [], pending.sourceRef ?? validTarget.id, pending.origin ?? "model");
+    } catch {}
+  }
   store.putTask({ ...task, status: "cancelled", statusReason: `continued in #${validTarget.id}`, meta: nextMeta });
   const pieces = [
     opts.latestAsk,
@@ -947,8 +992,12 @@ export function attachTriageToTarget(
   if (opts.libraryReply) hostSay(opts.libraryReply, target.id, "status");
   store.event(target.id, null, { kind: "steer", noteId: note.id, text: note.text, phase: "queued" });
   if (opts.personRowId) {
-    store.reframeRow(opts.personRowId, target.id, { decision: "continue", taskId: target.id, reason: "followup", confidence: 0.9, alt: null, noteId: note.id });
+    store.reframeRow(opts.personRowId, target.id, { decision: "continue", taskId: target.id, reason: "followup", confidence: 0.9, alt: null, noteId: note.id, resume }, files.length ? moved : undefined);
+    const updated = store.task(target.id) ?? target;
+    conversationState(updated);
   }
+  if (opts.notice) hostSay(opts.notice, target.id, "status");
+  store.event(target.id, null, { kind: "notice", text: `已续接「${conversationName(target)}」` });
   store.ledger({
     taskId: target.id,
     runId: opts.runId ?? null,
@@ -964,6 +1013,29 @@ export function attachTriageToTarget(
   kick();
 }
 
+/** A direct triage reply still belongs to the selected old conversation, without waking a worker. */
+function attachReplyToTarget(task: Task, target: Task, personRowId: number | null, reply: string, actor: { device: string; scope: string }): void {
+  const store = db();
+  const resume = personRowId ? conversationResume(target, null) : undefined;
+  const row = personRowId ? store.threadRow(personRowId) : null;
+  const moved = row?.attachments?.length ? moveForTask(row.attachments, target.id, task.rootId, "") : [];
+  const refs = row?.attachments?.length ? moved : (row?.attachments ?? []);
+  const meta: Record<string, string> = { ...task.meta, mergedInto: target.id, triageDone: "1", triageMode: "reply" };
+  delete meta.pendingMemory;
+  store.transition(task.id, OPEN, "cancelled", { result: reply, meta }, `answered in #${target.id}`);
+  if (task.meta.pendingMemory) {
+    try {
+      const pending = JSON.parse(task.meta.pendingMemory) as { writes?: import("../types").MemoryWrite[]; origin?: import("../types").MemoryOrigin; sourceRef?: string };
+      stageMemory(target, pending.writes ?? [], pending.sourceRef ?? target.id, pending.origin ?? "model");
+    } catch {}
+  }
+  if (personRowId) store.reframeRow(personRowId, target.id, { decision: "continue", taskId: target.id, reason: "followup", confidence: 0.9, alt: null, noteId: null, resume }, refs);
+  const result = hostSay(reply, target.id, "report");
+  store.event(target.id, null, { kind: "notice", text: `已续接「${conversationName(target)}」` });
+  store.ledger({ taskId: target.id, runId: null, action: "triage.reply", initiator: "engine", device: actor.device, detail: { from: task.id, target: target.id, rowId: result.id } });
+  conversationState(store.task(target.id) ?? target);
+}
+
 /** Dispatches a confirmed triage plan onto `task`, transitioning it from triage into its worker role. */
 export function dispatchTriagePlan(
   task: Task,
@@ -977,15 +1049,21 @@ export function dispatchTriagePlan(
   const latestAsk = opts.latestAsk ?? latestPersonRequest(task);
   const trust = lowerTrust(task.ceiling, defaultTrust(plan.route));
   const goalForWork = origin === "continue" ? latestAsk : task.goal;
-  const contract = plan.research ? researchContract() : propose(goalForWork, plan.route, plan.effort);
+  const capabilityMatch = recognizeCapability(latestAsk, task.meta.capabilityLanguage === "zh" || task.meta.capabilityLanguage === "en" ? task.meta.capabilityLanguage : task.meta.articleLanguage === "zh" || task.meta.articleLanguage === "en" ? task.meta.articleLanguage : null);
+  const request = capabilityMatch?.request ?? null;
+  const contract = request?.contract ?? (plan.research ? researchContract() : propose(goalForWork, plan.route, plan.effort));
   const templatePlan = plan.research ? researchTemplate({ goal: goalForWork }) : null;
   const fanout = templatePlan?.key === "general" ? researchSubquestions(goalForWork) : null;
   const baseMeta = { ...task.meta };
   delete baseMeta.pendingTriagePlan;
+  if (capabilityMatch) {
+    for (const key of ["research", "researchTurnActive", "researchPlan", "researchFanout", "strictPlanReview", "synthesized"]) delete baseMeta[key];
+  }
   const meta: Record<string, string> = {
     ...baseMeta,
     triageDone: "1",
     triageMode: "dispatch",
+    ...(capabilityMatch ? { ...capabilityMatch.request.meta, ...resetCapabilityRequest(task, capabilityMatch) } : {}),
     ...(opts.approved ? { triageApproved: "1" } : {}),
     ...(plan.browser ? { browser: "1" } : {}),
     ...(plan.packs ? { packs: plan.packs } : {}),
@@ -1003,11 +1081,12 @@ export function dispatchTriagePlan(
     OPEN,
     "queued",
     {
-      route: plan.route,
-      role: plan.route,
-      effort: plan.effort,
-      shape: plan.shape,
-      web: plan.web,
+      route: request?.route ?? plan.route,
+      role: request?.route ?? plan.route,
+      effort: request?.effort ?? plan.effort,
+      goal: request?.goal ?? goalForWork,
+      shape: request?.shape ?? plan.shape,
+      web: request?.web ?? plan.web,
       trust,
       contract,
       contractTier: "auto",
@@ -1024,16 +1103,16 @@ export function dispatchTriagePlan(
   );
   if (!updated) return;
   const h = selectHarness({
-    route: plan.route,
-    effort: plan.effort,
-    role: plan.shape === "orchestrated" && !plan.research ? "chair" : "worker",
-    web: plan.web,
+    route: updated.route ?? plan.route,
+    effort: updated.effort,
+    role: request || (updated.shape !== "orchestrated" || plan.research) ? "worker" : "chair",
+    web: updated.web,
   });
   store.event(task.id, opts.runId ?? null, {
     kind: "route",
     route: plan.route,
     effort: plan.effort,
-    shape: plan.shape,
+    shape: updated.shape,
     harness: h?.manifest.id ?? "none",
     confidence: 1,
     reason: `triage: ${reason}`,
@@ -1044,7 +1123,7 @@ export function dispatchTriagePlan(
     action: "triage.dispatch",
     initiator: opts.approved ? "person" : "engine",
     device: actor.device,
-    detail: { target: task.id, route: plan.route, effort: plan.effort, web: plan.web, research: plan.research, shape: plan.shape, approved: !!opts.approved },
+    detail: { target: task.id, route: updated.route, effort: updated.effort, web: updated.web, research: plan.research, shape: updated.shape, approved: !!opts.approved },
   });
   if (opts.libraryReply) hostSay(opts.libraryReply, task.id, "status");
   started(updated, h?.manifest.id ?? "?");
@@ -1093,14 +1172,61 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
   const actor = actorFromTask(task);
   const latestAsk = latestPersonRequest(task);
   const currentRequest = origin === "continue" ? latestAsk : undefined;
-  const proposed = v.triage ?? { mode: "reply" as const };
-  const decision = proposed.mode === "reply" && requestsDiscussion(currentRequest || task.meta.triageOriginal || task.goal)
+  const capabilityMatch = recognizeCapability(latestAsk, task.meta.capabilityLanguage === "zh" || task.meta.capabilityLanguage === "en" ? task.meta.capabilityLanguage : task.meta.articleLanguage === "zh" || task.meta.articleLanguage === "en" ? task.meta.articleLanguage : null);
+  const request = capabilityMatch?.request ?? null;
+  const proposed = task.meta.triageAllowFrame !== "1" && (v.triage?.locate || v.triage?.mode === "locate")
+    ? { mode: "dispatch" as const, route: "explore" as const }
+    : v.triage ?? { mode: "reply" as const };
+  const decision = request
+    ? { mode: "dispatch" as const, route: "explore" as const, effort: "standard" as const, web: true, research: false }
+    : proposed.mode === "reply" && requestsDiscussion(currentRequest || task.meta.triageOriginal || task.goal)
     ? { ...proposed, mode: "dispatch" as const }
     : proposed;
   const personRowId = task.meta.personRowId ? Number(task.meta.personRowId) : null;
-
+  const person = personRowId ? store.threadRow(personRowId) : null;
+  const explicitMemory = person ? personMemoryRequest(task, person.text) : null;
+  const memoryNotice = explicitMemory ? `已记住（${explicitMemory.area === "research" ? "科研" : explicitMemory.area === "life" ? "生活" : "通用"}范围）。` : null;
+  const validTarget = !request && origin === "work" ? resolveTriageTarget(task, decision.frameTarget) : null;
+  if (explicitMemory && person && decision.mode !== "locate" && !decision.locate) commitPersonMemory(validTarget ?? task, person.text, actor, `row:${person.id}`);
   let libraryReply: string | null = null;
-  if (decision.library) {
+  const dispatchCurrent = (plan: ReturnType<typeof resolveDispatchPlan>, reason: string) =>
+    dispatchTriagePlan(task, plan, reason, actor, { runId: run.id, origin, latestAsk, libraryReply });
+
+  if (task.meta.triageAllowFrame === "1" && (decision.locate || decision.mode === "locate")) {
+    const offered = pinnedTriageCandidates(task);
+    const asked = decision.frameCandidates?.flatMap((id) => offered.filter((candidate) => candidate.id === id)) ?? [];
+    const candidates = (asked.length ? asked : offered).slice(0, 3);
+    if (!candidates.length) {
+      if (explicitMemory && person) commitPersonMemory(task, person.text, actor, `row:${person.id}`);
+      dispatchCurrent(resolveDispatchPlan(task, { mode: "dispatch", route: "explore", effort: "quick" }, latestAsk), "no earlier conversation matched; starting a new one");
+      return;
+    }
+    stageMemory(task, v.remember ?? [], `row:${personRowId ?? task.id}`);
+    task = store.task(task.id) ?? task;
+    const pending = JSON.stringify({
+      latestAsk,
+      candidates: candidates.map((candidate) => candidate.id),
+      plan: resolveDispatchPlan(task, { ...decision, route: decision.route === "operate" ? "explore" : decision.route }, latestAsk),
+    });
+    store.transition(task.id, OPEN, "waiting_input", { meta: { ...task.meta, triageMode: "locate", triageLocating: "1", pendingTriagePlan: pending, ...(memoryNotice ? { memoryNotice } : {}) } }, "waiting for you to choose the conversation");
+    const zh = task.meta.language === "zh" || /\p{Script=Han}/u.test(latestAsk);
+    openCard({
+      taskId: task.id,
+      kind: "approval",
+      title: zh ? "这条消息要接着哪段会话？" : "Which conversation does this continue?",
+      body: candidates.map((candidate) => `${candidate.displayName ?? candidate.title} — ${candidate.match?.[zh ? "zh" : "en"] ?? candidate.summary}`).join("\n"),
+      options: [
+        ...candidates.map((candidate) => ({ id: `use:${candidate.id}`, label: zh ? `续接「${candidate.displayName ?? candidate.title}」` : `Continue ${candidate.displayName ?? candidate.title}` })),
+        { id: "new", label: zh ? "另开会话" : "Start a new conversation" },
+        { id: "cancel", label: zh ? "取消" : "Cancel" },
+      ],
+      allowText: false,
+      data: { triageLocate: "1" },
+    });
+    return;
+  }
+
+  if (!request && decision.library) {
     if (decision.library.action === "save" && decision.library.url) {
       const wechat = isWechatUrl(decision.library.url);
       const intent = { kind: "save" as const, url: decision.library.url, wechat, text: latestAsk };
@@ -1120,36 +1246,74 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
     });
   }
 
-  const validTarget = origin === "work" ? resolveTriageTarget(task, decision.frameTarget) : null;
+  if (validTarget && personRowId && (decision.mode === "dispatch" || decision.mode === "reply")) {
+    const needsConfirm = decision.mode === "dispatch" && (Boolean(decision.confirm) || ((decision.route ?? "explore") === "operate" && task.meta.triageApproved !== "1"));
+    if (decision.mode === "reply") {
+      const reply = libraryReply ?? final;
+      if (!hasDeliverableText(reply)) {
+        dispatchCurrent(resolveDispatchPlan(task, { mode: "dispatch", route: "explore", effort: "standard" }, latestAsk), "empty triage reply fallback");
+        return;
+      }
+      if (v.keywords?.length) rememberRoutingKeywords(validTarget, v.keywords, "worker", run.id);
+      stageMemory(task, v.remember ?? [], `row:${personRowId ?? task.id}`);
+      task = store.task(task.id) ?? task;
+      attachReplyToTarget(task, validTarget, personRowId, reply, actor);
+      if (memoryNotice) hostSay(memoryNotice, validTarget.id, "status");
+      if (store.task(validTarget.id)?.status === "done") rememberAccepted(validTarget.id, v);
+      return;
+    }
+    if (!needsConfirm) {
+      const plan = resolveDispatchPlan(task, decision, latestAsk);
+      stageMemory(task, v.remember ?? [], `row:${personRowId ?? task.id}`);
+      task = store.task(task.id) ?? task;
+      attachTriageToTarget(task, validTarget, plan, actor, { runId: run.id, personRowId, latestAsk, libraryReply, notice: memoryNotice });
+      return;
+    }
+  }
 
-  const dispatchCurrent = (plan: ReturnType<typeof resolveDispatchPlan>, reason: string) =>
-    dispatchTriagePlan(task, plan, reason, actor, { runId: run.id, origin, latestAsk, libraryReply });
+  stageMemory(task, v.remember ?? [], `row:${personRowId ?? task.id}`);
+  task = store.task(task.id) ?? task;
 
   switch (decision.mode) {
     case "status": {
-      const text = origin === "continue" ? taskStatus(task) : statusSummary(task.id);
+      const text = validTarget && personRowId ? taskStatus(validTarget) : origin === "continue" ? taskStatus(task) : statusSummary(task.id);
       scoreLast(task, true);
-      settle(task.id, "done", undefined, { result: text, meta: { ...task.meta, triageMode: "status" } });
+      if (validTarget && personRowId) {
+        if (task.meta.pendingMemory) {
+          try {
+            const pending = JSON.parse(task.meta.pendingMemory) as { writes?: import("../types").MemoryWrite[]; origin?: import("../types").MemoryOrigin; sourceRef?: string };
+            stageMemory(validTarget, pending.writes ?? [], pending.sourceRef ?? validTarget.id, pending.origin ?? "model");
+          } catch {}
+        }
+        attachReplyToTarget(task, validTarget, personRowId, text, actor);
+        if (memoryNotice) hostSay(memoryNotice, validTarget.id, "status");
+        return;
+      }
+      settle(task.id, "done", undefined, { result: text, meta: { ...task.meta, triageMode: "status", triageDone: "1" } });
+      commitStagedMemory(task.id, actor);
       return;
     }
     case "ack": {
       if (validTarget && personRowId) {
-        store.putTask({ ...task, status: "cancelled", statusReason: `acknowledged in #${validTarget.id}`, meta: { ...task.meta, mergedInto: validTarget.id, triageMode: "ack" } });
+        store.putTask({ ...task, status: "cancelled", statusReason: `acknowledged in #${validTarget.id}`, meta: { ...task.meta, mergedInto: validTarget.id, triageMode: "ack", triageDone: "1" } });
         store.reframeRow(personRowId, validTarget.id, { decision: "ack", taskId: validTarget.id, reason: "ack", confidence: 0.9, alt: null, noteId: null });
+        if (memoryNotice) hostSay(memoryNotice, validTarget.id, "status");
         store.ledger({ taskId: validTarget.id, runId: run.id, action: "triage.ack", initiator: "engine", device: actor.device, detail: { from: task.id, target: validTarget.id } });
         return;
       }
       scoreLast(task, true);
-      settle(task.id, "done", undefined, { result: "", meta: { ...task.meta, triageMode: "ack" } });
+      settle(task.id, "done", undefined, { result: "", meta: { ...task.meta, triageMode: "ack", triageDone: "1" } });
+      commitStagedMemory(task.id, actor);
       return;
     }
     case "idea": {
       const ideaText = task.meta.triageOriginal ?? latestAsk;
       if (validTarget && personRowId && FINAL.includes(validTarget.status)) {
-        store.putTask({ ...task, status: "cancelled", statusReason: `kept idea in #${validTarget.id}`, meta: { ...task.meta, mergedInto: validTarget.id, triageMode: "idea" } });
+        store.putTask({ ...task, status: "cancelled", statusReason: `kept idea in #${validTarget.id}`, meta: { ...task.meta, mergedInto: validTarget.id, triageMode: "idea", triageDone: "1" } });
         const note = store.putNote({ id: newId("n_"), taskId: validTarget.id, text: ideaText.slice(0, 8000), mode: "fold", status: "queued", device: actor.device, createdAt: Date.now(), readAt: null, attachments: [] });
         store.event(validTarget.id, null, { kind: "steer", noteId: note.id, text: note.text, phase: "queued" });
         store.reframeRow(personRowId, validTarget.id, { decision: "continue", taskId: validTarget.id, reason: "followup", confidence: 0.9, alt: null, noteId: note.id });
+        if (memoryNotice) hostSay(memoryNotice, validTarget.id, "status");
         openCard({
           taskId: validTarget.id,
           kind: "idea",
@@ -1160,19 +1324,24 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
         });
         return;
       }
-      remember(task.id, { key: `idea-${task.id}`, subject: "ideas", text: ideaText, scope: "long" });
       const reply = hasDeliverableText(final) ? final : "Noted your idea.";
       scoreLast(task, true);
-      settle(task.id, "done", undefined, { result: reply, meta: { ...task.meta, kind: "idea", idea: ideaText, triageMode: "idea" } });
+      settle(task.id, "done", undefined, { result: reply, meta: { ...task.meta, kind: "idea", idea: ideaText, triageMode: "idea", triageDone: "1" } });
+      commitStagedMemory(task.id, actor);
+      commitMemory(task.id, [{ key: `idea-${task.id}`, subject: "ideas", text: ideaText, scope: "long", area: "general" }], actor, { origin: "model", sourceRef: personRowId ? `row:${personRowId}` : task.id });
       return;
     }
     case "reply": {
       if (v.decision === "fail") {
         scoreLast(task, false);
-        settle(task.id, "failed", v.reason, { result: final || task.result });
+        settle(task.id, "failed", v.reason, { result: final || task.result, meta: { ...task.meta, triageDone: "1" } });
         return;
       }
-      if (v.decision === "human") return waitInput(task, v.ask ?? v.reason, final);
+      if (v.decision === "human") {
+        if (memoryNotice) hostSay(memoryNotice, task.id, "status");
+        store.transition(task.id, OPEN, "waiting_input", { meta: { ...task.meta, triageDone: "1", triageMode: "reply" } }, "waiting for your answer");
+        return waitInput(task, v.ask ?? v.reason, final);
+      }
       const reply = libraryReply ?? final;
       if (!hasDeliverableText(reply)) {
         // Fail closed: never settle an empty triage reply as done; dispatch ordinary work instead.
@@ -1180,36 +1349,44 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
         return;
       }
       if (v.keywords?.length) rememberRoutingKeywords(task, v.keywords, "worker", run.id);
+      if (validTarget && personRowId) {
+        if (task.meta.pendingMemory) {
+          try {
+            const pending = JSON.parse(task.meta.pendingMemory) as { writes?: import("../types").MemoryWrite[]; origin?: import("../types").MemoryOrigin; sourceRef?: string };
+            stageMemory(validTarget, pending.writes ?? [], pending.sourceRef ?? validTarget.id, pending.origin ?? "model");
+          } catch {}
+        }
+        attachReplyToTarget(task, validTarget, personRowId, reply, actor);
+        if (memoryNotice) hostSay(memoryNotice, validTarget.id, "status");
+        const target = store.task(validTarget.id) ?? validTarget;
+        rememberAccepted(target.id, v);
+        return;
+      }
+      if (memoryNotice) hostSay(memoryNotice, task.id, "status");
       if (store.notes(task.id, "queued").some((n) => n.mode !== "fold")) {
-        store.transition(task.id, OPEN, "queued", { result: reply }, "new messages arrived during triage");
+        store.transition(task.id, OPEN, "queued", { result: reply, meta: { ...task.meta, triageDone: "1", triageMode: "reply" } }, "new messages arrived during triage");
         store.enqueue(task.id, "note", {});
         kick();
         return;
       }
       if (v.wake) {
         store.addTimer({ taskId: task.id, kind: "followup", dueAt: Date.now() + v.wake.afterMinutes * 60_000, everyMinutes: null, payload: { note: v.wake.note } });
-        store.transition(task.id, OPEN, "waiting_timer", { result: reply }, `follow-up in ${v.wake.afterMinutes} min: ${v.wake.note}`);
+        store.transition(task.id, OPEN, "waiting_timer", { result: reply, meta: { ...task.meta, triageDone: "1", triageMode: "reply" } }, `follow-up in ${v.wake.afterMinutes} min: ${v.wake.note}`);
         hostSay(reply, task.id, "report");
         hostQuiet(`#${task.id} will check back in ${v.wake.afterMinutes} min`, task.id);
         return;
       }
       scoreLast(task, true);
-      settle(task.id, "done", undefined, { result: reply, meta: { ...task.meta, triageMode: "reply" } });
+      settle(task.id, "done", undefined, { result: reply, meta: { ...task.meta, triageMode: "reply", triageDone: "1" } });
       rememberAccepted(task.id, v);
       return;
     }
     case "dispatch": {
-      // Triage runs with zero tools and sees only the person's own message, so explicit personal
-      // context (research field, institutional email, affiliation) can be saved before dispatch.
-      if (v.remember?.length) {
-        for (const m of v.remember) remember(task.id, m);
-      }
       const plan = resolveDispatchPlan(task, decision, currentRequest);
       const needsConfirm = Boolean(decision.confirm) || (plan.route === "operate" && task.meta.triageApproved !== "1");
       if (needsConfirm) {
         const why = decision.confirm || "This request invokes host-level execution (`operate`) with elevated permissions. Confirm before VicBot runs it.";
-        // Model-proposed durable facts wait for the same approval as the action they describe.
-        const pending = JSON.stringify({ plan, reason: v.reason, origin, latestAsk, libraryReply, memory: v.remember ?? [] });
+        const pending = JSON.stringify({ plan, reason: v.reason, origin, latestAsk, libraryReply });
         const effectiveTrust = plan.shape === "orchestrated" && plan.browser ? lowerTrust(task.ceiling, "workspace") : lowerTrust(task.ceiling, defaultTrust(plan.route));
         const body = [
           why,
@@ -1249,7 +1426,7 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
         return;
       }
       if (validTarget && personRowId) {
-        attachTriageToTarget(task, validTarget, plan, actor, { runId: run.id, personRowId, latestAsk, libraryReply });
+        attachTriageToTarget(task, validTarget, plan, actor, { runId: run.id, personRowId, latestAsk, libraryReply, notice: memoryNotice });
         return;
       }
       // Guardrail against silent workspace splitting: if triage dispatches a build task into a
@@ -1322,11 +1499,23 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
 /** Verification, then done. Deterministic checks, then a review on another harness, then the person. */
 export async function finish(task: Task, run: Run | null, result: string, artifactDelivered = false): Promise<void> {
   const store = db();
+  if (!articleRequestCurrent(run?.brief, store.task(task.id) ?? task)) return;
+  const capabilityUnavailable = (): void => {
+    const current = store.task(task.id) ?? task;
+    try {
+      const capability = capabilityForTask(current);
+      if (capability) capability.fail?.(current, current.statusReason ?? "the capability did not produce a usable result");
+      else if (current.meta.articleUnderstanding) failArticleUnderstanding(current.meta.articleUnderstanding, current.id);
+    } catch (err) {
+      store.event(task.id, run?.id ?? null, { kind: "notice", text: `The capability could not record its unavailable result: ${(err as Error).message}` });
+    }
+  };
   // This is the last line of defence for every caller, including a verification wake after a
   // restart. A pass with neither readable text nor a changed artifact is not a deliverable.
   if (!artifactDelivered && !hasDeliverableText(result)) {
     const detail = "the answer is empty and no changed or created artifact was recorded";
     recordCheck(task, run, "deliverable", "file", false, detail);
+    capabilityUnavailable();
     return reworkOrEscalate(task, [{ id: "deliverable", detail }], result);
   }
   if (task.meta.strictPlanReview === "1") {
@@ -1372,6 +1561,7 @@ export async function finish(task: Task, run: Run | null, result: string, artifa
   }
   const failed = outcomes.filter((o) => !o.ok);
   if (failed.length) {
+    capabilityUnavailable();
     const blocked = failed.find((o) => o.blocked);
     if (blocked) {
       // A review stopped by the host guard is not a missing or broken reviewer; it needs the
@@ -1395,6 +1585,42 @@ export async function finish(task: Task, run: Run | null, result: string, artifa
     });
     store.transition(task.id, ["verifying"], "waiting_input", {}, "waiting for your check");
     return;
+  }
+  const capability = capabilityForTask(now);
+  if (capability) {
+    try {
+      const suggestions: import("../types").MemoryWrite[] = [];
+      const delivery = capability.deliver(now, result, {
+        commitMemory: (taskId, writes, opts = {}) => {
+          if (!capability.permissions.memoryCandidate || taskId !== now.id) throw new Error(`capability "${capability.id}" cannot write this memory`);
+          if (capability.id !== "article-reading" || !explicitlyRememberArticle(now.meta.articleRequest ?? "")) {
+            suggestions.push(...writes.map((write) => ({ ...write, sourceRef: opts.sourceRef ?? now.id })));
+            return [];
+          }
+          return commitMemory(taskId, writes, { device: "engine", scope: "full" }, { origin: "plugin", sourceRef: opts.sourceRef, requireDone: false, approved: true });
+        },
+        proposeMemory: (taskId, writes, sourceRef) => {
+          if (!capability.permissions.memoryCandidate || taskId !== now.id) throw new Error(`capability "${capability.id}" cannot propose this memory`);
+          return writes.map((write) => {
+            const decision = memoryProposalDecision(now, write);
+            if (!decision) suggestions.push({ ...write, sourceRef });
+            return decision;
+          });
+        },
+      });
+      const failed = delivery.checks.filter((check) => !check.ok && check.blocking !== false);
+      for (const check of delivery.checks) recordCheck(pinned, run, check.id, check.kind ?? "capability", check.ok, check.detail);
+      if (failed.length) return reworkOrEscalate({ ...now, contract: pinned.contract }, failed.map((check) => ({ id: check.id, detail: check.detail })), result);
+      const final = delivery.result;
+      scoreLast(now, true);
+      if (suggestions.length) stageMemory(now, suggestions, now.id, "plugin");
+      settle(task.id, "done", undefined, { result: final });
+      commitStagedMemory(task.id, { device: "engine", scope: "full" });
+      return;
+    } catch (err) {
+      recordCheck(pinned, run, `${capability.id}-delivery`, "capability", false, (err as Error).message);
+      return reworkOrEscalate({ ...now, contract: pinned.contract }, [{ id: `${capability.id}-delivery`, detail: (err as Error).message }], result);
+    }
   }
   scoreLast(now, true);
   settle(task.id, "done", outcomes.length ? `${outcomes.length} check(s) passed` : undefined, { result });
@@ -1432,7 +1658,11 @@ export function reworkBlock(task: Task, failures: { id: string; detail: string }
 function reworkOrEscalate(task: Task, failures: { id: string; detail: string }[], final: string): void {
   const store = db();
   scoreLast(task, false);
-  const offset = Math.max(0, Number.parseInt(task.meta.turnCheckOffset ?? "0", 10) || 0);
+  const offset = task.meta.capability
+    ? Math.max(0, Number.parseInt(task.meta.capabilityCheckOffset ?? "0", 10) || 0)
+    : task.meta.articleUnderstanding
+    ? Math.max(0, Number.parseInt(task.meta.articleCheckOffset ?? "0", 10) || 0)
+    : Math.max(0, Number.parseInt(task.meta.turnCheckOffset ?? "0", 10) || 0);
   const history = store.checks(task.id).slice(offset);
   const repeated = failures.find((f) => history.filter((c) => c.checkId === f.id && !c.ok).length > LIMITS.reworksPerCheck);
   if (repeated) return escalate(task, `check "${repeated.id}" failed twice: ${repeated.detail.slice(0, 300)}`);
@@ -1460,9 +1690,29 @@ export function escalate(task: Task, reason: string, brief?: Brief): void {
 
 /** Model-authored memory waits for acceptance: a pass that reworks, blocks or fails writes nothing. */
 export function rememberAccepted(taskId: string, verdict: Verdict): void {
-  const task = db().task(taskId);
+  const store = db();
+  const task = store.task(taskId);
   if (!task || task.status !== "done") return;
-  for (const m of verdict.remember ?? []) remember(taskId, m);
+  const row = store.threadFor([taskId], 40).findLast((entry) => entry.author === "person" && entry.delivery !== "suppressed" && entry.kind !== "card");
+  const sourceRef = row ? `row:${row.id}` : taskId;
+  if (task.meta.pendingMemory) {
+    stageMemory(task, verdict.remember ?? [], sourceRef);
+    commitStagedMemory(taskId, { device: "engine", scope: "full" });
+  } else commitMemory(taskId, verdict.remember ?? [], { device: "engine", scope: "full" }, { origin: "model", sourceRef });
+}
+
+/** Framing stays host-owned: a worker may suggest memory, never commit or change the target. */
+export function commitAcceptedMemory(taskId: string, verdict: Verdict, actor: { device: string; scope: string }): void {
+  commitMemory(taskId, verdict.remember ?? [], actor, { origin: "model" });
+}
+
+export function acceptConversationTarget(task: Task, target: Task, actor: { device: string; scope: string }, noteId: string | null, at = Date.now()): void {
+  const store = db();
+  const from = store.threadRow(Number(task.meta.personRowId ?? 0));
+  if (from) store.reframeRow(from.id, target.id, { decision: "continue", taskId: target.id, reason: "followup", confidence: 1, alt: null, noteId });
+  store.putTask({ ...task, status: "cancelled", statusReason: `continued in #${target.id}`, meta: { ...task.meta, mergedInto: target.id, triageDone: "1", triageMode: "dispatch" } });
+  store.event(target.id, null, { kind: "notice", text: `已续接「${target.title}」` });
+  store.ledger({ taskId: target.id, runId: null, action: "frame.continue", initiator: "person", device: actor.device, detail: { from: task.id, at } });
 }
 
 /** A judge check that could not run blocks for a person; retrying the work cannot install a reviewer. */
@@ -1714,7 +1964,9 @@ async function startVerifyRun(
     const template = pick("verify");
     // A reviewer must be able to read the full answer and every supplied record; the ordinary
     // 24k turn budget can otherwise cut exactly the material its contract refers to.
-    const maxChars = 36_000 + (extra.some(({ name }) => name === "discussion-record") ? DISCUSSION_RECORD_CHARS : 0);
+    const maxChars = 36_000 +
+      (extra.some(({ name }) => name === "article-evidence" || name === "supplied") ? 72_000 : 0) +
+      (extra.some(({ name }) => name === "discussion-record") ? DISCUSSION_RECORD_CHARS : 0);
     const bundle = buildBundle({ task: current, template, kind: "bundle", ask: verdictCwd === null ? `${ask}\n${TAG_ONLY_VERDICT}` : ask, extra, maxChars, latestRequest: latestPersonRequest(current) });
     const proj = project(bundle, h.manifest);
     const session = store.putSession({ id: newId("s_"), taskId: `${current.id}:verify`, harness: h.manifest.id, nativeId: null, cwd: current.cwd, state: "live", lostReason: null, createdAt: Date.now(), usedAt: Date.now() });
@@ -1841,7 +2093,7 @@ export async function review(task: Task, check: Extract<Check, { kind: "judge" }
     },
     { name: "check", text: `## Check "${check.id}"\n${check.rubric}${artifacts}${worker ? `\nThe work was done by ${worker}.` : ""}` },
     { name: "work", text: result || "(the worker gave no text answer; inspect the working root)", source: "worker", chars: 12_000 },
-    ...(supplied ? [{ name: "supplied", text: supplied, source: "task", chars: 12_400 }] : []),
+    ...(supplied ? [{ name: "supplied", text: supplied, source: "task", chars: supplied.includes("### article-evidence [web]") ? 60_400 : 12_400 }] : []),
     ...(record ? [{ name: "record", text: record, source: "transcript" }] : []),
     ...(plan ? [{ name: "plan-completion", text: plan, source: "engine" }] : []),
     ...(discussion ? [{ name: "discussion-record", text: renderDiscussionRecord(discussion), source: "engine", chars: DISCUSSION_RECORD_CHARS }] : []),

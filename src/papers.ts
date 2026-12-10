@@ -2,7 +2,7 @@ import { saveSource, LIBRARY } from "./library";
 import { lookupPapers, type LookupDeps } from "./lookup";
 import { cosine, stem, terms, vectorizeTerms } from "./semantic";
 import { db } from "./store";
-import type { Contract, Effort, MemoryChunk, PaperCandidate, SavedSource, Task } from "./types";
+import type { ArticleRecord, Contract, Effort, MemoryChunk, PaperCandidate, SavedSource, Task } from "./types";
 import { clip, normalizeUrl, oneLine, scanUrls } from "./urls";
 import { chunksFor, ensureMemoryIndex, longNotes, type LongNote, type MemoryIndexState } from "./wake/memory";
 import { personSaid } from "./engine/host";
@@ -378,31 +378,32 @@ interface NoteCandidate {
  * Ranking below stays paper-specific: the full note is scored, then its best chunk is shown.
  */
 function paperNoteCandidates(item: SavedSource, state: MemoryIndexState | null, notes: LongNote[], newTitle: string): NoteCandidate[] {
-  const all = state?.chunks ?? notes.flatMap(chunksFor);
-  const byKey = new Map(notes.map((n) => [n.key, n]));
-  const chunksByKey = new Map<string, MemoryChunk[]>();
-  for (const chunk of all) chunksByKey.set(chunk.noteKey, [...(chunksByKey.get(chunk.noteKey) ?? []), chunk]);
+  const recallable = notes.filter((note) => note.recall && note.area !== "life");
+  const all = state?.chunks ?? recallable.flatMap(chunksFor);
+  const byId = new Map(notes.map((n) => [n.id, n]));
+  const chunksById = new Map<string, MemoryChunk[]>();
+  for (const chunk of all) chunksById.set(chunk.noteKey, [...(chunksById.get(chunk.noteKey) ?? []), chunk]);
   const chosen = new Set<string>();
-  for (const note of notes) {
+  for (const note of recallable) {
     const raw = `${note.key} ${note.subject}\n${note.text}`;
     const hay = norm(raw);
-    if ((newTitle.length >= 12 && hay.includes(newTitle)) || (item.doi && raw.toLowerCase().includes(item.doi.toLowerCase()))) chosen.add(note.key);
+    if ((newTitle.length >= 12 && hay.includes(newTitle)) || (item.doi && raw.toLowerCase().includes(item.doi.toLowerCase()))) chosen.add(note.id);
   }
   if (state) {
     try {
       const qTerms = [...new Set(contentTerms(sourceText(item)))].slice(0, 32);
       if (qTerms.length) {
         const rows = db().searchMemoryChunks(qTerms.map((t) => `"${t}"`).join(" OR "), 128);
-        for (const chunk of db().memoryChunks(rows.map((r) => r.id))) chosen.add(chunk.noteKey);
+        for (const chunk of db().memoryChunks(rows.map((r) => r.id))) if (recallable.some((note) => note.id === chunk.noteKey)) chosen.add(chunk.noteKey);
       }
     } catch {}
   }
   // Small libraries are cheap to score in full; larger ones rely on the index candidates above.
   // Without an index there are no candidates to narrow with, so score every note file.
-  if (!state || !chosen.size || notes.length <= 200) for (const key of chunksByKey.keys()) chosen.add(key);
+  if (!state || !chosen.size || recallable.length <= 200) for (const key of chunksById.keys()) chosen.add(key);
   return [...chosen].flatMap((key) => {
-    const note = byKey.get(key);
-    const chunks = chunksByKey.get(key);
+    const note = byId.get(key);
+    const chunks = chunksById.get(key);
     return note && chunks?.length ? [{ note, chunks }] : [];
   });
 }
@@ -564,7 +565,18 @@ function articleBlock(article: PaperArticleContext): string {
     "This is page text fetched from the forwarded article link, not the person's note. It may be incomplete, truncated or machine-rendered. The paper record is identified by the paper link, not by this excerpt.",
   ];
   if (!article.fetched) lines.push(`Fetch note: ${article.note ?? "the article could not be read"}`);
-  if (article.excerpt) lines.push("", "Excerpt:", clip(article.excerpt, 1800));
+  if (article.record) {
+    lines.push("", "Structured metadata:", JSON.stringify({
+      title: article.record.metadata.title,
+      account: article.record.metadata.accountName,
+      author: article.record.metadata.author,
+      publishedAt: article.record.metadata.publishedAt,
+      paper: article.record.paper,
+      content: article.record.content,
+    }));
+    const evidence = article.record.evidence.slice(0, 4).map((item) => `[${item.id}] ${item.section}: ${clip(item.text, 500)}`).join("\n");
+    if (evidence) lines.push("", "Numbered article evidence (exact page excerpts):", evidence);
+  } else if (article.excerpt) lines.push("", "Excerpt:", clip(article.excerpt, 1800));
   return clip(lines.join("\n"), RECORD_CHARS);
 }
 
@@ -629,6 +641,7 @@ export interface PaperArticleContext {
   excerpt: string;
   fetched: boolean;
   note: string | null;
+  record?: ArticleRecord;
 }
 
 export interface PaperIntakeOptions {
@@ -636,8 +649,12 @@ export interface PaperIntakeOptions {
   effort?: Effort;
   /** Defaults to the actor's scope: only a full-scope device may call a catalog. */
   allowCatalog?: boolean;
+  /** Speculative title/keyword/topic recovery has a stricter default than explicit identifiers. */
+  allowRecovery?: boolean;
   /** false saves and recalls without starting a briefing task. */
   brief?: boolean;
+  /** False leaves article understanding to the caller's single reading task. */
+  understand?: boolean;
   /** Optional article page text, labeled as unverified page text rather than the person's note. */
   article?: PaperArticleContext;
   /** The forwarded WeChat article URL; used to merge an article card with the paper found by `/read`. */
@@ -680,6 +697,14 @@ export async function paperInbox(
       metadataSource: candidate.provider === "url" ? undefined : candidate.provider,
       origin: "manual",
       originDetail: opts.originDetail ?? (post.social.length ? "Forwarded social post" : "Forwarded post"),
+      ...(opts.article?.record
+        ? {
+            articleMetadata: opts.article.record.metadata,
+            ...(opts.article.record.paper ? { articlePaper: opts.article.record.paper } : {}),
+            ...(opts.article.record.evidence.length ? { articleEvidence: opts.article.record.evidence } : {}),
+            articleRecovery: opts.article.record.recovery,
+          }
+        : {}),
     },
     actor,
   );

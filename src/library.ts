@@ -2,9 +2,10 @@ import { bibText, bibUrl, risText } from "./bibliography";
 import { normalizeDoi } from "./lookup";
 import { fetchPage, privateAddress, localHostname, type FetchedPage } from "./retrieval";
 import { db, newId } from "./store";
-import type { LibraryTag, LibraryView, PaperCandidate, PaperProvider, SavedSource, SavedSourceOrigin, SavedSourceStatus } from "./types";
+import type { ArticleMetadata, ArticleRecord, ArticleRecovery, ArticleUnderstanding, LibraryTag, LibraryView, PaperCandidate, PaperProvider, SavedSource, SavedSourceOrigin, SavedSourceStatus } from "./types";
 import { normalizeUrl } from "./urls";
 import { canonicalWechatArticleUrl, isGenericArticleTitle, isWechatArticleUrl } from "./wechat-identity";
+import { articleSearchText } from "./article-brief";
 
 /**
  * The saved-source library is a durable, person-curated list. It is deliberately separate from the
@@ -44,6 +45,14 @@ export interface SaveSourceInput {
   venue?: unknown;
   doi?: unknown;
   metadataSource?: unknown;
+  articleMetadata?: unknown;
+  articlePaper?: unknown;
+  articleEvidence?: unknown;
+  articleContentPath?: unknown;
+  articleRecovery?: unknown;
+  articleUnderstanding?: unknown;
+  articleMemory?: unknown;
+  understandingTaskId?: unknown;
 }
 
 export interface UpdateSourceInput {
@@ -54,6 +63,14 @@ export interface UpdateSourceInput {
   year?: unknown;
   venue?: unknown;
   doi?: unknown;
+  articleMetadata?: unknown;
+  articlePaper?: unknown;
+  articleEvidence?: unknown;
+  articleContentPath?: unknown;
+  articleRecovery?: unknown;
+  articleUnderstanding?: unknown;
+  articleMemory?: unknown;
+  understandingTaskId?: unknown;
 }
 
 export interface SaveSourceResult {
@@ -77,8 +94,258 @@ type Actor = { device: string } | null;
 
 const ORIGINS: readonly SavedSourceOrigin[] = ["manual", "observed", "reported", "cited"];
 const ORIGIN_RANK: Record<SavedSourceOrigin, number> = { manual: 0, observed: 1, reported: 2, cited: 3 };
-const CONTROL = /[\u0000-\u001F\u007F-\u009F​-‏‪-‮⁠-⁯﻿]+/g;
+const CONTROL = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F​-‏‪-‮⁠-⁯﻿]+/g;
 const METADATA_SOURCES: readonly PaperProvider[] = ["openalex", "crossref", "pubmed"];
+
+function optionalArticleMetadata(v: unknown): ArticleMetadata | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("articleMetadata must be an object");
+  const value = v as Record<string, unknown>;
+  const out: ArticleMetadata = {
+    title: optionalLine(value.title, "article title", 300) ?? null,
+    accountName: optionalLine(value.accountName, "article account name", 200) ?? null,
+    accountAlias: optionalLine(value.accountAlias, "article account alias", 200) ?? null,
+    author: optionalLine(value.author, "article author", 200) ?? null,
+    description: optionalLine(value.description, "article description", 2000) ?? null,
+    publishedAt: optionalLine(value.publishedAt, "article publication date", 100) ?? null,
+    coverImage: null,
+    articleType: "unknown",
+    copyright: null,
+    source: value.source === "forwarded_card" ? "forwarded_card" : value.source === "attachment" ? "attachment" : "page",
+    affiliations: value.affiliations === undefined ? [] : optionalAuthors(value.affiliations),
+  };
+  if (typeof value.coverImage === "string") {
+    try {
+      out.coverImage = saveableUrl(value.coverImage);
+    } catch {
+      out.coverImage = null;
+    }
+  }
+  if (["post", "video", "image", "voice", "text", "repost", "unknown"].includes(String(value.articleType))) {
+    out.articleType = value.articleType as ArticleMetadata["articleType"];
+  }
+  if (typeof value.copyright === "boolean") out.copyright = value.copyright;
+  return out;
+}
+
+function optionalArticleUnderstanding(v: unknown): ArticleUnderstanding | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("articleUnderstanding must be an object");
+  const value = v as Record<string, unknown>;
+  if (!["pending", "complete", "partial", "unavailable"].includes(String(value.status))) throw new Error("invalid article understanding status");
+  const list = (raw: unknown, max: number, chars: number): string[] => {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw) || raw.length > max) throw new Error(`invalid article understanding list (at most ${max})`);
+    return [...new Set(raw.map((item) => optionalLine(item, "article understanding item", chars) ?? "").filter(Boolean))];
+  };
+  const claims = (raw: unknown): import("./types").ArticleClaim[] => {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw) || raw.length > 20) throw new Error("invalid article claims");
+    return raw.flatMap((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("invalid article claim");
+      const row = item as Record<string, unknown>;
+      const text = optionalLine(row.text, "article claim", 2000);
+      const evidenceIds = list(row.evidenceIds, 20, 80);
+      if (text && !evidenceIds.length) throw new Error("article understanding claim has no evidence id");
+      return text ? [{ text, evidenceIds }] : [];
+    });
+  };
+  let data: ArticleUnderstanding["data"] = [];
+  if (value.data !== undefined && value.data !== null) {
+    if (!Array.isArray(value.data) || value.data.length > 12) throw new Error("invalid article data list");
+    data = value.data.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("invalid article data description");
+      const row = item as Record<string, unknown>;
+      return {
+        name: optionalLine(row.name, "dataset name", 300) ?? null,
+        source: optionalLine(row.source, "dataset source", 1000) ?? null,
+        sample: optionalLine(row.sample, "dataset sample", 1000) ?? null,
+        variables: list(row.variables, 20, 200),
+        availability: optionalLine(row.availability, "dataset availability", 500) ?? null,
+        evidenceIds: list(row.evidenceIds, 20, 80),
+      };
+    });
+  }
+  if (value.researchQuestion && !list(value.researchQuestionEvidenceIds, 20, 80).length) {
+    throw new Error("article understanding research question has no evidence id");
+  }
+  for (const dataset of data) {
+    if (!dataset.evidenceIds.length) throw new Error("article understanding data description has no evidence id");
+  }
+  return {
+    status: value.status as ArticleUnderstanding["status"],
+    researchQuestion: optionalLine(value.researchQuestion, "research question", 2000) ?? null,
+    researchQuestionEvidenceIds: list(value.researchQuestionEvidenceIds, 20, 80),
+    conclusions: claims(value.conclusions),
+    methods: claims(value.methods),
+    data,
+    findings: claims(value.findings),
+    limitations: claims(value.limitations),
+    wechatCommentary: claims(value.wechatCommentary),
+    vicbotCommentary: claims(value.vicbotCommentary),
+    firstAuthor: optionalLine(value.firstAuthor, "first author", 200) ?? null,
+    correspondingAuthors: list(value.correspondingAuthors, 20, 200),
+    affiliations: list(value.affiliations, 20, 500),
+    firstAffiliation: optionalLine(value.firstAffiliation, "first affiliation", 500) ?? null,
+    authorEvidenceIds: list(value.authorEvidenceIds, 20, 80),
+    language: value.language === "en" ? "en" : "zh",
+    briefText: optionalBrief(value.briefText),
+    briefGeneratedAt: typeof value.briefGeneratedAt === "number" && Number.isFinite(value.briefGeneratedAt) ? value.briefGeneratedAt : null,
+    keywords: list(value.keywords, 20, 100),
+    evidenceIds: list(value.evidenceIds, 40, 80),
+    gaps: list(value.gaps, 20, 1000),
+    generatedAt: typeof value.generatedAt === "number" && Number.isFinite(value.generatedAt) ? value.generatedAt : null,
+  };
+}
+
+function optionalArticleMemory(v: unknown): import("./types").ArticleMemoryStatus | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("articleMemory must be an object");
+  const value = v as Record<string, unknown>;
+  if (!["pending", "review", "saved", "verified", "failed", "disabled", "not_requested"].includes(String(value.status))) throw new Error("invalid article memory status");
+  const strings = (raw: unknown): string[] => {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw) || raw.length > 12) throw new Error("invalid article memory queries");
+    return [...new Set(raw.map((item) => optionalLine(item, "article memory query", 500) ?? "").filter(Boolean))];
+  };
+  const at = (raw: unknown): number | null => typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+  return {
+    status: value.status as import("./types").ArticleMemoryStatus["status"],
+    key: optionalLine(value.key, "article memory key", 120) ?? null,
+    updatedAt: at(value.updatedAt),
+    verifiedAt: at(value.verifiedAt),
+    queries: strings(value.queries),
+    error: optionalLine(value.error, "article memory error", 1000) ?? null,
+  };
+}
+
+function validateArticleUnderstanding(value: ArticleUnderstanding, evidence: import("./types").ArticleEvidence[]): void {
+  if (value.status === "pending" || value.status === "unavailable") return;
+  const allowed = new Set(evidence.map((item) => item.id));
+  if (!allowed.size) throw new Error("article understanding requires saved evidence");
+  const claims = value.conclusions ?? [];
+  if (value.researchQuestion && !value.researchQuestionEvidenceIds.length) throw new Error("researchQuestion has no evidence id");
+  for (const [field, values] of [
+    ["conclusions", claims],
+    ["methods", value.methods ?? []],
+    ["findings", value.findings ?? []],
+    ["limitations", value.limitations ?? []],
+    ["wechatCommentary", value.wechatCommentary ?? []],
+    ["vicbotCommentary", value.vicbotCommentary ?? []],
+  ] as const) {
+    for (const claim of values) if (!claim.evidenceIds.length) throw new Error(`${field} claim has no evidence id`);
+  }
+  for (const dataset of value.data ?? []) if (!dataset.evidenceIds.length) throw new Error("data description has no evidence id");
+  const check = (ids: string[], field: string): void => {
+    for (const id of ids) if (!allowed.has(id)) throw new Error(`${field} names unknown evidence id ${id}`);
+  };
+  check(value.researchQuestionEvidenceIds, "researchQuestionEvidenceIds");
+  check(value.evidenceIds, "evidenceIds");
+  check(value.authorEvidenceIds, "authorEvidenceIds");
+  if ([...allowed].some((id) => !value.evidenceIds.includes(id))) throw new Error("the understanding did not inspect every saved evidence excerpt");
+  for (const claim of [...value.conclusions, ...value.methods, ...value.findings, ...value.limitations, ...(value.wechatCommentary ?? []), ...(value.vicbotCommentary ?? [])]) check(claim.evidenceIds, "claim evidenceIds");
+  for (const dataset of value.data) check(dataset.evidenceIds, "data evidenceIds");
+}
+
+function optionalArticlePaper(v: unknown): ArticleRecord["paper"] | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("articlePaper must be an object");
+  const value = v as Record<string, unknown>;
+  const arxiv = optionalLine(value.arxiv, "paper arXiv id", 100);
+  const pmid = optionalLine(value.pmid, "paper PMID", 20);
+  if (arxiv && !/^(?:[a-z-]+(?:\.[A-Z]{2})?\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?$/i.test(arxiv)) throw new Error("invalid paper arXiv id");
+  if (pmid && !/^\d{5,10}$/.test(pmid)) throw new Error("invalid paper PMID");
+  return {
+    doi: optionalDoi(value.doi) ?? null,
+    pmid: pmid ?? null,
+    arxiv: arxiv ?? null,
+    title: optionalLine(value.title, "paper title", 300) ?? null,
+    authors: optionalAuthors(value.authors) ?? [],
+    year: optionalYear(value.year) ?? null,
+    venue: optionalLine(value.venue, "paper venue", 300) ?? null,
+    type: optionalLine(value.type, "paper type", 40) ?? null,
+    url: value.url ? saveableUrl(value.url) : null,
+    volume: optionalLine(value.volume, "paper volume", 50) ?? null,
+    issue: optionalLine(value.issue, "paper issue", 50) ?? null,
+    pages: optionalLine(value.pages, "paper pages", 100) ?? null,
+    firstAuthor: optionalLine(value.firstAuthor, "paper first author", 200) ?? null,
+    correspondingAuthors: optionalAuthors(value.correspondingAuthors) ?? [],
+    affiliations: optionalAuthors(value.affiliations) ?? [],
+    firstAffiliation: optionalLine(value.firstAffiliation, "paper first affiliation", 500) ?? null,
+  };
+}
+
+function optionalArticleRecovery(v: unknown): ArticleRecovery | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("articleRecovery must be an object");
+  const value = v as Record<string, unknown>;
+  if (!["unneeded", "not_found", "candidates", "resolved"].includes(String(value.status))) throw new Error("invalid article recovery status");
+  const list = (raw: unknown, max: number, chars: number): string[] => {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw) || raw.length > max) throw new Error("invalid article recovery list");
+    return raw.map((item) => optionalLine(item, "article recovery item", chars) ?? "").filter(Boolean);
+  };
+  const candidate = (raw: unknown): PaperCandidate => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid article recovery candidate");
+    const row = raw as Record<string, unknown>;
+    const provider = String(row.provider);
+    const match = String(row.match);
+    if (!["openalex", "crossref", "pubmed", "url"].includes(provider)) throw new Error("invalid article candidate provider");
+    if (!["doi", "url", "title", "author", "topic", "keywords"].includes(match)) throw new Error("invalid article candidate match");
+    return {
+      url: saveableUrl(row.url),
+      title: optionalLine(row.title, "candidate title", 300) ?? "Untitled paper",
+      authors: optionalAuthors(row.authors) ?? [],
+      year: optionalYear(row.year) ?? null,
+      venue: optionalLine(row.venue, "candidate venue", 300) ?? null,
+      doi: optionalDoi(row.doi) ?? null,
+      kind: optionalLine(row.kind, "candidate kind", 40) ?? null,
+      provider: provider as PaperCandidate["provider"],
+      match: match as PaperCandidate["match"],
+      savedId: optionalLine(row.savedId, "candidate saved id", 80) ?? null,
+    };
+  };
+  const candidates = value.candidates === undefined || value.candidates === null ? [] : value.candidates;
+  if (!Array.isArray(candidates) || candidates.length > 3) throw new Error("articleRecovery accepts at most three candidates");
+  return {
+    status: value.status as ArticleRecovery["status"],
+    queries: list(value.queries, 12, 500),
+    candidates: candidates.map(candidate),
+    selected: value.selected ? candidate(value.selected) : null,
+    reason: optionalLine(value.reason, "article recovery reason", 1000) ?? null,
+  };
+}
+
+function optionalArticleEvidence(v: unknown): import("./types").ArticleEvidence[] | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return [];
+  if (!Array.isArray(v) || v.length > 40) throw new Error("articleEvidence must contain at most 40 excerpts");
+  const seen = new Set<string>();
+  return v.flatMap((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error("invalid article evidence");
+    const row = item as Record<string, unknown>;
+    const id = optionalLine(row.id, "evidence id", 80);
+    if (!id || seen.has(id)) return [];
+    seen.add(id);
+    const sourceUrl = typeof row.sourceUrl === "string" ? saveableUrl(row.sourceUrl) : "";
+    let text = "";
+    if (typeof row.text === "string") {
+      text = row.text.replace(/\r\n?/g, "\n").replace(CONTROL, " ").replace(/[\t ]+/g, " ").trim();
+      if (text.length > 4000) throw new Error("evidence text is longer than 4000 characters");
+    }
+    return [{
+      id,
+      section: optionalLine(row.section, "evidence section", 120) ?? "article",
+      text,
+      sourceUrl,
+    }];
+  });
+}
 
 function optionalLine(v: unknown, field: string, max: number): string | null | undefined {
   if (v === undefined) return undefined;
@@ -87,6 +354,14 @@ function optionalLine(v: unknown, field: string, max: number): string | null | u
   const s = v.replace(CONTROL, " ").replace(/\s+/g, " ").trim();
   if (s.length > max) throw new Error(`${field} is longer than ${max} characters`);
   return s || null;
+}
+
+function optionalBrief(v: unknown): string | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "string") throw new Error("article brief must be a string");
+  const text = v.replace(CONTROL, " ").replace(/\r\n?/g, "\n").trim();
+  if (text.length > 12_000) throw new Error("article brief is longer than 12000 characters");
+  return text || null;
 }
 
 function optionalAuthors(v: unknown): string[] | undefined {
@@ -292,7 +567,8 @@ function sourceByDoi(doi: string): SavedSource | null {
   const needle = doi.toLowerCase();
   return db().savedSources(LIBRARY.maxItems).find((item) => {
     const existing = item.doi ? normalizeDoi(item.doi) : null;
-    return existing === needle;
+    const articleDoi = item.articlePaper?.doi ? normalizeDoi(item.articlePaper.doi) : null;
+    return existing === needle || articleDoi === needle;
   }) ?? null;
 }
 
@@ -314,6 +590,64 @@ function richerTitle(existing: string | null, incoming: string | null | undefine
 
 function mergeTags(left: string[], right: string[] | undefined): string[] {
   return [...new Set([...left, ...(right ?? [])])].slice(0, LIBRARY.tags);
+}
+
+function mergeArticleMetadata(existing: ArticleMetadata | null | undefined, incoming: ArticleMetadata | null | undefined): ArticleMetadata | null {
+  if (!existing) return incoming ?? null;
+  if (!incoming) return existing;
+  const primary = existing.source === "page" && incoming.source !== "page" ? existing : incoming;
+  const secondary = primary === existing ? incoming : existing;
+  return {
+    title: primary.title ?? secondary.title,
+    accountName: primary.accountName ?? secondary.accountName,
+    accountAlias: primary.accountAlias ?? secondary.accountAlias,
+    author: primary.author ?? secondary.author,
+    description: primary.description ?? secondary.description,
+    publishedAt: primary.publishedAt ?? secondary.publishedAt,
+    coverImage: primary.coverImage ?? secondary.coverImage,
+    articleType: primary.articleType === "unknown" ? secondary.articleType : primary.articleType,
+    copyright: primary.copyright ?? secondary.copyright,
+    source: primary.source,
+    affiliations: primary.affiliations?.length ? primary.affiliations : (secondary.affiliations ?? []),
+  };
+}
+
+function mergeArticlePaper(existing: ArticleRecord["paper"] | null | undefined, incoming: ArticleRecord["paper"] | null | undefined): ArticleRecord["paper"] | null {
+  if (!existing) return incoming ?? null;
+  if (!incoming) return existing;
+  return {
+    doi: existing.doi ?? incoming.doi,
+    pmid: existing.pmid ?? incoming.pmid,
+    arxiv: existing.arxiv ?? incoming.arxiv,
+    title: existing.title ?? incoming.title,
+    authors: existing.authors.length ? existing.authors : incoming.authors,
+    year: existing.year ?? incoming.year,
+    venue: existing.venue ?? incoming.venue,
+    type: existing.type ?? incoming.type,
+    url: existing.url ?? incoming.url,
+    volume: existing.volume ?? incoming.volume,
+    issue: existing.issue ?? incoming.issue,
+    pages: existing.pages ?? incoming.pages,
+    firstAuthor: existing.firstAuthor ?? incoming.firstAuthor,
+    correspondingAuthors: existing.correspondingAuthors?.length ? existing.correspondingAuthors : (incoming.correspondingAuthors ?? []),
+    affiliations: existing.affiliations?.length ? existing.affiliations : (incoming.affiliations ?? []),
+    firstAffiliation: existing.firstAffiliation ?? incoming.firstAffiliation,
+  };
+}
+
+function mergeArticleUnderstanding(existing: ArticleUnderstanding | null | undefined, incoming: ArticleUnderstanding | null | undefined): ArticleUnderstanding | null {
+  if (!incoming || incoming.status === "pending") return existing ?? incoming ?? null;
+  if (incoming.status === "unavailable") return existing ?? incoming;
+  if (!existing || existing.status === "pending") return incoming;
+  if (existing.generatedAt && incoming.generatedAt) return incoming.generatedAt >= existing.generatedAt ? incoming : existing;
+  return existing.generatedAt ? existing : incoming;
+}
+
+function mergeArticleRecovery(existing: ArticleRecovery | null | undefined, incoming: ArticleRecovery | null | undefined): ArticleRecovery | null {
+  if (!incoming || incoming.status === "unneeded") return existing ?? incoming ?? null;
+  if (!existing || existing.status === "unneeded") return incoming;
+  const rank: Record<ArticleRecovery["status"], number> = { unneeded: 0, not_found: 1, candidates: 2, resolved: 3 };
+  return rank[incoming.status] >= rank[existing.status] ? incoming : existing;
 }
 
 /**
@@ -341,6 +675,14 @@ function mergeDuplicateRows(
     doi: primary.doi ?? secondary.doi ?? null,
     metadataSource: primary.metadataSource ?? secondary.metadataSource ?? null,
     metadataFetchedAt: primary.metadataFetchedAt ?? secondary.metadataFetchedAt ?? null,
+    articleMetadata: mergeArticleMetadata(primary.articleMetadata, secondary.articleMetadata),
+    articlePaper: mergeArticlePaper(primary.articlePaper, secondary.articlePaper),
+    articleEvidence: primary.articleEvidence?.length ? primary.articleEvidence : (secondary.articleEvidence ?? []),
+    articleContentPath: primary.articleContentPath ?? secondary.articleContentPath ?? null,
+    articleRecovery: mergeArticleRecovery(primary.articleRecovery, secondary.articleRecovery),
+    articleUnderstanding: mergeArticleUnderstanding(primary.articleUnderstanding, secondary.articleUnderstanding),
+    articleMemory: primary.articleMemory ?? secondary.articleMemory ?? null,
+    understandingTaskId: primary.understandingTaskId ?? secondary.understandingTaskId ?? null,
     createdAt: Math.min(primary.createdAt, secondary.createdAt),
   };
   if (ORIGIN_RANK[incoming.origin] > ORIGIN_RANK[item.origin]) {
@@ -367,6 +709,14 @@ export function saveSource(input: SaveSourceInput, actor: Actor = null): SaveSou
     doi: optionalDoi(input.doi),
     metadataSource: parseMetadataSource(input.metadataSource),
   };
+  const articleMetadata = optionalArticleMetadata(input.articleMetadata);
+  const articlePaper = optionalArticlePaper(input.articlePaper);
+  const articleEvidence = optionalArticleEvidence(input.articleEvidence);
+  const articleRecovery = optionalArticleRecovery(input.articleRecovery);
+  const articleUnderstanding = optionalArticleUnderstanding(input.articleUnderstanding);
+  const articleMemory = optionalArticleMemory(input.articleMemory);
+  const articleContentPath = optionalLine(input.articleContentPath, "article content path", 1000);
+  const understandingTaskId = optionalLine(input.understandingTaskId, "understanding task id", 80);
   const { taskId, rootId } = taskProvenance(input.taskId);
   const store = db();
   const now = Date.now();
@@ -379,6 +729,7 @@ export function saveSource(input: SaveSourceInput, actor: Actor = null): SaveSou
     .filter((item): item is SavedSource => !!item)
     .filter((item, index, all) => all.findIndex((other) => other.id === item.id) === index) as LibrarySource[];
   const existing = candidates.sort((a, b) => Number(b.url === url) - Number(a.url === url) || Number(!isWechatArticleUrl(b.url)) - Number(!isWechatArticleUrl(a.url)))[0] ?? null;
+  if (articleUnderstanding) validateArticleUnderstanding(articleUnderstanding, articleEvidence?.length ? articleEvidence : (existing?.articleEvidence ?? []));
   const mergedBy: "url" | "doi" | "article" | undefined =
     candidates.length > 1 ? "article" : byUrl ? "url" : byArticle ? "article" : byDoi ? "doi" : undefined;
 
@@ -399,6 +750,7 @@ export function saveSource(input: SaveSourceInput, actor: Actor = null): SaveSou
         rootId,
       });
     }
+    const evidenceChanged = Boolean(articleEvidence?.length && JSON.stringify(articleEvidence) !== JSON.stringify(item.articleEvidence ?? []));
     const mergedTags = mergeTags(item.tags, tags);
     if (mergedTags.length > LIBRARY.tags) throw new Error(`a source can have at most ${LIBRARY.tags} tags`);
     item = {
@@ -411,7 +763,16 @@ export function saveSource(input: SaveSourceInput, actor: Actor = null): SaveSou
       note: item.note || note || "",
       tags: mergedTags,
       updatedAt: now,
+      articleMetadata: mergeArticleMetadata(item.articleMetadata, articleMetadata),
+      articlePaper: mergeArticlePaper(item.articlePaper, articlePaper),
+      articleEvidence: articleEvidence?.length ? articleEvidence : (item.articleEvidence ?? articleEvidence),
+      articleRecovery: mergeArticleRecovery(item.articleRecovery, articleRecovery),
+      articleUnderstanding: evidenceChanged ? articleUnderstanding ?? null : mergeArticleUnderstanding(item.articleUnderstanding, articleUnderstanding),
+      articleMemory: evidenceChanged ? null : (articleMemory ?? item.articleMemory ?? null),
+      articleContentPath: articleContentPath ?? item.articleContentPath ?? null,
+      understandingTaskId: evidenceChanged ? null : (understandingTaskId ?? item.understandingTaskId ?? null),
     };
+    if (articleEvidence?.length && item.articleUnderstanding) validateArticleUnderstanding(item.articleUnderstanding, item.articleEvidence ?? []);
     if (ORIGIN_RANK[origin] > ORIGIN_RANK[item.origin]) {
       item.origin = origin;
       item.originDetail = originDetail ?? null;
@@ -453,6 +814,14 @@ export function saveSource(input: SaveSourceInput, actor: Actor = null): SaveSou
     contentType: null,
     bytes: null,
     checkError: null,
+    ...(articleMetadata !== undefined ? { articleMetadata } : {}),
+    ...(articlePaper !== undefined ? { articlePaper } : {}),
+    ...(articleEvidence !== undefined ? { articleEvidence } : {}),
+    ...(articleContentPath !== undefined ? { articleContentPath } : {}),
+    ...(articleRecovery !== undefined ? { articleRecovery } : {}),
+    ...(articleUnderstanding !== undefined ? { articleUnderstanding } : {}),
+    ...(articleMemory !== undefined ? { articleMemory } : {}),
+    ...(understandingTaskId !== undefined ? { understandingTaskId } : {}),
     ...newMetadata(metadata, now),
   };
   store.putSavedSource(item);
@@ -471,6 +840,16 @@ export function updateSource(id: string, patch: UpdateSourceInput, actor: Actor 
   const year = optionalYear(patch.year);
   const venue = optionalLine(patch.venue, "venue", LIBRARY.venueChars);
   const doi = optionalDoi(patch.doi);
+  const articleMetadata = optionalArticleMetadata(patch.articleMetadata);
+  const articlePaper = optionalArticlePaper(patch.articlePaper);
+  const articleEvidence = optionalArticleEvidence(patch.articleEvidence);
+  const articleRecovery = optionalArticleRecovery(patch.articleRecovery);
+  const articleUnderstanding = optionalArticleUnderstanding(patch.articleUnderstanding);
+  const articleMemory = optionalArticleMemory(patch.articleMemory);
+  const evidenceChanged = Boolean(articleEvidence?.length && JSON.stringify(articleEvidence) !== JSON.stringify(existing.articleEvidence ?? []));
+  const articleContentPath = optionalLine(patch.articleContentPath, "article content path", 1000);
+  const understandingTaskId = optionalLine(patch.understandingTaskId, "understanding task id", 80);
+  if (articleUnderstanding) validateArticleUnderstanding(articleUnderstanding, articleEvidence !== undefined ? articleEvidence ?? [] : (existing.articleEvidence ?? []));
   const fields: string[] = [];
   const item: SavedSource = { ...existing, updatedAt: Date.now() };
   if (title !== undefined) {
@@ -501,6 +880,38 @@ export function updateSource(id: string, patch: UpdateSourceInput, actor: Actor 
     item.doi = doi;
     fields.push("doi");
   }
+  if (articleMetadata !== undefined) {
+    item.articleMetadata = articleMetadata;
+    fields.push("articleMetadata");
+  }
+  if (articlePaper !== undefined) {
+    item.articlePaper = articlePaper;
+    fields.push("articlePaper");
+  }
+  if (articleEvidence !== undefined) {
+    item.articleEvidence = articleEvidence;
+    fields.push("articleEvidence");
+  }
+  if (articleRecovery !== undefined) {
+    item.articleRecovery = articleRecovery;
+    fields.push("articleRecovery");
+  }
+  if (articleUnderstanding !== undefined || evidenceChanged) {
+    item.articleUnderstanding = articleUnderstanding;
+    fields.push("articleUnderstanding");
+  }
+  if (articleMemory !== undefined) {
+    item.articleMemory = articleMemory;
+    fields.push("articleMemory");
+  }
+  if (articleContentPath !== undefined) {
+    item.articleContentPath = articleContentPath;
+    fields.push("articleContentPath");
+  }
+  if (understandingTaskId !== undefined) {
+    item.understandingTaskId = understandingTaskId;
+    fields.push("understandingTaskId");
+  }
   if (authors !== undefined || year !== undefined || venue !== undefined || doi !== undefined) {
     // Once a person corrects catalog metadata, the row is no longer a faithful copy of the record.
     item.metadataSource = null;
@@ -518,6 +929,36 @@ export function removeSource(id: string, actor: Actor = null): boolean {
   store.deleteSavedSource(id);
   store.ledger({ taskId: existing.taskId, runId: null, action: "library.remove", initiator: "person", device: actor?.device ?? null, detail: { source: id, url: existing.url } });
   return true;
+}
+
+/** Internal article extraction/understanding patches are daemon writes, not person metadata edits. */
+export function updateArticleSource(id: string, patch: UpdateSourceInput): SavedSource {
+  const previous = db().savedSource(id);
+  if (!previous) throw new Error("no such saved source");
+  const articleMetadata = optionalArticleMetadata(patch.articleMetadata);
+  const articlePaper = optionalArticlePaper(patch.articlePaper);
+  const articleEvidence = optionalArticleEvidence(patch.articleEvidence);
+  const articleRecovery = optionalArticleRecovery(patch.articleRecovery);
+  const articleUnderstanding = optionalArticleUnderstanding(patch.articleUnderstanding);
+  const articleMemory = optionalArticleMemory(patch.articleMemory);
+  const evidenceChanged = Boolean(articleEvidence?.length && JSON.stringify(articleEvidence) !== JSON.stringify(previous.articleEvidence ?? []));
+  const item = updateSource(id, {
+    ...patch,
+    articleMetadata: articleMetadata === undefined ? undefined : mergeArticleMetadata(previous.articleMetadata, articleMetadata),
+    articlePaper: articlePaper === undefined ? undefined : mergeArticlePaper(previous.articlePaper, articlePaper),
+    articleEvidence: articleEvidence?.length ? articleEvidence : undefined,
+    articleRecovery: articleRecovery === undefined ? undefined : mergeArticleRecovery(previous.articleRecovery, articleRecovery),
+    articleUnderstanding: articleUnderstanding === undefined ? undefined : mergeArticleUnderstanding(previous.articleUnderstanding, articleUnderstanding),
+    articleMemory,
+    articleContentPath: patch.articleContentPath,
+  });
+  const metadataEdited = ["authors", "year", "venue", "doi"].some((field) => patch[field as keyof UpdateSourceInput] !== undefined);
+  if (metadataEdited) {
+    const restored = { ...item, metadataSource: previous.metadataSource, metadataFetchedAt: previous.metadataFetchedAt };
+    db().putSavedSource(restored);
+    return restored;
+  }
+  return item;
 }
 
 /** Reachability, not support: a 2xx text page is reachable; a 2xx binary page is unreadable. */
@@ -563,7 +1004,7 @@ export async function checkSource(id: string, actor: Actor = null, fetcher: (url
   }
 }
 
-/** Case-insensitive substring search over the saved fields. Page bodies are not stored or searched. */
+/** Case-insensitive substring search over saved metadata and structured readings, never page bodies. */
 export function libraryView(query = "", tag = ""): LibraryView {
   const all = db().savedSources(LIBRARY.maxItems);
   const needle = query.trim().toLowerCase();
@@ -579,20 +1020,20 @@ export function libraryView(query = "", tag = ""): LibraryView {
     if (want && !item.tags.includes(want)) return false;
     if (!needle) return true;
     const hay = [
+      item.id,
       item.title ?? "",
       item.url,
+      ...(item.authors ?? []),
+      item.venue ?? "",
+      item.doi ?? "",
+      item.year == null ? "" : String(item.year),
       item.note,
       item.tags.join(" "),
       item.origin,
       item.originDetail ?? "",
       item.status,
-      ...(item.authors ?? []),
-      item.venue ?? "",
-      item.doi ?? "",
-      item.year === null || item.year === undefined ? "" : String(item.year),
-    ]
-      .join("\n")
-      .toLowerCase();
+      articleSearchText(item),
+    ].join("\n").toLowerCase();
     return hay.includes(needle);
   });
   return { items, total: all.length, matched: items.length, tags, cap: LIBRARY.maxItems };

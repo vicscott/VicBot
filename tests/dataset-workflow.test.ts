@@ -371,7 +371,8 @@ test("triage dispatch persists person-shared long-term memory facts and shows Br
   const card = db().cards({ taskId: t.id, open: true })[0]!;
   expect(card.kind).toBe("approval");
   expect(card.body).toContain("Browser: enabled");
-  expect(memoryCatalog()).toContain("researcher-brain-dev");
+  expect(JSON.parse(db().task(t.id)?.meta.pendingMemory ?? "{}")).toMatchObject({ writes: [{ key: "researcher-brain-dev" }] });
+  expect(memoryCatalog()).not.toContain("researcher-brain-dev");
 });
 
 test("upgraded brain-mri pack validates and matches developmental multi-omics cohort application requests", () => {

@@ -50,6 +50,9 @@ export type Check =
   | { id: string; kind: "retrieval"; minCoverage: number; maxPages?: number }
   /** Fetch cited pages, show bounded excerpts to a reviewer, and require a share of supported claims. */
   | { id: string; kind: "support"; minSupport: number; maxClaims?: number; maxPages?: number; allowEmpty?: boolean }
+  | { id: string; kind: "article-understanding" }
+  | { id: string; kind: "article-brief" }
+  | { id: string; kind: "capability"; capability: string; check: string }
   | { id: string; kind: "judge"; rubric: string }
   | { id: string; kind: "human"; ask: string };
 
@@ -213,6 +216,10 @@ export interface RunBrief {
   goal: string;
   contract: Contract;
   hash: string;
+  /** A later article request in the same conversation invalidates this run's result. */
+  articleRequestId?: string;
+  capability?: string;
+  capabilityRequestId?: string;
 }
 
 export const DECISIONS = ["pass", "rework", "fail", "human", "overflow", "handoff"] as const;
@@ -245,6 +252,52 @@ export interface MemoryWrite {
   visibility?: "project" | "global";
   /** Optional project name override when one conversation works on more than one project. */
   project?: string;
+  /** Recall area kept separate from project visibility. */
+  area?: "research" | "life" | "general";
+  origin?: MemoryOrigin;
+  recall?: boolean;
+  /** A message id, library id or other stable provenance pointer. */
+  sourceRef?: string;
+}
+
+export type MemoryArea = "research" | "life" | "general";
+export type MemoryOrigin = "person" | "model" | "plugin" | "external" | "legacy";
+
+export interface MemoryControl {
+  recall: boolean;
+  area: MemoryArea;
+  visibility: "project" | "global";
+  updatedAt: number;
+  reason: string | null;
+}
+
+export interface MemoryRevision {
+  id: string;
+  action: "correct" | "recall" | "scope" | "area";
+  at: number;
+  device: string;
+  before: string | null;
+  after: string | null;
+}
+
+export interface ConversationState {
+  version: 1;
+  taskId: string;
+  title: string;
+  goal: string;
+  status: Task["status"];
+  updatedAt: number;
+  taskUpdatedAt: number;
+  objective: string;
+  currentFocus: string;
+  recentRequests: string[];
+  pending: string[];
+  deliverable: string | null;
+  facts: string;
+  progress: string;
+  told: string;
+  sources: { id: string; title: string | null; url: string; doi: string | null }[];
+  lastMessageId?: number;
 }
 
 /**
@@ -288,7 +341,7 @@ export interface MemoryChunk {
   hash: string;
 }
 
-/** Read-only views: long-term memory is inspected, not edited, through the API. */
+/** Memory views carry provenance and the person's recall/scope controls. */
 export interface MemoryNoteView {
   id: string;
   key: string;
@@ -299,6 +352,11 @@ export interface MemoryNoteView {
   project: string;
   projectLabel: string;
   visibility: "project" | "global";
+  area: MemoryArea;
+  origin: MemoryOrigin;
+  sourceRef: string | null;
+  recall: boolean;
+  corrects: string | null;
   version: number;
   legacy: boolean;
   /** Another note in the same project already uses this key; one of them is an unresolved legacy collision. */
@@ -306,6 +364,8 @@ export interface MemoryNoteView {
   chars: number;
   chunks: number;
   excerpt: string;
+  /** Full authoritative note body, without frontmatter, for read-only browsing. */
+  text: string;
 }
 
 export interface MemoryConflictView {
@@ -314,6 +374,20 @@ export interface MemoryConflictView {
   projectLabel: string;
   /** Stable note ids that share the key. Their bodies were not merged or deleted. */
   ids: string[];
+}
+
+/** One conversation's short-term memory, kept separate from the long-note index. */
+export interface ShortMemoryView {
+  taskId: string;
+  title: string;
+  goal: string;
+  status: Task["status"];
+  updatedAt: number;
+  facts: string;
+  factsExcerpt: string;
+  progress: string;
+  told: string;
+  state: ConversationState | null;
 }
 
 export interface MemoryIndexView {
@@ -328,6 +402,7 @@ export interface MemoryIndexView {
 export interface MemoryView {
   catalog: string;
   notes: MemoryNoteView[];
+  short: ShortMemoryView[];
   index: MemoryIndexView;
   chunking: { maxChars: number; overlap: number };
   retrieval: { exact: string; content: string; fallback: string; rebuild: string };
@@ -335,6 +410,14 @@ export interface MemoryView {
   conflicts: MemoryConflictView[];
   /** True when the note list was cut at 500; `index.notes` is the full count. */
   truncated: boolean;
+  candidates?: MemoryCandidate[];
+}
+
+export interface MemoryCandidate {
+  id: string;
+  taskId: string;
+  createdAt: number;
+  write: MemoryWrite & { area: MemoryArea; sourceRef: string };
 }
 
 export interface MemoryHitView {
@@ -347,21 +430,36 @@ export interface MemoryHitView {
   project: string;
   projectLabel: string;
   visibility: "project" | "global";
+  area: MemoryArea;
+  origin: MemoryOrigin;
+  sourceRef: string | null;
+  recall: boolean;
   version: number;
   whole: boolean;
   ord: number;
   chunks: number;
   why: string;
   excerpt: string;
+  /** Full authoritative note body; `excerpt` is the exact recalled chunk. */
+  text: string;
 }
 
 export interface MemorySearchView {
   query: string;
   hits: MemoryHitView[];
+  library: {
+    id: string;
+    title: string | null;
+    url: string;
+    doi: string | null;
+    taskId: string | null;
+    rootId: string | null;
+    origin: SavedSourceOrigin;
+  }[];
   index: MemoryIndexView;
 }
 
-export const TRIAGE_MODES = ["reply", "dispatch", "idea", "ack", "status"] as const;
+export const TRIAGE_MODES = ["reply", "dispatch", "idea", "ack", "status", "locate"] as const;
 export type TriageMode = (typeof TRIAGE_MODES)[number];
 
 export interface TriageLibraryAction {
@@ -382,6 +480,9 @@ export interface TriageDecision {
   orchestrate?: boolean;
   /** Candidate root conversation id chosen by triage; validated against the supplied list. */
   frameTarget?: string | null;
+  frameCandidates?: string[];
+  /** Ask the host to show the possible conversations instead of guessing. */
+  locate?: boolean;
   /** Deterministic Library action, standalone on reply or preceding a compound dispatch. */
   library?: TriageLibraryAction;
   /** When set, host pauses before dispatching and asks the person to approve an irreversible action. */
@@ -645,6 +746,8 @@ export interface Session {
 
 export type VEvent =
   | { kind: "user"; text: string; via?: string }
+  | { kind: "triage"; phase: "locating" }
+  | { kind: "memory"; action: "recall" | "commit" | "correct" | "recall-control" | "candidate"; id: string; key: string; origin: MemoryOrigin; area: MemoryArea; source: string; reason?: string; count?: number }
   | { kind: "route"; route: Route; effort: Effort; shape: Shape; harness: string; confidence: number; reason: string }
   | { kind: "run"; runId: string; phase: "start" | "end"; harness: string; purpose: RunPurpose; promptKind?: PromptKind; templateHash?: string; outcome?: string }
   | { kind: "session"; id: string; state: "live" | "lost"; note?: string }
@@ -896,6 +999,7 @@ export interface SearchSnippetPart {
 }
 
 export interface SearchConversationHit {
+  displayName?: string;
   /** The conversation (root task) id. */
   id: string;
   title: string;
@@ -907,6 +1011,7 @@ export interface SearchConversationHit {
 }
 
 export interface SearchMessageHit {
+  displayName?: string;
   rowId: number;
   ts: number;
   author: ThreadRow["author"];
@@ -941,6 +1046,16 @@ export interface SearchView {
   note: string | null;
 }
 
+/** One bounded older page; anchor is the exclusive oldest row already loaded. */
+export interface ThreadPageView {
+  rows: ThreadRow[];
+  tasks: Task[];
+  before: number;
+  hasOlder: boolean;
+  olderId: number | null;
+  conversationId: string | null;
+}
+
 /** A bounded window around one message, enough to open a search hit outside the newest rows. */
 export interface ThreadContextView {
   anchorId: number;
@@ -968,8 +1083,14 @@ export interface Frame {
   /** Another conversation that was a close call, offered as a one-click alternative. */
   alt: string | null;
   noteId: string | null;
+  resume?: ConversationResume;
 }
 
+export interface ConversationResume {
+  conclusion: string | null;
+  pending: string[];
+  next: string | null;
+}
 /** A conversation that looks related to the message currently being composed. */
 export interface RelatedConversationView {
   /** The conversation (root task) id. */
@@ -981,6 +1102,8 @@ export interface RelatedConversationView {
   /** Relative match strength, not a literal share of terms; 1 for an explicit quote or mention, 0 for a recent follow-up. */
   score: number;
   reason: Extract<FrameReason, "similar" | "followup" | "quote" | "mention">;
+  /** Human-readable strong evidence; never a guessed percentage. */
+  hint?: string;
 }
 
 export interface Note {
@@ -1124,7 +1247,7 @@ export interface Device {
 export interface PairingAddress {
   url: string;
   label: string;
-  kind: "public" | "allowed" | "host" | "lan" | "current";
+  kind: "relay" | "public" | "allowed" | "host" | "lan" | "current";
   reachable: boolean;
   secure: boolean;
   note: string | null;
@@ -1574,6 +1697,176 @@ export interface SourcesView {
 /** A public bibliographic catalog the daemon may query for metadata. */
 export type PaperProvider = "openalex" | "crossref" | "pubmed";
 
+export interface ArticleMetadata {
+  title: string | null;
+  accountName: string | null;
+  accountAlias: string | null;
+  author: string | null;
+  description: string | null;
+  publishedAt: string | null;
+  coverImage: string | null;
+  articleType: "post" | "video" | "image" | "voice" | "text" | "repost" | "unknown";
+  copyright: boolean | null;
+  /** Page fields are distinguished from a forwarded card when the page could not be read. */
+  source?: "page" | "forwarded_card" | "attachment";
+  /** Institutions named for the article or paper authors, when the source states them. */
+  affiliations?: string[];
+}
+
+export type UnderstandingStatus = "pending" | "complete" | "partial" | "unavailable";
+export type ArticleResolutionStatus = "unneeded" | "not_found" | "candidates" | "resolved";
+
+export interface ArticleEvidence {
+  id: string;
+  section: string;
+  text: string;
+  sourceUrl: string;
+}
+
+export interface ArticleRecovery {
+  status: ArticleResolutionStatus;
+  queries: string[];
+  candidates: PaperCandidate[];
+  selected: PaperCandidate | null;
+  reason: string | null;
+}
+
+export interface StudyDesign {
+  design: string | null;
+  setting: string | null;
+  population: string | null;
+  sampleSize: string | null;
+  groups: string | null;
+  comparator: string | null;
+  endpoints: string[];
+}
+
+export interface DataDescription {
+  name: string | null;
+  source: string | null;
+  sample: string | null;
+  variables: string[];
+  availability: string | null;
+  evidenceIds: string[];
+}
+
+export interface ArticleClaim {
+  text: string;
+  evidenceIds: string[];
+}
+
+export interface ArticleUnderstanding {
+  status: UnderstandingStatus;
+  researchQuestion: string | null;
+  researchQuestionEvidenceIds: string[];
+  conclusions: ArticleClaim[];
+  methods: ArticleClaim[];
+  data: DataDescription[];
+  findings: ArticleClaim[];
+  limitations: ArticleClaim[];
+  /** The WeChat author's own interpretation, separate from the source's reported findings. */
+  wechatCommentary: ArticleClaim[];
+  /** VicBot's evidence-backed interpretation, explicitly separate from the source. */
+  vicbotCommentary: ArticleClaim[];
+  firstAuthor: string | null;
+  correspondingAuthors: string[];
+  affiliations: string[];
+  firstAffiliation: string | null;
+  authorEvidenceIds: string[];
+  language: "zh" | "en";
+  briefText: string | null;
+  briefGeneratedAt: number | null;
+  keywords: string[];
+  evidenceIds: string[];
+  gaps: string[];
+  generatedAt: number | null;
+}
+
+export interface ArticleRecord {
+  metadata: ArticleMetadata;
+  paper: {
+    doi: string | null;
+    pmid: string | null;
+    arxiv: string | null;
+    title: string | null;
+    authors: string[];
+    year: number | null;
+    venue: string | null;
+    type: string | null;
+    url: string | null;
+    volume: string | null;
+    issue: string | null;
+    pages: string | null;
+    firstAuthor: string | null;
+    correspondingAuthors: string[];
+    affiliations: string[];
+    firstAffiliation: string | null;
+  } | null;
+  content: {
+    textChars: number;
+    htmlChars: number;
+    excerpt: string;
+    truncated: boolean;
+  };
+  evidence: ArticleEvidence[];
+  recovery: ArticleRecovery;
+  understanding: ArticleUnderstanding;
+}
+
+export interface ArticleDetail {
+  id: string;
+  url: string;
+  articleUrl: string | null;
+  title: string | null;
+  metadata: ArticleMetadata | null;
+  paper: NonNullable<ArticleRecord["paper"]>;
+  evidence: ArticleEvidence[];
+  recovery: ArticleRecovery | null;
+  understanding: ArticleUnderstanding | null;
+  understandingTask: {
+    id: string;
+    status: Task["status"];
+    statusReason: string | null;
+    result: string | null;
+  } | null;
+  memory: ArticleMemoryStatus | null;
+  content: string | null;
+}
+
+export interface ArticleMemoryStatus {
+  status: "pending" | "review" | "saved" | "verified" | "failed" | "disabled" | "not_requested";
+  key: string | null;
+  updatedAt: number | null;
+  verifiedAt: number | null;
+  queries: string[];
+  error: string | null;
+}
+
+export const EMPTY_ARTICLE_UNDERSTANDING: ArticleUnderstanding = {
+  status: "pending",
+  researchQuestion: null,
+  researchQuestionEvidenceIds: [],
+  conclusions: [],
+  methods: [],
+  data: [],
+  findings: [],
+  limitations: [],
+  keywords: [],
+  evidenceIds: [],
+  gaps: [],
+  wechatCommentary: [],
+  vicbotCommentary: [],
+  firstAuthor: null,
+  correspondingAuthors: [],
+  affiliations: [],
+  firstAffiliation: null,
+  authorEvidenceIds: [],
+  language: "zh",
+  briefText: null,
+  briefGeneratedAt: null,
+  generatedAt: null,
+};
+
 /**
  * A durable source the person chose to keep. It is copied out of a conversation, not a view over it:
  * later ledger changes do not mutate the saved row. Provenance is the task that supplied it at save
@@ -1612,6 +1905,22 @@ export interface SavedSource {
   metadataSource?: PaperProvider | null;
   /** When the metadata was fetched, not when the paper was published. */
   metadataFetchedAt?: number | null;
+  /** Structured WeChat metadata, retained separately from the person's note and paper catalog fields. */
+  articleMetadata?: ArticleMetadata | null;
+  /** Bibliographic identifiers and fields parsed from the article page itself. */
+  articlePaper?: ArticleRecord["paper"] | null;
+  /** Exact, bounded page evidence; never replaced by a model summary. */
+  articleEvidence?: ArticleEvidence[];
+  /** Full extracted article content, stored as a local artifact rather than in list/search payloads. */
+  articleContentPath?: string | null;
+  /** Explicit candidate search made when a paper identifier or usable article metadata was missing. */
+  articleRecovery?: ArticleRecovery | null;
+  /** Model reading of the evidence, with quotes and gaps kept separate from the source text. */
+  articleUnderstanding?: ArticleUnderstanding | null;
+  /** Durable result of writing and actually recalling the structured article brief. */
+  articleMemory?: ArticleMemoryStatus | null;
+  /** Understanding task, so a pending or failed read can be inspected or retried. */
+  understandingTaskId?: string | null;
 }
 
 export type PaperLookupKind = "doi" | "url" | "title" | "author" | "topic" | "keywords";

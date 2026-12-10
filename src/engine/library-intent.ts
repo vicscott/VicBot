@@ -1,6 +1,7 @@
 import { libraryView, saveSource } from "../library";
 import { enrichSavedSource, type EnrichDeps } from "../library-enrich";
 import type { SavedSource, Scope, Task } from "../types";
+import { articleSearchText } from "../article-brief";
 
 /**
  * Small, deterministic Library entry points shared by intake and worker context.
@@ -207,6 +208,7 @@ export function librarySourceText(item: SavedSource): string {
     item.venue ?? "",
     item.doi ?? "",
     item.year == null ? "" : String(item.year),
+    articleSearchText(item),
   ].join("\n");
 }
 
@@ -439,7 +441,8 @@ export async function runWechatLibraryIntent(
     const label = librarySourceLabel(result.item, 240);
     const suffix = result.paperFound
       ? ""
-      : " No paper link was found in the forwarded text; the article was saved without a briefing. Open Paper inbox and choose “Read WeChat page” to fetch it.";
+      : " No paper link was selected; the article metadata and any extracted evidence were saved. Use “Read article” in Library to inspect candidates, or re-forward with “Read WeChat page” enabled to extract its content.";
+    if (result.understandingTask) return `${result.created ? "Saved to the Library" : "Already in the Library"}: ${label}.${suffix} Article understanding #${result.understandingTask.id} is running.`;
     if (result.created) return `Saved to the Library: ${label}.${suffix}`;
     return `Already in the Library: ${label}. Its existing note was kept; tags and missing metadata were merged.${suffix}`;
   } catch (err) {

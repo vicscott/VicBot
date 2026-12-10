@@ -16,7 +16,7 @@ import {
   weixinBotProblem,
   weixinBotSessionPath,
 } from "./weixin-bot-config";
-import type { Card, CitationView, HandoffSheet, LibraryView, MarketEntry, MarketPack, MarketView, MemorySearchView, MemoryView, PairingOffer, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, SearchSnippetPart, SearchView, SnapshotRef, SourcesView, SystemView, Task, TemplateRow, UsageView, Watch, WatchSourceMemory, WatchView } from "./types";
+import type { ArticleDetail, ArticleRecovery, ArticleUnderstanding, Card, CitationView, HandoffSheet, LibraryView, MarketEntry, MarketPack, MarketView, MemorySearchView, MemoryView, PairingOffer, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, SearchSnippetPart, SearchView, SnapshotRef, SourcesView, SystemView, Task, TemplateRow, UsageView, Watch, WatchSourceMemory, WatchView } from "./types";
 import type { RestorePreview } from "./engine/restore";
 
 const TOKEN = process.env.VICBOT_TOKEN;
@@ -88,8 +88,12 @@ function clawbotStatus(): void {
   console.log(`session: ${weixinBotSessionPath()}`);
 }
 
-const HELP = `vic — VicBot
+const HELP = `vicbot — VicBot（也可用 vic）
 
+  vicbot start                       后台启动 VicBot
+  vicbot status [--json]             查看运行状态
+  vicbot stop                        安全停止后台服务
+  vicbot help                        查看命令帮助
   vic serve                          start the server and the web UI
   vic doctor [--json] [--out file]   read-only preflight: daemon, auth, harness, data, lock, logs, service
   vic run <text> [--route r] [--effort e] [--cwd dir] [--snapshot|--no-snapshot] [--attach file] [--wait]
@@ -121,6 +125,8 @@ const HELP = `vic — VicBot
                                      [--authors "A; B"] [--year y] [--venue v] [--doi d]
   vic library rm <id>
   vic library check <id>             fetch once with the guarded fetcher; stores status, not the page
+  vic library article <id>          saved article metadata, evidence, candidates and understanding
+  vic library understand <id>       start/reuse article content understanding (--effort e; --force to rerun)
   vic library export [--format bibtex|ris] [--out file]
   vic paper <post> [--cwd dir] [--effort e] [--save-only] [--read]
                                      forward a post with a paper link: save it, recall related
@@ -161,6 +167,7 @@ const HELP = `vic — VicBot
   vic outlook mail list|search|folders|read|mark|move|archive|send ...
   vic outlook calendar list|add ...    calendar window and new events; see: vic outlook help
   vic clawbot login|status|logout    connect VicBot to WeChat ClawBot by QR; no public URL needed
+  vicbot wecom-kf pair|status|unbind  微信客服扫码绑定、查看状态、解绑
   vic clawbot allow <user id>        allow one WeChat user after their /id reply
   vic service print [--platform linux|macos|windows] [--out file]
                                      print a service unit/plist/task; registers nothing
@@ -203,16 +210,15 @@ function browserBody(action: string, args: string[]): Record<string, unknown> {
   }
 }
 
-async function call<T>(path: string, payload?: unknown): Promise<T> {
+async function call<T>(path: string, payload?: unknown, method = payload === undefined ? "GET" : "POST", url = base()): Promise<T> {
   const headers: Record<string, string> = {};
   if (TOKEN) headers.authorization = `Bearer ${TOKEN}`;
   if (payload !== undefined) headers["content-type"] = "application/json";
-  const url = base();
   let res: Response;
   try {
-    res = await fetch(url + path, { method: payload === undefined ? "GET" : "POST", headers, body: payload === undefined ? undefined : JSON.stringify(payload) });
+    res = await fetch(url + path, { method, headers, body: payload === undefined ? undefined : JSON.stringify(payload) });
   } catch {
-    throw new Error(`cannot reach VicBot at ${url}. Start it with: vic serve`);
+    throw new Error(`cannot reach VicBot at ${url}. Start it with: vicbot start`);
   }
   const text = await res.text();
   let data = {} as T & { error?: string };
@@ -506,6 +512,20 @@ function printSavedSource(item: SavedSource): void {
     item.doi ? `doi:${item.doi}` : null,
   ].filter(Boolean);
   if (citation.length) console.log(`  ${citation.join(" · ")}`);
+  if (item.articleMetadata) {
+    const article = [
+      item.articleMetadata.accountName ? `公众号 ${item.articleMetadata.accountName}` : null,
+      item.articleMetadata.author ? `作者 ${item.articleMetadata.author}` : null,
+      item.articleMetadata.publishedAt ? `发布 ${item.articleMetadata.publishedAt}` : null,
+      item.articlePaper?.doi ? `DOI ${item.articlePaper.doi}` : null,
+      item.articlePaper?.pmid ? `PMID ${item.articlePaper.pmid}` : null,
+      item.articlePaper?.arxiv ? `arXiv ${item.articlePaper.arxiv}` : null,
+      item.articleRecovery && item.articleRecovery.status !== "unneeded" ? `论文检索 ${item.articleRecovery.status}` : null,
+      item.articleUnderstanding ? `内容理解 ${item.articleUnderstanding.status}` : null,
+      item.understandingTaskId ? `理解任务 ${item.understandingTaskId}` : null,
+    ].filter(Boolean);
+    if (article.length) console.log(`  ${article.join(" · ")}`);
+  }
   const bits = [
     ...item.tags.map((t) => `#${t}`),
     item.origin,
@@ -515,6 +535,63 @@ function printSavedSource(item: SavedSource): void {
   console.log(`  ${bits.join(" · ")}`);
   if (item.note) console.log(`  ${item.note.slice(0, 300)}`);
   if (item.checkError) console.log(`  ${item.checkError}`);
+}
+
+function printArticleDetail(detail: ArticleDetail): void {
+  console.log(`${detail.id}  ${detail.title ?? detail.url}`);
+  console.log(detail.url);
+  if (detail.metadata) {
+    const metadata = [
+      detail.metadata.accountName ? `公众号 ${detail.metadata.accountName}${detail.metadata.accountAlias ? ` (${detail.metadata.accountAlias})` : ""}` : null,
+      detail.metadata.author ? `作者 ${detail.metadata.author}` : null,
+      detail.metadata.publishedAt ? `发布 ${detail.metadata.publishedAt}` : null,
+      `类型 ${detail.metadata.articleType}`,
+      detail.metadata.source === "forwarded_card" ? "仅转发卡片" : "页面提取",
+    ].filter(Boolean);
+    console.log(metadata.join(" · "));
+    if (detail.metadata.description) console.log(`摘要：${detail.metadata.description}`);
+  }
+  const paper = [detail.paper.title, detail.paper.authors.join("; "), detail.paper.venue, detail.paper.year ? String(detail.paper.year) : null].filter(Boolean);
+  if (paper.length) console.log(`论文：${paper.join(" · ")}`);
+  const ids = [detail.paper.doi ? `DOI ${detail.paper.doi}` : null, detail.paper.pmid ? `PMID ${detail.paper.pmid}` : null, detail.paper.arxiv ? `arXiv ${detail.paper.arxiv}` : null].filter(Boolean);
+  if (ids.length) console.log(ids.join(" · "));
+  if (detail.recovery && detail.recovery.status !== "unneeded") {
+    console.log(`\n论文检索：${detail.recovery.status}${detail.recovery.reason ? ` · ${detail.recovery.reason}` : ""}`);
+    if (detail.recovery.queries.length) console.log(`查询：${detail.recovery.queries.join(" · ")}`);
+    for (const candidate of detail.recovery.candidates) console.log(`候选：${candidate.title} — ${candidate.url}`);
+  }
+  if (detail.understanding) {
+    console.log(`\n${printUnderstanding(detail.understanding).join("\n")}`);
+  } else console.log("\n内容理解尚未生成。");
+  if (detail.understandingTask) console.log(`\n理解任务：${detail.understandingTask.id} (${detail.understandingTask.status})`);
+  if (detail.evidence.length) {
+    console.log(`\n证据片段：${detail.evidence.length}`);
+    for (const evidence of detail.evidence) console.log(`[${evidence.id}] ${evidence.section}: ${evidence.text.slice(0, 240).replace(/\s+/g, " ")}${evidence.text.length > 240 ? "…" : ""}`);
+  }
+  if (detail.content) console.log(`\n正文：\n${detail.content}`);
+}
+
+function printUnderstanding(understanding: ArticleUnderstanding): string[] {
+  const lines = [`状态：${understanding.status}`];
+  if (understanding.researchQuestion) lines.push(`研究问题：${understanding.researchQuestion}`);
+  const claims = (title: string, values: ArticleUnderstanding["conclusions"]): void => {
+    if (!values.length) return;
+    lines.push("", title);
+    lines.push(...values.map((claim) => `- ${claim.text} [${claim.evidenceIds.join(", ")}]`));
+  };
+  claims("结论", understanding.conclusions);
+  claims("方法", understanding.methods);
+  claims("发现", understanding.findings);
+  claims("局限", understanding.limitations);
+  if (understanding.data.length) {
+    lines.push("", "数据");
+    for (const data of understanding.data) {
+      const description = [data.name, data.source, data.sample, data.variables.join(", "), data.availability].filter(Boolean).join(" · ");
+      lines.push(`- ${description} [${data.evidenceIds.join(", ")}]`);
+    }
+  }
+  if (understanding.gaps.length) lines.push("", "未说明的信息", ...understanding.gaps.map((gap) => `- ${gap}`));
+  return lines;
 }
 
 function lookupDescription(parsed: PaperLookupParsed): string {
@@ -642,11 +719,24 @@ async function main(argv: string[]): Promise<void> {
     },
   });
   const [cmd, ...rest] = positionals;
+  if (!cmd || cmd === "help" || values.help) {
+    console.log(HELP);
+    return;
+  }
   if ((values.id !== undefined || values.name !== undefined || values.lang !== undefined) && !(cmd === "harness" && rest[0] === "init")) {
     throw new Error("--id, --name and --lang are only valid with `vic harness init`");
   }
   const text = rest.join(" ");
   switch (cmd) {
+    case "start":
+    case "stop": {
+      if (rest.length) throw new Error(`用法：vicbot ${cmd}`);
+      if (process.env.VICBOT_URL && !daemonIsLocal(base())) throw new Error("请在运行 VicBot 的电脑上启停服务。");
+      const { startLocalDaemon, stopLocalDaemon } = await import("./daemon/control");
+      const message = cmd === "start" ? await startLocalDaemon((await import("./service")).launchCommand()) : await stopLocalDaemon();
+      console.log(message);
+      return;
+    }
     case "serve":
       await (await import("./server")).serve();
       return;
@@ -841,7 +931,19 @@ async function main(argv: string[]): Promise<void> {
       return;
     }
     case "status": {
-      const view = await call<SystemView>("/v1/system");
+      const local = process.env.VICBOT_URL ? null : await import("./daemon/control");
+      const showState = (state: "stopped" | "unavailable") => console.log(values.json ? JSON.stringify({ state }) :
+        state === "stopped" ? "VicBot 已停止。运行 vicbot start 启动。" : "VicBot 正在启动、停止或暂时无法访问。");
+      if (local && !local.daemonHasLock()) {
+        showState("stopped");
+        return;
+      }
+      const view = await call<SystemView>("/v1/system", undefined, "GET", local?.localDaemonUrl()).catch((error: Error) => {
+        if (!local || !error.message.startsWith("cannot reach VicBot")) throw error;
+        showState(local.daemonHasLock() ? "unavailable" : "stopped");
+        return null;
+      });
+      if (!view) return;
       if (values.json) {
         console.log(JSON.stringify(view, null, 2));
         return;
@@ -1004,6 +1106,18 @@ async function main(argv: string[]): Promise<void> {
         console.log("Reachability only; this does not say the page supports a claim.");
         return;
       }
+      if (sub === "article") {
+        if (!rest[1]) throw new Error("usage: vic library article <id>");
+        printArticleDetail(await call<ArticleDetail>(`/v1/library/${encodeURIComponent(rest[1])}/article`));
+        return;
+      }
+      if (sub === "understand") {
+        if (!rest[1]) throw new Error("usage: vic library understand <id> [--effort e]");
+        const result = await call<{ item: SavedSource; task: Task }>(`/v1/library/${encodeURIComponent(rest[1])}/article/understand`, { effort: values.effort, force: values.force === true });
+        console.log(`article understanding ${result.task.id} (${result.task.status}) for ${result.item.id}`);
+        console.log(`follow it with: vic show ${result.task.id}`);
+        return;
+      }
       if (sub === "export") {
         const format = values.format ?? "bibtex";
         if (!["bibtex", "bib", "ris"].includes(format)) throw new Error("format must be bibtex or ris");
@@ -1016,7 +1130,7 @@ async function main(argv: string[]): Promise<void> {
         } else console.log(body);
         return;
       }
-      throw new Error("usage: vic library ls|find|add|rm|check|export ...");
+      throw new Error("usage: vic library ls|find|add|rm|check|article|understand|export ...");
     }
     case "paper": {
       if (!text.trim()) throw new Error("usage: vic paper \"<forwarded post with an arXiv, DOI or publisher link>\" [--cwd dir] [--effort e] [--save-only] [--read]");
@@ -1029,6 +1143,8 @@ async function main(argv: string[]): Promise<void> {
         notes: { note: { key: string; subject: string; text: string }; why: string[]; excerpt: string; ord: number; chunks: number }[];
         task: Task | null;
         article?: { url: string; title: string | null; excerpt: string; paperUrl: string | null; fetched: boolean; note: string | null } | null;
+        understandingTask?: Task | null;
+        recoveryStatus?: ArticleRecovery["status"];
         paperFound?: boolean;
       }>("/v1/papers", { text, cwd: values.cwd, effort: values.effort, brief: values["save-only"] !== true, read: values.read === true });
       console.log(`${r.created ? "saved" : "already saved; existing note kept"} ${r.item.id}  ${r.item.title ?? r.item.url}`);
@@ -1036,7 +1152,17 @@ async function main(argv: string[]): Promise<void> {
       if (r.article) {
         console.log(`wechat article: ${r.article.url}`);
         if (!r.article.fetched) console.log(`article read: ${r.article.note ?? "could not read the article"}`);
-        if (r.paperFound === false) console.log("no paper link found in the article; saved the article without a briefing");
+        if (!r.paperFound) console.log("no paper link was selected; article metadata and available evidence were saved");
+        const article = [
+          r.item.articleMetadata?.accountName ? `公众号 ${r.item.articleMetadata.accountName}` : null,
+          r.item.articleMetadata?.author ? `作者 ${r.item.articleMetadata.author}` : null,
+          r.item.articleMetadata?.publishedAt ? `发布 ${r.item.articleMetadata.publishedAt}` : null,
+          r.item.articlePaper?.doi ? `DOI ${r.item.articlePaper.doi}` : null,
+          r.item.articlePaper?.pmid ? `PMID ${r.item.articlePaper.pmid}` : null,
+          r.item.articlePaper?.arxiv ? `arXiv ${r.item.articlePaper.arxiv}` : null,
+          r.recoveryStatus ? `论文检索 ${r.recoveryStatus}` : null,
+        ].filter(Boolean);
+        if (article.length) console.log(article.join(" · "));
       }
       if (r.lookupNote) console.log(`note: ${r.lookupNote}`);
       if (r.matches.length) {
@@ -1059,7 +1185,8 @@ async function main(argv: string[]): Promise<void> {
         }
       }
       if (r.task) console.log(`\nbriefing ${r.task.id} (${r.task.status}). Follow it with: vic show ${r.task.id}`);
-      else console.log("\nsaved only; no briefing task.");
+      else console.log("\nsaved only; no paper briefing task.");
+      if (r.understandingTask) console.log(`article understanding ${r.understandingTask.id} (${r.understandingTask.status}). Follow it with: vic show ${r.understandingTask.id}`);
       return;
     }
     case "market": {
@@ -1395,6 +1522,28 @@ async function main(argv: string[]): Promise<void> {
       console.log(r.text ?? "(done)");
       return;
     }
+    case "wecom-kf": {
+      const action = rest[0] ?? "status";
+      const path = "/v1/wecom-kf/pair";
+      if (rest.length > 1 || !["pair", "status", "unbind"].includes(action)) throw new Error("用法：vicbot wecom-kf pair|status|unbind");
+      const url = process.env.VICBOT_URL ? base() : (await import("./daemon/control")).localDaemonUrl();
+      if (action === "pair") {
+        const offer = await call<{ url: string; expiresAt: number }>(path, undefined, "POST", url);
+        if (values.json) console.log(JSON.stringify(offer));
+        else {
+          const QRCode = (await import("qrcode")).default;
+          if (process.stdout.isTTY) console.log(await QRCode.toString(offer.url, { type: "terminal", small: true }));
+          console.log(`请用微信扫一扫，或在手机上打开客服链接。绑定有效期 5 分钟。\n${offer.url}`);
+        }
+      } else if (action === "unbind") {
+        const status = await call<{ bound: boolean }>(path, undefined, "DELETE", url);
+        console.log(values.json ? JSON.stringify(status) : "微信客服已解绑，未使用的绑定链接已失效。");
+      } else {
+        const status = await call<{ enabled: boolean; bound: boolean; expiresAt: number | null }>(path, undefined, "GET", url);
+        console.log(values.json ? JSON.stringify(status) : !status.enabled ? "微信客服尚未配置。" : status.expiresAt ? "等待微信扫码绑定。" : status.bound ? "微信客服已绑定。" : "尚未绑定。运行 vicbot wecom-kf pair 获取二维码。");
+      }
+      return;
+    }
     case "clawbot": {
       const action = rest[0] ?? "status";
       if (action === "login") {
@@ -1672,7 +1821,7 @@ async function main(argv: string[]): Promise<void> {
       console.log(JSON.stringify(await event({ type: "keeper" }), null, 2));
       return;
     default:
-      console.log(HELP);
+      throw new Error(`未知命令「${cmd}」。运行 vicbot help 查看用法。`);
   }
 }
 

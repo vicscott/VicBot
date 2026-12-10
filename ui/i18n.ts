@@ -70,6 +70,18 @@ export function applyRootAttrs(): void {
 
 const DICT: Record<string, { zh: string; en: string }> = {
   home: { zh: "首页", en: "Home" },
+  recentConversations: { zh: "最近会话", en: "Recent conversations" },
+  homeKicker: { zh: "工作台", en: "WORKSPACE" },
+  homeActive: { zh: "进行中", en: "In progress" },
+  homeNeedsYou: { zh: "等待你处理", en: "Needs you" },
+  homeNoActive: { zh: "当前没有进行中的任务。", en: "Nothing running right now." },
+  homeNoAttention: { zh: "没有等待你处理的事项。", en: "Nothing needs your attention." },
+  homeViewAll: { zh: "查看全部", en: "View all" },
+  homeContinue: { zh: "继续对话", en: "Continue" },
+  homeUpdated: { zh: "更新于 {time}", en: "Updated {time}" },
+  homeActivity: { zh: "正在处理", en: "Working" },
+  homeWaiting: { zh: "等待处理", en: "Waiting" },
+  homeLatestReply: { zh: "最新进展", en: "Latest activity" },
   newConv: { zh: "新对话", en: "New conversation" },
   newConvPlus: { zh: "＋ 新对话", en: "＋ New conversation" },
   filterAll: { zh: "全部", en: "All" },
@@ -85,6 +97,10 @@ const DICT: Record<string, { zh: string; en: string }> = {
   spend: { zh: "用量", en: "Spend" },
   status: { zh: "系统状态", en: "Status" },
   devices: { zh: "设备管理", en: "Devices" },
+  devicePairCode: { zh: "生成配对链接及二维码", en: "Create pairing link and QR code" },
+  deviceScopeStandard: { zh: "标准（推荐）", en: "Standard (recommended)" },
+  deviceScopeNotify: { zh: "仅通知", en: "Notify" },
+  deviceScopeFull: { zh: "完整权限", en: "Full access" },
   hostConnect: { zh: "主机连接", en: "Host" },
   installApp: { zh: "安装应用", en: "Install app" },
   feedback: { zh: "反馈", en: "Feedback" },
@@ -105,6 +121,7 @@ const DICT: Record<string, { zh: string; en: string }> = {
   settingsTaskType: { zh: "任务类型", en: "Task type" },
   settingsEffort: { zh: "处理深度", en: "Effort" },
   settingsEnginePreference: { zh: "首选引擎", en: "Preference" },
+  settingsEnginePreferenceHelp: { zh: "当前组合的专门设置；选择“自动”后使用角色默认。", en: "A specific choice for this combination; Automatic uses the role default." },
   settingsEngineEffective: { zh: "当前默认选择：{id}", en: "Current default: {id}" },
   settingsEngineNone: { zh: "暂无可用引擎", en: "No engine available" },
   settingsInstalledEngines: { zh: "已配置的引擎", en: "Configured engines" },
@@ -126,12 +143,19 @@ const DICT: Record<string, { zh: string; en: string }> = {
   settingsEngineUnavailable: { zh: "暂不可用", en: "Unavailable" },
   settingsEngineUnavailableOption: { zh: "{id}（暂不可用）", en: "{id} (unavailable)" },
   settingsEngineWeb: { zh: "支持联网搜索", en: "Web search" },
-  settingsRolesTitle: { zh: "角色覆盖", en: "Role coverage" },
+  settingsRolesTitle: { zh: "角色默认引擎", en: "Default engine by role" },
   settingsRoleWorker: { zh: "执行", en: "Worker" },
   settingsRoleChair: { zh: "计划 / 讨论", en: "Chair / discussion" },
   settingsRoleVerify: { zh: "独立复核", en: "Independent review" },
   settingsRoleNone: { zh: "没有可用引擎", en: "No available engine" },
   settingsRoleWhy: { zh: "不可用：{why}", en: "Unavailable: {why}" },
+  settingsRolePreference: { zh: "角色引擎", en: "Role engine" },
+  settingsRoleAuto: { zh: "自动选择", en: "Automatic" },
+  settingsRolePreferenceHelp: {
+    zh: "由你为执行、计划 / 讨论、独立复核和自动调优分别选择默认引擎。下方的任务类型与处理深度“首选引擎”可进一步覆盖执行角色；显式 @引擎、可用性和联网能力仍然优先。",
+    en: "Choose the default engine for worker, chair / discussion, independent review and tuning. The route/effort preference below can further override the worker; explicit @engine designations, availability and required web capability still take precedence.",
+  },
+  settingsRoleTune: { zh: "自动调优", en: "Automatic tuning" },
   settingsEngineInstallHelp: {
     zh: "在主机上用 vic harness add 安装插件，再重新扫描。首选引擎不可用时，VicBot 会按任务需求选择可用引擎。",
     en: "Install plugins on the host with vic harness add, then rescan. VicBot chooses an available engine for the task when the preference cannot be used.",
@@ -150,6 +174,46 @@ const DICT: Record<string, { zh: string; en: string }> = {
   settingsMemoryTerms: { zh: "匹配词：{terms}", en: "Matching terms: {terms}" },
   settingsMemoryExact: { zh: "标题或键精确匹配", en: "Exact title or key match" },
   settingsMemorySource: { zh: "来源任务 #{id}", en: "Source task #{id}" },
+  settingsMemoryBrowse: { zh: "直接浏览全部记忆", en: "Browse all memory" },
+  settingsMemoryLong: { zh: "长期记忆", en: "Long-term memory" },
+  settingsMemoryShort: { zh: "短期记忆", en: "Short-term memory" },
+  settingsMemoryShortHelp: {
+    zh: "短期记忆按对话保存事实、进度和排队消息，只用于该对话的后续轮次；完成后归档，不进入长期全文索引。长期索引片段只是同一条记忆的可检索切片，不是额外的记忆。",
+    en: "Short-term memory holds each conversation's facts, progress and queued-message notes for later turns. It is archived when finished and is not part of the long-term full-text index. Long-term index excerpts are searchable slices of the same note, not extra memories.",
+  },
+  settingsMemoryEmptyLong: { zh: "还没有长期记忆。", en: "No long-term memories yet." },
+  settingsMemoryEmptyShort: { zh: "还没有短期记忆。", en: "No short-term memory yet." },
+  settingsMemoryEmptyFacts: { zh: "这条对话没有记录事实。", en: "This conversation has no recorded facts." },
+  settingsMemoryFacts: { zh: "事实", en: "Facts" },
+  settingsMemoryProgress: { zh: "进度", en: "Progress" },
+  settingsMemoryTold: { zh: "排队消息", en: "Queued messages" },
+  settingsMemoryArchived: { zh: "短期记忆随对话更新，结束后仍会保留；归档后仍可浏览，并在续接旧会话时用于恢复进度和已定事项。", en: "Short memory follows the conversation and remains after it finishes; archived entries stay browsable and help restore progress and decisions when continuing an old conversation." },
+  settingsMemoryOpenConversation: { zh: "打开来源对话", en: "Open source conversation" },
+  settingsMemoryOpenLibrary: { zh: "打开知识库原文", en: "Open the source in Library" },
+  settingsMemoryFiltered: { zh: "显示 {shown} / {total} 条", en: "Showing {shown} / {total}" },
+  settingsMemoryHidden: { zh: "{n} 条已加载记忆被当前类型或筛选隐藏", en: "{n} loaded memories hidden by the type or filter" },
+  settingsMemoryTruncated: { zh: "仅加载最近 {n} 条长期记忆，可在搜索中查询更早条目", en: "Only the latest {n} long-term notes loaded; search can find older entries" },
+  settingsMemoryNoFilter: { zh: "没有符合筛选条件的记忆。", en: "No memories match this filter." },
+  settingsMemoryGeneral: { zh: "通用范围", en: "General area" },
+  settingsMemoryResearch: { zh: "科研范围", en: "Research area" },
+  settingsMemoryLife: { zh: "生活范围", en: "Life area" },
+  settingsMemoryProject: { zh: "当前项目可见", en: "Current project" },
+  settingsMemoryGlobal: { zh: "所有项目可见", en: "All projects" },
+  settingsMemoryRecall: { zh: "用于后续召回", en: "Use for future recall" },
+  settingsMemoryCorrect: { zh: "更正这条记忆", en: "Correct this memory" },
+  settingsMemoryRevisions: { zh: "修订记录", en: "Revision history" },
+  settingsMemoryNoRevisions: { zh: "还没有修订记录。", en: "No revisions yet." },
+  settingsMemoryState: { zh: "会话状态摘要", en: "Conversation state" },
+  settingsMemoryObjective: { zh: "目标", en: "Objective" },
+  settingsMemoryFocus: { zh: "当前焦点", en: "Current focus" },
+  settingsMemoryPending: { zh: "待续步骤", en: "Pending steps" },
+  settingsMemoryDeliverable: { zh: "最近交付物", en: "Latest deliverable" },
+  clear: { zh: "清除", en: "Clear" },
+  memoryType: { zh: "记忆类型", en: "Memory type" },
+  filterMemories: { zh: "筛选已加载的记忆", en: "Filter loaded memories" },
+  all: { zh: "全部", en: "All" },
+  expand: { zh: "展开", en: "Expand" },
+  collapse: { zh: "收起", en: "Collapse" },
   progressSending: { zh: "正在发送…", en: "Sending…" },
   progressAccepted: { zh: "已收到，正在处理", en: "Message accepted" },
   progressQueued: { zh: "排队中", en: "Queued" },
@@ -193,6 +257,7 @@ const DICT: Record<string, { zh: string; en: string }> = {
   editionWork: { zh: "工作版", en: "Work" },
   sharedMemory: { zh: "共享记忆", en: "Shared memory" },
   workProjectsTitle: { zh: "工作文件夹", en: "Project folders" },
+  workNoProjectsShort: { zh: "选择文件夹后创建项目。", en: "Choose a folder to start a project." },
   workAllProjects: { zh: "全部项目", en: "All projects" },
   workCwdPlaceholder: { zh: "指定项目文件夹路径，如 ~/Desktop/Project", en: "Working folder path, e.g. ~/Desktop/Project" },
   workUseDir: { zh: "打开", en: "Open" },
@@ -297,7 +362,6 @@ const DICT: Record<string, { zh: string; en: string }> = {
   pauseStageVerify: { zh: "复核", en: "verification" },
   pauseStageDiscussion: { zh: "讨论", en: "discussion" },
   failedIn: { zh: "未完成 · {dur}", en: "Failed in {dur}" },
-  citationsCollapsed: { zh: "引用覆盖检查（非联网任务默认折叠）", en: "Claim citations (not applicable for this task)" },
   // Host connection dialog
   hostTitle: { zh: "连接 VicBot 主机", en: "Connect to VicBot Host" },
   hostDesc: {
@@ -383,13 +447,12 @@ export function applyStaticI18n(): void {
   set('#filters button[data-filter="done"]', t("filterDone"));
   set('#edition-seg button[data-edition="daily"]', t("editionDaily"));
   set('#edition-seg button[data-edition="work"]', t("editionWork"));
+  set("#brand-home .name", "VicBot");
+  document.getElementById("brand-home")?.setAttribute("title", "VicBot Home");
   set("#work-projects-title", t("workProjectsTitle"));
   set("#work-shared-mem", t("sharedMemory"));
   set("#work-bar-shared", t("sharedMemory"));
-  set("#work-cwd-go", t("workUseDir"));
   set("#work-bar-go", t("workUseDir"));
-  const workCwdInput = document.getElementById("work-cwd-input") as HTMLInputElement | null;
-  if (workCwdInput) workCwdInput.placeholder = t("workCwdPlaceholder");
   const workBarInput = document.getElementById("work-bar-input") as HTMLInputElement | null;
   if (workBarInput) workBarInput.placeholder = t("workCwdPlaceholder");
   set("#watches-btn span", t("watches"));
@@ -404,6 +467,12 @@ export function applyStaticI18n(): void {
   set("#update-download-link", t("updateDownloadBtn"));
   set("#update-later-btn", t("updateLaterBtn"));
   set("#devices-btn", t("devices"));
+  set("#devices h3", t("devices"));
+  set("#devices button[value=close]", t("close"));
+  set("#new-code", t("devicePairCode"));
+  set("#code-scope option[value=standard]", t("deviceScopeStandard"));
+  set("#code-scope option[value=notify]", t("deviceScopeNotify"));
+  set("#code-scope option[value=full]", t("deviceScopeFull"));
   set("#host-btn", t("hostConnect"));
   set("#install-btn", t("installApp"));
   set("#fb-side", t("feedback"));
@@ -432,6 +501,21 @@ export function applyStaticI18n(): void {
   set("#engine-reload", t("settingsRescan"));
   set("#memory-query-label", t("settingsMemorySearch"));
   set("#memory-submit", t("search"));
+  set("#memory-short-help", t("settingsMemoryShortHelp"));
+  set("#memory-kind-label", t("memoryType"));
+  const memoryKind = document.getElementById("memory-kind") as HTMLSelectElement | null;
+  if (memoryKind) {
+    memoryKind.options[0]!.textContent = t("all");
+    memoryKind.options[1]!.textContent = t("settingsMemoryLong");
+    memoryKind.options[2]!.textContent = t("settingsMemoryShort");
+  }
+  const memoryFilter = document.getElementById("memory-filter") as HTMLInputElement | null;
+  if (memoryFilter) memoryFilter.placeholder = t("filterMemories");
+  set("#memory-clear-filter", t("clear"));
+  set("#memory-long-title", t("settingsMemoryLong"));
+  set("#memory-short-title", t("settingsMemoryShort"));
+  set("#engine-preference-help", t("settingsEnginePreferenceHelp"));
+  set("#engine-role-help", t("settingsRolePreferenceHelp"));
   set("#browser-label", t("browserLabel"));
   set("#browser-window-label", t("browserWindowLabel"));
   set("#appearance-btn", t("appearance"));
@@ -444,7 +528,7 @@ export function applyStaticI18n(): void {
   set("#search-btn span", t("search"));
   set("#decisions-btn", t("decisions"));
   set("#profile-btn", t("aboutYou"));
-  set("#target-clear", t("newConvPlus"));
+  set("#target-clear span", t("newConv"));
   set("#attach-btn span", t("attach"));
   set("#voice-label", t("voice"));
   set('#route-seg button[data-route=""]', t("auto"));

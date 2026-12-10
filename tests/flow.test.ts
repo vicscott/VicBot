@@ -11,7 +11,7 @@ import { db, Store, useStore } from "../src/store";
 import { seedTemplates } from "../src/templates";
 import type { Run, Task } from "../src/types";
 import { createWatch, watchTick } from "../src/watch";
-import { ensureMemory, facts } from "../src/wake/memory";
+import { ensureMemory, facts, longNotes } from "../src/wake/memory";
 import { kick } from "../src/wake/kick";
 import { idle, startWorker, stopWorker } from "../src/wake/worker";
 
@@ -370,7 +370,7 @@ test("the composer preview names the triage harness by default, and respects @ha
   }
 });
 
-test("the composer preview returns bounded related conversations in send order", async () => {
+test("the composer preview offers only explicit title or identifier clues, never a guessed destination", async () => {
   const first = createTask({ goal: "brain imaging cohort metadata access application", route: "explore", effort: "standard" });
   createTask({ goal: "brain imaging cohort metadata", route: "explore", effort: "standard" });
   createTask({ goal: "brain imaging cohort", route: "explore", effort: "standard" });
@@ -381,7 +381,7 @@ test("the composer preview returns bounded related conversations in send order",
       new Request("http://127.0.0.1:7420/v1/events", {
         method: "POST",
         headers: { host: "127.0.0.1:7420", "content-type": "application/json" },
-        body: JSON.stringify({ id: crypto.randomUUID(), type: "preview", text: "brain imaging cohort metadata access application" }),
+        body: JSON.stringify({ id: crypto.randomUUID(), type: "preview", text: "write a fresh status update" }),
       }),
       { params: {} },
     ),
@@ -389,9 +389,24 @@ test("the composer preview returns bounded related conversations in send order",
   );
   expect(res.status).toBe(200);
   const body = (await res.json()) as { frame: { taskId: string }; related: { id: string; title: string; reason: string; score: number }[] };
-  expect(body.frame.taskId).toBe(first.id);
-  expect(body.related.length).toBeLessThanOrEqual(3);
-  expect(body.related[0]).toMatchObject({ id: first.id, title: first.title, reason: "similar", score: 1 });
+  expect(body.frame.taskId).toBe("");
+  expect(body.related).toEqual([]);
+  const named = await handler(
+    Object.assign(
+      new Request("http://127.0.0.1:7420/v1/events", {
+        method: "POST",
+        headers: { host: "127.0.0.1:7420", "content-type": "application/json" },
+        body: JSON.stringify({ id: crypto.randomUUID(), type: "preview", text: `${first.title}，请补充申请材料` }),
+      }),
+      { params: {} },
+    ),
+    server,
+  );
+  const namedBody = (await named.json()) as typeof body;
+  expect(namedBody.frame.taskId).toBe("");
+  expect(namedBody.related.length).toBeLessThanOrEqual(3);
+  expect(namedBody.related.map((item) => item.id)).toEqual(expect.arrayContaining([first.id]));
+  expect(namedBody.related.every((item) => item.reason === "similar" && item.score === 1)).toBe(true);
 });
 
 test("the roster separates a queued run from a running one", async () => {
@@ -637,7 +652,110 @@ test("harness-driven framing: triage merges follow-ups via frameTarget, keeps ac
   expect(get(forged.task!.id).meta.mergedInto).toBeUndefined();
 });
 
-test("quotes: quoting a reply continues its conversation and /new starts a fresh task keeping the quote", async () => {
+test("a direct triage reply moves the person row and attachment into an older conversation", async () => {
+  const original = say("explain quickly the stability comparison", { route: "explore", effort: "quick" });
+  await idle();
+  const attachment = {
+    id: `f${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`,
+    sha256: crypto.randomUUID().replace(/-/g, "").repeat(2).slice(0, 64),
+    name: "stability.txt",
+    mime: "text/plain",
+    bytes: 1,
+    device: me.device,
+    status: "ready" as const,
+    pages: null,
+    text: "Four infants entered the stability comparison.",
+    textChars: 47,
+    textTruncated: false,
+    error: null,
+    taskId: null,
+    rootId: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  db().putAttachment(attachment);
+  const attached = intake(`继续刚才的稳定性比较 #null:triage=reply #null:triage-frame=${original.id}`, { attachments: [attachment.id] }, me);
+  await idle(15_000);
+  const row = db().threadRow(attached.row!.id)!;
+  expect(row.taskId).toBe(original.id);
+  expect(row.attachments).toEqual([expect.objectContaining({ id: attachment.id })]);
+  expect(db().attachment(attachment.id)).toMatchObject({ taskId: original.id, rootId: original.id });
+  expect(get(attached.task!.id)).toMatchObject({ status: "cancelled", meta: { mergedInto: original.id } });
+  expect(db().rootTasks().some((task) => task.id === attached.task!.id && !task.meta.mergedInto)).toBe(false);
+  expect(db().runs(original.id)).toHaveLength(1);
+});
+
+test("locate cards pin the offered candidates rather than recomputing a pool", async () => {
+  const first = say("explain monads", { route: "explore", effort: "quick" });
+  const second = say("explain functors", { route: "explore", effort: "quick" });
+  const third = say("explain lifetimes", { route: "explore", effort: "quick" });
+  const asked = intake("那篇呢？ #null:triage=locate", {}, me);
+  await idle();
+  expect(get(asked.task!.id)).toMatchObject({ status: "waiting_input", meta: { triageLocating: "1" } });
+  const card = db().cards({ open: true }).find((entry) => entry.taskId === asked.task!.id && entry.data?.triageLocate === "1")!;
+  expect(card).toBeDefined();
+  expect(card.options.filter((option) => option.id.startsWith("use:"))).toHaveLength(3);
+  const offered = card.options.filter((option) => option.id.startsWith("use:")).map((option) => option.id.slice(4));
+  expect(new Set(offered)).toEqual(new Set([first.id, second.id, third.id]));
+  expect(card.body).not.toContain(first.id);
+  const pending = JSON.parse(get(asked.task!.id).meta.pendingTriagePlan!) as { candidates: string[] };
+  expect(new Set(pending.candidates)).toEqual(new Set(offered));
+  answerCard(card.id, `use:${second.id}`, null, me);
+  expect(get(asked.task!.id).status).toBe("cancelled");
+  expect(get(second.id).status).not.toBe("cancelled");
+  expect(db().threadRow(asked.row!.id)!.taskId).toBe(second.id);
+});
+
+test("conversations older than 30 days remain eligible for post-send ownership", async () => {
+  const old = say("explain the archived stability comparison", { route: "explore", effort: "quick" });
+  await idle();
+  const stale = Date.now() - 60 * 24 * 60_000;
+  db().putTask({ ...get(old.id), createdAt: stale, updatedAt: stale, status: "done" });
+  const followed = intake(`继续稳定性比较 #null:triage=dispatch:explore:quick #null:triage-frame=${old.id}`, {}, me);
+  await idle(15_000);
+  expect(db().threadRow(followed.row!.id)!.taskId).toBe(old.id);
+  expect(db().threadRow(followed.row!.id)!.frame?.resume).toMatchObject({ next: expect.stringContaining("继续稳定性比较") });
+  expect(get(followed.task!.id)).toMatchObject({ status: "cancelled", meta: { mergedInto: old.id } });
+});
+
+test("a new task citing an old paper recalls it without merging into its conversation", async () => {
+  const original = say("解释 7 T 婴儿影像论文", { route: "explore", effort: "quick" });
+  await idle();
+  const next = intake("参考上次那篇 7 T 婴儿影像论文，另做一份成人与婴儿脑成像对比 #null:triage=dispatch:explore:quick", {}, me);
+  await idle(15_000);
+  expect(next.task!.id).not.toBe(original.id);
+  expect(get(next.task!.id).meta.mergedInto).toBeUndefined();
+  expect(db().threadRow(next.row!.id)!.taskId).toBe(next.task!.id);
+  expect(get(original.id).status).toBe("done");
+});
+
+test("an explicit remember request commits before confirmation while model candidates stay staged", async () => {
+  const started = intake("请记住我的实验模板是 QW-v2 #null:triage=dispatch:explore:quick:confirm #null:remember", {}, me);
+  await idle(15_000);
+  expect(get(started.task!.id).status).toBe("waiting_input");
+  expect(longNotes().some((note) => note.origin === "person" && note.text.includes("QW-v2"))).toBe(true);
+  const staged = JSON.parse(get(started.task!.id).meta.pendingMemory ?? "{}");
+  expect(staged.writes).toEqual([expect.objectContaining({ key: "null-fact", text: "remembered after the gate" })]);
+  expect(longNotes().some((note) => note.key === "null-fact")).toBe(false);
+});
+
+test("a Library action runs before continuation and the saved result reaches the old conversation", async () => {
+  const original = say("explain energy storage materials", { route: "explore", effort: "quick" });
+  await idle();
+  const followed = intake(
+    `把这篇存进知识库并继续总结重点 https://example.org/energy-followup #null:triage-save=https://example.org/energy-followup #null:triage=dispatch:explore:quick #null:triage-frame=${original.id}`,
+    {},
+    me,
+  );
+  await idle(15_000);
+  expect((await import("../src/library")).libraryView().items.some((item) => item.url === "https://example.org/energy-followup")).toBe(true);
+  expect(get(followed.task!.id)).toMatchObject({ status: "cancelled", meta: { mergedInto: original.id } });
+  expect(db().thread().some((row) => row.taskId === original.id && row.author === "host" && row.text.includes("Saved to the Library"))).toBe(true);
+  const notes = db().notes(original.id, "read");
+  expect(notes.some((note) => note.text.includes("Host saved to Library"))).toBe(true);
+});
+
+test("quotes: a quote is source material, not a destination, and /new starts fresh keeping it", async () => {
   const a = say("explain quickly what a monad is", { route: "explore", effort: "quick" });
   await idle();
   const b = say("write a haiku about autumn leaves", { route: "explore", effort: "quick" });
@@ -647,9 +765,10 @@ test("quotes: quoting a reply continues its conversation and /new starts a fresh
   const body = report.text.slice(report.text.indexOf("\n") + 1);
   const part = body.slice(0, Math.min(24, body.length));
   const r = intake("say more about this part", { quote: { rowId: report.id, text: part } }, me);
-  expect(r.row!.frame).toMatchObject({ decision: "continue", taskId: a.id, reason: "quote" });
+  expect(r.row!.frame).toMatchObject({ decision: "new", reason: "new" });
+  expect(r.row!.taskId).not.toBe(a.id);
   expect(r.row!.quote).toMatchObject({ rowId: report.id, author: "host", taskId: a.id, text: part.trim() });
-  expect(db().note(r.note!.id)!.text).toContain(`> Quoting VicBot's earlier reply in #${a.id}:`);
+  expect(r.task!.goal).toContain(`> Quoting VicBot's earlier reply in #${a.id}:`);
   expect(() => intake("x", { quote: { rowId: report.id, text: "zzz this text is nowhere zzz" } }, me)).toThrow("not in that message");
   const mine = db().thread().find((x) => x.author === "person" && x.taskId === b.id)!;
   const own = intake("/new turn this into a limerick", { quote: { rowId: mine.id } }, me);

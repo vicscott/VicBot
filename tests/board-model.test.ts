@@ -1,6 +1,28 @@
 import { expect, test } from "bun:test";
 import type { Team } from "../src/engine/team";
-import { boardProblem, liveTotals, normalizeTeam, sourceState } from "../ui/board-model";
+import { boardProblem, linkReadingGoal, liveTotals, normalizeTeam, sourceState } from "../ui/board-model";
+
+test("link reading goals use delivery intent and keep the original link out of the sentence", () => {
+  const task = { route: "explore" as const, goal: "An internal goal", meta: { articleReading: "1", articleLanguage: "zh", articleUrl: "https://example.org/article" } };
+  expect(linkReadingGoal(task, "en")).toEqual({
+    goal: "阅读并理解链接内容，总结后回复，并按记忆设置收录要点。",
+    url: task.meta.articleUrl, zh: true, legacy: false,
+  });
+  expect(linkReadingGoal({ ...task, meta: { ...task.meta, articleDelivery: "save" } }, "en")?.goal)
+    .toBe("阅读链接内容，将要点和出处保存到知识库。");
+  expect(linkReadingGoal({ ...task, meta: { ...task.meta, articleDelivery: "summarize" } }, "en")?.goal)
+    .toBe("阅读并理解链接内容，整理要点并回复。");
+  expect(linkReadingGoal({ ...task, meta: { ...task.meta, articleUrl: "javascript:alert(1)" } }, "en")).toBeNull();
+});
+
+test("older forwarded cards get a concise goal while amendments and custom requests keep their wording", () => {
+  const url = "https://example.org/article";
+  const card = `文章标题\n转发卡片的正文摘录。\n${url}`;
+  const task = { route: "explore" as const, goal: card, meta: { triageOriginal: card, actorDevice: "wecom-kf:test" } };
+  expect(linkReadingGoal(task, "en")).toMatchObject({ url, zh: true, legacy: true });
+  expect(linkReadingGoal({ ...task, goal: `仅检查这个网站是否可用 ${url}` }, "en")).toBeNull();
+  expect(linkReadingGoal({ ...task, meta: { triageOriginal: card, actorDevice: "web:test" } }, "en")).toBeNull();
+});
 
 /** A `/team` answer from a daemon started before `board.packs` existed. */
 const legacy = {

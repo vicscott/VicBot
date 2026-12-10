@@ -54,21 +54,7 @@ fi
 
 PORT="\${VICBOT_PORT:-7420}"
 URL="http://127.0.0.1:$PORT"
-LOG_DIR="$HOME/Library/Logs/VicBot"
-mkdir -p "$LOG_DIR"
-
-if ! curl -fsS --max-time 1 "$URL/healthz" >/dev/null 2>&1; then
-  nohup "$APP_DIR/vic" serve >> "$LOG_DIR/daemon.log" 2>&1 </dev/null &
-  i=0
-  while [ "$i" -lt 40 ]; do
-    if curl -fsS --max-time 1 "$URL/healthz" >/dev/null 2>&1; then
-      break
-    fi
-    sleep 0.25
-    i=$((i + 1))
-  done
-fi
-
+"$APP_DIR/vic" start
 open "$URL"
 `;
 const launcherPath = join(MACOS_DIR, "VicBot");
@@ -151,6 +137,7 @@ writeFileSync(
     "   - 电脑终端执行：/Applications/VicBot.app/Contents/MacOS/vic pair",
     "   - 如需局域网访问，以 VICBOT_HOST=0.0.0.0 VICBOT_ALLOW_PUBLIC=1 启动服务。",
     "   - 手机 App 点击「主机连接」，填入电脑局域网 IP:7420 与配对码即可。",
+    "5. 命令行可用 /Applications/VicBot.app/Contents/MacOS/vic start、status、stop、help。",
     "",
   ].join("\n"),
 );

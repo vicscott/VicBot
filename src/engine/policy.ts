@@ -55,6 +55,14 @@ function preferredId(route: Route, effort: Effort): string | null {
   }
 }
 
+function preferredRoleId(role: ServeRole): string | null {
+  try {
+    return readHarnessState().rolePreferred?.[role] ?? null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Picks a harness from the installed manifests: the lowest rank whose `serves` rules match,
  * then any harness that claims the route and role. A task that needs the web prefers harnesses
@@ -67,8 +75,8 @@ export function selectHarness(opts: { route: Route; effort: Effort; role: ServeR
   if (opts.designated) return pool.find((h) => h.manifest.id === opts.designated && (!opts.strictExclude || !exclude.has(h.manifest.id))) ?? null;
   const ranked = pool.filter((h) => eligible(h, opts));
   const preferred = ranked.filter((h) => !exclude.has(h.manifest.id));
-  if (opts.role === "worker") {
-    const id = preferredId(opts.route, opts.effort);
+  const id = opts.role === "worker" ? preferredId(opts.route, opts.effort) ?? preferredRoleId(opts.role) : preferredRoleId(opts.role);
+  if (id) {
     const pick = id ? pool.find((h) => h.manifest.id === id) : null;
     if (pick && eligible(pick, opts) && !exclude.has(pick.manifest.id) && (!opts.web || pick.manifest.capabilities.web)) return pick;
   }

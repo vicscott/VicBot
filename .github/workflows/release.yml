@@ -10,9 +10,13 @@ on:
         description: "Release tag to create/update (e.g. v1.1.0)"
         required: false
         default: ""
+      build_only:
+        description: "Build and upload workflow artifacts without publishing a release"
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   meta:
@@ -212,8 +216,11 @@ jobs:
           if-no-files-found: error
 
   release:
+    if: ${{ !inputs.build_only }}
     needs: [meta, macos, windows, android, ios]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

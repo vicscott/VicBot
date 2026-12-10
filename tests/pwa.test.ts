@@ -30,7 +30,7 @@ test("the web manifest is installable and uses same-origin icons", async () => {
   expect(m.start_url).toBe("/");
   expect(m.scope).toBe("/");
   expect(m.display).toBe("standalone");
-  expect(m.theme_color).toBe("#0f1115");
+  expect(m.theme_color).toBe("#ffffff");
   expect(m.icons.map((i) => i.sizes)).toEqual(expect.arrayContaining(["192x192", "512x512", "any"]));
   expect(m.icons.some((i) => i.purpose === "maskable")).toBe(true);
   for (const icon of m.icons) {
@@ -92,7 +92,8 @@ test("the page declares the manifest, theme and Apple install metadata", async (
   const html = await Bun.file(new URL("../ui/index.html", import.meta.url)).text();
   expect(html).toContain('rel="manifest"');
   expect(html).toContain("manifest.webmanifest");
-  expect(html).toContain('name="theme-color" content="#0f1115"');
+  expect(html).toContain('name="theme-color" content="#1a1a1e"');
+  expect(html).toContain('name="theme-color" content="#ffffff"');
   expect(html).toContain('rel="apple-touch-icon"');
   expect(html).toContain("apple-touch-icon");
   expect(html).toContain("apple-mobile-web-app-capable");

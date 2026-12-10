@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VicBot Relay 配对</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; }
+    main { max-width: 28rem; margin: 14vh auto 0; padding: 1.25rem; }
+    h1 { margin-bottom: .5rem; }
+    .actions { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; }
+    [hidden] { display: none; }
+    a, button { font: inherit; color: inherit; border: 1px solid currentColor; border-radius: .6rem; padding: .55rem .85rem; text-decoration: none; background: transparent; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>连接 VicBot</h1>
+    <p id="help">请在 VicBot 主机的「设备」中生成新的配对链接。</p>
+    <div class="actions" id="actions" hidden>
+      <a id="open">打开 VicBot</a>
+      <button id="copy" type="button">复制配对链接</button>
+    </div>
+    <p id="message" role="status"></p>
+  </main>
+  <script>
+    const code = new URLSearchParams(location.hash.slice(1)).get("pair");
+    if (code && /^[A-Z2-9]{8}$/i.test(code)) {
+      const link = `${location.origin}/relay/#pair=${encodeURIComponent(code)}`;
+      document.getElementById("help").textContent = "在 VicBot 中确认连接。也可以复制链接，粘贴到 App 的「Relay 中转」。";
+      document.getElementById("actions").hidden = false;
+      document.getElementById("open").href = `vicbot://connect?link=${encodeURIComponent(link)}`;
+      document.getElementById("copy").onclick = async () => {
+        const message = document.getElementById("message");
+        try {
+          await navigator.clipboard.writeText(link);
+          message.textContent = "已复制";
+        } catch {
+          message.textContent = "请从浏览器地址栏复制配对链接。";
+        }
+      };
+    }
+  </script>
+</body>
+</html>

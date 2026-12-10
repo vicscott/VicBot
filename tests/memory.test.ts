@@ -4,10 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBundle } from "../src/context/bundle";
 import { project } from "../src/context/project";
+import { conversationState, readConversationState } from "../src/conversation-state";
+import { conversationName } from "../src/conversation-name";
 import { rememberAccepted } from "../src/engine/loop";
 import { db, Store, useStore } from "../src/store";
 import { pick, seedTemplates } from "../src/templates";
 import type { Task } from "../src/types";
+import { commitStagedMemory, controlMemory, correctMemory, memoryRevisions, personMemoryRequest, reviewMemoryCandidate, stageMemory } from "../src/memory-commit";
 import {
   chunksFor,
   ensureMemory,
@@ -21,6 +24,9 @@ import {
   memoryDir,
   memorySearchView,
   memoryView,
+  appendProgress,
+  archiveShort,
+  deferMemoryEffects,
   relevantNotes,
   remember,
   searchMemory,
@@ -267,7 +273,7 @@ test("an externally edited note is re-indexed on the next recall", () => {
   expect(searchMemory("quasars").map((h) => h.note.key)).toContain("ext");
 
   writeAtomic(
-    join(memoryDir(), "long", "notes", "ext.md"),
+    join(memoryDir(), "long", "notes", `${longNotes().find((note) => note.key === "ext" && !note.legacy)!.id}.md`),
     `---\nkey: ext\nsubject: external-note\nupdated: ${new Date().toISOString()}\nsource: t_ext\n---\nThe second version mentions pulsars instead.\n`,
   );
   const hits = searchMemory("pulsars");
@@ -316,6 +322,29 @@ test("the read-only view exposes the catalog, index status and the exact recall 
   expect(search.hits[0]).toMatchObject({ key: "note-set", whole: false, ord: 0, chunks: 1 });
   expect(search.hits[0]!.why).toContain("shares terms:");
   expect(search.index.status).toBe("fresh");
+});
+
+test("the browser view carries full long notes and live short memory separately from the index", () => {
+  const text = "First line of the durable note.\n\nThe complete second paragraph must be browsable without a search.";
+  remember("t_browse", { key: "browse-note", subject: "browse-note", text, scope: "long" });
+  db().putTask(task({ id: "t_browse", title: "A browsable conversation" }));
+  remember("t_browse", { key: "cohort", text: "The user selected the blue figures.", scope: "short" });
+  appendProgress("t_browse", "Comparing the two model stacks.");
+  writeAtomic(join(memoryDir(), "short", "t_browse", "told.md"), "- 2026-12-06T10:00:00 Use the blue figures.\n");
+
+  const view = memoryView();
+  expect(view.notes[0]).toMatchObject({ key: "browse-note", text, chars: text.length, excerpt: "First line of the durable note." });
+  expect(view.short).toEqual([
+    expect.objectContaining({
+      taskId: "t_browse",
+      title: expect.stringMatching(/^browsable conversation/),
+      facts: expect.stringContaining("The user selected the blue figures."),
+      progress: expect.stringContaining("Comparing the two model stacks."),
+      told: expect.stringContaining("Use the blue figures."),
+    }),
+  ]);
+  expect(view.index).toMatchObject({ notes: 1, chunks: 1 });
+  expect(memorySearchView("complete second paragraph").hits[0]).toMatchObject({ key: "browse-note", text });
 });
 
 test("the memory view caps the note list and says it was truncated", () => {
@@ -409,4 +438,155 @@ test("a delta prompt carries facts written after the first turn", () => {
   expect(bundle.deltaMemory).toContain("只用 CD4 细胞");
   const proj = project(bundle, { capabilities: { system: "preamble" } } as never);
   expect(proj.prompt).toContain("只用 CD4 细胞");
+});
+
+test("corrections replace recalled text, retain history and can be excluded from recall", () => {
+  remember("t_correct", {
+    key: "stability-sample", subject: "infant imaging study",
+    text: "The original sample count was six infants.", scope: "long", area: "research",
+  });
+  const note = longNotes().find((entry) => entry.key === "stability-sample")!;
+  expect(searchMemory("stability-sample").map((hit) => hit.note.id)).toContain(note.id);
+
+  correctMemory(note.id, "The stability comparison included four infants.", { device: "test", scope: "full" });
+  const corrected = longNotes().find((entry) => entry.id === note.id)!;
+  expect(corrected).toMatchObject({ origin: "person", recall: true, version: note.version + 1 });
+  expect(searchMemory("stability-sample")[0]!.note.text).toBe("The stability comparison included four infants.");
+  expect(memoryRevisions(note.id)).toEqual([
+    expect.objectContaining({ id: expect.stringContaining(note.id), action: "correct", device: "test" }),
+  ]);
+
+  controlMemory(note.id, { recall: false }, { device: "test", scope: "full" });
+  expect(memoryView().notes.find((entry) => entry.id === note.id)).toMatchObject({ recall: false, text: corrected.text });
+  expect(searchMemory("stability-sample")).toEqual([]);
+  const next = task({ id: "t_after_correct", title: "stability-sample", goal: "How many infants entered the stability comparison?" });
+  const bundle = buildBundle({ task: next, template: pick("explore"), kind: "bundle", ask: next.goal, latestRequest: next.goal });
+  expect(bundle.memory).not.toContain("The stability comparison included four infants.");
+
+  controlMemory(note.id, { recall: true }, { device: "test", scope: "full" });
+  expect(searchMemory("stability-sample")[0]!.note.text).toBe("The stability comparison included four infants.");
+  expect(memoryRevisions(note.id).map((revision) => revision.action)).toEqual(["recall", "recall", "correct"]);
+});
+
+test("research and life recall stay in their own areas while general facts remain available", () => {
+  remember("t_areas", { key: "stability-plan", subject: "stability plan", text: "The stability comparison uses paired scans.", scope: "long", area: "research" });
+  remember("t_areas", { key: "lease-plan", subject: "lease plan", text: "The lease renewal uses paired viewing appointments.", scope: "long", area: "life" });
+  remember("t_areas", { key: "reply-style", subject: "reply style", text: "Keep renewal replies concise.", scope: "long", area: "general" });
+  expect(searchMemory("stability comparison paired scans", { areas: ["research", "general"] }).map((hit) => hit.note.key)).toEqual(["stability-plan"]);
+  expect(searchMemory("lease renewal paired viewing", { areas: ["life", "general"] }).map((hit) => hit.note.key)).toContain("lease-plan");
+  expect(searchMemory("lease renewal paired viewing", { areas: ["life", "general"] }).map((hit) => hit.note.key)).not.toContain("stability-plan");
+  expect(searchMemory("reply-style", { areas: ["research", "general"] }).map((hit) => hit.note.key)).toEqual(["reply-style"]);
+
+  const research = task({ id: "t_research_area", title: "研究安排", goal: "稳定性比较的 paired scans 怎么安排？" });
+  const life = task({ id: "t_life_area", title: "续租安排", goal: "续租的 paired viewing 怎么安排？" });
+  expect(buildBundle({ task: research, template: pick("explore"), kind: "bundle", ask: research.goal, latestRequest: research.goal }).memory).toContain("stability-plan");
+  expect(buildBundle({ task: research, template: pick("explore"), kind: "bundle", ask: research.goal, latestRequest: research.goal }).memory).not.toContain("lease-plan");
+  expect(buildBundle({ task: life, template: pick("explore"), kind: "bundle", ask: life.goal, latestRequest: life.goal }).memory).toContain("lease-plan");
+  expect(buildBundle({ task: life, template: pick("explore"), kind: "bundle", ask: life.goal, latestRequest: life.goal }).memory).not.toContain("stability-plan");
+  expect(buildBundle({ task: research, template: pick("explore"), kind: "bundle", ask: research.goal, latestRequest: research.goal }).memory).toContain("reply-style");
+  expect(buildBundle({ task: life, template: pick("explore"), kind: "bundle", ask: life.goal, latestRequest: life.goal }).memory).toContain("reply-style");
+});
+
+test("archived facts, progress and told notes rebuild a stale conversation snapshot", () => {
+  const stored = task({ id: "t_archive", title: "Archived research", goal: "Finish the stability analysis", status: "done" });
+  db().putTask(stored);
+  remember(stored.id, { key: "sample", text: "Four infants entered the stability comparison.", scope: "short" });
+  appendProgress(stored.id, "Checked the 3 T and 7 T maps.");
+  writeAtomic(join(memoryDir(), "short", stored.id, "told.md"), "- 2026-12-09T16:22:00 The brief was sent.\n");
+  const before = conversationState(stored);
+  expect(before).toMatchObject({ status: "done", progress: expect.stringContaining("Checked the 3 T and 7 T maps.") });
+  expect(archiveShort(stored.id)).toBe(true);
+  deferMemoryEffects(() => remember(stored.id, { key: "approval", text: "The supplement arrived.", scope: "short" }));
+  appendProgress(stored.id, "Waiting for the supplement.");
+  const after = conversationState(stored);
+  expect(after.facts).toContain("Four infants entered the stability comparison.");
+  expect(after.facts).toContain("The supplement arrived.");
+  expect(after.progress).toContain("Checked the 3 T and 7 T maps.");
+  expect(after.progress).toContain("Waiting for the supplement.");
+  expect(after.told).toContain("The brief was sent.");
+  expect(readConversationState(stored.id)).toEqual(after);
+  expect(memoryView().short.find((entry) => entry.taskId === stored.id)?.state?.facts).toContain("Four infants");
+});
+
+test("person memory accepts explicit save commands and leaves recall questions alone", () => {
+  for (const text of ["你还记得我上次的实验吗？", "不要记住这个密码", "记住了吗？", "Do you remember that paper?", "My notes say to remember that step."]) {
+    expect(personMemoryRequest(task(), text)).toBeNull();
+  }
+  expect(personMemoryRequest(task(), "请帮我记住，本轮先用对照组")).toMatchObject({ scope: "short", origin: "person" });
+  expect(personMemoryRequest(task(), "Remember that I prefer weekly reminders")).toMatchObject({ scope: "long", visibility: "global" });
+});
+
+test("a preamble delta projects newly recalled long-term memory to the executor", () => {
+  const stored = task({ id: "t_delta_long", title: "Continue analysis", goal: "Continue the previous analysis" });
+  db().putTask(stored);
+  remember("t_other", { key: "stability-result", subject: "stability result", text: "Four infants reached map stability with shorter 7 T scans.", scope: "long", area: "research" });
+  const bundle = buildBundle({ task: stored, template: pick("explore"), kind: "delta", ask: "continue", latestRequest: "stability-result" });
+  expect(bundle.deltaMemory).toContain("Four infants reached map stability");
+  const projected = project(bundle, { capabilities: { system: "preamble" } } as never);
+  expect(projected.system).toBeNull();
+  expect(projected.prompt).toContain("Four infants reached map stability");
+});
+
+test("a plain continuation uses saved short state without fetching long notes", () => {
+  const stored = task({ id: "t_resume", rootId: "t_resume", title: "Calibrate telescope", goal: "Calibrate telescope" });
+  db().putTask(stored);
+  remember(stored.id, { key: "telescope", text: "Take three new dark frames.", scope: "short" });
+  remember(stored.id, { key: "telescope", text: "The archived calibration manual describes a quartz target.", scope: "long" });
+  const bundle = buildBundle({ task: stored, template: pick("explore"), kind: "delta", ask: "继续", latestRequest: "继续" });
+  expect(bundle.deltaMemory).toContain("Take three new dark frames");
+  expect(bundle.deltaMemory).not.toContain("quartz target");
+});
+
+test("staged memory deduplicates and clears malformed or empty candidates", () => {
+  const stored = task({ id: "t_staged", title: "Stage memory" });
+  db().putTask(stored);
+  stageMemory(stored, [{ key: "candidate", text: "first", scope: "short" }], "row:1");
+  stageMemory(stored, [{ key: "candidate", text: "latest", scope: "short" }], "row:2");
+  expect(JSON.parse(db().task(stored.id)!.meta.pendingMemory!)).toMatchObject({ writes: [{ key: "candidate", text: "latest" }], sourceRef: "row:2" });
+  stageMemory(stored, [{ key: "candidate", text: "latest", scope: "short" }], "row:3");
+  expect(JSON.parse(db().task(stored.id)!.meta.pendingMemory!).writes).toHaveLength(1);
+  db().patchTask(stored.id, { status: "done" });
+  expect(commitStagedMemory(stored.id, { device: "test", scope: "full" })).toHaveLength(1);
+  expect(facts(stored.id)).toContain("candidate: latest");
+  expect(db().task(stored.id)!.meta.pendingMemory).toBeUndefined();
+
+  db().patchTask(stored.id, { meta: { pendingMemory: JSON.stringify({ writes: [{ text: 42 }, null, { key: "empty", text: "  ", scope: "short" }] }) } });
+  stageMemory(stored, [], "row:4");
+  expect(db().task(stored.id)!.meta.pendingMemory).toBeUndefined();
+  db().patchTask(stored.id, { meta: { pendingMemory: "not json" } });
+  stageMemory(stored, [], "row:5");
+  expect(db().task(stored.id)!.meta.pendingMemory).toBeUndefined();
+});
+
+test("suggestions require review, preserve provenance and deduplicate replays", () => {
+  const taskId = "t_suggestions";
+  const source = task({ id: taskId, status: "done" });
+  db().putTask(source);
+  const actor = { device: "test", scope: "standard" };
+  const write = { key: "telescope-calibration", text: "Telescope calibration uses ceramic targets.", scope: "long" as const, origin: "person" as const };
+  stageMemory(source, [write], "row:42");
+  commitStagedMemory(taskId, actor);
+  expect(searchMemory("ceramic telescope calibration")).toEqual([]);
+  expect(db().memoryCandidates()).toHaveLength(1);
+  const [candidate] = db().memoryCandidates();
+  expect(candidate!.write).toMatchObject({ origin: "model", sourceRef: "row:42" });
+  reviewMemoryCandidate(candidate!.id, { action: "accept", area: "research", text: "Telescope calibration uses two ceramic targets." }, actor);
+  reviewMemoryCandidate(candidate!.id, { action: "accept" }, actor);
+  expect(searchMemory("telescope-calibration")[0]?.note).toMatchObject({ text: "Telescope calibration uses two ceramic targets.", sourceRef: "row:42", area: "research", origin: "person", version: 1 });
+  const another = { ...write, key: "spectrograph-alignment", text: "Spectrograph alignment uses reflective foil." };
+  stageMemory(source, [write, another], "row:43");
+  commitStagedMemory(taskId, actor);
+  const [rejected] = db().memoryCandidates();
+  expect(rejected!.write.key).toBe(another.key);
+  reviewMemoryCandidate(rejected!.id, { action: "reject" }, actor);
+  stageMemory(source, [another], "row:44");
+  commitStagedMemory(taskId, actor);
+  expect(db().memoryCandidates()).toEqual([]);
+  expect(searchMemory("spectrograph-alignment")).toEqual([]);
+});
+
+test("conversation labels hide internal identifiers and are bounded for older tasks", () => {
+  const createdAt = new Date(2026, 11, 10, 12).getTime();
+  expect(conversationName({ title: "#t0123456789 Please review cohort calibration sampling uncertainty", createdAt })).toBe("cohort calibration sampling · 2026-12-10");
+  expect(conversationName({ title: "https://mp.weixin.qq.com/s/example", createdAt }, "zh")).toBe("公众号 阅读 · 2026-12-10");
 });

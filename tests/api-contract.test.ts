@@ -131,12 +131,18 @@ test("documented scope, security and SSE details match the served handlers", () 
   expect(full.sort()).toEqual(
     [
       "GET /v1/devices",
+      "GET /v1/devices/direct",
       "GET /v1/system/logs",
+      "GET /v1/wecom-kf/pair",
+      "POST /v1/wecom-kf/pair",
+      "DELETE /v1/wecom-kf/pair",
       "POST /v1/devices/:id/revoke",
       "POST /v1/devices/code",
+      "POST /v1/devices/direct",
       "POST /v1/harness/:id/disable",
       "POST /v1/harness/:id/enable",
       "POST /v1/harness/reload",
+      "PUT /v1/harness/roles",
       "PUT /v1/harness/settings",
       "GET /v1/telemetry",
       "GET /v1/update",
@@ -222,6 +228,13 @@ test("the contract names the stable public schemas and the versioned evidence fo
     "WatchSourceMemory",
     "Attachment",
     "AttachmentsView",
+    "ArticleMetadata",
+    "ArticlePaper",
+    "ArticleEvidence",
+    "ArticleRecovery",
+    "ArticleUnderstanding",
+    "ArticleMemoryStatus",
+    "ArticleDetail",
     "Device",
     "EventRequest",
     "Error",
@@ -232,6 +245,11 @@ test("the contract names the stable public schemas and the versioned evidence fo
   expect(schemas.MarketPack.properties.format.const).toBe("vicbot.pack/1");
   expect(doc.components.securitySchemes.bearerAuth.scheme).toBe("bearer");
   expect(doc.components.securitySchemes.queryToken.in).toBe("query");
+  expect((schemas.ArticleDetail.properties.understandingTask as Json).type).toEqual(["object", "null"]);
+  expect((schemas.WechatArticleView.properties as Json).record).toBeUndefined();
+  expect((schemas.WechatArticleView.properties as Json).html).toBeUndefined();
+  expect((schemas.WechatArticleView.properties as Json).text).toBeUndefined();
+  expect((schemas.ArticleUnderstandInput.properties as Json).force.type).toBe("boolean");
 });
 
 test("array responses and nullable references use valid JSON Schema", () => {
@@ -268,7 +286,7 @@ test("request bodies document the fields the handlers actually read", () => {
   const body = (path: string) => (doc.paths[path].post as Json).requestBody.content["application/json"].schema.$ref.split("/").pop() as string;
   const properties = (name: string) => Object.keys((doc.components.schemas[name] as Json).properties);
   expect(properties(body("/v1/library"))).toEqual(
-    expect.arrayContaining(["url", "title", "note", "tags", "taskId", "origin", "originDetail", "authors", "year", "venue", "doi", "metadataSource"]),
+    expect.arrayContaining(["url", "title", "note", "tags", "taskId", "origin", "originDetail", "authors", "year", "venue", "doi", "metadataSource", "articleMetadata", "articlePaper", "articleEvidence", "articleContentPath", "articleRecovery", "articleUnderstanding", "articleMemory", "understandingTaskId"]),
   );
   expect(properties(body("/v1/library/lookup"))).toEqual(["query"]);
   expect(properties(body("/v1/library/{id}/update"))).toEqual(expect.arrayContaining(["title", "note", "tags", "authors", "year", "venue", "doi"]));

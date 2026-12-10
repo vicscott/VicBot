@@ -1,4 +1,4 @@
-import type { LibraryView, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, Task } from "../src/types";
+import type { ArticleClaim, ArticleDetail, ArticleEvidence, ArticleMemoryStatus, ArticleRecovery, ArticleUnderstanding, DataDescription, LibraryView, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, Task } from "../src/types";
 
 type MakeElement = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) => HTMLElementTagNameMap[K];
 type LibraryApi = <T>(path: string, body?: unknown) => Promise<T>;
@@ -61,6 +61,25 @@ export interface LibraryDeps {
   k: (n: number) => string;
   openConversation: (id: string) => void;
   rootId: (taskId: string) => string;
+  markdown: (text: string, onTask?: (id: string) => void) => HTMLElement;
+}
+
+let openSavedSource: ((id: string) => void) | null = null;
+
+function articleMemoryLabel(status: ArticleMemoryStatus["status"], en: boolean): string {
+  return ({
+    verified: en ? "Remembered · recall verified" : "已记忆 · 召回已验证",
+    saved: en ? "Written · recall not verified" : "已写入 · 召回未验证",
+    pending: en ? "Memory pending" : "等待保存并验证记忆",
+    review: en ? "Awaiting review in the memory inbox" : "在记忆收件箱等待确认",
+    failed: en ? "Memory verification failed" : "记忆保存或验证失败",
+    disabled: en ? "Saved; excluded from recall" : "已保存，已停止用于召回",
+    not_requested: en ? "Long-term memory not requested" : "本次未要求长期记忆",
+  } as const)[status];
+}
+
+export function openLibrarySource(id: string): void {
+  openSavedSource?.(id);
 }
 
 interface PaperIntakeView {
@@ -72,11 +91,13 @@ interface PaperIntakeView {
   notes: { note: { key: string; subject: string; text: string }; why: string[]; excerpt: string; ord: number; chunks: number }[];
   task: Task | null;
   article?: { url: string; title: string | null; excerpt: string; paperUrl: string | null; fetched: boolean; note: string | null } | null;
+  understandingTask?: Task | null;
+  recoveryStatus?: ArticleRecovery["status"] | null;
   paperFound?: boolean;
 }
 
 export function initLibrary(deps: LibraryDeps): void {
-  const { els, state, h, api, authFetch, setPanelError, safeHttpUrl, k, openConversation, rootId } = deps;
+  const { els, state, h, api, authFetch, setPanelError, safeHttpUrl, k, openConversation, rootId, markdown: renderMarkdown } = deps;
   let libraryFilterTimer: ReturnType<typeof setTimeout> | undefined;
   let libraryRenderSeq = 0;
   let libraryLookupSeq = 0;
@@ -310,9 +331,10 @@ export function initLibrary(deps: LibraryDeps): void {
 
   function libraryNode(item: SavedSource): HTMLElement {
     const li = h("li", "lib-item");
+    li.dataset.source = item.id;
     const head = h("div", "lib-head");
     const href = safeHttpUrl(item.url);
-    const title = item.title?.trim() || item.url;
+    const title = item.articlePaper?.title?.trim() || item.articleMetadata?.title?.trim() || item.title?.trim() || item.url;
     if (href) {
       const a = h("a", "lib-title", title);
       a.href = href;
@@ -347,6 +369,8 @@ export function initLibrary(deps: LibraryDeps): void {
     li.append(meta);
     if (item.note) li.append(h("p", "lib-note", item.note));
 
+    if (item.articleMetadata || item.articlePaper || item.articleEvidence?.length || item.articleUnderstanding) li.append(articleSummaryNode(item));
+
     const detail = h("div", "lib-detail");
     if (item.doi) detail.append(h("code", "lib-doi", `doi:${item.doi}`));
     detail.append(h("code", "lib-url", item.url));
@@ -374,6 +398,37 @@ export function initLibrary(deps: LibraryDeps): void {
       remove.onclick = () => void removeLibrary(item);
       actions.append(edit, remove);
     }
+    if (item.articleMetadata || item.articlePaper || item.articleEvidence?.length || item.articleUnderstanding) {
+      const read = h("button", "small", "Read article");
+      read.type = "button";
+      read.onclick = () => {
+        const host = h("div", "lib-article-detail");
+        read.disabled = true;
+        read.textContent = "Reading…";
+        host.append(h("p", "hint", "Loading the saved article evidence…"));
+        read.after(host);
+        void api<ArticleDetail>(`/v1/library/${encodeURIComponent(item.id)}/article`)
+          .then((detail) => {
+            renderArticleDetail(host, detail);
+          })
+          .catch((err) => {
+            host.replaceChildren();
+            setPanelError(host, err);
+          })
+          .finally(() => {
+            read.disabled = false;
+            read.textContent = "Refresh article";
+          });
+      };
+      actions.append(read);
+      if (scope !== "notify" && item.articleEvidence?.length) {
+        const understand = h("button", "small", item.understandingTaskId ? "Understand again" : "Understand");
+        understand.type = "button";
+        understand.title = "Read only the saved excerpts and extract the research question, conclusions, methods, data, findings, limitations and gaps.";
+        understand.onclick = () => void understandSaved(item, understand);
+        actions.append(understand);
+      }
+    }
     if (scope === "full") {
       const check = h("button", "small", item.status === "unchecked" ? "Check link" : "Check again");
       check.type = "button";
@@ -383,6 +438,273 @@ export function initLibrary(deps: LibraryDeps): void {
     }
     if (actions.childElementCount) li.append(actions);
     return li;
+  }
+
+  function articleSummaryNode(item: SavedSource): HTMLElement {
+    const box = h("details", "lib-article");
+    const brief = item.articleUnderstanding?.briefText;
+    box.open = !!brief;
+    box.append(h("summary", "", brief ? "Structured brief" : "Article metadata & understanding"));
+    if (brief) {
+      const rendered = h("div", "lib-brief");
+      rendered.append(renderMarkdown(brief, (id) => openConversation(rootId(id))));
+      box.append(rendered);
+    }
+    const memory = item.articleMemory;
+    if (memory) {
+      box.append(h("p", `lib-memory ${memory.status}`, articleMemoryLabel(memory.status, item.articleUnderstanding?.language === "en")));
+    }
+    const metadata = item.articleMetadata;
+    if (metadata) {
+      const rows: string[] = [];
+      if (metadata.accountName) rows.push(`Account: ${metadata.accountName}${metadata.accountAlias ? ` (${metadata.accountAlias})` : ""}`);
+      if (metadata.author) rows.push(`Author: ${metadata.author}`);
+      if (metadata.publishedAt) rows.push(`Published: ${metadata.publishedAt}`);
+      rows.push(`Type: ${metadata.articleType} · ${metadata.source === "forwarded_card" ? "forwarded card only" : "page extracted"}`);
+      if (metadata.description) rows.push(metadata.description);
+      box.append(h("p", "lib-article-meta", rows.join("\n")));
+    }
+    if (item.articlePaper) {
+      const identifiers = [
+        item.articlePaper.doi ? `DOI ${item.articlePaper.doi}` : null,
+        item.articlePaper.pmid ? `PMID ${item.articlePaper.pmid}` : null,
+        item.articlePaper.arxiv ? `arXiv ${item.articlePaper.arxiv}` : null,
+        item.articlePaper.title,
+        item.articlePaper.authors?.length ? item.articlePaper.authors.join("; ") : null,
+        [item.articlePaper.venue, item.articlePaper.year ? String(item.articlePaper.year) : null, item.articlePaper.volume, item.articlePaper.issue, item.articlePaper.pages].filter(Boolean).join(", "),
+      ].filter((value): value is string => !!value);
+      if (identifiers.length) box.append(h("p", "lib-article-meta", identifiers.join("\n")));
+    }
+    const recovery = item.articleRecovery;
+    if (recovery && recovery.status !== "unneeded") {
+      const recoveryBox = h("div", "lib-article-recovery");
+      recoveryBox.append(h("strong", "", `Paper search: ${recovery.status}`));
+      if (recovery.reason) recoveryBox.append(h("p", "hint", recovery.reason));
+      if (recovery.queries.length) recoveryBox.append(h("p", "hint", `Queries: ${recovery.queries.join(" · ")}`));
+      for (const candidate of recovery.candidates) {
+        const row = h("div", "lib-article-candidate");
+        const href = safeHttpUrl(candidate.url);
+        if (href) {
+          const link = h("a", "", candidate.title);
+          link.href = href;
+          link.target = "_blank";
+          link.rel = "noreferrer noopener";
+          row.append(link);
+        } else row.append(h("span", "", candidate.title));
+        row.append(h("span", "hint", [candidate.year ? String(candidate.year) : null, candidate.venue, candidate.doi].filter(Boolean).join(" · ")));
+        recoveryBox.append(row);
+      }
+      box.append(recoveryBox);
+    }
+    const understanding = item.articleUnderstanding;
+    if (understanding) box.append(understandingNode(understanding));
+    else if (item.articleEvidence?.length) box.append(h("p", "hint", "Evidence saved. Choose Understand to extract the research question, conclusions, methods, data and gaps."));
+    return box;
+  }
+
+  function articleDetailSummaryNode(detail: ArticleDetail): HTMLElement {
+    const box = h("details", "lib-article");
+    const brief = detail.understanding?.briefText;
+    box.open = !!brief;
+    box.append(h("summary", "", brief ? "Structured brief" : "Article metadata & understanding"));
+    if (brief) {
+      const rendered = h("div", "lib-brief");
+      rendered.append(renderMarkdown(brief, (id) => openConversation(rootId(id))));
+      box.append(rendered);
+    }
+    if (detail.memory) box.append(h("p", `lib-memory ${detail.memory.status}`, articleMemoryLabel(detail.memory.status, detail.understanding?.language === "en")));
+    if (detail.metadata) {
+      const rows: string[] = [];
+      if (detail.metadata.accountName) rows.push(`Account: ${detail.metadata.accountName}${detail.metadata.accountAlias ? ` (${detail.metadata.accountAlias})` : ""}`);
+      if (detail.metadata.author) rows.push(`Author: ${detail.metadata.author}`);
+      if (detail.metadata.publishedAt) rows.push(`Published: ${detail.metadata.publishedAt}`);
+      rows.push(`Type: ${detail.metadata.articleType} · ${detail.metadata.source === "forwarded_card" ? "forwarded card only" : "page extracted"}`);
+      if (detail.metadata.description) rows.push(detail.metadata.description);
+      box.append(h("p", "lib-article-meta", rows.join("\n")));
+    }
+    const paper = detail.paper;
+    const identifiers = [
+      paper.doi ? `DOI ${paper.doi}` : null,
+      paper.pmid ? `PMID ${paper.pmid}` : null,
+      paper.arxiv ? `arXiv ${paper.arxiv}` : null,
+      paper.title,
+      paper.authors?.length ? paper.authors.join("; ") : null,
+      [paper.venue, paper.year ? String(paper.year) : null, paper.volume, paper.issue, paper.pages].filter(Boolean).join(", "),
+    ].filter((value): value is string => !!value);
+    if (identifiers.length) box.append(h("p", "lib-article-meta", identifiers.join("\n")));
+    const recovery = detail.recovery;
+    if (recovery && recovery.status !== "unneeded") {
+      const recoveryBox = h("div", "lib-article-recovery");
+      recoveryBox.append(h("strong", "", `Paper search: ${recovery.status}`));
+      if (recovery.reason) recoveryBox.append(h("p", "hint", recovery.reason));
+      if (recovery.queries.length) recoveryBox.append(h("p", "hint", `Queries: ${recovery.queries.join(" · ")}`));
+      for (const candidate of recovery.candidates) {
+        const row = h("div", "lib-article-candidate");
+        const href = safeHttpUrl(candidate.url);
+        if (href) {
+          const link = h("a", "", candidate.title);
+          link.href = href;
+          link.target = "_blank";
+          link.rel = "noreferrer noopener";
+          row.append(link);
+        } else row.append(h("span", "", candidate.title));
+        row.append(h("span", "hint", [candidate.year ? String(candidate.year) : null, candidate.venue, candidate.doi].filter(Boolean).join(" · ")));
+        recoveryBox.append(row);
+      }
+      box.append(recoveryBox);
+    }
+    if (detail.understanding) box.append(understandingNode(detail.understanding));
+    else if (detail.evidence.length) box.append(h("p", "hint", "Evidence saved. Choose Understand to extract the research question, conclusions, methods, data and gaps."));
+    return box;
+  }
+
+  function understandingNode(understanding: ArticleUnderstanding): HTMLElement {
+    const box = h("div", "lib-understanding");
+    const generated = understanding.generatedAt ? ` · ${new Date(understanding.generatedAt).toLocaleString()}` : "";
+    box.append(h("strong", "", `Understanding: ${understanding.status}${generated}`));
+    if (understanding.firstAuthor || understanding.correspondingAuthors?.length || understanding.firstAffiliation) {
+      box.append(h("p", "lib-article-meta", [
+        understanding.firstAuthor ? `First author: ${understanding.firstAuthor}` : null,
+        understanding.correspondingAuthors?.length ? `Corresponding authors: ${understanding.correspondingAuthors.join("; ")}` : null,
+        understanding.firstAffiliation ? `First affiliation: ${understanding.firstAffiliation}` : null,
+      ].filter(Boolean).join("\n")));
+    }
+    if (understanding.researchQuestion) {
+      const question = h("section", "lib-understanding-section");
+      question.append(h("h5", "", "Research question"));
+      question.append(claimNode({ text: understanding.researchQuestion, evidenceIds: understanding.researchQuestionEvidenceIds }));
+      box.append(question);
+    }
+    box.append(
+      claimsSection("Conclusions", understanding.conclusions),
+      claimsSection("Methods", understanding.methods),
+      dataSection(understanding.data),
+      claimsSection("Findings", understanding.findings),
+      claimsSection("Limitations", understanding.limitations),
+      claimsSection("WeChat commentary", understanding.wechatCommentary ?? []),
+      claimsSection("VicBot commentary", understanding.vicbotCommentary ?? []),
+    );
+    if (understanding.keywords?.length) box.append(h("p", "lib-understanding-keywords", `Keywords: ${understanding.keywords.join(", ")}`));
+    if (understanding.gaps?.length) {
+      const gaps = h("section", "lib-understanding-section lib-understanding-gaps");
+      gaps.append(h("h5", "", "Not stated in the evidence"));
+      const list = h("ul");
+      list.replaceChildren(...understanding.gaps.map((gap) => h("li", "", gap)));
+      gaps.append(list);
+      box.append(gaps);
+    }
+    return box;
+  }
+
+  function claimsSection(title: string, claims: ArticleClaim[]): HTMLElement {
+    const section = h("section", "lib-understanding-section");
+    section.append(h("h5", "", title));
+    if (!claims.length) section.append(h("p", "hint", "Not stated in the supplied evidence."));
+    else {
+      const list = h("ul");
+      list.replaceChildren(...claims.map(claimNode));
+      section.append(list);
+    }
+    return section;
+  }
+
+  function claimNode(claim: ArticleClaim): HTMLElement {
+    const item = h("li", "lib-understanding-claim");
+    item.append(h("span", "", claim.text));
+    if (claim.evidenceIds.length) item.append(h("span", "lib-evidence-ids", claim.evidenceIds.map((id) => `[${id}]`).join(" ")));
+    return item;
+  }
+
+  function dataSection(data: DataDescription[]): HTMLElement {
+    const section = h("section", "lib-understanding-section");
+    section.append(h("h5", "", "Data"));
+    if (!data.length) section.append(h("p", "hint", "No dataset or data source was stated in the supplied evidence."));
+    for (const dataset of data) {
+      const row = h("div", "lib-understanding-data");
+      row.append(h("strong", "", dataset.name ?? "Dataset"));
+      const lines = [
+        dataset.source ? `Source: ${dataset.source}` : null,
+        dataset.sample ? `Sample: ${dataset.sample}` : null,
+        dataset.variables?.length ? `Variables: ${dataset.variables.join(", ")}` : null,
+        dataset.availability ? `Availability: ${dataset.availability}` : null,
+      ].filter((line): line is string => !!line);
+      if (lines.length) row.append(h("p", "", lines.join("\n")));
+      if (dataset.evidenceIds.length) row.append(h("span", "lib-evidence-ids", dataset.evidenceIds.map((id) => `[${id}]`).join(" ")));
+      section.append(row);
+    }
+    return section;
+  }
+
+  function renderArticleDetail(host: HTMLElement, detail: ArticleDetail): void {
+    const nodes: HTMLElement[] = [];
+    nodes.push(articleDetailSummaryNode(detail));
+    const task = detail.understandingTask;
+    if (task) {
+      const row = h("div", "row paper-task");
+      row.append(h("span", "hint", `Understanding ${task.id}: ${task.status}${task.statusReason ? ` · ${task.statusReason}` : ""}`));
+      const open = h("button", "small primary", "Open understanding");
+      open.type = "button";
+      open.onclick = () => {
+        els.library.close();
+        openConversation(rootId(task.id));
+      };
+      row.append(open);
+      nodes.push(row);
+    }
+    if (detail.evidence.length) {
+      const evidence = h("details", "lib-article-evidence");
+      evidence.append(h("summary", "", `${detail.evidence.length} saved evidence excerpt${detail.evidence.length === 1 ? "" : "s"}`));
+      evidence.append(...detail.evidence.map(evidenceNode));
+      nodes.push(evidence);
+    }
+    if (detail.content) {
+      const content = h("details", "lib-article-content");
+      content.append(h("summary", "", "Extracted article text"));
+      content.append(h("pre", "", detail.content));
+      nodes.push(content);
+    }
+    if (!detail.evidence.length) nodes.push(h("p", "hint", "No readable page evidence was stored. Re-forward with Read WeChat page enabled to extract it."));
+    host.replaceChildren(...nodes);
+  }
+
+  function evidenceNode(evidence: ArticleEvidence): HTMLElement {
+    const box = h("article", "lib-evidence");
+    box.append(h("strong", "", `${evidence.id} · ${evidence.section}`));
+    box.append(h("p", "", evidence.text));
+    const href = safeHttpUrl(evidence.sourceUrl);
+    if (href) {
+      const link = h("a", "hint", "Source article");
+      link.href = href;
+      link.target = "_blank";
+      link.rel = "noreferrer noopener";
+      box.append(link);
+    }
+    return box;
+  }
+
+  async function understandSaved(item: SavedSource, button: HTMLButtonElement): Promise<void> {
+    button.disabled = true;
+    button.textContent = "Starting…";
+    els.libraryMsg.textContent = "Starting article understanding from the saved evidence…";
+    try {
+      const force = item.articleUnderstanding?.status === "complete" || item.articleUnderstanding?.status === "partial";
+      const result = await api<{ item: SavedSource; task: Task }>(`/v1/library/${encodeURIComponent(item.id)}/article/understand`, { effort: "standard", force });
+      await renderLibrary();
+      const row = h("div", "row paper-task");
+      row.append(h("span", "hint", `Understanding ${result.task.id} started (${result.task.status}).`));
+      const open = h("button", "small primary", "Open understanding");
+      open.type = "button";
+      open.onclick = () => {
+        els.library.close();
+        openConversation(rootId(result.task.id));
+      };
+      row.append(open);
+      els.libraryMsg.replaceChildren(row);
+    } catch (err) {
+      setPanelError(els.libraryMsg, err);
+      button.disabled = false;
+      button.textContent = item.understandingTaskId ? "Understand again" : "Understand";
+    }
   }
 
   async function renderLibrary(): Promise<void> {
@@ -443,6 +765,33 @@ export function initLibrary(deps: LibraryDeps): void {
     const filtered = Boolean(q || state.libraryTag);
     const count = filtered ? `${view.matched} of ${view.total} saved` : `${view.total} saved`;
     els.libraryMsg.textContent = `${count}${view.total >= view.cap ? ` · full at ${view.cap}` : ""}`;
+  }
+
+  function openLibraryItem(id: string): void {
+    const opened = () => {
+      const target = els.libraryList.querySelector<HTMLElement>(`[data-source="${CSS.escape(id)}"]`);
+      if (!target) {
+        els.libraryQ.value = id;
+        state.libraryTag = null;
+        void renderLibrary().then(() => {
+          const matched = els.libraryList.querySelector<HTMLElement>(`[data-source="${CSS.escape(id)}"]`);
+          if (!matched) {
+            els.libraryMsg.textContent = "This saved source is no longer available.";
+            return;
+          }
+          matched.scrollIntoView({ block: "center" });
+          matched.classList.add("flash");
+          setTimeout(() => matched.classList.remove("flash"), 1600);
+        });
+        return;
+      }
+      target.scrollIntoView({ block: "center" });
+      target.classList.add("flash");
+      setTimeout(() => target.classList.remove("flash"), 1600);
+    };
+  openSavedSource = openLibraryItem;
+    if (!els.library.open) els.libraryBtn.click();
+    opened();
   }
 
   async function refreshLibrary(): Promise<void> {
@@ -577,7 +926,8 @@ export function initLibrary(deps: LibraryDeps): void {
     if (r.article) {
       head.append(h("div", "hint", `WeChat article: ${r.article.url}`));
       if (!r.article.fetched) head.append(h("div", "hint", `Article read: ${r.article.note ?? "could not read the article"}`));
-      if (r.paperFound === false) head.append(h("div", "hint", "No paper link found in the article; the article was saved without a briefing."));
+      if (r.paperFound === false) head.append(h("div", "hint", "No paper link was selected; structured metadata and article understanding are still available."));
+      if (r.recoveryStatus === "candidates") head.append(h("div", "hint", "Possible papers are listed in Library → Read article. None was selected automatically."));
     }
     if (r.lookupNote) head.append(h("div", "hint", r.lookupNote));
     nodes.push(head);
@@ -617,6 +967,20 @@ export function initLibrary(deps: LibraryDeps): void {
       row.append(open);
       nodes.push(row);
     }
+    if (r.understandingTask) {
+      const row = h("div", "row paper-task");
+      row.append(h("span", "hint", `Article understanding ${r.understandingTask.id} started (${r.understandingTask.status}).`));
+      const open = h("button", "small primary", "Open understanding");
+      open.type = "button";
+      open.onclick = () => {
+        els.paper.close();
+        openConversation(rootId(r.understandingTask!.id));
+      };
+      row.append(open);
+      nodes.push(row);
+    } else if (r.article?.fetched) {
+      nodes.push(h("p", "hint", "No readable evidence was available for content understanding. The saved card metadata remains in Library."));
+    }
     els.paperResult.replaceChildren(...nodes);
   }
 
@@ -630,7 +994,7 @@ export function initLibrary(deps: LibraryDeps): void {
     if (els.paperBrief.disabled || els.paperSaveOnly.disabled) return;
     els.paperBrief.disabled = true;
     els.paperSaveOnly.disabled = true;
-    els.paperMsg.textContent = brief ? "Saving, recalling related records, and starting a briefing…" : "Saving and recalling related records…";
+    els.paperMsg.textContent = brief ? "Saving, recalling related records, and starting paper/article understanding…" : "Saving and recalling related records…";
     els.paperResult.replaceChildren();
     try {
       const r = await api<PaperIntakeView>("/v1/papers", { text, effort: els.paperEffort.value, brief, read: els.paperRead.checked });

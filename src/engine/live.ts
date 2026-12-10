@@ -45,6 +45,12 @@ export function killRun(taskId: string): boolean {
   return true;
 }
 
+/** Forget a deliberately stopped run so the next task lifetime does not inherit its interruption. */
+export function clearInterrupted(taskId: string): void {
+  interrupted.delete(taskId);
+  clearReservedNotes(taskId);
+}
+
 /** Daemon shutdown: stop scans first, then the loop can leave its capture without waiting for it. */
 export function abortScans(): void {
   shutdownStarted = true;

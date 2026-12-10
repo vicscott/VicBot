@@ -1,5 +1,5 @@
 /**
- * Small behaviours that belong to the glass shell rather than to a panel:
+ * Small behaviours that belong to the application shell rather than to a panel:
  * the composer's parameter capsule, the ⓘ fold on long dialog explanations,
  * and arrow-key movement inside Spotlight search.
  */
@@ -56,6 +56,7 @@ function initParams(): void {
 
 function initHintFold(): void {
   for (const dialog of document.querySelectorAll<HTMLDialogElement>("dialog")) {
+    if (dialog.id === "mobile-connect") continue;
     const title = dialog.querySelector("h3");
     if (!title || !dialog.querySelector(":scope > h3 + .hint, :scope > form > h3 + .hint")) continue;
     dialog.classList.add("hints-collapsed");
@@ -80,11 +81,23 @@ function initHintFold(): void {
  */
 function initDialogClose(): void {
   for (const dialog of document.querySelectorAll<HTMLDialogElement>("dialog")) {
-    if (dialog.id === "search" || dialog.querySelector(":scope > .dialog-close")) continue;
+    if (dialog.id === "search" || dialog.id === "mobile-connect" || dialog.querySelector(":scope > .dialog-close")) continue;
     const close = document.createElement("button");
     close.type = "button";
     close.className = "dialog-close ghost icon-btn";
-    close.textContent = "×";
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "16");
+    svg.setAttribute("height", "16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "m6 6 12 12M18 6 6 18");
+    svg.append(path);
+    close.append(svg);
     close.title = "Close";
     close.setAttribute("aria-label", "Close dialog");
     close.onclick = () => dialog.close();

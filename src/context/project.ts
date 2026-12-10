@@ -16,7 +16,7 @@ const REASSERT = "Reminder: stay within the trust and budget above, and end by f
  */
 export function project(bundle: Bundle, manifest: Manifest): Projection {
   const prefix = [bundle.stable, bundle.task, bundle.memory].filter(Boolean).join("\n\n");
-  const deltaMemory = bundle.kind === "delta" && bundle.deltaMemory ? `## Facts and constraints from this conversation\n${bundle.deltaMemory}` : "";
+  const deltaMemory = bundle.kind === "delta" && bundle.deltaMemory ? `## Memory and conversation state for this turn\n${bundle.deltaMemory}` : "";
   const tail = [bundle.volatile, deltaMemory, `# Now do this\n${bundle.ask}`, bundle.kind === "delta" ? REASSERT : ""].filter(Boolean).join("\n\n");
   if (manifest.capabilities.system === "append") return { system: prefix, prompt: tail, stableChars: bundle.stable.length };
   if (bundle.kind === "delta") return { system: null, prompt: tail, stableChars: 0 };

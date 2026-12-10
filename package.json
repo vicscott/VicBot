@@ -4,14 +4,16 @@
   "private": true,
   "type": "module",
   "bin": {
-    "vic": "src/cli.ts"
+    "vic": "src/cli.ts",
+    "vicbot": "src/cli.ts"
   },
   "scripts": {
     "start": "bun src/cli.ts serve",
-    "build": "bun build --compile src/cli.ts --outfile dist/vic",
+    "build": "bun build --compile src/cli.ts --outfile dist/vicbot",
     "package:macos": "bun scripts/package-macos.ts",
     "package:windows": "bun scripts/package-windows.ts",
     "package:mobile:web": "bun scripts/build-mobile-web.ts",
+    "plugin:check": "bun scripts/check-plugin.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "eval:bioinfo": "bun evals/bioinfo/run.ts fixture --split=all",
@@ -26,9 +28,10 @@
     "@types/yauzl": "3.4.0",
     "typescript": "latest"
   },
-  "description": "A personal agent platform: one always-ready host, background tasks on pi, codex and omp.",
+  "description": "A personal memory assistant for researchers: one always-ready host, durable memory and background capabilities on pi, codex and omp.",
   "license": "FSL-1.1-MIT",
   "dependencies": {
+    "jsqr": "^1.4.0",
     "playwright-core": "^1.65.1",
     "qrcode": "^1.5.4",
     "unpdf": "^2.2.3",

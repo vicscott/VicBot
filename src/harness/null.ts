@@ -26,7 +26,10 @@ export function create(manifest: Manifest): Adapter {
         const isVerify = /^ROLE: verify$/m.test(text);
         const isChair = /^ROLE: chair$/m.test(text);
         const isTriage = /^ROLE: triage$/m.test(text);
-        const write = /#null:write=([\w./-]+)/.exec(text)?.[1];
+        const personBlocks = [...text.matchAll(/<external source="person"[^>]*>([\s\S]*?)<\/external>/g)].map((m) => m[1]!).join("\n");
+        const triageText = personBlocks || text;
+        const controlText = personBlocks || text;
+        const write = /#null:write=([\w./-]+)/.exec(controlText)?.[1];
         if (write && !isVerify && !isChair && !isTriage && spec.policy.tools !== "read" && spec.policy.tools !== "none") {
           const target = resolve(spec.cwd, write);
           if (target.startsWith(resolve(spec.cwd))) {
@@ -39,17 +42,13 @@ export function create(manifest: Manifest): Adapter {
         if (/## Research part/.test(text) && !isVerify && !isChair) {
           yield { kind: "notice", text: "research parts received" };
         }
-        if (/#null:loop/.test(text) && !isVerify && !isChair) {
+        if (/#null:loop/.test(controlText) && !isVerify && !isChair) {
           for (let i = 0; i < 4 && !killed; i++) {
             yield { kind: "tool", id: `l${i}`, name: "bash", input: "ls", phase: "start" };
             yield { kind: "tool", id: `l${i}`, name: "bash", input: "ls", phase: "end", ok: true };
           }
         }
         let verdict: Record<string, unknown> = { decision: "pass", reason: "null harness: fixed reply" };
-        const personBlocks = isTriage
-          ? [...text.matchAll(/<external source="person"[^>]*>([\s\S]*?)<\/external>/g)].map((m) => m[1]!).join("\n")
-          : "";
-        const triageText = personBlocks || text;
         if (isVerify) verdict = { decision: /#null:review-fail/.test(text) ? "fail" : "pass", reason: "null reviewer" };
         else if (isTriage) {
           const frameM = /#null:triage-frame=([^\s<]+)/.exec(triageText)?.[1];
@@ -79,13 +78,16 @@ export function create(manifest: Manifest): Adapter {
                 ...(frameM ? { frameTarget: frameM } : {}),
                 ...(lib ? { library: lib } : {}),
               },
+              ...( /#null:remember\b/.test(triageText) ? { remember: [{ key: "null-fact", text: "remembered after the gate", scope: "short" }] } : {}),
             };
           } else if (/#null:triage=idea\b/.test(triageText)) {
             verdict = { decision: "pass", reason: "null triage idea", triage: { mode: "idea", ...(frameM ? { frameTarget: frameM } : {}) } };
           } else if (/#null:triage=ack\b/.test(triageText)) {
             verdict = { decision: "pass", reason: "null triage ack", triage: { mode: "ack", ...(frameM ? { frameTarget: frameM } : {}) } };
           } else if (/#null:triage=status\b/.test(triageText)) {
-            verdict = { decision: "pass", reason: "null triage status", triage: { mode: "status" } };
+            verdict = { decision: "pass", reason: "null triage status", triage: { mode: "status", ...(frameM ? { frameTarget: frameM } : {}) } };
+          } else if (/#null:triage=locate\b/.test(triageText)) {
+            verdict = { decision: "pass", reason: "null triage locate", triage: { mode: "locate" } };
           } else if (lib) {
             verdict = { decision: "pass", reason: "null triage library", triage: { mode: "reply", library: lib } };
           } else if (/#null:fail\b/.test(triageText)) {
@@ -96,7 +98,7 @@ export function create(manifest: Manifest): Adapter {
             verdict = {
               decision: "pass",
               reason: "null triage reply",
-              triage: { mode: "reply" },
+              triage: { mode: "reply", ...(frameM ? { frameTarget: frameM } : {}) },
               ...( /#null:remember\b/.test(triageText) ? { remember: [{ key: "null-fact", text: "remembered after the gate", scope: "short" }] } : {}),
             };
           }
@@ -110,7 +112,7 @@ export function create(manifest: Manifest): Adapter {
             ],
           };
         } else {
-          const decision = /#null:(rework|fail|human|overflow|handoff|silent)\b/.exec(text)?.[1];
+          const decision = /#null:(rework|fail|human|overflow|handoff|silent)\b/.exec(controlText)?.[1];
           if (decision === "silent") verdict = {};
           else if (decision === "human") verdict = { decision, reason: "need a choice", ask: "Pick A or B?" };
           else if (decision === "handoff" || decision === "overflow")
@@ -121,7 +123,7 @@ export function create(manifest: Manifest): Adapter {
               brief: { goal: "continue the work", done_when: "it works", constraints: [], artifacts: [], tried: ["null"], open_questions: [] },
             };
           else if (decision) verdict = { decision, reason: `null ${decision}` };
-          if (/#null:remember\b/.test(text) && !decision) {
+          if (/#null:remember\b/.test(controlText) && !decision) {
             verdict = { ...verdict, remember: [{ key: "null-fact", text: "remembered after the gate", scope: "short" }] };
           }
         }

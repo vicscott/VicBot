@@ -18,10 +18,14 @@ import {
   handleWecomKfRequest,
   newWecomKfState,
   normalizeKfMessage,
+  offerWecomKfPairing,
   resetWecomKfTokenCache,
   splitWecomText,
   syncWecomKfMessages,
+  unbindWecomKf,
+  wecomKfBinding,
   type WecomKfRawMessage,
+  type WecomKfSyncFn,
   type WecomKfSyncResponse,
   type WecomKfTarget,
 } from "../src/wecom-kf";
@@ -241,7 +245,7 @@ test("POST callback triggers paginated sync_msg, persists next_cursor, deduplica
         has_more: 1,
         msg_list: [
           // Session welcome event (origin 4) -> sends welcome via send_msg_on_event
-          { msgid: "ev1", origin: 4, open_kfid: OPEN_KF_ID, msgtype: "event", event: { event_type: "enter_session", welcome_code: "wc_123" } },
+          { msgid: "ev1", origin: 4, open_kfid: OPEN_KF_ID, external_userid: USER_ID, msgtype: "event", event: { event_type: "enter_session", welcome_code: "wc_123" } },
           // Outbound echo from system (origin 5) -> MUST be ignored to avoid loops
           { msgid: "sys1", origin: 5, open_kfid: OPEN_KF_ID, external_userid: USER_ID, msgtype: "text", text: { content: "/help" } },
           // Valid customer message
@@ -359,10 +363,10 @@ test("answers open approval/question cards directly from WeCom KF and forwards r
   );
   const task = db().tasks()[0]!;
   expect(task).toBeTruthy();
-  expect(state.current.get(USER_ID)).toBe(task.rootId);
   db().patchTask(task.id, { status: "waiting_input" });
 
-  const off = attachWecomKfForwarding(c, state, send);
+  const resumed = newWecomKfState();
+  const off = attachWecomKfForwarding(c, resumed, send);
   try {
     // 1. Opening an approval card forwards a prompt to WeCom KF.
     const approval = openCard({
@@ -383,7 +387,7 @@ test("answers open approval/question cards directly from WeCom KF and forwards r
     await handleWecomKfMessage(
       { msgid: "ans_ambig", origin: 3, open_kfid: OPEN_KF_ID, external_userid: USER_ID, msgtype: "text", text: { content: "嗯嗯" } },
       c,
-      state,
+      resumed,
       { send },
     );
     expect(delivered[countBefore]!.text).toContain("请直接回复「确认」");
@@ -392,7 +396,7 @@ test("answers open approval/question cards directly from WeCom KF and forwards r
     await handleWecomKfMessage(
       { msgid: "ans_ok", origin: 3, open_kfid: OPEN_KF_ID, external_userid: USER_ID, msgtype: "text", text: { content: "确认" } },
       c,
-      state,
+      resumed,
       { send },
     );
     expect(db().card(approval.id)?.status).toBe("answered");
@@ -406,6 +410,73 @@ test("answers open approval/question cards directly from WeCom KF and forwards r
     // Silence unused import lint if bus not called directly
     expect(typeof bus.on).toBe("function");
   }
+});
+
+test("QR pairing applies only once to the configured account and revocation survives a new channel instance", async () => {
+  const c = cfg({ users: new Set(), pairAccount: OPEN_KF_ID });
+  let scene = "";
+  const fetchPair = (async (input, init) => {
+    if (String(input).includes("/gettoken?")) return Response.json({ errcode: 0, access_token: "mock" });
+    expect(String(input)).toContain("/kf/add_contact_way?");
+    const body = JSON.parse(String(init?.body));
+    expect(body.open_kfid).toBe(OPEN_KF_ID);
+    scene = body.scene;
+    return Response.json({ errcode: 0, url: "https://work.weixin.qq.com/kfid/test?enc_scene=mock" });
+  }) as typeof fetch;
+  const deps = { fetch: fetchPair, now: NOW, send: async () => true };
+  const offer = await offerWecomKfPairing(c, deps);
+  expect(wecomKfBinding(c, NOW())).toEqual({ enabled: true, bound: false, expiresAt: offer.expiresAt });
+  const enter = (account: string, user: string) => ({
+    msgtype: "event",
+    event: { event_type: "enter_session", scene, open_kfid: account, external_userid: user },
+  });
+  const status = (user: string, msgid: string) => ({
+    origin: 3, msgid, open_kfid: OPEN_KF_ID, external_userid: user, msgtype: "text", text: { content: "/help" },
+  });
+  await handleWecomKfMessage(enter("wk_other", USER_ID), c, newWecomKfState(), deps);
+  await handleWecomKfMessage(enter(OPEN_KF_ID, USER_ID), c, newWecomKfState(), { ...deps, now: () => offer.expiresAt });
+  expect(wecomKfBinding(c, NOW()).bound).toBe(false);
+  await handleWecomKfMessage(enter(OPEN_KF_ID, USER_ID), c, newWecomKfState(), deps);
+  await handleWecomKfMessage(enter(OPEN_KF_ID, "wm_other"), c, newWecomKfState(), deps);
+  expect(wecomKfBinding(c, NOW())).toEqual({ enabled: true, bound: true, expiresAt: null });
+  expect(await handleWecomKfMessage(status(USER_ID, "paired"), c, newWecomKfState(), deps)).toContain("开启新对话");
+  expect(await handleWecomKfMessage(status("wm_other", "other"), c, newWecomKfState(), deps)).toContain("尚未绑定");
+  unbindWecomKf(c);
+  expect(await handleWecomKfMessage(status(USER_ID, "revoked"), c, newWecomKfState(), deps)).toContain("尚未绑定");
+});
+
+test("owner polling can bind and reply while skipping earlier history and other users", async () => {
+  const c = cfg({ users: new Set(), pairAccount: OPEN_KF_ID, pollOwner: true });
+  let scene = "";
+  const fetchPair = (async (input, init) => {
+    if (String(input).includes("/gettoken?")) return Response.json({ errcode: 0, access_token: "mock" });
+    scene = JSON.parse(String(init?.body)).scene;
+    return Response.json({ errcode: 0, url: "https://work.weixin.qq.com/kfid/test?enc_scene=mock" });
+  }) as typeof fetch;
+  await offerWecomKfPairing(c, { fetch: fetchPair, now: NOW });
+  const received = (msgid: string, user: string, sendTime: number): WecomKfRawMessage => ({
+    msgid, origin: 3, msgtype: "text", external_userid: user, open_kfid: OPEN_KF_ID,
+    send_time: sendTime, text: { content: "/help" },
+  });
+  const messages: WecomKfRawMessage[] = [
+    { msgtype: "event", event: { event_type: "enter_session", open_kfid: OPEN_KF_ID, external_userid: USER_ID, scene } },
+    received("history", USER_ID, Number(TS) - 60),
+    received("stranger", "wm_other", Number(TS) + 1),
+    received("owner", USER_ID, Number(TS) + 1),
+  ];
+  const delivered: string[] = [];
+  const sync: WecomKfSyncFn = async ({ token, cursor }) => {
+    expect(token).toBe("");
+    return { errcode: 0, next_cursor: "polled", msg_list: cursor ? [] : messages };
+  };
+  const deps = {
+    sync, ownerPoll: true, now: () => NOW() + 30_000,
+    send: async (target: WecomKfTarget) => { delivered.push(target.externalUserId); return true; },
+  };
+  expect(await syncWecomKfMessages(OPEN_KF_ID, "", c, newWecomKfState(), deps)).toBe(1);
+  expect(wecomKfBinding(c, NOW()).bound).toBe(true);
+  expect(await syncWecomKfMessages(OPEN_KF_ID, "", c, newWecomKfState(), deps)).toBe(0);
+  expect(delivered).toEqual([USER_ID]);
 });
 
 test("splitWecomText keeps every chunk within WeCom's 2048-byte UTF-8 text limit", () => {

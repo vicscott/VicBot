@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { HOST, HOME, PORT, ROOT, VERSION } from "./config";
+import { COMPILED, HOST, HOME, PORT, ROOT, VERSION } from "./config";
 import { OUTLOOK_ENV_KEYS } from "./outlook";
 import { TRANSCRIPTION_ENV_KEYS } from "./transcribe";
 import { UPDATE_ENV_KEYS } from "./update";
@@ -40,7 +40,7 @@ export function launchCommand(): string[] {
   const override = process.env.VICBOT_SERVICE_EXEC;
   if (override) return [override, "serve"];
   const main = Bun.main ?? "";
-  if (!main.includes("$bunfs") && /\.(ts|js|mjs)$/.test(main)) return [Bun.which("bun") ?? process.execPath, main, "serve"];
+  if (!COMPILED && /\.(ts|js|mjs)$/.test(main)) return [Bun.which("bun") ?? process.execPath, main, "serve"];
   return [process.execPath, "serve"];
 }
 
@@ -92,6 +92,10 @@ function serviceEnv(home: string, host: string, port: number): Record<string, st
   const keys = [
     "VICBOT_ALLOWED_HOSTS",
     "VICBOT_PUBLIC_URL",
+    "VICBOT_RELAY_SSH",
+    "VICBOT_RELAY_URL",
+    "VICBOT_RELAY_PORT",
+    "VICBOT_RELAY_IDENTITY",
     "VICBOT_MARKET_URL",
     "VICBOT_MARKET_ALLOW_HTTP",
     "VICBOT_TELEGRAM_TOKEN",
@@ -113,7 +117,7 @@ function serviceEnv(home: string, host: string, port: number): Record<string, st
 
 /** A compiled binary's import.meta.dir is /$bunfs, which does not exist outside the executable. */
 function workingDirectory(home: string): string {
-  return ROOT.includes("$bunfs") ? home : ROOT;
+  return COMPILED ? home : ROOT;
 }
 
 export function serviceConfig(platform: ServicePlatform, opts: ServiceOptions = {}): ServiceConfig {

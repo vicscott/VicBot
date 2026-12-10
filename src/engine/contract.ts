@@ -120,6 +120,12 @@ export function validateContract(raw: unknown): Contract {
       }
       case "judge":
         return { id, kind: "judge", rubric: str(k.rubric, `${id}.rubric`, 1000) };
+      case "article-understanding":
+        return { id, kind: "article-understanding" };
+      case "article-brief":
+        return { id, kind: "article-brief" };
+      case "capability":
+        return { id, kind: "capability", capability: str(k.capability, `${id}.capability`, 80), check: str(k.check, `${id}.check`, 80) };
       case "human":
         return { id, kind: "human", ask: str(k.ask, `${id}.ask`, 500) };
       default:

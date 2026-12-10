@@ -465,6 +465,96 @@ test("catalog metadata appears in BibTeX and RIS without breaking escaping", () 
   expect(ris.split("\r\n").filter((line) => line.startsWith("UR  - "))).toHaveLength(1);
 });
 
+test("repeat article saves preserve page metadata, evidence and a completed understanding", () => {
+  const evidence = [{ id: "e1", section: "结论", text: "这是一条有证据支持的文章结论。", sourceUrl: "https://mp.weixin.qq.com/s/merge" }];
+  const first = saveSource({
+    url: "https://mp.weixin.qq.com/s/merge",
+    articleMetadata: { title: "Page title", accountName: "Page account", description: "Page summary", articleType: "post", source: "page" },
+    articleEvidence: evidence,
+    articleRecovery: {
+      status: "candidates",
+      queries: ["title:Page title"],
+      candidates: [{ url: "https://doi.org/10.1234/candidate", title: "Candidate", authors: [], year: 2026, venue: null, doi: "10.1234/candidate", kind: "article", provider: "openalex", match: "title", savedId: null }],
+      selected: null,
+      reason: "Needs confirmation",
+    },
+    articleUnderstanding: {
+      status: "complete", researchQuestion: "研究问题", researchQuestionEvidenceIds: ["e1"],
+      conclusions: [{ text: "有证据的结论", evidenceIds: ["e1"] }], methods: [], data: [], findings: [], limitations: [],
+      keywords: [], evidenceIds: ["e1"], gaps: [], generatedAt: 100,
+    },
+  }).item;
+  const again = saveSource({
+    url: "https://mp.weixin.qq.com/s/merge?scene=1",
+    articleMetadata: { title: "Forwarded title", accountName: null, articleType: "unknown", source: "forwarded_card" },
+    articleEvidence: [],
+    articleUnderstanding: {
+      status: "pending", researchQuestion: null, researchQuestionEvidenceIds: [], conclusions: [], methods: [], data: [], findings: [], limitations: [],
+      keywords: [], evidenceIds: [], gaps: [], generatedAt: null,
+    },
+    articleRecovery: { status: "unneeded", queries: [], candidates: [], selected: null, reason: null },
+  }).item;
+  expect(again.id).toBe(first.id);
+  expect(again.articleMetadata).toMatchObject({ title: "Page title", accountName: "Page account", source: "page" });
+  expect(again.articleEvidence).toEqual(evidence);
+  expect(again.articleUnderstanding?.status).toBe("complete");
+  expect(again.articleRecovery?.status).toBe("candidates");
+  expect(again.articleRecovery?.candidates[0]?.title).toBe("Candidate");
+});
+
+test("article API details return 404 and understanding reuses saved evidence without fetching", async () => {
+  const { wechatArticleFromHtml } = await import("../src/wechat-article");
+  const r = routes() as unknown as Record<string, { GET?: (req: Request, server: never) => Promise<Response>; POST?: (req: Request, server: never) => Promise<Response> }>;
+  const local = { requestIP: () => ({ address: "127.0.0.1" }) } as never;
+  const articleUrl = "https://mp.weixin.qq.com/s/api-detail";
+  const article = wechatArticleFromHtml(`<html><head><meta property="og:title" content="API article title"></head><body><div id="js_content"><p>研究问题是如何提取结构化证据，并保证每个结论都有出处。</p></div></body></html>`, articleUrl);
+  const saved = saveSource({
+    url: articleUrl,
+    title: article.record!.metadata.title,
+    articleMetadata: article.record!.metadata,
+    articleEvidence: article.record!.evidence,
+    articleContentPath: null,
+  }).item;
+  const req = (path: string, method = "GET", body?: unknown, id = "") => Object.assign(new Request(`http://127.0.0.1:7420${path}`, {
+    method,
+    headers: { host: "127.0.0.1:7420", "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  }), { params: { id } });
+  const detail = await r["/v1/library/:id/article"]!.GET!(req(`/v1/library/${saved.id}/article`, "GET", undefined, saved.id), local);
+  expect(detail.status).toBe(200);
+  expect(await detail.json()).toMatchObject({ id: saved.id, title: "API article title", understandingTask: null, evidence: [{ id: "e1" }] });
+  expect((await r["/v1/library/:id/article"]!.GET!(req("/v1/library/lib_missing/article", "GET", undefined, "lib_missing"), local)).status).toBe(404);
+  const understood = await r["/v1/library/:id/article/understand"]!.POST!(req(`/v1/library/${saved.id}/article/understand`, "POST", {}, saved.id), local);
+  expect(understood.status).toBe(200);
+  const body = await understood.json() as { task: { id: string; meta: Record<string, string> }; item: { understandingTaskId: string } };
+  expect(body.task.meta.articleUnderstanding).toBe(saved.id);
+  expect(body.item.understandingTaskId).toBe(body.task.id);
+  expect(JSON.stringify(db().inbox(body.task.id)[0]?.payload.context)).toContain("[e1]");
+  expect((await r["/v1/library/:id/article/understand"]!.POST!(req(`/v1/library/${saved.id}/article/understand`, "POST", {}, saved.id), local)).status).toBe(200);
+  expect(db().tasks()).toHaveLength(1);
+});
+
+test("new article evidence and text replace stale understanding and artifacts", () => {
+  const firstEvidence = [{ id: "e1", section: "body", text: "第一版正文只有有限的信息，尚不足以理解研究方法。", sourceUrl: "https://mp.weixin.qq.com/s/refresh" }];
+  const first = saveSource({ url: "https://mp.weixin.qq.com/s/refresh", articleEvidence: firstEvidence, articleContentPath: "articles/lib_old/first.md" }).item;
+  saveSource({
+    url: first.url,
+    articleEvidence: firstEvidence,
+    articleUnderstanding: {
+      status: "partial", researchQuestion: "旧问题", researchQuestionEvidenceIds: ["e1"], conclusions: [], methods: [], data: [], findings: [], limitations: [],
+      keywords: [], evidenceIds: ["e1"], gaps: ["旧证据不足"], generatedAt: 1,
+    },
+  });
+  const secondEvidence = [
+    { id: "e1", section: "方法", text: "新证据第一行。\n新证据第二行。", sourceUrl: first.url },
+    { id: "e2", section: "结论", text: "新增证据支持新的理解。", sourceUrl: first.url },
+  ];
+  const updated = saveSource({ url: first.url, articleEvidence: secondEvidence, articleContentPath: "articles/lib_new/second.md" }).item;
+  expect(updated.articleUnderstanding).toBeNull();
+  expect(updated.articleEvidence).toEqual(secondEvidence);
+  expect(updated.articleContentPath).toBe("articles/lib_new/second.md");
+});
+
 test("the API reads on any paired device, writes on standard, and checks only on full", async () => {
   const task = createTask({ goal: "Read the policy", route: "explore", effort: "standard" });
   const r = routes() as unknown as Record<string, { GET?: (req: Request, server: never) => Promise<Response>; POST?: (req: Request, server: never) => Promise<Response> }>;

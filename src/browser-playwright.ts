@@ -158,7 +158,7 @@ function capture(): Captured {
     };
   });
   const bodyText = (document.body?.innerText || document.documentElement?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
-  return { text: bodyText.slice(0, 8000), elements, truncated: found.length > elements.length };
+  return { text: bodyText.slice(0, 40_000), elements, truncated: found.length > elements.length };
 }
 
 const CANDIDATE_PATHS = (): string[] => {

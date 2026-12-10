@@ -4,7 +4,7 @@ import { HOME } from "../config";
 import { contentHash } from "../hash";
 import type { Effort, Route } from "../types";
 import { isPathToken } from "./registry";
-import type { Manifest } from "./types";
+import type { Manifest, ServeRole } from "./types";
 
 /**
  * The person's decisions about harness plugins, kept outside the plugin directory so a plugin cannot
@@ -20,11 +20,14 @@ export interface HarnessState {
   approved: Record<string, string>;
   disabled: string[];
   preferred: Record<string, string>;
+  /** Person-selected role engines, independent of route/effort worker preferences. */
+  rolePreferred: Record<string, string>;
 }
 
 export interface HarnessSettings {
   disabled: string[];
   preferred: Record<string, string>;
+  rolePreferred: Record<string, string>;
 }
 
 export class HarnessStateError extends Error {}
@@ -32,6 +35,7 @@ export class HarnessStateError extends Error {}
 const file = () => process.env.VICBOT_HARNESS_STATE ?? join(HOME, "harness-state.json");
 const HARNESS_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const PREFERENCE_SLOT = /^(?:explore|build|operate)\/(?:quick|standard|deep)$/;
+const ROLE_SLOT = /^(?:worker|chair|verify|tune)$/;
 
 export function validHarnessId(id: string): boolean {
   return HARNESS_ID.test(id);
@@ -42,7 +46,7 @@ export function preferenceKey(route: Route, effort: Effort): string {
 }
 
 function emptyState(): HarnessState {
-  return { approved: {}, disabled: [], preferred: {} };
+  return { approved: {}, disabled: [], preferred: {}, rolePreferred: {} };
 }
 
 export function readHarnessState(): HarnessState {
@@ -86,16 +90,28 @@ export function readHarnessState(): HarnessState {
     }
     preferred[slot] = id;
   }
-  return { approved, disabled, preferred };
+  const rawRolePreferred = rawState.rolePreferred ?? {};
+  if (!rawRolePreferred || typeof rawRolePreferred !== "object" || Array.isArray(rawRolePreferred)) {
+    throw new HarnessStateError("harness state role preferences are not an object");
+  }
+  const rolePreferred: Record<string, string> = {};
+  for (const [role, id] of Object.entries(rawRolePreferred)) {
+    if (!ROLE_SLOT.test(role) || typeof id !== "string" || !validHarnessId(id)) {
+      throw new HarnessStateError("harness state has an invalid role preference");
+    }
+    rolePreferred[role] = id;
+  }
+  return { approved, disabled, preferred, rolePreferred };
 }
 
 function writeHarnessState(state: HarnessState): void {
   const path = file();
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
   const preferred = Object.fromEntries(Object.entries(state.preferred).sort(([a], [b]) => a.localeCompare(b)));
+  const rolePreferred = Object.fromEntries(Object.entries(state.rolePreferred ?? {}).sort(([a], [b]) => a.localeCompare(b)));
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(tmp, `${JSON.stringify({ approved: state.approved, disabled: [...new Set(state.disabled)].sort(), preferred }, null, 2)}\n`, { mode: 0o600 });
+    writeFileSync(tmp, `${JSON.stringify({ approved: state.approved, disabled: [...new Set(state.disabled)].sort(), preferred, rolePreferred }, null, 2)}\n`, { mode: 0o600 });
     renameSync(tmp, path);
   } catch {
     try {
@@ -110,7 +126,7 @@ export function isDisabled(id: string, state = readHarnessState()): boolean {
 }
 
 export function harnessSettings(state = readHarnessState()): HarnessSettings {
-  return { disabled: [...state.disabled], preferred: { ...state.preferred } };
+  return { disabled: [...state.disabled], preferred: { ...state.preferred }, rolePreferred: { ...(state.rolePreferred ?? {}) } };
 }
 
 export function setDisabled(id: string, disabled: boolean): HarnessState {
@@ -135,6 +151,22 @@ export function setHarnessPreference(route: Route, effort: Effort, id: string | 
   }
   writeHarnessState(state);
   return state;
+}
+
+export function setHarnessRolePreference(role: ServeRole, id: string | null): HarnessState {
+  const state = readHarnessState();
+  const rolePreferred = { ...(state.rolePreferred ?? {}) };
+  if (id === null) {
+    if (!(role in rolePreferred)) return state;
+    delete rolePreferred[role];
+  } else {
+    if (!validHarnessId(id)) throw new HarnessStateError("invalid harness id");
+    if (rolePreferred[role] === id) return state;
+    rolePreferred[role] = id;
+  }
+  const next = { ...state, rolePreferred };
+  writeHarnessState(next);
+  return next;
 }
 
 /** Records the fingerprints the person allowed; unchanged entries are not rewritten. */

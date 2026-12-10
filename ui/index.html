@@ -3,8 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#0f1115" media="(prefers-color-scheme: dark)" />
-    <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#1a1a1e" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
     <meta name="description" content="A personal research and work agent that keeps running on your own host." />
     <link rel="manifest" href="./manifest.webmanifest" />
     <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
@@ -16,35 +16,49 @@
     <link rel="stylesheet" href="./style.css" />
   </head>
   <body>
-    <div id="backdrop" aria-hidden="true"></div>
     <div id="scrim" aria-hidden="true"></div>
-    <aside id="sidebar">
-      <header class="brand">
-        <span class="logo">V</span>
-        <span class="name">VicBot</span>
+    <header class="app-bar">
+      <div class="app-bar-lead">
+        <button id="nav-btn" class="ghost icon-btn nav-btn" type="button" aria-label="Conversations and tools" aria-controls="sidebar" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10" /></svg>
+        </button>
+        <button id="brand-home" class="brand-home" type="button" title="VicBot Home">
+          <span class="logo" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m5 6 7 12 7-12" /></svg></span>
+          <span class="name">VicBot</span>
+        </button>
         <span id="conn" class="conn" title="Live connection"></span>
-      </header>
-      <div class="edition-switch" id="edition-seg" role="tablist" aria-label="Workspace edition">
+      </div>
+      <nav class="edition-switch" id="edition-seg" role="tablist" aria-label="Workspace edition">
+        <span class="edition-thumb" aria-hidden="true"></span>
         <button type="button" role="tab" data-edition="daily" aria-selected="true" class="on">Daily</button>
         <button type="button" role="tab" data-edition="work" aria-selected="false">Work</button>
+      </nav>
+      <div class="app-bar-actions">
+        <button id="search-btn" class="ghost small search-btn" type="button" hidden title="Search conversations and messages (⌘K / Ctrl-K)"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></svg><span>Search</span><kbd>⌘K</kbd></button>
+        <button id="decisions-btn" class="ghost small" type="button" hidden>Decisions</button>
+        <button id="settings-btn" class="ghost small icon-btn" type="button" title="Settings" aria-label="Settings" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 6h3m4 0h9M4 12h9m4 0h3M4 18h4m4 0h8" /><circle cx="9" cy="6" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="10" cy="18" r="2" /></svg>
+        </button>
+      </div>
+    </header>
+
+    <aside id="sidebar">
+      <ul id="nav-list" class="nav-list" aria-label="Primary navigation"></ul>
+      <div class="sidebar-scroll">
+        <div class="filters" id="filters">
+          <button data-filter="all" class="on">All</button>
+          <button data-filter="active">Active</button>
+          <button data-filter="done">Done</button>
+        </div>
+        <ul id="task-list"></ul>
       </div>
       <section id="work-projects" class="work-projects" aria-label="Project folders" hidden>
         <div class="work-projects-head">
           <span id="work-projects-title" class="work-projects-title">Project folders</span>
           <span id="work-shared-mem" class="shared-mem-pill" title="Daily and Work share memory, profile and Library">Shared memory</span>
         </div>
-        <form id="work-cwd-form" class="work-cwd-form" autocomplete="off">
-          <input id="work-cwd-input" type="text" placeholder="Working folder path, e.g. ~/Desktop/Project" spellcheck="false" />
-          <button type="submit" id="work-cwd-go" class="small ghost">Open</button>
-        </form>
         <ul id="work-project-list" class="work-project-list"></ul>
       </section>
-      <div class="filters" id="filters">
-        <button data-filter="all" class="on">All</button>
-        <button data-filter="active">Active</button>
-        <button data-filter="done">Done</button>
-      </div>
-      <ul id="task-list"></ul>
       <nav id="tools" class="tools" aria-label="Library">
         <button id="library-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5V5a1.5 1.5 0 0 1 1.5-1.5H8V19.5" /><path d="M8 3.5h4V19.5H8" /><path d="m14 4.6 3.4-.9 3.6 15-3.4.9Z" /><path d="M3 19.5h18" /></svg><span>Library</span></button>
       </nav>
@@ -88,21 +102,13 @@
         <div id="update-banner-notes" class="update-banner-notes" hidden></div>
       </div>
       <header class="host-head">
-        <button id="nav-btn" class="ghost icon-btn nav-btn" type="button" aria-label="Conversations and tools" aria-controls="sidebar" aria-expanded="false">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10" /></svg>
-        </button>
         <h1 id="head-title">Home</h1>
         <span class="sub" id="head-sub"></span>
         <button id="head-details" class="ghost small" type="button" hidden>Details</button>
-        <button id="search-btn" class="ghost small search-btn" type="button" hidden title="Search conversations and messages (⌘K / Ctrl-K)"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></svg><span>Search</span><kbd>⌘K</kbd></button>
-        <button id="decisions-btn" class="ghost small" type="button" hidden>Decisions</button>
-        <button id="settings-btn" class="ghost small icon-btn" type="button" title="Settings" aria-label="Settings" aria-haspopup="dialog">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 6h3m4 0h9M4 12h9m4 0h3M4 18h4m4 0h8" /><circle cx="9" cy="6" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="10" cy="18" r="2" /></svg>
-        </button>
       </header>
       <section id="work-bar" class="work-bar" aria-label="Active project folder" hidden>
         <div id="work-bar-active" class="work-bar-active" hidden>
-          <span class="work-bar-icon" aria-hidden="true">📁</span>
+          <svg class="work-bar-icon ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 7.5V6a1.5 1.5 0 0 1 1.5-1.5h5l2 2h7A1.5 1.5 0 0 1 20.5 8v9a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 17Z" /></svg>
           <div class="work-bar-meta">
             <strong id="work-bar-name"></strong>
             <code id="work-bar-path"></code>
@@ -117,7 +123,7 @@
           </div>
           <div class="work-bar-input-row">
             <input id="work-bar-input" type="text" placeholder="Working folder path, e.g. ~/Desktop/Project" spellcheck="false" />
-            <button type="submit" id="work-bar-go" class="primary small">Open</button>
+            <button type="submit" id="work-bar-go" class="small">Open</button>
           </div>
         </form>
       </section>
@@ -144,7 +150,7 @@
               <b>Message index</b>
               <span id="thread-index-note" class="hint"></span>
             </div>
-            <button id="thread-index-close" class="ghost small thread-index-close" type="button" aria-label="Close message index">×</button>
+            <button id="thread-index-close" class="ghost icon-btn thread-index-close" type="button" aria-label="Close message index"><svg class="ui-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
           </header>
           <ol id="thread-index-list"></ol>
           <footer class="thread-index-foot">
@@ -164,7 +170,7 @@
       <form id="composer" autocomplete="off">
         <div class="target-row">
           <span id="target" class="target">Home · VicBot decides where this goes</span>
-          <button type="button" id="target-clear" class="ghost small" hidden>＋ New conversation</button>
+          <button type="button" id="target-clear" class="ghost small" hidden><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg><span>New conversation</span></button>
           <label id="interrupt-wrap" class="interrupt" hidden><input type="checkbox" id="interrupt" /> stop the current run and redirect</label>
         </div>
         <div id="related" class="related-panel" aria-label="Related conversations" hidden>
@@ -173,11 +179,11 @@
             <span id="related-hint" class="related-hint">Open it to continue there, or send from Home.</span>
           </div>
           <div id="related-options" class="related-options"></div>
-          <button type="button" id="related-dismiss" class="ghost small related-dismiss" aria-label="Hide related conversations" title="Keep composing on Home">×</button>
+          <button type="button" id="related-dismiss" class="ghost icon-btn related-dismiss" aria-label="Hide related conversations" title="Keep composing on Home"><svg class="ui-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
         </div>
         <div id="quote" class="quote-chip" hidden>
           <div class="qc-body"><span id="quote-who" class="qc-who"></span><span id="quote-text" class="qc-text"></span></div>
-          <button type="button" id="quote-clear" class="ghost small" title="Remove quote">✕</button>
+          <button type="button" id="quote-clear" class="ghost icon-btn" title="Remove quote" aria-label="Remove quote"><svg class="ui-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
         </div>
         <div id="attach-row" class="attach-row" hidden>
           <button type="button" id="attach-btn" class="ghost small attach-btn" title="Attach PDF, Markdown, text, CSV or JSON files"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 11.5-7.8 7.8a5 5 0 0 1-7-7L13 4.5a3.3 3.3 0 0 1 4.7 4.7l-7.8 7.8a1.7 1.7 0 0 1-2.4-2.4l7.2-7.2" /></svg><span>Attach</span></button>
@@ -241,7 +247,7 @@
         <div class="title-row">
           <span id="d-dot" class="dot"></span>
           <h2 id="d-title"></h2>
-          <button id="d-close" class="ghost small" title="Close">✕</button>
+          <button id="d-close" class="ghost icon-btn" title="Close" aria-label="Close details"><svg class="ui-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
         </div>
         <div id="d-meta" class="meta"></div>
         <div id="d-banners"></div>
@@ -495,7 +501,7 @@
     </dialog>
 
     <dialog id="settings" aria-labelledby="settings-title">
-      <button id="settings-close" class="dialog-close ghost icon-btn" type="button" aria-label="Close">×</button>
+      <button id="settings-close" class="dialog-close ghost icon-btn" type="button" aria-label="Close"><svg class="ui-icon" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
       <h3 id="settings-title">Settings</h3>
       <nav class="settings-nav" id="settings-nav" aria-label="Settings">
         <button type="button" data-settings="general" aria-controls="settings-general" aria-pressed="true">General</button>
@@ -536,6 +542,7 @@
             <button type="submit" id="engine-save" class="primary small" disabled>Save</button>
           </form>
           <p id="engine-effective" class="hint"></p>
+          <p id="engine-preference-help" class="hint"></p>
         </section>
         <section class="settings-section">
           <div class="settings-section-head">
@@ -544,27 +551,51 @@
           </div>
           <ul id="engine-list" class="settings-list"></ul>
           <div class="settings-section-head"><h4 id="engine-roles-title">Role coverage</h4></div>
+          <p id="engine-role-help" class="hint"></p>
           <ul id="engine-roles" class="settings-list"></ul>
           <p id="engine-install-note" class="hint"></p>
         </section>
         <p id="engine-message" class="settings-message" role="status"></p>
       </div>
       <div id="settings-memory" class="settings-panel" hidden>
+        <section class="memory-browse-section" id="memory-inbox-section">
+          <h4 id="memory-inbox-title">Memory inbox</h4>
+          <ul id="memory-inbox-results" class="settings-list memory-results"></ul>
+        </section>
         <p id="memory-summary" class="hint" role="status"></p>
+        <p id="memory-short-help" class="hint"></p>
         <form id="memory-search" class="memory-search" role="search">
           <label for="memory-query" id="memory-query-label">Search long-term memory</label>
           <input id="memory-query" type="search" maxlength="1000" required />
           <button id="memory-submit" class="primary small" type="submit">Search</button>
         </form>
+        <div class="memory-filter-row">
+          <label for="memory-kind" id="memory-kind-label">Memory type</label>
+          <select id="memory-kind">
+            <option value="all">All</option>
+            <option value="long">Long-term</option>
+            <option value="short">Short-term</option>
+          </select>
+          <input id="memory-filter" type="search" maxlength="200" autocomplete="off" aria-label="Filter displayed memories" />
+          <button id="memory-clear-filter" class="ghost small" type="button">Clear</button>
+        </div>
         <p id="memory-message" class="settings-message" role="status"></p>
-        <ul id="memory-results" class="settings-list memory-results"></ul>
+        <section class="memory-browse-section" id="memory-long-section">
+          <h4 id="memory-long-title">Long-term memory</h4>
+          <ul id="memory-results" class="settings-list memory-results"></ul>
+        </section>
+        <section class="memory-browse-section" id="memory-short-section">
+          <h4 id="memory-short-title">Short-term memory</h4>
+          <ul id="memory-short-results" class="settings-list memory-results"></ul>
+        </section>
+        <p id="memory-browse-note" class="hint" role="status"></p>
       </div>
     </dialog>
 
     <dialog id="appearance">
       <form method="dialog">
         <h3>Appearance</h3>
-        <p class="hint">Choose language, interface complexity and backdrop for this device. Custom images stay only on this device.</p>
+        <p class="hint">Choose language, interface complexity and color theme for this device.</p>
         <div class="theme-row">
           <span class="lbl" id="appearance-lang-lbl">Language</span>
           <div class="seg theme-seg" id="lang-seg" role="radiogroup" aria-label="Language">
@@ -588,29 +619,6 @@
             <button type="button" data-theme="dark">Dark</button>
           </div>
         </div>
-        <div id="appearance-presets" class="appearance-presets" role="radiogroup" aria-label="Backdrop"></div>
-        <div class="appearance-image-row">
-          <label class="file-button">
-            Choose image…
-            <input id="appearance-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/avif" />
-          </label>
-          <button type="button" id="appearance-remove" class="small ghost" hidden>Remove image</button>
-        </div>
-        <p id="appearance-image-note" class="hint"></p>
-        <label class="appearance-range">
-          <span>Dim</span>
-          <input id="appearance-dim" type="range" min="0" max="90" step="5" value="55" />
-          <output id="appearance-dim-out">55%</output>
-        </label>
-        <label class="appearance-range">
-          <span>Blur</span>
-          <input id="appearance-blur" type="range" min="0" max="24" step="2" value="0" />
-          <output id="appearance-blur-out">0 px</output>
-        </label>
-        <label class="toggle-row">
-          <span>Reduce transparency<br /><span class="hint">Solid panels instead of glass, for readability or performance.</span></span>
-          <input id="appearance-reduce" type="checkbox" />
-        </label>
         <p id="appearance-msg" class="hint"></p>
         <div class="row appearance-actions">
           <button type="button" id="appearance-reset" class="small ghost">Reset</button>
@@ -652,6 +660,40 @@
       </form>
     </dialog>
 
+    <dialog id="mobile-connect" aria-labelledby="mobile-connect-title">
+      <form>
+        <h3 id="mobile-connect-title" tabindex="-1"></h3>
+        <p id="mobile-connect-intro" class="hint"></p>
+        <div id="mobile-connect-modes">
+          <button type="button" data-mode="direct"><strong></strong><span></span></button>
+          <button type="button" data-mode="relay"><strong></strong><span></span></button>
+        </div>
+        <fieldset id="mobile-direct-fields" hidden disabled>
+          <div class="mobile-address">
+            <label><span id="mobile-ip-label"></span><input id="mobile-ip" autocapitalize="off" spellcheck="false" required /></label>
+            <label><span id="mobile-port-label"></span><input id="mobile-port" inputmode="numeric" value="7420" required /></label>
+          </div>
+          <label><span id="mobile-user-label"></span><input id="mobile-user" autocomplete="username" maxlength="64" required /></label>
+          <label><span id="mobile-password-label"></span><input id="mobile-password" type="password" autocomplete="current-password" maxlength="256" required /></label>
+          <label class="mobile-checkbox"><input id="mobile-https" type="checkbox" /><span id="mobile-https-label"></span></label>
+        </fieldset>
+        <fieldset id="mobile-relay-fields" hidden disabled>
+          <label><span id="mobile-link-label"></span><input id="mobile-link" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" required /></label>
+          <div class="row">
+            <button type="button" id="mobile-camera" class="small"></button>
+            <button type="button" id="mobile-image" class="small ghost"></button>
+          </div>
+          <input type="file" id="mobile-qr-file" accept="image/*" hidden />
+          <video id="mobile-video" playsinline muted hidden></video>
+        </fieldset>
+        <p id="mobile-connect-status" class="hint" role="status"></p>
+        <div class="row mobile-connect-actions">
+          <button type="button" id="mobile-connect-back" class="small ghost" hidden></button>
+          <button type="submit" id="mobile-connect-submit" class="primary" hidden></button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="devices">
       <form method="dialog">
         <h3>Devices</h3>
@@ -673,6 +715,21 @@
           <ul id="pair-addresses" class="settings-list"></ul>
           <p id="pair-warning" class="hint"></p>
         </div>
+        <details id="direct-account">
+          <summary></summary>
+          <p class="hint"></p>
+          <ul id="direct-account-addresses" class="settings-list"></ul>
+          <label><span></span><input id="direct-account-user" autocomplete="username" maxlength="64" /></label>
+          <label><span></span><input id="direct-account-password" type="password" autocomplete="new-password" maxlength="256" /></label>
+          <button type="button" class="small" id="direct-account-save"></button>
+          <p id="direct-account-status" class="hint" role="status"></p>
+        </details>
+        <details id="wecom-kf-binding" hidden>
+          <summary></summary>
+          <p id="wecom-kf-status" class="hint" role="status"></p>
+          <div class="row"><button id="wecom-kf-pair" type="button" class="small"></button></div>
+          <img id="wecom-kf-qr" width="180" height="180" alt="" hidden />
+        </details>
         <button class="small" value="close">Close</button>
       </form>
     </dialog>
@@ -681,7 +738,7 @@
       <section id="fb-panel" class="fb-panel" role="dialog" aria-modal="false" aria-labelledby="fb-title" hidden>
         <header class="fb-head">
           <h3 id="fb-title">Send feedback</h3>
-          <button type="button" id="fb-close" class="ghost icon-btn fb-x" aria-label="Close feedback">×</button>
+          <button type="button" id="fb-close" class="ghost icon-btn fb-x" aria-label="Close feedback"><svg class="ui-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
         </header>
         <p class="hint">Ideas, bugs, anything. It goes to the VicBot maintainer's mailbox with only what you write here, the VicBot version and your OS.</p>
         <textarea id="fb-text" rows="5" maxlength="5000" placeholder="What should be better?" aria-label="Feedback"></textarea>
@@ -696,7 +753,7 @@
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2Z" /></svg>
           <span>Feedback</span>
         </button>
-        <button type="button" id="fb-hide" class="fb-hide" title="Hide this button (Feedback stays in the sidebar)" aria-label="Hide the feedback button">×</button>
+        <button type="button" id="fb-hide" class="fb-hide" title="Hide this button (Feedback stays in the sidebar)" aria-label="Hide the feedback button"><svg class="ui-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
       </div>
     </div>
 

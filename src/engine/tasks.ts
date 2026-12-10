@@ -5,13 +5,13 @@ import { db, newId } from "../store";
 import { FINAL, ROUTES, TRUSTS, type AttachmentRef, type Card, type Contract, type Effort, type Frame, type Mode, type Note, type Quote, type Route, type Scope, type Shape, type Task, type ThreadRow, type Trust } from "../types";
 import { kick } from "../wake/kick";
 import { archiveNote } from "../wake/keeper";
-import { remember } from "../wake/memory";
+import { commitMemory, commitPersonMemory, stageMemory } from "../memory-commit";
 import { validateContract, propose } from "./contract";
 import { createTask, titleOf } from "./create";
 import { conversationOf } from "./frame";
 import { developGoal, ideaGoal } from "./intent";
 import { hostSay, openCard, personSaid, started, statusSummary, taskStatus, withQuote } from "./host";
-import { killRun, live, scanActive, takeReservedNotes } from "./live";
+import { clearInterrupted, killRun, live, scanActive, takeReservedNotes } from "./live";
 import { attachTriageToTarget, dispatchTriagePlan, rememberAccepted, reworkBlock } from "./loop";
 import { defaultTrust, lowerTrust, selectHarness } from "./policy";
 import { resumePausedTask } from "./pause";
@@ -24,6 +24,11 @@ import { captureContractAmendment, capturePlanAmendment, cancelPlanAmendmentForN
 import { answerPluginCard } from "../harness/watch";
 import { setTelemetry } from "../telemetry";
 import { answerUpdateCard } from "../update";
+import { recognizeCapability, resetCapabilityRequest } from "../capabilities/registry";
+import type { CapabilityRequest } from "../capabilities/types";
+import { articleConversationLanguage } from "../article-brief";
+import { conversationName } from "../conversation-name";
+import { conversationResume, conversationState } from "../conversation-state";
 
 export interface Actor {
   device: string;
@@ -149,6 +154,66 @@ const squash = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
 const REPORT_HEADER = /^(?:Done|Idea|Blocked|Failed|Self-review): #t[0-9a-f]{10}\b/;
 
+function resetCapabilityTask(target: Task, reading: CapabilityRequest, actor: Actor, capabilityMeta?: Record<string, string>): Task {
+  const store = db();
+  const meta: Record<string, string> = {
+    ...target.meta,
+    ...reading.meta,
+    ...(capabilityMeta ?? {}),
+    actorDevice: actor.device,
+    actorScope: actor.scope,
+    articlePrepared: "0",
+    articleSourceId: "",
+    articleUnderstanding: "",
+    articleCheckOffset: String(Math.max(0, ...store.checks(target.id).map((check) => check.id))),
+    articleEventOffset: String(Math.max(0, ...store.events(target.id).map((event) => event.seq))),
+    capabilityEventOffset: String(Math.max(0, ...store.events(target.id).map((event) => event.seq))),
+    capabilityCheckOffset: String(Math.max(0, ...store.checks(target.id).map((check) => check.id))),
+  };
+  for (const key of [
+    "research", "researchTurnActive", "researchPlan", "researchFanout", "strictPlanReview", "synthesized",
+    "pendingTriagePlan", "discussionRoundReview", "discussionId", "discussionRound", "discussionParticipant",
+    "planAmendments", "planAmendmentReplan", "planAmendmentHold", "turnCheckOffset", "triageDone",
+    "triageMode", "triageOriginal", "triageAllowFrame", "triageCandidates", "triageApproved",
+    "triageLocating", "pendingMemory",
+  ]) delete meta[key];
+  for (const child of store.children(target.id)) {
+    if (!FINAL.includes(child.status)) cancel(child.id, actor);
+  }
+  const stoppedRun = killRun(target.id);
+  takeReservedNotes(target.id);
+  if (!stoppedRun) clearInterrupted(target.id);
+  for (const event of store.inbox(target.id)) {
+    if (event.status !== "done" && ["recover", "rework", "continue", "verify"].includes(event.kind)) {
+      store.finishInbox([event.id]);
+    }
+  }
+  store.cancelTimers(target.id);
+  store.expireCards(target.id);
+  cancelPlanAmendments(target.id, "replaced by a capability request");
+  store.patchTask(target.id, {
+    title: titleOf(reading.goal),
+    result: null,
+    pause: null,
+    statusReason: null,
+  });
+  return store.transition(target.id, "any", "queued", {
+    goal: reading.goal,
+    contract: reading.contract ?? { acceptance: [], constraints: [], artifacts: [] },
+    contractTier: "auto",
+    route: reading.route ?? "explore",
+    role: reading.route ?? "explore",
+    effort: reading.effort ?? "standard",
+    shape: "single",
+    visited: [reading.route ?? "explore"],
+    reworks: 0,
+    renewals: 0,
+    loopTrips: 0,
+    web: reading.web ?? true,
+    meta,
+  })!;
+}
+
 /** Quotes come from the store, not the client: a selected part must actually appear in that message. */
 export function resolveQuote(q: { rowId: number; text?: string }): Quote {
   const store = db();
@@ -180,7 +245,7 @@ const SLASH_NEW = /^\s*\/new\s+([\s\S]+)$/i;
 /**
  * Everything the person says goes through here, and it always returns at once.
  *
- * Only explicit syntax (taskId, quote, #task mention, active conversation context, `@harness`,
+ * Only explicit syntax (taskId, #task mention, active conversation context, `@harness`,
  * explicit route/effort pins, and `/status`, `/save`, `/library`, `/idea`, `/new` slash commands)
  * is interpreted locally. All natural-language intent, framing, light reply vs background dispatch,
  * web need, idea detection, and Library actions are decided by the front-desk `triage` harness.
@@ -195,10 +260,21 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor): IntakeR
   const files = opts.attachments?.length ? resolveForMessage(opts.attachments, actor) : [];
   const bind = (taskId: string) => (files.length ? claimForTask(files, taskId, actor) : []);
   if (opts.taskId) {
-    writable(opts.taskId);
+    const target = writable(opts.taskId);
+    const remembered = commitPersonMemory(target, clean, actor, target.id);
+    if (remembered.length) hostSay(`已记住（${/论文|文献|科研|研究|实验|数据集/.test(clean) ? "科研" : /续租|租房|房东|旅行|机票|酒店|健身|食谱|家人|生活/.test(clean) ? "生活" : "通用"}范围）。`, target.id, "status");
+    const capability = !files.length && !opts.route && !opts.effort ? recognizeCapability(clean, articleConversationLanguage(target)) : null;
+    const reading = capability?.request ?? null;
+    if (reading) {
+      resetCapabilityTask(target, { ...reading, text: clean }, actor, capability ? resetCapabilityRequest(target, capability) : undefined);
+    }
     const refs = bind(opts.taskId);
     if (typeof opts.snapshot === "boolean") setSnapshot(opts.taskId, opts.snapshot, actor);
     const note = message(opts.taskId, body, mode, actor, refs);
+    if (reading && !db().inbox(opts.taskId).some((event) => event.status !== "done" && event.kind === "note" && event.payload.noteId === note.id)) {
+      db().enqueue(opts.taskId, "note", { noteId: note.id, initiator: "person" });
+      kick();
+    }
     const row = personSaid(clean, opts.taskId, quote, { decision: "continue", taskId: opts.taskId, reason: "explicit", confidence: 1, alt: null, noteId: note.id }, refs);
     return { note, row };
   }
@@ -233,15 +309,11 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor): IntakeR
   const textBody = newCmd ? newCmd[1]!.trim() : clean;
   const ideaCmd = !files.length && !opts.route && !opts.effort && !opts.interrupt ? SLASH_IDEA.exec(textBody) : null;
 
-  // Structural framing only: quote, #task mention, or active conversation view (unless fresh/configured).
+  // Structural framing only: #task mention or active conversation view (unless fresh/configured).
   const usable = (t: Task | null): t is Task => !!t && t.status !== "cancelled" && !t.meta.mergedInto;
   const configured = !!(opts.route || opts.effort);
   let target: { task: Task; reason: Frame["reason"] } | null = null;
   if (!opts.fresh && !askedFresh) {
-    if (quote?.taskId) {
-      const t = conversationOf(quote.taskId);
-      if (usable(t)) target = { task: t, reason: "quote" };
-    }
     if (!target) {
       const mention = MENTION_ID.exec(textBody)?.[1];
       if (mention) {
@@ -254,8 +326,30 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor): IntakeR
       if (usable(t)) target = { task: t, reason: "context" };
     }
   }
+  const capabilityMatch = !files.length && !opts.route && !opts.effort
+    ? recognizeCapability(textBody, articleConversationLanguage(target?.task ?? { goal: textBody, meta: {} }))
+    : null;
+  const articleRequest = capabilityMatch?.request ?? null;
+  // A quote is source material, not a destination. Only an opened conversation is explicit.
+  if (target && articleRequest && !opts.context) target = null;
   if (target) {
     writable(target.task.id);
+    if (articleRequest && capabilityMatch) {
+      resetCapabilityTask(target.task, { ...articleRequest, text: clean }, actor, resetCapabilityRequest(target.task, capabilityMatch));
+      const reset = db().task(target.task.id)!;
+      const refs = bind(reset.id);
+      if (typeof opts.snapshot === "boolean") setSnapshot(reset.id, opts.snapshot, actor);
+      const note = message(reset.id, body, mode, actor, refs);
+      if (!db().inbox(reset.id).some((event) => event.status !== "done" && event.kind === "note" && event.payload.noteId === note.id)) {
+        db().enqueue(reset.id, "note", { noteId: note.id, initiator: "person" });
+        kick();
+      }
+      const frame: Frame = { decision: "continue", taskId: reset.id, reason: target.reason, confidence: 1, alt: null, noteId: note.id };
+      ledger(reset, "frame", actor, { ...frame });
+      return { note, row: personSaid(clean, reset.id, quote, frame, refs) };
+    }
+    const remembered = commitPersonMemory(target.task, clean, actor, target.task.id);
+    if (remembered.length) hostSay(`已记住（${/论文|文献|科研|研究|实验|数据集/.test(clean) ? "科研" : /续租|租房|房东|旅行|机票|酒店|健身|食谱|家人|生活/.test(clean) ? "生活" : "通用"}范围）。`, target.task.id, "status");
     if (ideaCmd && FINAL.includes(target.task.status)) {
       if (typeof opts.snapshot === "boolean") setSnapshot(target.task.id, opts.snapshot, actor);
       const ideaText = ideaCmd[1]!.trim();
@@ -287,17 +381,34 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor): IntakeR
   const onCreated = (t: Task) => {
     const refs = bind(t.id);
     row = personSaid(clean, t.id, quote, { decision: "new", taskId: t.id, reason: frameReason, confidence: 1, alt: null, noteId: null }, refs);
+    if (!capabilityMatch && t.role !== "triage" && !ideaCmd) commitPersonMemory(t, textBody, actor, `row:${row.id}`);
   };
   if (ideaCmd) return { task: submitIdea(ideaCmd[1]!.trim(), opts, actor, quote, onCreated), row };
   // A bounded, self-contained ask needs one quick chat turn, not a triage turn followed by a worker.
   // Quoted, attached or browser-enabled requests still need contextual triage.
-  if (parsed.chat && !quote && !files.length && !opts.route && !opts.effort && !opts.browser) {
+  if (parsed.chat && !articleRequest && !quote && !files.length && !opts.route && !opts.effort && !opts.browser) {
     const task = submit(textBody, opts, actor, { quote, onCreated });
     announce(task);
     return { task, row };
   }
   if (configured || parsed.designated) {
     const task = submit(textBody, opts, actor, { quote, onCreated });
+    announce(task);
+    return { task, row };
+  }
+  if (articleRequest) {
+    if (!capabilityMatch) throw new Error("a capability match is required");
+    const task = submit(articleRequest.goal, {
+      ...opts,
+      route: articleRequest.route ?? "explore",
+      effort: articleRequest.effort ?? "standard",
+    }, actor, {
+      quote,
+      onCreated,
+      contract: articleRequest.contract ?? { acceptance: [], constraints: [], artifacts: [] },
+      web: articleRequest.web ?? true,
+      meta: { ...articleRequest.meta, ...resetCapabilityRequest(null, capabilityMatch), actorDevice: actor.device, actorScope: actor.scope },
+    });
     announce(task);
     return { task, row };
   }
@@ -322,7 +433,7 @@ function submitIdea(idea: string, opts: IntakeOptions, actor: Actor, quote: Quot
   });
   onCreated(task);
   ledger(task, "task.create", actor, { route: "explore", effort: "quick", idea: true });
-  remember(task.id, { key: `idea-${task.id}`, subject: "ideas", text: idea, scope: "long" });
+  commitMemory(task.id, [{ key: `idea-${task.id}`, subject: "ideas", text: idea, scope: "long", visibility: "global", area: "general" }], actor, { origin: "person", sourceRef: task.id, requireDone: false });
   const h = selectHarness({ route: "explore", effort: "quick", role: "worker" });
   store.event(task.id, null, { kind: "route", route: "explore", effort: "quick", shape: "single", harness: h?.manifest.id ?? "none", confidence: 1, reason: "an idea, not a task: a quick reaction, nothing heavy runs" });
   store.event(task.id, null, { kind: "user", text: idea, via: actor.device });
@@ -454,9 +565,12 @@ export function reframe(rowId: number, to: string, actor: Actor): IntakeResult {
   }
   ledger(target ?? store.task(from.taskId), "reframe", actor, { rowId, from: from.taskId, to });
   if (target) {
+    const resume = conversationResume(target, row.text);
     const attached = moveForTask(files, target.id, fromRoot, ownNote);
     const note = message(target.id, body, "push", actor, attached);
-    const moved = store.reframeRow(rowId, target.id, { decision: "continue", taskId: target.id, reason: "merged", confidence: 1, alt: null, noteId: note.id })!;
+    const moved = store.reframeRow(rowId, target.id, { decision: "continue", taskId: target.id, reason: "merged", confidence: 1, alt: null, noteId: note.id, resume }, attached)!;
+    store.event(target.id, null, { kind: "notice", text: `已续接「${conversationName(target)}」` });
+    conversationState(store.task(target.id) ?? target);
     return { note, row: moved };
   }
   let moved: ThreadRow | undefined;
@@ -710,7 +824,7 @@ export function answerCard(cardId: string, option: string | null, text: string |
     // retryable; the key is the card id, so a retry overwrites rather than duplicates.
     if (hasSnapshot && !snapshot) throw new Error("this card's proposal cannot be read");
     const text = proposal ? proposalText(proposal) : (sourceTask?.result ?? "").trim().slice(0, 3000);
-    if (text) remember(card.taskId, { key: `proposal-${cardId}`, text, scope: "long", subject: "self-improvement proposal" });
+    if (text) commitMemory(card.taskId, [{ key: `proposal-${cardId}`, text, scope: "long", subject: "self-improvement proposal", area: "general", origin: "person" }], actor, { origin: "person", sourceRef: card.taskId });
   }
   const answer = { option: opt?.id ?? null, text: text?.trim() || null, device: actor.device };
   let proposalTask: Task | null = null;
@@ -799,6 +913,41 @@ export function answerCard(cardId: string, option: string | null, text: string |
         }
         break;
       }
+      if (card.data?.triageLocate === "1") {
+        const task = need(taskId);
+        let pending: { plan: Parameters<typeof dispatchTriagePlan>[1]; latestAsk?: string; candidates?: string[] } | null = null;
+        try {
+          pending = task.meta.pendingTriagePlan ? JSON.parse(task.meta.pendingTriagePlan) : null;
+        } catch {
+          pending = null;
+        }
+        const nextMeta = { ...task.meta };
+        delete nextMeta.triageLocating;
+        delete nextMeta.pendingTriagePlan;
+        if (opt?.id === "new") {
+          if (!pending?.plan) settle(taskId, "failed", "conversation choice had no pending plan", { meta: nextMeta });
+          else {
+            const personRowId = task.meta.personRowId ? Number(task.meta.personRowId) : null;
+            const person = personRowId ? store.threadRow(personRowId) : null;
+            if (person && task.meta.memoryNotice) commitPersonMemory({ ...task, meta: nextMeta }, person.text, actor, `row:${person.id}`);
+            dispatchTriagePlan({ ...task, meta: nextMeta }, pending.plan, "new conversation chosen by person", actor, { origin: "work", latestAsk: pending.latestAsk ?? task.goal, note: task.meta.memoryNotice });
+          }
+        } else if (opt?.id?.startsWith("use:")) {
+          const targetId = opt.id.slice(4);
+          const target = pending?.candidates?.includes(targetId) ? conversationOf(targetId) : null;
+          if (!pending?.plan || !target || target.status === "cancelled" || target.meta.mergedInto) {
+            settle(taskId, "failed", "the selected conversation is no longer available", { meta: nextMeta });
+          } else {
+            const personRowId = task.meta.personRowId ? Number(task.meta.personRowId) : null;
+            const person = personRowId ? store.threadRow(personRowId) : null;
+            if (person && task.meta.memoryNotice) commitPersonMemory(target, person.text, actor, `row:${person.id}`);
+            attachTriageToTarget(task, target, pending.plan, actor, { personRowId, latestAsk: pending.latestAsk ?? task.goal, notice: task.meta.memoryNotice || null });
+          }
+        } else {
+          settle(taskId, "cancelled", text ? `cancelled by you: ${text}` : "cancelled at conversation selection", { meta: nextMeta });
+        }
+        break;
+      }
       if (card.data?.triageConfirm === "1") {
         const task = need(taskId);
         if (opt?.id === "approve") {
@@ -808,7 +957,6 @@ export function answerCard(cardId: string, option: string | null, text: string |
             origin?: "work" | "continue";
             latestAsk?: string;
             libraryReply?: string | null;
-            memory?: Parameters<typeof rememberAccepted>[1]["remember"];
           } | null = null;
           try {
             pending = task.meta.pendingTriagePlan ? JSON.parse(task.meta.pendingTriagePlan) : null;
@@ -818,7 +966,6 @@ export function answerCard(cardId: string, option: string | null, text: string |
           if (!pending?.plan) {
             settle(taskId, "failed", "approved confirmation card had no pending dispatch plan");
           } else {
-            for (const m of pending.memory ?? []) remember(taskId, m);
             dispatchTriagePlan(task, pending.plan, pending.reason || "approved by person", actor, {
               origin: pending.origin,
               latestAsk: pending.latestAsk,

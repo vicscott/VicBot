@@ -7,6 +7,8 @@ import { FINAL, type AttachmentRef, type Card, type Frame, type Quote, type Task
 import { stepOf } from "../progress";
 import { humanizeSourcePaths } from "../references";
 import { told } from "../wake/memory";
+import { conversationState, recordConversationState } from "../conversation-state";
+import { articleConversationLanguage, renderArticleBrief } from "../article-brief";
 import { parseProposal, proposalData, proposalText } from "./proposal";
 import { stripVerdict } from "./verdict";
 
@@ -19,7 +21,9 @@ function write(row: Omit<ThreadRow, "id" | "ts">): ThreadRow {
 }
 
 export function personSaid(text: string, taskId: string | null, quote: Quote | null = null, frame: Frame | null = null, attachments: AttachmentRef[] | null = null): ThreadRow {
-  return write({ author: "person", kind: "say", text, taskId, cardId: null, pointer: taskId ? `task:${taskId}` : null, delivery: "sent", quote, frame, attachments });
+  const row = write({ author: "person", kind: "say", text, taskId, cardId: null, pointer: taskId ? `task:${taskId}` : null, delivery: "sent", quote, frame, attachments });
+  const task = taskId ? db().task(taskId) : null;
+  return row;
 }
 
 /** The text a worker sees for a message that quotes another one. */
@@ -31,6 +35,9 @@ export function withQuote(text: string, quote: Quote | null): string {
 
 export function started(task: Task, harness: string): ThreadRow | null {
   if (!task.route) return null;
+  const { capabilityForTask } = require("../capabilities/registry") as typeof import("../capabilities/registry");
+  const start = capabilityForTask(task)?.start?.(task, harness);
+  if (start) return hostSay(start, task.id, "status");
   return hostSay(`Started #${task.id}: ${task.route} · ${task.effort}${task.shape !== "single" ? ` · ${task.shape}` : ""} → ${harness}. I'll report when it's done.`, task.id, "status");
 }
 
@@ -38,6 +45,9 @@ export function started(task: Task, harness: string): ThreadRow | null {
 export function taskStatus(task: Task): string {
   const kids = db().children(task.id);
   const last = lastStep(task.id);
+  const { capabilityForTask } = require("../capabilities/registry") as typeof import("../capabilities/registry");
+  const status = capabilityForTask(task)?.status?.(task);
+  if (status) return status;
   const lines = [`#${task.id} is ${task.status.replace(/_/g, " ")}${task.harness ? ` on ${task.harness}` : ""}${task.statusReason ? ` (${task.statusReason})` : ""}.`];
   if (last) lines.push(`Last step: ${last}`);
   lines.push(`Used ${task.used.toolCalls}/${task.budget.toolCalls} tool calls, ${task.used.minutes.toFixed(1)}/${task.budget.minutes} min.`);
@@ -169,6 +179,27 @@ export function report(task: Task): void {
   if (!FINAL.includes(task.status) || task.status === "cancelled") return;
   const line = `#${task.id} ${task.title}`;
   if (task.parentId) return void hostQuiet(`${line}: ${task.status}`, task.id);
+  const { capabilityForTask } = require("../capabilities/registry") as typeof import("../capabilities/registry");
+  const capabilityReport = capabilityForTask(task)?.report?.(task);
+  if (capabilityReport !== null && capabilityReport !== undefined) {
+    const row = hostSay(capabilityReport, task.id, "report");
+    return void queueWatchReport(task, row);
+  }
+  if (task.meta.articleReading === "1" || task.meta.articleUnderstanding) {
+    const language = articleConversationLanguage(task);
+    const sourceId = task.meta.articleSourceId ?? task.meta.articleUnderstanding;
+    const source = sourceId ? db().savedSource(sourceId) : null;
+    if (task.status === "done") {
+      const brief = task.meta.articleDelivery === "save"
+        ? (task.result || (language === "zh" ? "已收藏并结构化保存。" : "Saved with its structured reading."))
+        : (source?.articleUnderstanding?.briefText ?? (source ? renderArticleBrief(source, language) : task.result) ?? "");
+      const row = hostSay(brief, task.id, "report");
+      return void queueWatchReport(task, row);
+    }
+    const why = task.statusReason || (language === "zh" ? "阅读任务未完成；原始日志保留了具体原因。" : "The reading task did not finish; see the raw log for the reason.");
+    const row = hostSay(`${task.status === "blocked" ? (language === "zh" ? "已暂停" : "Blocked") : (language === "zh" ? "未完成" : "Not finished")}: ${line}\n${why}`, task.id, "report");
+    return void queueWatchReport(task, row);
+  }
   if (task.status === "done" && task.meta.kind === "self-review") {
     const proposal = parseProposal(task.result);
     // The review's own link is authoritative; the uncapped lookup covers a legacy review that had

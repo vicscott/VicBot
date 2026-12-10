@@ -227,7 +227,7 @@ function releaseUpload(): void {
 }
 
 /** Extract in a separate Bun process: a corrupt or hostile PDF can be killed without the daemon. */
-async function extractPdf(path: string): Promise<{ pages: number | null; text: string; truncated: boolean }> {
+export async function extractPdf(path: string): Promise<{ pages: number | null; text: string; truncated: boolean }> {
   const command = COMPILED
     ? [process.execPath, "__extract-pdf", path, String(ATTACHMENTS.maxPdfPages), String(ATTACHMENTS.maxTextChars)]
     : [process.execPath, join(ROOT, "src", "attachments-pdf.ts"), path, String(ATTACHMENTS.maxPdfPages), String(ATTACHMENTS.maxTextChars)];

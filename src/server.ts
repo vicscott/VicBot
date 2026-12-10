@@ -5,24 +5,30 @@ import index from "../ui/index.html";
 import { allowedHosts, authenticate, createPairCode, redeemPairCode, revokeDevice } from "./auth";
 import { pairingOffer } from "./pairing";
 import { ATTACHMENTS, AttachmentError, blobPath, previewAttachments, removeAttachment, searchAttachments, startupAttachments, taskAttachments, unclaimedView, uploadAttachment } from "./attachments";
-import { SearchError, searchView, threadContext } from "./search";
+import { SearchError, searchView, threadContext, threadPage } from "./search";
 import { logTail, systemView, SystemLogError } from "./system";
 import { browserView, closeBrowsers, grantFor, runBrowserAction, setTaskBrowser, BrowserError } from "./browser";
 import { bus, deferBus } from "./bus";
 import { BOUNDS, dailyCapUsd, HOST, LIMITS, PORT, ROUTE_THRESHOLD, SNAPSHOT, VERSION } from "./config";
 import { acquireLock } from "./daemon/lock";
-import { installLifecycle, restartDaemon, shutdownSignal, stopping } from "./daemon/lifecycle";
+import { watchDaemonControl } from "./daemon/control";
+import { RELAY_HEADER, relayConfig, startRelay, startReverseTunnel } from "./daemon/relay";
+import { directConnectionInfo, loginDirect, setDirectLogin } from "./direct-login";
+import { installLifecycle, restartDaemon, shutdown, shutdownSignal, stopping } from "./daemon/lifecycle";
 import { analyzeFrame, conversationOf } from "./engine/frame";
+import { conversationName } from "./conversation-name";
+import { controlMemory, correctMemory, memoryRevisions, reviewMemoryCandidate } from "./memory-commit";
 import { openCard, withQuote } from "./engine/host";
 import { citationsFor } from "./citations";
 import { addDecision, decideManual, decisionsView, dismissManual, moveDecision, setDecisionImportant } from "./engine/decisions";
 import { annotateSaved, checkSource, exportLibrary, libraryView, removeSource, saveSource, updateSource } from "./library";
 import { lookupPapers, parseLookupQuery } from "./lookup";
 import { wechatInbox } from "./wechat-intake";
+import { articleDetail, understandArticle } from "./article-view";
 import { wechatConfigured } from "./wechat-config";
 import { startWechat } from "./wechat";
-import { wecomKfConfigured } from "./wecom-kf-config";
-import { startWecomKf } from "./wecom-kf";
+import { safeWecomError, wecomKfConfig, wecomKfConfigured } from "./wecom-kf-config";
+import { activeWecomKfConfig, offerWecomKfPairing, startWecomKf, unbindWecomKf, wecomKfBinding } from "./wecom-kf";
 import { startWeixinBot } from "./weixin-bot";
 import { weixinBotConfigured } from "./weixin-bot-config";
 import { TRANSCRIPTION, TranscriptionError, transcribeRequest, transcriptionConfig } from "./transcribe";
@@ -56,7 +62,8 @@ import { runKeeper } from "./wake/keeper";
 import { deferWake } from "./wake/kick";
 import { deferMemoryEffects, ensureMemory, instructionsBody, memorySearchView, memoryView, runPendingMemoryEffects, setInstructions } from "./wake/memory";
 import { startTimers } from "./wake/timers";
-import { harnessSettings, setDisabled, setHarnessPreference, validHarnessId, type HarnessSettings } from "./harness/state";
+import { harnessSettings, setDisabled, setHarnessPreference, setHarnessRolePreference, validHarnessId, type HarnessSettings } from "./harness/state";
+import type { ServeRole } from "./harness/types";
 import { submitFeedback } from "./feedback";
 import { applyUpdate, blockedReason, checkForUpdate, lastUpdateStatus, offerUpdate, scheduleStartupUpdateCheck, setRestart, updateCheckEnabled } from "./update";
 import { buildTelemetryReport, setTelemetry, shouldAskTelemetry, telemetryStatus } from "./telemetry";
@@ -573,6 +580,7 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
         context,
         fresh: b.fresh === true,
         configured: !!(pinnedRoute || pinnedEffort),
+        preview: true,
       });
       result = {
         ...decided,
@@ -583,13 +591,14 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
         triage,
         harness,
         frame: analysis.decision,
-        related: analysis.related.map(({ task, touched, score, reason }) => ({
-          id: task.id,
-          title: task.title,
-          status: task.status,
-          touched,
-          score: Math.round(score * 100) / 100,
-          reason,
+        related: analysis.related.map((item) => ({
+          id: item.task.id,
+          title: conversationName(item.task),
+          status: item.task.status,
+          touched: item.touched,
+          score: Math.round(item.score * 100) / 100,
+          reason: item.reason,
+          hint: "hint" in item ? item.hint : undefined,
         })),
         packs: previewPacks(goal),
         attachments: attachments ? previewAttachments(attachments, actor) : null,
@@ -699,6 +708,28 @@ export function routes(): Record<string, unknown> {
     /** The client contract. Open because it contains only route shapes, never conversation data. */
     "/v1/openapi.json": api(() => openApiDocument(routes()), { open: true }),
     "/v1/system": api(() => systemView()),
+    "/v1/wecom-kf/pair": {
+      GET: api(() => {
+        const cfg = activeWecomKfConfig();
+        return cfg ? wecomKfBinding(cfg) : { enabled: false, bound: false, expiresAt: null };
+      }, { scope: "full" }),
+      POST: api(async () => {
+        const cfg = activeWecomKfConfig();
+        if (!cfg?.pairAccount) throw new HttpError(503, "请先配置 VicBot 的微信客服账号。");
+        try {
+          const offer = await offerWecomKfPairing(cfg);
+          const QRCode = (await import("qrcode")).default;
+          return { ...offer, qrDataUrl: await QRCode.toDataURL(offer.url, { width: 256, margin: 3 }) };
+        } catch (error) {
+          throw new HttpError(502, safeWecomError(cfg, error));
+        }
+      }, { scope: "full" }),
+      DELETE: api(() => {
+        const cfg = activeWecomKfConfig();
+        if (cfg) unbindWecomKf(cfg);
+        return { bound: false };
+      }, { scope: "full" }),
+    },
     // The event log names task ids and failure reasons; only a full-scope device may read it.
     "/v1/system/logs": api((req) => logTail(new URL(req.url).searchParams.get("limit")), { scope: "full" }),
     /**
@@ -727,9 +758,29 @@ export function routes(): Record<string, unknown> {
           if (id !== null && !validHarnessId(id)) throw new Error("invalid harness id");
           try {
             const state = setHarnessPreference(route, effort, id);
-            return { disabled: state.disabled, preferred: state.preferred };
+            return harnessSettings(state);
           } catch (err) {
             throw new HttpError(500, `could not update harness settings: ${(err as Error).message}`);
+          }
+        },
+        { scope: "full" },
+      ),
+    },
+    "/v1/harness/roles": {
+      GET: api(() => harnessSettingsView()),
+      PUT: api(
+        async (req) => {
+          const b = await body(req);
+          const role = opt<ServeRole>(b.role, ["worker", "chair", "verify", "tune"], "role");
+          if (!role) throw new HttpError(400, "missing or invalid role");
+          if (!Object.hasOwn(b, "id")) throw new Error("missing id");
+          const id = b.id === null ? null : str(b.id, "id");
+          if (id !== null && !validHarnessId(id)) throw new Error("invalid harness id");
+          try {
+            const state = setHarnessRolePreference(role, id);
+            return harnessSettings(state);
+          } catch (err) {
+            throw new HttpError(500, `could not update harness role settings: ${(err as Error).message}`);
           }
         },
         { scope: "full" },
@@ -771,6 +822,7 @@ export function routes(): Record<string, unknown> {
     },
     "/v1/stream": markRoute(stream, "paired"),
     "/v1/thread": api((req) => db().thread(Number(new URL(req.url).searchParams.get("after") ?? 0) || 0, 300)),
+    "/v1/thread/page": api((req) => threadPage(new URL(req.url).searchParams)),
     /**
      * Local search over conversations and messages, plus a bounded window around one message.
      * Both are read-only and open to paired devices; nothing leaves the host.
@@ -938,6 +990,13 @@ export function routes(): Record<string, unknown> {
               venue: b.venue,
               doi: b.doi,
               metadataSource: b.metadataSource,
+              articleMetadata: b.articleMetadata,
+              articlePaper: b.articlePaper,
+              articleEvidence: b.articleEvidence,
+              articleContentPath: b.articleContentPath,
+              articleRecovery: b.articleRecovery,
+              articleUnderstanding: b.articleUnderstanding,
+              understandingTaskId: b.understandingTaskId,
             },
             actor,
           );
@@ -983,13 +1042,19 @@ export function routes(): Record<string, unknown> {
               // Paper intake is itself the explicit request to resolve this identifier. The copy is
               // saved either way; a catalog failure only leaves the identifier row without metadata.
               allowCatalog: true,
+              allowRecovery: actor.scope === "full",
               brief: b.brief !== false,
             },
             actor,
             { readArticle: b.read === true },
           );
           const { blocks: _blocks, ...rest } = result;
-          return rest;
+          return {
+            ...rest,
+            article: rest.article
+              ? (({ html: _html, text: _text, record: _record, ...view }) => view)(rest.article)
+              : null,
+          };
         },
         { scope: "standard" },
       ),
@@ -1029,6 +1094,19 @@ export function routes(): Record<string, unknown> {
       POST: api(
         (req, actor) => checkSource(savedSourceId(req.params.id!), actor),
         { scope: "full" },
+      ),
+    },
+    "/v1/library/:id/article": {
+      GET: api((req) => articleDetail(savedSourceId(req.params.id!))),
+    },
+    "/v1/library/:id/article/understand": {
+      POST: api(
+        async (req, actor) => {
+          const id = savedSourceId(req.params.id!);
+          const b = await body(req);
+          return understandArticle(id, actor, opt<Effort>(b.effort, EFFORTS, "effort"), b.force === true);
+        },
+        { scope: "standard" },
       ),
     },
     /**
@@ -1121,12 +1199,54 @@ export function routes(): Record<string, unknown> {
     },
     "/v1/templates": api(() => db().templates()),
     "/v1/profile": api(() => ({ text: instructionsBody() })),
-    /** Long-term memory is read-only through the API; accepted answers are the only writers. */
+    /** Note files stay authoritative; the host alone commits model and plugin candidates. */
     "/v1/memory": api(() => memoryView()),
     "/v1/memory/search": api((req) => {
       const q = new URL(req.url).searchParams.get("q") ?? "";
       if (!q.trim()) throw new HttpError(400, "q is required");
       return memorySearchView(q, 5);
+    }),
+    "/v1/memory/inbox/:id": {
+      POST: api(async (req, actor) => {
+        const id = str(req.params.id, "id");
+        if (!/^mc_[0-9a-f]{32}$/.test(id)) throw new HttpError(400, "invalid memory suggestion id");
+        const b = await body(req);
+        const action = opt(b.action, ["accept", "reject"] as const, "action");
+        if (!action) throw new HttpError(400, "action is required");
+        reviewMemoryCandidate(id, {
+          action, text: b.text === undefined ? undefined : str(b.text, "text"),
+          area: opt(b.area, ["research", "life", "general"] as const, "area"),
+          visibility: opt(b.visibility, ["project", "global"] as const, "visibility"),
+        }, actor);
+        return memoryView();
+      }, { scope: "standard" }),
+    },
+    "/v1/memory/:id/correct": {
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        const id = str(req.params.id, "id");
+        if (!/^[a-z0-9_-]+$/i.test(id)) throw new HttpError(400, "invalid memory id");
+        correctMemory(id, str(b.text, "text"), actor);
+        return memoryView();
+      }, { scope: "standard" }),
+    },
+    "/v1/memory/:id/control": {
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        const id = str(req.params.id, "id");
+        if (!/^[a-z0-9_-]+$/i.test(id)) throw new HttpError(400, "invalid memory id");
+        controlMemory(id, {
+          recall: typeof b.recall === "boolean" ? b.recall : undefined,
+          visibility: b.visibility === "global" || b.visibility === "project" ? b.visibility : undefined,
+          area: b.area === "research" || b.area === "life" || b.area === "general" ? b.area : undefined,
+        }, actor);
+        return memoryView();
+      }, { scope: "standard" }),
+    },
+    "/v1/memory/:id/revisions": api((req) => {
+      const id = str(req.params.id, "id");
+      if (!/^[a-z0-9_-]+$/i.test(id)) throw new HttpError(400, "invalid memory id");
+      return { revisions: memoryRevisions(id) };
     }),
     /** Standing research. Read-only is open to paired devices; changing a watch needs full scope. */
     "/v1/watches": {
@@ -1206,6 +1326,20 @@ export function routes(): Record<string, unknown> {
         { open: true },
       ),
     },
+    "/v1/devices/direct": {
+      GET: api(() => directConnectionInfo(), { scope: "full" }),
+      POST: api(async (req) => {
+        const input = await body(req);
+        return setDirectLogin(str(input.username, "username"), str(input.password, "password"));
+      }, { scope: "full" }),
+    },
+    "/v1/devices/login": {
+      POST: api(async (req) => {
+        if (req.headers.has(RELAY_HEADER)) throw new HttpError(404, "Use a Relay pairing link.");
+        const input = await body(req);
+        return loginDirect(str(input.username, "username"), str(input.password, "password"), typeof input.name === "string" ? input.name : "phone");
+      }, { open: true }),
+    },
     "/v1/devices/:id/revoke": { POST: api((req, actor) => revokeDevice(req.params.id!, actor), { scope: "full" }) },
   };
 }
@@ -1252,6 +1386,8 @@ export async function serve() {
   // Refuse a bad guard value instead of starting without the limit the operator asked for.
   const cap = dailyCapUsd();
   if (cap.problem) throw new Error(cap.problem);
+  const relaySettings = relayConfig();
+  const wecomSettings = wecomKfConfig();
   // Ownership first: a second daemon must not recover, mutate, or claim anything.
   const lock = await acquireLockWaiting();
   logEvent("info", "daemon.starting", { version: VERSION, port: PORT });
@@ -1260,12 +1396,21 @@ export async function serve() {
   let telegram: { stop(): void } | null = null;
   let wechat: { stop(): void } | null = null;
   let wecomKf: { stop(): void } | null = null;
+  let wecomTunnel: { stop(): void } | null = null;
   let weixinBot: { stop(): void } | null = null;
+  let relay: { stop(): void } | null = null;
   let stopUpdateCheck: (() => void) | null = null;
   // Handlers go in before the first await: harness probes are third-party commands and can hang, and a
   // stop during startup must still release the lock and exit 0.
-  installLifecycle({ server: { stop: (force) => server?.stop(force) }, lock, services: [() => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), () => wechat?.stop(), () => wecomKf?.stop(), () => weixinBot?.stop(), () => closeBrowsers()] });
+  let closeControl: (() => void) | undefined;
+  const lifecycle = {
+    server: { stop: (force?: boolean) => server?.stop(force) },
+    lock: { path: lock.path, release: () => { try { closeControl?.(); } finally { lock.release(); } } },
+    services: [() => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), () => wechat?.stop(), () => wecomTunnel?.stop(), () => wecomKf?.stop(), () => weixinBot?.stop(), () => relay?.stop(), () => closeBrowsers()],
+  };
+  installLifecycle(lifecycle);
   try {
+    closeControl = watchDaemonControl(() => void shutdown("vicbot stop", lifecycle));
     ensureMemory();
     // Repair memory writes that committed with an accepted message but were never materialized.
     // This runs before the worker starts, so no task can race the files it is about to read. A
@@ -1306,11 +1451,19 @@ export async function serve() {
     startWorker();
     startTimers();
     startHarnessWatch();
+    relay = startRelay(relaySettings);
     askTelemetry();
     setRestart(restartDaemon);
     telegram = startTelegram();
     wechat = startWechat();
     wecomKf = startWecomKf();
+    if (wecomKf && wecomSettings?.relayPort) {
+      if (relaySettings && wecomSettings.relayPort !== relaySettings.port) {
+        wecomTunnel = startReverseTunnel(relaySettings.target, wecomSettings.relayPort, wecomSettings.callbackHost, wecomSettings.callbackPort, "wecom-kf");
+      } else {
+        console.warn("WeCom KF: the callback tunnel needs VICBOT_RELAY_SSH and a dedicated remote port.");
+      }
+    }
     weixinBot = startWeixinBot();
     stopUpdateCheck = scheduleStartupUpdateCheck();
     console.log(`VicBot ${VERSION} on ${server.url}`);
@@ -1321,7 +1474,7 @@ export async function serve() {
     return server;
   } catch (err) {
     logEvent("error", "daemon.start_failed", { error: err instanceof Error ? err.message : String(err) });
-    lock.release();
+    lifecycle.lock.release();
     if (addrInUse(err)) {
       const e = new Error(`port ${PORT} is already in use`) as Error & { exitCode: number };
       e.exitCode = 2;

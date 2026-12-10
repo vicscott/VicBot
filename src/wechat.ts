@@ -8,6 +8,7 @@ import { oneLine } from "./urls";
 import { safeWechatError, wechatConfig, wechatProblem, type WechatConfig } from "./wechat-config";
 import { decodeHtml, type WechatArticle } from "./wechat-article";
 import { wechatInbox, type WechatIntakeResult } from "./wechat-intake";
+import { articleReportLines } from "./article-report";
 
 /**
  * WeChat Official Account bridge: one opt-in callback listener, no main-daemon exposure.
@@ -27,8 +28,8 @@ const MAX_SKEW_SEC = 300;
 
 export const WECHAT_HELP = `VicBot paper inbox
 Send a paper link (DOI, arXiv or publisher URL), or forward a WeChat article card.
-/read <article link> fetches a WeChat article page and looks for a paper link.
-/paper save <link> saves and recalls without starting a briefing.
+/read <article link> fetches a WeChat article page, extracts metadata/evidence and starts article understanding.
+/paper save <link> saves and recalls without starting a briefing or content understanding.
 /id shows your OpenID.
 Only allowlisted WeChat users are served. Open VicBot for the full record and briefing.`;
 
@@ -38,7 +39,7 @@ Send a message to start or continue a conversation.
 /status shows current work.
 /paper <post> saves a paper and starts a briefing.
 /paper save <post> saves without a briefing.
-/read <WeChat article link> opts into fetching that article.
+/read <WeChat article link> opts into fetching that article and understanding its evidence.
 /id shows your OpenID.
 /help shows this text.
 
@@ -340,9 +341,10 @@ function formatIntake(r: WechatIntakeResult, canSend: boolean): string {
   if (r.article) {
     lines.push(`WeChat article: ${r.article.url}`);
     if (!r.article.fetched) lines.push(`Article read: ${r.article.note ?? "could not read the article"}`);
-    if (!r.paperFound) lines.push("No paper link found in the article; the article was saved without a briefing.");
+    lines.push(...articleReportLines(r.item));
+    if (!r.paperFound) lines.push("No paper link was selected; the article metadata and available evidence were saved.");
   } else if (!r.paperFound) {
-    lines.push("Article page not read; the link was saved without a briefing. Send /read <link> to fetch it.");
+    lines.push("Article page not read; the card was saved. Send /read <link> to extract its content.");
   }
   if (r.lookupNote) lines.push(`Note: ${r.lookupNote}`);
   if (r.matches.length) {
@@ -358,6 +360,7 @@ function formatIntake(r: WechatIntakeResult, canSend: boolean): string {
       "",
       `Briefing #${r.task.id} started. The report will be in VicBot${canSend ? "; I'll also send it here when the account allows." : "."}`,
     );
+  if (r.understandingTask) lines.push("", `Article understanding #${r.understandingTask.id} started (${r.understandingTask.status}).`);
   return clipUtf8(lines.join("\n"));
 }
 
@@ -514,6 +517,7 @@ async function handleMessage(msg: WechatMessage, cfg: WechatConfig, state: Wecha
         if (r.task) {
           bindWechatConversation(state, r.task, msg.from);
         }
+        if (r.understandingTask) bindWechatConversation(state, r.understandingTask, msg.from);
         reply = formatIntake(r, !!deps.send);
       } else {
         const before = db().thread(0, 1).at(-1)?.id ?? 0;

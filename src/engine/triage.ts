@@ -19,8 +19,10 @@ import {
 } from "../types";
 import { normalizeUrl } from "../urls";
 import { isWechatArticleUrl } from "../wechat-article";
+import { conversationState, conversationStateText } from "../conversation-state";
+import { conversationName } from "../conversation-name";
 import { estimateWorkload, requestsDiscussion } from "../router";
-import { analyzeFrame, candidates as frameCandidates, conversationOf, framingTerms } from "./frame";
+import { analyzeFrame, candidates as frameCandidates, conversationOf, conversationStateMatches, framingTerms } from "./frame";
 import { parseRoutingKeywords } from "./lexicon";
 import { CUSTOM_CWD_META, findWorkspaceMatches, strongIdentifiers, taskWorkspaceFiles } from "./workspace-index";
 
@@ -86,6 +88,11 @@ export function normalizeTriage(raw: unknown): TriageDecision | undefined {
   } else if (t.frameTarget === null) {
     out.frameTarget = null;
   }
+  if (t.locate === true) out.locate = true;
+  if (Array.isArray(t.frameCandidates)) {
+    const ids = [...new Set(t.frameCandidates.filter((id): id is string => typeof id === "string" && TASK_ID.test(id)))].slice(0, 3);
+    if (ids.length) out.frameCandidates = ids;
+  }
   const lib = parseLibraryAction(t.library);
   if (lib) out.library = lib;
   if (typeof t.confirm === "string" && t.confirm.trim()) out.confirm = clip(t.confirm, 400);
@@ -99,9 +106,35 @@ export interface TriageCandidate {
   route: string;
   touchedAgo: string;
   summary: string;
+  match?: { zh: string; en: string };
+  displayName?: string;
+  state?: string;
   cwd?: string;
   files?: string[];
   keywords?: string[];
+}
+
+/** Rebuild the exact offered choices without running a new search. */
+export function pinnedTriageCandidates(task: Task): TriageCandidate[] {
+  let ids: string[] = [];
+  try {
+    const raw = JSON.parse(task.meta.triageCandidates ?? "[]") as unknown;
+    if (Array.isArray(raw)) ids = raw.filter((id): id is string => typeof id === "string");
+  } catch {
+    return [];
+  }
+  let views: TriageCandidate[] = [];
+  try {
+    const raw = JSON.parse(task.meta.triageCandidateViews ?? "[]") as unknown;
+    if (Array.isArray(raw)) views = raw.filter((item): item is TriageCandidate => !!item && typeof item === "object" && typeof (item as TriageCandidate).id === "string" && typeof (item as TriageCandidate).title === "string");
+  } catch {}
+  const byId = new Map(views.map((item) => [item.id, item]));
+  return ids.flatMap((id) => {
+    const task = conversationOf(id);
+    if (!task || task.status === "cancelled" || task.meta.mergedInto) return [];
+    const saved = byId.get(id);
+    return [{ ...(saved ?? { id: task.id, title: clip(task.title, 100), status: task.status, route: task.route ?? "explore", touchedAgo: "", summary: clip(task.goal, 220) }), displayName: conversationName(task) }];
+  });
 }
 
 /**
@@ -113,19 +146,19 @@ export function collectTriageCandidates(text: string, excludeId?: string, now = 
   if (!pool.length) return [];
   const poolById = new Map(pool.map((c) => [c.task.id, c]));
   const analysis = analyzeFrame({ text, now }, pool);
-  const picked: { task: Task; touched: number }[] = [];
+  const picked: { task: Task; touched: number; match: NonNullable<TriageCandidate["match"]> }[] = [];
   const seen = new Set<string>();
-  const add = (task: Task, touched: number) => {
+  const add = (task: Task, touched: number, match: NonNullable<TriageCandidate["match"]>) => {
     if (picked.length >= TRIAGE_MAX_CANDIDATES || seen.has(task.id) || task.id === excludeId) return;
     if (task.status === "cancelled" || task.meta.mergedInto) return;
     seen.add(task.id);
-    picked.push({ task, touched });
+    picked.push({ task, touched, match });
   };
 
   // 1. Exact workspace filename matches (e.g. "bedkit.py", "nextflow.config") always surface first.
   for (const match of findWorkspaceMatches(text, excludeId, now)) {
     const existing = poolById.get(match.task.id);
-    add(match.task, existing?.touched ?? match.task.updatedAt);
+    add(match.task, existing?.touched ?? match.task.updatedAt, { zh: "提到了这段会话的项目文件", en: "Mentions a file from this conversation" });
   }
 
   // 2. Strong identifier or single distinctive-term overlap (handles single tool/file/project anchors
@@ -158,16 +191,21 @@ export function collectTriageCandidates(text: string, excludeId?: string, now = 
     })
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score || b.c.touched - a.c.touched);
-  for (const item of idScored) add(item.c.task, item.c.touched);
+  for (const item of idScored) add(item.c.task, item.c.touched, { zh: "与本条消息有共同的名称或主题", en: "Shares a name or topic with this message" });
 
   // 3. Standard lexical/learned framing matches.
-  for (const rel of analysis.related) add(rel.task, rel.touched);
+  for (const rel of analysis.related) add(rel.task, rel.touched, { zh: "与近期讨论相关", en: "Related to a recent discussion" });
+  if (picked.length < TRIAGE_MAX_CANDIDATES) {
+    for (const item of conversationStateMatches(text, TRIAGE_MAX_CANDIDATES)) {
+      add(item.task, item.task.updatedAt, { zh: item.reason, en: "Matches the saved goal or recent requests" });
+    }
+  }
 
   // 4. Recency fill so up to 12 interleaved active topics remain visible to triage.
   const byRecent = [...pool].sort((a, b) => b.touched - a.touched);
-  for (const item of byRecent) add(item.task, item.touched);
+  for (const item of byRecent) add(item.task, item.touched, { zh: "近期讨论过，主题仍待确认", en: "Discussed recently, topic match uncertain" });
 
-  return picked.map(({ task, touched }) => {
+  return picked.map(({ task, touched, match }) => {
     const files = taskWorkspaceFiles(task).slice(0, 6);
     const keywords = parseRoutingKeywords(task.meta).slice(0, 6);
     const showCwd = task.meta[CUSTOM_CWD_META] === "1" || (task.route === "build" && files.length > 0);
@@ -177,7 +215,13 @@ export function collectTriageCandidates(text: string, excludeId?: string, now = 
       status: task.status,
       route: task.route ?? "explore",
       touchedAgo: ago(now - touched),
-      summary: task.result ? clip(task.result, 120) : "",
+      summary: clip([task.goal, task.result ?? ""].filter(Boolean).join(" · "), 220),
+      match,
+      displayName: conversationName(task),
+      state: (() => {
+        const saved = conversationState(task);
+        return clip(conversationStateText(saved), 1200);
+      })(),
       ...(showCwd ? { cwd: task.cwd } : {}),
       ...(files.length ? { files } : {}),
       ...(keywords.length ? { keywords } : {}),
@@ -200,7 +244,8 @@ export function buildTriageContextText(task: Task, candidates: readonly TriageCa
           : "";
       const kw = c.keywords?.length ? ` · tags: ${c.keywords.join(", ")}` : "";
       const tail = c.summary ? ` — last: ${c.summary}` : "";
-      lines.push(`- ${c.id} [${c.status}, ${c.route}, ${c.touchedAgo}] ${c.title}${ws}${kw}${tail}`);
+      const state = c.state ? `\n  state: ${c.state}` : "";
+      lines.push(`- ${c.id} [${c.status}, ${c.route}, ${c.touchedAgo}] ${c.title}${ws}${kw}${tail}${state}`);
     }
   } else {
     lines.push("", "Candidate conversations: none (this will start a new conversation).");

@@ -29,11 +29,27 @@ still refuse to run together.
 
 ## Single-file build
 
-`bun run build` produces one executable at `dist/vic` (Bun adds `.exe` on Windows). Build on the
+`bun run build` produces one executable at `dist/vicbot` (Bun adds `.exe` on Windows). Build on the
 target platform; Bun does not cross-compile here. The binary embeds the web shell, templates,
 first-party harness manifests and bundled domain packs, so it does not need the checkout. User
 plugins are still read from `$VICBOT_HOME/harness`, and all data, captures and logs stay under
 `$VICBOT_HOME`.
+
+Put the executable on your `PATH` to use these commands from any terminal.
+
+```sh
+vicbot start
+vicbot status
+vicbot stop
+vicbot help
+```
+
+`start` waits for the daemon to become healthy and sends its console output to
+`$VICBOT_HOME/logs/daemon-console.log`. `stop` drains the daemon that owns the selected
+data directory. Use `vicbot serve` to keep it in the foreground. Package installs also
+provide the `vic` alias.
+To give `start` persistent settings, put `VICBOT_*` assignments in
+`$VICBOT_HOME/daemon.env`. Environment variables set in your shell take precedence.
 
 A compiled binary runs snapshot capture, rescan, folder scan and blob verification in a child process
 instead of a worker thread, because Bun does not embed a worker's relative imports. PDF extraction and

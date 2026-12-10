@@ -93,6 +93,7 @@ const vbs = [
   "",
 ].join("\r\n");
 writeFileSync(join(STAGE_DIR, "VicBot.vbs"), vbs);
+writeFileSync(join(STAGE_DIR, "vicbot.cmd"), '@echo off\r\n"%~dp0vic.exe" %*\r\n');
 
 // 4. Console helper batch file (for logs or running `vic pair`).
 const bat = [
@@ -126,6 +127,7 @@ writeFileSync(
     "快速启动：",
     "1. 双击 VicBot.vbs（静默在后台启动服务并打开浏览器页面 http://127.0.0.1:7420）。",
     "2. 或双击 VicBot-Console.bat 查看实时运行日志。",
+    "   在安装目录的命令提示符可运行 vicbot start、status、stop、help。",
     "3. 手机连接此电脑：双击 VicBot-Pair.bat 获取配对码，并在手机 App 的「主机连接」中输入电脑局域网 IP:7420 与配对码。",
     "   （如需局域网访问，请在命令行设置 VICBOT_HOST=0.0.0.0 和 VICBOT_ALLOW_PUBLIC=1 后运行 vic.exe serve）",
     "",

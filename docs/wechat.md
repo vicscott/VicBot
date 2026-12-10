@@ -144,15 +144,20 @@ message the person outside the account's rules.
 - **Forward an article card.** WeChat's `link` message supplies a title, description and URL. By
   default the full title, description, commentary and `#tags` are parsed without fetching the page:
   a paper link in the forwarded text is saved and briefed, and an article with no such link is
-  saved as a post without a briefing. Canonical article identity ignores `chksm`, `scene` and share
-  parameters, and a later read upgrades the existing card row instead of creating a duplicate. Set
+  saved with structured metadata and available evidence. Canonical article identity ignores
+  `chksm`, `scene` and share parameters, and a later read upgrades the existing card row instead of
+  creating a duplicate. Set
   `VICBOT_WECHAT_READ_ARTICLES=1` to fetch article pages automatically, or use `/read` for one
   message. When a page is read, a DOI, arXiv id, `msg_source_url` or publisher link inside it becomes
-  the paper, and the page excerpt is supplied to the briefing as labeled, unverified text. Explicit
-  paper intake resolves DOI/arXiv metadata from public catalogs even though the WeChat sender is
-  standard scope.
-- **`/read <article link>`.** Fetches one `mp.weixin.qq.com` article and looks for a paper link. It
-  is the explicit opt-in for the page read; `/paper save` never fetches.
+  the paper, and numbered exact excerpts are saved as evidence. If no paper is identified, VicBot
+  searches title/keywords/topics only when the caller has catalog scope; uncertain candidates remain
+  visible in Library. A separate task extracts the research question, conclusions, methods, data,
+  findings, limitations and gaps, with each claim checked against saved evidence ids. Explicit paper
+  intake resolves DOI/arXiv metadata from public catalogs even though the WeChat sender is standard
+  scope, but that does not grant provider access for speculative article recovery.
+- **`/read <article link>`.** Fetches one `mp.weixin.qq.com` article, extracts structured article and
+  paper metadata and evidence, searches for a missing paper when allowed, and starts article
+  understanding. It is the explicit opt-in for the page read; `/paper save` never fetches.
 - **Send a text with a paper link.** A DOI, arXiv id/URL or ordinary publisher URL works exactly
   like the Paper inbox.
 - **`/paper save <link>`.** Saves and recalls without starting a briefing.
@@ -216,6 +221,7 @@ report still goes to the right OpenID. Without AppSecret, reports remain in VicB
 | Message-id dedupe | WeChat retries; the same `MsgId` returns the stored reply instead of starting a second task. |
 | Size caps | The callback body is capped at 1,000,000 UTF-8 bytes and replies are clipped under the customer-service byte limit. |
 | Untrusted page text | Article text is page text, not the person's note, and the briefing contract says not to treat it as verified fact. |
+| Evidence-backed understanding | Every research question, conclusion, method, data description, finding and limitation cites saved evidence ids; missing facts remain gaps. The reader executes no page scripts. |
 
 The article URL is sent to Tencent only when the daemon reads the page; the paper link and briefing
 stay local. WeChat is a third party: every message and reply passes through Tencent's servers and is
@@ -235,7 +241,10 @@ see.
   Tencent's acceptable-use policy bans automated collection; VicBot does not fetch a page unless
   `VICBOT_WECHAT_READ_ARTICLES=1` or `/read` asks. A page that is JavaScript-rendered, paywalled,
   region-blocked or otherwise not in the returned HTML may yield no paper link; the article is still
-  saved honestly.
+  saved honestly. A paper found only by title/topic similarity is never auto-selected unless the
+  title match is strong and no competing candidate is equally strong; otherwise the candidates
+  stay visible for the person to choose in Library. An article byline is not treated as a paper
+  author.
 - The `MsgId` reply is stored in SQLite before the reply returns. A crash after work starts but
   before that store can duplicate one briefing on a WeChat retry; the record dedupe still applies.
 - Passive replies have a five-second budget; delayed results and reports need AppSecret, a verified

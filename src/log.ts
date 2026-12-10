@@ -9,6 +9,8 @@ export type LogEventName =
   | "daemon.start_failed"
   | "daemon.stopping"
   | "daemon.stopped"
+  | "relay.disconnected"
+  | "relay.start_failed"
   | "task.engine_error"
   | "keeper.error"
   | "watch.start_failed"

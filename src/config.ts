@@ -13,6 +13,8 @@ export const DB_PATH = join(HOME, "vicbot-v1.db");
 export const MEMORY_DIR = join(HOME, "memory");
 export const WORK_DIR = join(HOME, "work");
 export const SESSION_DIR = join(HOME, "sessions");
+/** Extracted article artifacts, keyed by library id and content hash. */
+export const ARTICLE_DIR = join(HOME, "articles");
 export const CONTEXT_DIR = join(HOME, "context");
 export const ATTACHMENT_DIR = join(HOME, "attachments");
 export const LOG_DIR = join(HOME, "logs");

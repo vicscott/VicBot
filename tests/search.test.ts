@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createPairCode, redeemPairCode } from "../src/auth";
 import { createTask } from "../src/engine/create";
 import { saveSource } from "../src/library";
-import { SearchError, searchView, threadContext } from "../src/search";
+import { SearchError, searchView, threadContext, threadPage } from "../src/search";
 import { routes } from "../src/server";
 import { closeDb, db, Store, useStore } from "../src/store";
 import { seedTemplates } from "../src/templates";
@@ -231,4 +231,75 @@ test("a notify device can search and read context", async () => {
   expect(badLimit.status).toBe(400);
   const missing = await get("/v1/thread/:id/context")(req("/v1/thread/999999/context", { id: "999999" }), remote);
   expect(missing.status).toBe(404);
+});
+
+test("history pages are bounded, stable and exclude suppressed rows", () => {
+  const root = task("a long history");
+  const rows = Array.from({ length: 205 }, (_, index) => db().addThread({
+    author: "person",
+    kind: "say",
+    text: `history row ${index}`,
+    taskId: root.id,
+    cardId: null,
+    pointer: null,
+    delivery: "sent",
+  }) as ThreadRow);
+  say("suppressed newest row", root, "suppressed");
+
+  const newest = threadPage(new URLSearchParams({ before: "40" }));
+  expect(newest.rows).toHaveLength(40);
+  expect(newest.rows.map((row) => row.id)).toEqual(rows.slice(165).map((row) => row.id));
+  expect(newest.olderId).toBe(rows[165]!.id);
+  expect(newest.hasOlder).toBe(true);
+  expect(newest.tasks.map((item) => item.id)).toContain(root.id);
+
+  const middle = threadPage(new URLSearchParams({ before: "20", anchor: String(rows[100]!.id) }));
+  expect(middle.rows.map((row) => row.id)).toEqual(rows.slice(80, 100).map((row) => row.id));
+  expect(middle.olderId).toBe(rows[80]!.id);
+  expect(middle.rows.every((row) => row.delivery !== "suppressed")).toBe(true);
+
+  let cursor = newest.olderId!;
+  const walked: number[] = newest.rows.map((row) => row.id);
+  for (let pageNumber = 0; pageNumber < 20; pageNumber++) {
+    const page = threadPage(new URLSearchParams({ before: "40", anchor: String(cursor) }));
+    walked.push(...page.rows.map((row) => row.id));
+    if (!page.olderId) break;
+    cursor = page.olderId;
+  }
+  walked.sort((a, b) => a - b);
+  expect(walked).toEqual(rows.map((row) => row.id));
+  expect(new Set(walked).size).toBe(walked.length);
+});
+
+test("history pages scope to one conversation and resolve child task roots", () => {
+  const root = task("scoped history");
+  const child = task("an internal history step", root);
+  const other = task("another conversation");
+  const first = say("first child message", child);
+  say("unrelated message", other);
+  const second = say("second child message", child);
+  say("unrelated later message", other);
+  const page = threadPage(new URLSearchParams({ before: "40", conversation: root.id }));
+  expect(page.rows.map((row) => row.id)).toEqual([first.id, second.id]);
+  expect(page.tasks.map((item) => item.id)).toEqual(expect.arrayContaining([root.id, child.id]));
+  expect(page.tasks.map((item) => item.id)).not.toContain(other.id);
+  expect(page.hasOlder).toBe(false);
+  expect(page.olderId).toBeNull();
+  expect(page.conversationId).toBe(root.id);
+});
+
+test("history page validation rejects malformed and unbounded cursors", () => {
+  for (const params of [
+    { before: "-1" }, { before: "0" }, { before: "1.5" }, { before: "201" }, { before: "abc" },
+    { after: "1" }, { afterId: "1" }, { anchor: "-1" }, { anchor: "1.5" }, { anchor: "abc" },
+  ] as Record<string, string>[]) {
+    let failure: unknown = null;
+    try {
+      threadPage(new URLSearchParams(params));
+    } catch (err) {
+      failure = err;
+    }
+    expect(failure).toBeInstanceOf(SearchError);
+    expect((failure as SearchError).status).toBe(400);
+  }
 });

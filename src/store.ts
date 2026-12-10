@@ -7,6 +7,7 @@ import { humanizeSourcePaths, presentTask, presentThreadRow } from "./references
 import { FINAL } from "./types";
 import type {
   Attachment,
+  AttachmentRef,
   AttachmentStatus,
   Card,
   CheckResult,
@@ -17,6 +18,7 @@ import type {
   InboxKind,
   LedgerRow,
   MarketInstall,
+  MemoryCandidate,
   MemoryChunk,
   MemoryEffectRow,
   Note,
@@ -74,6 +76,8 @@ CREATE TABLE IF NOT EXISTS pair_codes (code_hash TEXT PRIMARY KEY, scope TEXT NO
 CREATE TABLE IF NOT EXISTS idempotency (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, response TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS memory_effects (id TEXT PRIMARY KEY, kind TEXT NOT NULL, root TEXT NOT NULL, root_real TEXT, target TEXT NOT NULL, content TEXT NOT NULL, base_hash TEXT, source TEXT, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', error TEXT);
 CREATE INDEX IF NOT EXISTS memory_effects_pending ON memory_effects(status, created_at);
+CREATE TABLE IF NOT EXISTS memory_candidates (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, data TEXT, decision TEXT);
+CREATE INDEX IF NOT EXISTS memory_candidates_pending ON memory_candidates(created_at DESC) WHERE data IS NOT NULL;
 CREATE TABLE IF NOT EXISTS templates (role TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (role, version));
 CREATE TABLE IF NOT EXISTS attachments (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, device TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', pages INTEGER, text TEXT NOT NULL DEFAULT '', text_chars INTEGER NOT NULL DEFAULT 0, text_truncated INTEGER NOT NULL DEFAULT 0, error TEXT, task_id TEXT, root_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS attachments_sha ON attachments(sha256);
@@ -349,6 +353,11 @@ export class Store {
 
   tasks(limit = 300): Task[] {
     return (this.db.query("SELECT data FROM tasks ORDER BY updated_at DESC LIMIT ?").all(limit) as Row[]).map((r) => toTask(r)!);
+  }
+
+  /** Every root conversation, including archived memory and conversations older than the UI feed. */
+  rootTasks(): Task[] {
+    return (this.db.query("SELECT data FROM tasks WHERE parent_id IS NULL ORDER BY updated_at DESC").all() as Row[]).map((r) => toTask(r)!);
   }
 
   /** Tasks carrying `meta.kind`, newest creation first. The keeper uses this to avoid duplicate work. */
@@ -779,8 +788,8 @@ export class Store {
   }
 
   /** Moves a person's message to another conversation (the person corrected the framing). */
-  reframeRow(id: number, taskId: string, frame: ThreadRow["frame"]): ThreadRow | null {
-    this.db.query("UPDATE thread SET task_id = ?, pointer = ?, frame = ? WHERE id = ?").run(taskId, `task:${taskId}`, frame ? JSON.stringify(frame) : null, id);
+  reframeRow(id: number, taskId: string, frame: ThreadRow["frame"], attachments?: AttachmentRef[] | null): ThreadRow | null {
+    this.db.query("UPDATE thread SET task_id = ?, pointer = ?, frame = ?, attachments = COALESCE(?, attachments) WHERE id = ?").run(taskId, `task:${taskId}`, frame ? JSON.stringify(frame) : null, attachments ? JSON.stringify(attachments) : null, id);
     const row = this.threadRow(id);
     if (row) bus.emit({ type: "thread", row });
     return row;
@@ -930,6 +939,18 @@ export class Store {
     if (!ids.length) return [];
     const marks = ids.map(() => "?").join(", ");
     return (this.db.query(`SELECT data FROM tasks WHERE id IN (${marks})`).all(...ids) as Row[]).map((r) => toTask(r)!);
+  }
+
+  /** Public thread rows immediately older than a cursor, oldest first, in one query. */
+  threadBefore(anchor: number, taskIds: string[] | null, limit: number): { rows: ThreadRow[]; hasOlder: boolean; olderId: number | null } {
+    const filter = taskIds && taskIds.length ? ` AND task_id IN (${taskIds.map(() => "?").join(", ")})` : "";
+    const args = taskIds && taskIds.length ? taskIds : [];
+    const rows = this.db.query(`SELECT * FROM thread WHERE delivery <> 'suppressed' AND id < ?${filter} ORDER BY id DESC LIMIT ?`).all(anchor, ...args, limit + 1) as Row[];
+    return {
+      rows: rows.slice(0, limit).reverse().map(toThread),
+      hasOlder: rows.length > limit,
+      olderId: (rows[limit]?.id as number | undefined) ?? null,
+    };
   }
 
   /** The newest visible message in a conversation, or null when it has none. */
@@ -1405,6 +1426,30 @@ export class Store {
   }
 
   // ── memory effects ─────────────────────────────────────────────────────
+
+  putMemoryCandidate(candidate: MemoryCandidate): boolean {
+    return this.db.query("INSERT OR IGNORE INTO memory_candidates (id, created_at, data) VALUES (?, ?, ?)")
+      .run(candidate.id, candidate.createdAt, JSON.stringify(candidate)).changes > 0;
+  }
+
+  memoryCandidates(limit = 100): MemoryCandidate[] {
+    const rows = this.db.query("SELECT data FROM memory_candidates WHERE data IS NOT NULL ORDER BY created_at DESC, id LIMIT ?").all(limit) as { data: string }[];
+    return rows.map(({ data }) => JSON.parse(data) as MemoryCandidate);
+  }
+
+  memoryCandidate(id: string): MemoryCandidate | null {
+    const row = this.db.query("SELECT data FROM memory_candidates WHERE id = ?").get(id) as { data: string | null } | null;
+    return row?.data ? JSON.parse(row.data) as MemoryCandidate : null;
+  }
+
+  memoryCandidateDecision(id: string): "accept" | "reject" | null {
+    const row = this.db.query("SELECT decision FROM memory_candidates WHERE id = ?").get(id) as { decision: "accept" | "reject" | null } | null;
+    return row?.decision ?? null;
+  }
+
+  resolveMemoryCandidate(id: string, decision: "accept" | "reject"): void {
+    this.db.query("UPDATE memory_candidates SET data = NULL, decision = ? WHERE id = ?").run(decision, id);
+  }
 
   putMemoryEffect(effect: MemoryEffectRow): void {
     this.db

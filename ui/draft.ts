@@ -33,6 +33,7 @@ export interface ComposerDraft {
   browser: boolean;
   browserMode?: "headful";
   snapshot: boolean;
+  sendTarget?: string | null;
   updatedAt: number;
 }
 
@@ -122,6 +123,7 @@ function sanitizeDraft(v: unknown, now: number): ComposerDraft | null {
     browser: v.browser === true,
     ...(v.browser === true && v.browserMode === "headful" ? { browserMode: "headful" } : {}),
     snapshot: v.snapshot === true,
+    sendTarget: typeof v.sendTarget === "string" && /^t[0-9a-f]{10}$/.test(v.sendTarget) ? v.sendTarget : null,
     updatedAt,
   };
 }

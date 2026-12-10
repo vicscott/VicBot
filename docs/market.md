@@ -16,6 +16,10 @@ The first catalog carries five packs:
 
 They are examples of the shape, not the limit: local packs can cover any field.
 
+Domain packs and future workflow capabilities have separate contracts. Use `vicbot.pack/1` for
+declarative packs and the [capability plugin protocol](plugin-protocol.md) for workflow submissions.
+`bun run plugin:check` validates both formats locally. The current catalog installs domain packs.
+
 ## Why packs instead of installing arbitrary plugins
 
 Executable harness plugins already have a separate path: `vic harness check`, `vic harness reload`,
@@ -311,4 +315,4 @@ and an open Board.
   scope.
 
 The suite uses in-memory stores and temporary pack directories; it never fetches a URL or executes a
-pack file. Total suite: 751 tests, 5,455 assertions.
+pack file. Total suite: 1,078 tests, 7,788 assertions.
