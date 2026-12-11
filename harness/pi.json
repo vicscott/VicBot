@@ -1,22 +1,50 @@
 {
   "id": "pi",
-  "name": "pi",
+  "name": "pi (durable)",
   "protocol": "1.0",
-  "entry": { "kind": "in-process", "module": "pi", "cmd": ["pi"] },
-  "probe": ["--version"],
+  "entry": {
+    "kind": "in-process",
+    "module": "pi",
+    "cmd": [
+      "pi"
+    ]
+  },
+  "probe": [
+    "--version"
+  ],
   "capabilities": {
     "approvals": false,
     "steering": false,
     "resume": "cursor",
-    "effort": ["low", "medium", "high"],
+    "effort": [
+      "low",
+      "medium",
+      "high"
+    ],
     "sandbox": [],
     "images": false,
     "system": "append",
     "web": false
   },
-  "routes": ["explore", "build", "operate"],
-  "serves": [{ "effort": "quick" }],
-  "roles": ["worker", "verify", "tune"],
-  "rank": 1,
+  "routes": [
+    "explore",
+    "build",
+    "operate"
+  ],
+  "serves": [
+    {
+      "effort": "deep"
+    },
+    {
+      "role": "tune"
+    },
+    {}
+  ],
+  "roles": [
+    "worker",
+    "verify",
+    "tune"
+  ],
+  "rank": 2,
   "cost": "subscription"
 }

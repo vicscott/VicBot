@@ -686,6 +686,41 @@ export function cancel(taskId: string, actor: Actor): Task {
   return settle(taskId, "cancelled", `stopped by you (${actor.device})`) ?? need(taskId);
 }
 
+/**
+ * The hard stop. `cancel` leaves events and leases that were already queued for a task, so a task
+ * that keeps blocking and re-queueing itself can come back. Terminate takes the same task down and
+ * also clears everything that could wake it again: pending events, the worker lease, queued notes,
+ * timers, cards and any pause that would resume it on the next tick.
+ */
+export function terminate(taskId: string, actor: Actor): Task {
+  const store = db();
+  const task = need(taskId);
+  for (const kid of store.children(taskId)) if (!FINAL.includes(kid.status)) terminate(kid.id, actor);
+  killRun(taskId);
+  store.cancelTimers(taskId);
+  store.expireCards(taskId);
+  cancelPlanAmendments(taskId, `task terminated by ${actor.device}`);
+  for (const n of store.notes(taskId, "queued")) {
+    if (!store.moveNote(n.id, "queued", "withdrawn")) continue;
+    releaseNoteFiles(n);
+  }
+  for (const id of takeReservedNotes(taskId)) {
+    const note = store.note(id);
+    if (!note || note.status !== "read") continue;
+    if (!store.moveNote(id, "read", "withdrawn")) continue;
+    releaseNoteFiles(note);
+  }
+  const swept = store.finishInboxFor(taskId);
+  store.releaseJob(taskId);
+  if (task.pause) store.patchTask(taskId, { pause: null });
+  ledger(task, "task.terminate", actor);
+  store.event(taskId, null, {
+    kind: "notice",
+    text: `Terminated: ${swept} pending event${swept === 1 ? "" : "s"} cleared, so this task cannot restart itself.`,
+  });
+  return settle(taskId, "cancelled", `terminated by you (${actor.device})`) ?? need(taskId);
+}
+
 export function assignRoute(taskId: string, route: Route, actor: Actor): Task {
   const store = db();
   const task = need(taskId);

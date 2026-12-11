@@ -139,19 +139,25 @@ function personTextOnly(raw: string, knownUrls: string[]): string {
   return kept.join("\n").trim();
 }
 
-/** Paper URL first so paperInbox parses it as the saved source; article context stays labeled. */
+/**
+ * Paper URL first so paperInbox parses it as the saved source; article context stays labeled.
+ *
+ * The labeled text is what the parser reads, not what the person wrote. `note` carries that
+ * distinction: a forwarded card with no commentary reduces to a title and a link, both of which the
+ * saved row already shows, so it saves no note instead of echoing its own bookkeeping.
+ */
 function intakeText(
   title: string | null,
   articleLine: string,
   raw: string,
   article: WechatArticle | null,
   opts: { paperUrl?: string | null; detail?: string; alsoKnown?: string[] } = {},
-): string {
+): { text: string; note: string | undefined } {
   const known = [articleLine, article?.url, opts.paperUrl, ...(opts.alsoKnown ?? [])].filter(
     (url): url is string => !!url,
   );
   const person = personTextOnly(raw, known);
-  return [
+  const text = [
     `Title: ${title ?? "WeChat article"}`,
     ...(opts.paperUrl ? [opts.paperUrl] : []),
     `WeChat article: ${articleLine}`,
@@ -159,6 +165,7 @@ function intakeText(
     ...(person ? ["", person] : []),
     ...(article?.excerpt ? ["", "Article excerpt (page text, unverified):", article.excerpt] : []),
   ].join("\n");
+  return { text, note: person ? undefined : "" };
 }
 
 export async function wechatInbox(
@@ -248,8 +255,8 @@ export async function wechatInbox(
   }
 
   if (article?.paperUrl) {
-    const text = intakeText(title, article.url, raw, article, { paperUrl: article.paperUrl, alsoKnown: [articleUrl] });
-    const result = await paperInbox(text, { ...opts, article, wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" }, actor, { lookup: deps.lookup });
+    const intake = intakeText(title, article.url, raw, article, { paperUrl: article.paperUrl, alsoKnown: [articleUrl] });
+    const result = await paperInbox(intake.text, { ...opts, note: intake.note, article, wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" }, actor, { lookup: deps.lookup });
     const finished = await finishArticle(result);
     return {
       ...result,
@@ -275,13 +282,13 @@ export async function wechatInbox(
     // Rebuild the text with the paper link first. Passing `raw` through would let the article URL
     // win when parseForwarded picks a direct publisher URL from the original order.
     const paperUrl = fallback.url!;
-    const text = intakeText(title, articleUrl, raw, article, {
+    const intake = intakeText(title, articleUrl, raw, article, {
       paperUrl,
       detail: `(${fallback.kind === "url" ? "paper link" : fallback.kind} from the forwarded post)`,
     });
     const result = await paperInbox(
-      text,
-      { ...opts, ...(article ? { article } : {}), wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" },
+      intake.text,
+      { ...opts, note: intake.note, ...(article ? { article } : {}), wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" },
       actor,
       { lookup: deps.lookup },
     );
@@ -297,10 +304,10 @@ export async function wechatInbox(
 
   if (record.recovery.selected) {
     const selected = record.recovery.selected;
-    const text = intakeText(title, articleUrl, raw, article, { paperUrl: selected.url, detail: "(paper found by title/topic recovery; verify this candidate)" });
+    const intake = intakeText(title, articleUrl, raw, article, { paperUrl: selected.url, detail: "(paper found by title/topic recovery; verify this candidate)" });
     const result = await paperInbox(
-      text,
-      { ...opts, article: article ? { ...article, record } : undefined, wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" },
+      intake.text,
+      { ...opts, note: intake.note, article: article ? { ...article, record } : undefined, wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" },
       actor,
       { lookup: deps.lookup },
     );
@@ -308,10 +315,10 @@ export async function wechatInbox(
     return { ...result, ...finished, article: article ? { ...article, record } : null, paperFound: true, recoveryStatus: record.recovery.status };
   }
 
-  const text = intakeText(title, articleUrl, raw, article);
+  const intake = intakeText(title, articleUrl, raw, article);
   const result = await paperInbox(
-    text,
-    { ...opts, brief: false, ...(article ? { article: { ...article, record } } : {}), wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" },
+    intake.text,
+    { ...opts, note: intake.note, brief: false, ...(article ? { article: { ...article, record } } : {}), wechatArticleUrl: articleUrl, originDetail: "Forwarded WeChat article" },
     actor,
     { lookup: deps.lookup },
   );

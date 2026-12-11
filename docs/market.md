@@ -31,6 +31,40 @@ A pack also does **not** add checks to a task automatically. Suggested methods c
 prompt, but only the person or the existing contract machinery decides what is checked. A pack cannot
 grant trust or move a task to a faster route.
 
+## Built-in optional plugins
+
+The Plugins tab also hosts optional capabilities that are installed independently of domain packs:
+
+- **WeChat connection** — official accounts, customer service and personal WeChat bridges.
+- **Alarms & reminders** — one-time, daily and weekly scheduled tasks; see [alarms.md](alarms.md).
+- **Mailbox** — QQ, Gmail, 163/126, Outlook and custom IMAP accounts; see [mail.md](mail.md).
+- **Library import** — bulk import from Zotero or EndNote into the saved library.
+
+The market is the only entry point before installation: an uninstalled plugin has no button, tab or
+panel anywhere else. Installing one reveals its own entry, and removing it hides that entry again
+without deleting the plugin's data.
+
+## Where a plugin's page lives
+
+Settings is the only modal surface. It owns one page of its own for plugins — the market — plus one
+page per **default** plugin, meaning a plugin whose capability ships with VicBot:
+
+| Plugin | Page | Owner |
+| --- | --- | --- |
+| WeChat connection | Settings, WeChat page | The plugin; the page exists while it is installed. |
+| Mailbox | Settings, Mail page | The plugin; the page exists while it is installed. |
+| Library import | Settings, Library page (the import section) | The library; the page exists without the plugin, which adds one section to it. |
+| Alarms and reminders | Market, Alarms page | The market; not a default plugin, so it has no Settings tab. |
+
+Every page follows the plugin: install it and the page appears at once; remove it and the page
+disappears. A device that never opened the market follows too, because `GET /v1/meta` carries the
+snapshot and the connectivity probe adopts it. A page that is open when its plugin is removed
+returns to the nearest page that still exists: the market list for a plugin page, General for a
+Settings tab.
+
+Installing and removing happen only in the market, once. A plugin's own page never carries a second
+install button, because a page that only exists while installed cannot offer to install itself.
+
 ## Install, enable, update, remove
 
 Installing **snapshots** the catalog pack into SQLite. The catalog can change later without silently

@@ -157,6 +157,7 @@ async function check(name, fn) {
   const started = Date.now();
   try {
     await fn();
+    await closeDialog("settings");
     results.push({ name, ok: true, ms: Date.now() - started });
     console.log(`ok   ${name}`);
   } catch (err) {
@@ -192,6 +193,7 @@ async function closeDialog(id) {
 }
 
 async function openSettings() {
+  if (await dialogOpen("settings")) return;
   await p().locator("#settings-btn").click();
   await waitDialog("settings");
 }
@@ -204,6 +206,7 @@ async function setInterfaceMode(mode) {
   await p().waitForFunction((value) => document.documentElement.dataset.devMode === (value === "dev" ? "1" : "0"), mode);
   await p().locator("#appearance-close").click();
   await waitDialog("appearance", false);
+  await closeDialog("settings");
 }
 
 async function bodyText() {
@@ -351,7 +354,7 @@ async function runChecks(base, token, seeded) {
     await page.locator("#devices-btn").click();
     await waitDialog("devices");
     await page.locator("#new-code").click();
-    await waitText("#code-out", /^[A-Z2-9]{8} \(until /);
+    await waitText("#code-out", /^[A-Z2-9]{8} · expires at /);
     await waitDialog("devices");
     const before = await page.locator("#device-list").innerText();
     assert(/audit phone/.test(before), `paired device is missing from the list: ${before}`);
@@ -359,6 +362,7 @@ async function runChecks(base, token, seeded) {
     await page.waitForFunction(() => /revoked/.test(document.querySelector("#device-list")?.textContent ?? ""));
     await page.locator('#devices button[value="close"]').click();
     await waitDialog("devices", false);
+    await waitDialog("settings");
   });
 
   await check("Appearance theme, language, mode, Reset, Close", async () => {
@@ -569,9 +573,9 @@ async function runChecks(base, token, seeded) {
     await page.locator("#decisions-btn").click();
     await waitDialog("decisions");
     await page.waitForFunction(() => document.querySelectorAll("#decisions-list .dq-item").length >= 3);
-    const openItem = page.locator("#decisions-list .dq-item", { hasText: "needs your answer" }).first();
+    const openItem = page.locator("#decisions-list .dq-item", { hasText: /needs your answer/i }).first();
     if (await openItem.count()) {
-      await openItem.locator("button", { hasText: "Open" }).click();
+      await openItem.locator(".dq-conversation").click();
       await waitDialog("decisions", false);
       await page.locator("#detail").waitFor({ state: "visible", timeout: 8_000 });
       await page.locator("#decisions-btn").click();
@@ -589,13 +593,14 @@ async function runChecks(base, token, seeded) {
       await page.waitForTimeout(300);
     }
 
+    await page.locator("#decision-add-label").click();
     await page.locator("#decision-title").fill("Audit decision delta");
     await page.locator("#decision-detail").fill("added from the audit");
     await page.locator("#decision-options").fill("Alpha, Beta");
     await page.locator("#decision-add").click();
     await page.waitForFunction(() => /Audit decision delta/.test(document.querySelector("#decisions-list")?.textContent ?? ""), null, { timeout: 10_000 });
 
-    const cardItem = page.locator("#decisions-list .dq-item", { hasText: "needs your answer" }).first();
+    const cardItem = page.locator("#decisions-list .dq-item", { hasText: /needs your answer/i }).first();
     if (await cardItem.count()) {
       await cardItem.locator(".dq-answer input").fill("Audit queue answer.");
       await cardItem.locator(".dq-answer button", { hasText: "Answer" }).click();
@@ -610,7 +615,7 @@ async function runChecks(base, token, seeded) {
     const dismissible = page.locator("#decisions-list .dq-item", { hasText: "Audit decision gamma" }).first();
     await dismissible.locator("button", { hasText: "Dismiss" }).click();
     await page.waitForTimeout(400);
-    await page.waitForFunction(() => /Recently closed by you/.test(document.querySelector("#decisions-body")?.textContent ?? ""));
+    await waitText("#decisions-recent-label", /Recently closed/);
 
     await page.locator("#decisions-close").click();
     await waitDialog("decisions", false);
@@ -647,6 +652,7 @@ async function runChecks(base, token, seeded) {
     await openSettings();
     await page.locator("#market-btn").click();
     await waitDialog("market");
+    await page.locator("#market-packs-tab").click();
     await page.waitForFunction(() => document.querySelectorAll("#market-list .market-item").length > 0, null, { timeout: 10_000 });
     await page.locator("#market-q").fill("bio");
     await page.locator("#market-search").click();
@@ -676,6 +682,7 @@ async function runChecks(base, token, seeded) {
     await page.waitForFunction(() => /Biostatistics[\s\S]*not installed/.test(document.querySelector("#market-list")?.textContent ?? ""));
     await page.locator('#market button[value="close"]').click();
     await waitDialog("market", false);
+    await waitDialog("settings");
   });
 
   await check("Library: URL find, save candidate, tag filter, edit, save, check, exports, remove, Close", async () => {
@@ -722,30 +729,26 @@ async function runChecks(base, token, seeded) {
     await waitDialog("library", false);
   });
 
-  await check("Paper inbox: Save only and Save & brief + Open briefing", async () => {
-    await openSettings();
-    await page.locator("#paper-btn").click();
+  await check("Library import: Save only and Save & brief + Open briefing", async () => {
+    await page.locator("#library-btn").click();
+    await waitDialog("library");
+    await page.locator("#library-import-btn").click();
     await waitDialog("paper");
     await page.locator("#paper-close").click();
     await waitDialog("paper", false);
-    await openSettings();
-    await page.locator("#paper-btn").click();
+    await waitDialog("library");
+    await page.locator("#library-import-btn").click();
     await waitDialog("paper");
     await page.locator("#paper-text").fill("Audit saved post https://example.com/audit-post-one");
     await page.locator("#paper-save-only").click();
-    await waitText("#paper-msg", /Saved|Already saved/, 12_000);
-    await page.waitForFunction(() => /saved/.test(document.querySelector("#paper-result")?.textContent ?? ""));
+    await waitText("#paper-msg", /Saved|Already in the library/, 12_000);
+    await page.locator("#paper-result .paper-saved").waitFor();
     await page.locator("#paper-text").fill("Audit briefing post https://example.com/audit-briefing-post");
     await page.locator("#paper-brief").click();
-    await page.waitForFunction(() => /Briefing .* started/.test(document.querySelector("#paper-result")?.textContent ?? ""), null, { timeout: 15_000 });
     const open = page.locator("#paper-result button", { hasText: "Open briefing" });
-    if (await open.count()) {
-      await open.click();
-      await waitDialog("paper", false);
-      await page.waitForFunction(() => /In #/.test(document.getElementById("target")?.textContent ?? ""));
-    } else {
-      await page.locator('#paper button[value="close"]').click();
-    }
+    await open.click({ timeout: 15_000 });
+    await waitDialog("paper", false);
+    await waitDialog("library", false);
   });
 
   await check("Files: open, search, download, delete, Close", async () => {

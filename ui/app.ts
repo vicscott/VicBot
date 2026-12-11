@@ -41,17 +41,22 @@ import { initAppearance } from "./appearance";
 import { initDecisions } from "./decisions";
 import { initFeedback } from "./feedback";
 import { initShell } from "./shell";
+import { initGestures } from "./gestures";
+import { clientReleaseAsset, type UpdateAsset } from "./update-asset";
 import { initLibrary, openLibrarySource } from "./library";
 import { initMarket } from "./market";
 import { initMobileShare, type SharedItem } from "./mobile-share";
 import { initMobileConnect } from "./mobile-connect";
 import { relayStream } from "./relay-stream";
 import { connectionBase, RELAY_PATH } from "../src/connection";
+import { panelDialog } from "./panel";
 import { initPanelResize } from "./panel-resize";
-import { initSettings, type EngineView } from "./settings";
+import { initSettings, type EngineView, type SettingsUi } from "./settings";
+import { onPluginsChange, pluginOn, setPluginStates } from "./plugins";
 import { initSystem } from "./system";
 import { initThreadIndex } from "./thread-index";
 import { initWatches } from "./watches";
+import { initAlarms } from "./alarms";
 import { workState } from "./work-state";
 import type { Board, Team } from "../src/engine/team";
 import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, LedgerRow, PairingOffer, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, HandoffSheet, Task, TaskPause, ThreadContextView, ThreadPageView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
@@ -94,6 +99,7 @@ interface Meta {
     search?: boolean;
     library?: boolean;
     market?: boolean;
+    integrations?: boolean;
     watches?: boolean;
     sources?: boolean;
     citations?: boolean;
@@ -102,6 +108,8 @@ interface Meta {
     browser?: { enabled: boolean; maxSessions: number; sessions: number };
     transcription?: { enabled: boolean; maxBytes: number; model: string | null };
   };
+  /** Optional plugins already installed on this daemon; the market is the only pre-install entry. */
+  plugins?: { wechat?: boolean; alarms?: boolean; mail?: boolean; libraryImport?: boolean };
 }
 
 interface PendingFile {
@@ -155,6 +163,8 @@ const els = {
   guess: $("guess"),
   cwd: $<HTMLInputElement>("cwd"),
   send: $<HTMLButtonElement>("send"),
+  terminate: $<HTMLButtonElement>("terminate"),
+  terminateLabel: $("terminate-label"),
   detail: $("detail"),
   dDot: $("d-dot"),
   dTitle: $("d-title"),
@@ -167,6 +177,7 @@ const els = {
   dTrust: $<HTMLButtonElement>("d-trust"),
   dBrowser: $<HTMLButtonElement>("d-browser"),
   dStop: $<HTMLButtonElement>("d-stop"),
+  dTerminate: $<HTMLButtonElement>("d-terminate"),
   handoff: $<HTMLDialogElement>("handoff"),
   handoffMd: $("handoff-md"),
   handoffCopy: $<HTMLButtonElement>("handoff-copy"),
@@ -207,8 +218,9 @@ const els = {
   pairWarning: $("pair-warning"),
   pairCopyLink: $<HTMLButtonElement>("pair-copy-link"),
   watchesBtn: $<HTMLButtonElement>("watches-btn"),
+  alarmsBtn: $<HTMLButtonElement>("alarms-btn"),
   marketBtn: $<HTMLButtonElement>("market-btn"),
-  market: $<HTMLDialogElement>("market"),
+  marketEl: $("settings-market"),
   marketQ: $<HTMLInputElement>("market-q"),
   marketSearch: $<HTMLButtonElement>("market-search"),
   marketDisciplines: $("market-disciplines"),
@@ -225,7 +237,6 @@ const els = {
   watchAdd: $<HTMLButtonElement>("watch-add"),
   watchMsg: $("watch-msg"),
   libraryBtn: $<HTMLButtonElement>("library-btn"),
-  paperBtn: $<HTMLButtonElement>("paper-btn"),
   paper: $<HTMLDialogElement>("paper"),
   paperFormEl: $<HTMLFormElement>("paper-form-el"),
   paperText: $<HTMLTextAreaElement>("paper-text"),
@@ -236,9 +247,21 @@ const els = {
   paperClose: $<HTMLButtonElement>("paper-close"),
   watchFormEl: $<HTMLFormElement>("watch-form-el"),
   watchClose: $<HTMLButtonElement>("watch-close"),
+  alarmList: $<HTMLUListElement>("alarm-list"),
+  alarmTitle: $<HTMLInputElement>("alarm-title"),
+  alarmGoal: $<HTMLTextAreaElement>("alarm-goal"),
+  alarmCadence: $<HTMLSelectElement>("alarm-cadence"),
+  alarmWeekday: $<HTMLSelectElement>("alarm-weekday"),
+  alarmAt: $<HTMLInputElement>("alarm-at"),
+  alarmDate: $<HTMLInputElement>("alarm-date"),
+  alarmRoute: $<HTMLSelectElement>("alarm-route"),
+  alarmEffort: $<HTMLSelectElement>("alarm-effort"),
+  alarmAdd: $<HTMLButtonElement>("alarm-add"),
+  alarmMsg: $("alarm-msg"),
+  alarmForm: $<HTMLFormElement>("alarm-form"),
+  alarmClose: $<HTMLButtonElement>("alarm-close"),
   paperMsg: $("paper-msg"),
   paperResult: $("paper-result"),
-  library: $<HTMLDialogElement>("library"),
   libraryFormEl: $<HTMLFormElement>("library-form-el"),
   libraryQ: $<HTMLInputElement>("library-q"),
   librarySearch: $<HTMLButtonElement>("library-search"),
@@ -258,6 +281,10 @@ const els = {
   libraryDoi: $<HTMLInputElement>("library-doi"),
   librarySave: $<HTMLButtonElement>("library-save"),
   libraryCancelEdit: $<HTMLButtonElement>("library-cancel-edit"),
+  libraryBulk: $<HTMLDetailsElement>("library-bulk"),
+  libraryBulkFile: $<HTMLInputElement>("library-bulk-file"),
+  libraryBulkRun: $<HTMLButtonElement>("library-bulk-run"),
+  libraryBulkMsg: $("library-bulk-msg"),
   libraryExportBib: $<HTMLButtonElement>("library-export-bib"),
   libraryExportRis: $<HTMLButtonElement>("library-export-ris"),
   libraryClose: $<HTMLButtonElement>("library-close"),
@@ -297,6 +324,7 @@ const els = {
   decisionsList: $<HTMLUListElement>("decisions-list"),
   decisionsMsg: $("decisions-msg"),
   decisionsRecentWrap: $("decisions-recent-wrap"),
+  decisionsRecentLabel: $("decisions-recent-label"),
   decisionsRecent: $<HTMLUListElement>("decisions-recent"),
   decisionAddWrap: $("decision-add-wrap"),
   decisionTitle: $<HTMLInputElement>("decision-title"),
@@ -332,7 +360,6 @@ const els = {
   outboxTitle: $("outbox-title"),
   outboxList: $<HTMLUListElement>("outbox-list"),
   outboxNote: $("outbox-note"),
-  hostBtn: $<HTMLButtonElement>("host-btn"),
   hostConnect: $<HTMLDialogElement>("host-connect"),
   hostUrl: $<HTMLInputElement>("host-url"),
   hostCode: $<HTMLInputElement>("host-code"),
@@ -359,6 +386,9 @@ const linkedPairCode = (() => {
 })();
 
 const FINAL = ["done", "blocked", "failed", "cancelled"];
+/** A blocked task is resting, not finished: it still waits for a person and can be stopped. */
+const STOPPED = ["done", "failed", "cancelled"];
+const canStop = (task: Task): boolean => !(STOPPED as string[]).includes(task.status);
 /** Set once from /v1/meta so a refresh never overwrites a choice the person just made. */
 let snapshotChoiceInitialized = false;
 /** Per-tab composer recovery. It never holds the token or file bytes. */
@@ -613,7 +643,7 @@ function uiIcon(name: "brand" | "home" | "plus" | "folder" | "close", className 
 
 function ago(ts: number): string {
   const s = Math.max(0, (Date.now() - ts) / 1000);
-  if (s < 60) return "now";
+  if (s < 60) return t("now");
   if (s < 3600) return `${Math.floor(s / 60)}m`;
   if (s < 86400) return `${Math.floor(s / 3600)}h`;
   return `${Math.floor(s / 86400)}d`;
@@ -772,7 +802,8 @@ function beginSend(): void {
 function finishSend(): void {
   state.sending = false;
   updateSendState();
-  document.getElementById("sending-indicator")?.remove();
+  // An earlier repaint may have left more than one indicator behind; clearing by id removes only one.
+  for (const node of els.thread.querySelectorAll("#sending-indicator")) node.remove();
 }
 
 function applyAttachMeta(): void {
@@ -1666,7 +1697,7 @@ async function retryOutboxItem(id: string, canNavigate: () => boolean = () => tr
       let device: string | null = null;
       try {
         const meta = await api<Meta>("/v1/meta", undefined, outboxTimeout(10_000), credential);
-        if (token() === credential) state.meta = meta;
+        if (token() === credential) { state.meta = meta; setPluginStates(meta.plugins); }
         device = meta.you.device;
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -1809,14 +1840,20 @@ async function retryOutboxItem(id: string, canNavigate: () => boolean = () => tr
 // A conversation is a root task with everything said about it. Home is the start page; threads open one conversation at a time.
 
 const rootId = (taskId: string) => state.tasks.get(taskId)?.rootId ?? taskId;
-function conversationLabel(id: string): string {
+function conversationLabel(id: string, fallbackTitle?: string | null): string {
   const task = state.tasks.get(id);
-  const root = task ? state.tasks.get(task.rootId) ?? task : null;
-  return root ? conversationName(root, getLang()) : getLang() === "zh" ? "会话" : "Conversation";
+  const root = task ? state.tasks.get(task.rootId) : null;
+  if (root) return conversationName(root, getLang());
+  if (fallbackTitle?.trim()) return conversationName({ title: fallbackTitle, createdAt: 0 }, getLang());
+  return task ? conversationName(task, getLang()) : t("decisionConversation");
+}
+
+function conversationReferences(text: string, label: (id: string) => string = conversationLabel): string {
+  return text.replace(/#?\b(t[0-9a-f]{10})\b/gi, (_, id: string) => label(id.toLowerCase()));
 }
 
 function displayReferences(text: string): string {
-  return isDevMode() ? text : text.replace(/#?\bt[0-9a-f]{10}\b/gi, (id) => conversationLabel(id.replace(/^#/, "")));
+  return isDevMode() ? text : conversationReferences(text);
 }
 
 const convOf = (row: ThreadRow): string | null => (row.taskId ? rootId(row.taskId) : null);
@@ -2025,6 +2062,7 @@ function renderEditionUi(): void {
 
 function renderList(): void {
   renderEditionUi();
+  syncTabs();
   const dev = isDevMode();
   const edition = getEdition();
   const activeDir = getActiveProject();
@@ -2085,7 +2123,7 @@ function renderList(): void {
     const unread = conv ? (state.unread.get(task.id) ?? 0) : 0;
     li.append(h("span", `dot ${task.status}`), h("span", "t", conv ? conversationLabel(task.id) : displayReferences(task.title)), unread ? h("span", "unread", String(unread)) : when, sub);
     const last = !FINAL.includes(task.status) ? activity.get(rootId(task.id))?.steps.at(-1) : undefined;
-    if (last && conv) li.append(h("span", "now", last.text));
+    if (last && conv) li.append(h("span", "now", getLang() === "zh" ? last.chinese ?? last.text : last.text));
     items.push(li);
     for (const c of all.filter((x) => x.parentId === task.id).sort((a, b) => a.createdAt - b.createdAt)) if (depth < 3) add(c, depth + 1);
   };
@@ -2102,18 +2140,22 @@ function renderList(): void {
   els.list.replaceChildren(...items);
 }
 
+/** Set once Settings exists: render paths can run before the module finishes booting. */
+let settingsUiReady: SettingsUi | null = null;
+
 function renderHostControls(): void {
   if (!state.meta) return;
   const caps = state.meta.capabilities;
   els.statusBtn.hidden = false;
   els.updateCheckBtn.hidden = state.meta.you.scope !== "full";
-  els.devicesBtn.hidden = state.meta.you.scope !== "full";
+  els.devicesBtn.hidden = false;
   els.profileBtn.hidden = state.meta.you.scope !== "full";
   els.watchesBtn.hidden = state.meta.you.scope !== "full" || !caps?.watches;
-  els.marketBtn.hidden = !caps?.market;
-  els.marketBtn.title = `${state.meta.market?.installed ?? 0} installed · ${state.meta.market?.enabled ?? 0} enabled`;
   els.libraryBtn.hidden = !caps?.library;
-  els.paperBtn.hidden = !caps?.papers || state.meta.you.scope === "notify";
+  settingsUiReady?.setAvailable("market", !!(caps?.market || caps?.integrations));
+  settingsUiReady?.setAvailable("library", !!caps?.library);
+  settingsUiReady?.setAvailable("wechat", !!caps?.integrations);
+  settingsUiReady?.setAvailable("mail", !!caps?.integrations);
   els.libraryImportBtn.hidden = !caps?.papers || state.meta.you.scope === "notify";
   els.usageBtn.hidden = !caps?.usage;
   els.decisionsBtn.hidden = !caps?.decisions;
@@ -2191,46 +2233,49 @@ function cardNode(card: Card): HTMLElement {
   // A question's body is the ask. Older cards repeated it in the title, so show one label and the
   // body; the task id is already in the heading and every row around the card.
   if (card.kind === "question" && card.body) {
-    box.append(h("div", "ct", "Needs your answer"));
+    box.append(h("div", "ct", t(card.data?.triageLocate === "1" ? "cardLocate" : "decisionQuestion")));
     box.append(h("div", "cb", card.body));
   } else {
-    box.append(h("div", "ct", displayReferences(card.title)));
+    box.append(h("div", "ct", displayReferences(hostChrome(card.title))));
     if (card.body && card.kind !== "contradiction") box.append(h("div", "cb", displayReferences(card.body)));
     else if (card.body) box.append(h("div", "cb", card.body.split("\n").slice(0, -1).join("\n")));
   }
   if (card.status !== "open") {
     const a = card.answer;
-    box.append(h("div", "ans", card.status === "expired" ? "No longer needed." : `Answered${a?.option ? `: ${card.options.find((o) => o.id === a.option)?.label ?? a.option}` : ""}${a?.text ? ` — “${a.text}”` : ""} (${a?.device ?? "?"})`));
+    const option = a?.option ? card.options.find((o) => o.id === a.option)?.label ?? a.option : "";
+    const detail = [option, a?.text ? `“${a.text}”` : ""].filter(Boolean).join(" — ");
+    const who = a?.device ? ` · ${a.device}` : "";
+    box.append(h("div", "ans", card.status === "expired" ? t("cardExpired") : `${detail ? t("cardAnsweredAs", { answer: detail }) : t("cardAnswered")}${who}`));
     return box;
   }
   if (state.meta?.you.scope === "notify" && card.kind !== "question" && card.kind !== "approval") {
-    box.append(h("p", "hint", "Only a standard or full-scope device can answer this card."));
+    box.append(h("p", "hint", t("cardNotifyOnly")));
     return box;
   }
   const row = h("div", "co");
   let input: HTMLInputElement | null = null;
   if (card.allowText) {
     input = h("input");
-    input.placeholder = "Your answer…";
+    input.placeholder = t("decisionAnswerPlaceholder");
     input.onkeydown = (e) => e.key === "Enter" && (e.preventDefault(), answer(card, null, input!.value));
     row.append(input);
   }
   for (const o of card.options) {
     const b = h("button", `small ${o.irreversible ? "irr" : ""}`, o.label);
     b.onclick = () => {
-      if (o.irreversible && !confirm(`“${o.label}” cannot be undone. Approve it from this device?`)) return;
+      if (o.irreversible && !confirm(t("cardIrreversible", { label: o.label }))) return;
       void answer(card, o.id, input?.value ?? "");
     };
     row.append(b);
   }
   if (card.allowText && !card.options.length) {
-    const b = h("button", "small primary", "Answer");
+    const b = h("button", "small primary", t("cardAnswer"));
     b.onclick = () => answer(card, null, input!.value);
     row.append(b);
   }
   box.append(row);
   if (card.kind === "question" || card.kind === "approval" && card.data?.triageLocate !== "1") {
-    box.append(h("p", "hint", "Answers are recorded in this conversation and sent to the bot. Do not paste passwords or one-time codes."));
+    box.append(h("p", "hint", t("cardAnswerHint")));
   }
   return box;
 }
@@ -2283,6 +2328,13 @@ function quoteAction(row: ThreadRow, li: HTMLElement, copySource?: string): HTML
   };
   bar.append(cp, b);
   return bar;
+}
+
+/** The line under a message: its time and, on hover, copy and quote. */
+function messageMeta(row: ThreadRow, bar: HTMLElement): HTMLElement {
+  const meta = h("div", "m-meta");
+  meta.append(h("span", "ts", clock(row.ts)), bar);
+  return meta;
 }
 
 const REPORT_HEADER = /^(?:Done|Idea|Blocked|Failed|Self-review): #t[0-9a-f]{10}\b/;
@@ -2642,6 +2694,13 @@ function frameChip(row: ThreadRow): HTMLElement | null {
   return chip;
 }
 
+/** The engine writes its own status lines in English; show the deterministic ones in the UI language. */
+function hostRowText(row: ThreadRow): string {
+  if (row.kind !== "status" || getLang() !== "zh") return row.text;
+  const started = /^Started #(t[0-9a-f]{10}): ([\w ·]+?)\. I'll report when it's done\.$/.exec(row.text);
+  return started ? t("startedStatus", { id: started[1]!, plan: started[2]! }) : row.text;
+}
+
 function threadNode(row: ThreadRow): HTMLElement | null {
   if (row.delivery === "suppressed") return null;
   if (row.kind === "card" && row.cardId) {
@@ -2663,7 +2722,7 @@ function threadNode(row: ThreadRow): HTMLElement | null {
     holder.append(h("div", "p-text", row.text));
     const files = msgFiles(row.attachments);
     if (files) holder.append(files);
-    holder.append(quoteAction(row, holder));
+    holder.append(messageMeta(row, quoteAction(row, holder)));
     if (!chip) return li;
     const wrap = h("li", "person-wrap");
     wrap.dataset.row = String(row.id);
@@ -2677,10 +2736,11 @@ function threadNode(row: ThreadRow): HTMLElement | null {
   li.dataset.row = String(row.id);
   if (!headedReport) {
     const body = h("div", "h-text");
-    body.append(markdown(row.text, onTask));
+    const shown = hostRowText(row);
+    body.append(markdown(shown, onTask));
     const full = row.kind === "report" && row.taskId ? state.tasks.get(row.taskId)?.result : null;
     const fullText = full ? full.replace(/<verdict>[\s\S]*?<\/verdict>/g, "").trim() : "";
-    const bar = quoteAction(row, li, fullText || row.text);
+    const bar = quoteAction(row, li, fullText || hostRowText(row));
     if (fullText && fullText.length > row.text.replace(/…$/, "").length + 20) {
       const toggle = h("button", "small ghost r-more", t("showFull"));
       let open = false;
@@ -2692,14 +2752,14 @@ function threadNode(row: ThreadRow): HTMLElement | null {
       };
       bar.prepend(toggle);
     }
-    li.append(body, h("span", "ts", clock(row.ts)), bar);
+    li.append(body, messageMeta(row, bar));
     return li;
   }
   const nl = row.text.indexOf("\n");
   const head = h("div", "r-head");
   const first = nl < 0 ? row.text : row.text.slice(0, nl);
   const inside = !!row.taskId && convOf(row) === state.view;
-  head.append(inside ? h("span", "r-state", first.split(":")[0]!) : linked(first), h("span", "ts", clock(row.ts)));
+  head.append(inside ? h("span", "r-state", first.split(":")[0]!) : linked(first));
   const body = h("div", "r-body");
   const summary = nl < 0 ? "" : row.text.slice(nl + 1);
   body.append(markdown(summary, onTask));
@@ -2720,7 +2780,7 @@ function threadNode(row: ThreadRow): HTMLElement | null {
     };
     bar.prepend(toggle);
   }
-  li.append(bar);
+  li.append(messageMeta(row, bar));
   return li;
 }
 
@@ -3134,7 +3194,8 @@ function conversationPreview(task: Task): string {
     .filter((row) => convOf(row) === task.id && (row.author === "host" || !task.result))
     .at(-1);
   if (latest?.kind === "status") {
-    const step = activity.get(task.id)?.steps.at(-1)?.text ?? activity.get(task.id)?.steps.at(-1)?.chinese;
+    const lastStep = activity.get(task.id)?.steps.at(-1);
+    const step = getLang() === "zh" ? lastStep?.chinese ?? lastStep?.text : lastStep?.text;
     if (step) return step;
   }
   const text = latest?.text ?? task.result ?? task.goal;
@@ -3201,22 +3262,30 @@ function homeDashboardNode(): HTMLElement {
   const attention = active.filter((task) => ["waiting_input", "waiting_approval", "needs_route", "blocked"].includes(task.status));
   const recent = tasks.filter((task) => FINAL.includes(task.status)).slice(0, 5);
   inner.append(intro);
+  // Two columns on a wide screen: what needs the person and what is running stay in view beside
+  // the recent conversations, instead of stacking in a narrow strip above a mostly empty canvas.
+  const main = h("div", "home-main");
+  const side = h("div", "home-side");
   const locating = [...state.cards.values()].filter((card) => card.status === "open" && card.data?.triageLocate === "1");
   const pendingLocate = [...state.tasks.values()].some((task) => task.role === "triage" && task.meta.triageLocating === "1");
   if (locating.length) {
     const panel = h("section", "home-locating");
     panel.append(h("h3", "", getLang() === "zh" ? "正在定位会话" : "Locating the conversation"), h("p", "hint", getLang() === "zh" ? "消息还没有归入新会话。请选择续接原会话，或另开会话并引用旧资料。" : "Your message has not started a new conversation yet. Choose an earlier conversation or start a new one that cites the old material."));
     panel.append(...locating.map(cardNode));
-    inner.append(panel);
+    main.append(panel);
   } else if (pendingLocate || [...state.tasks.values()].some((task) => task.role === "triage" && task.meta.triageDone !== "1" && task.meta.triageAllowFrame === "1" && !FINAL.includes(task.status))) {
     const panel = h("section", "home-locating");
     panel.append(h("h3", "", getLang() === "zh" ? "正在定位会话…" : "Locating the conversation…"), h("p", "hint", getLang() === "zh" ? "VicBot 正在核对旧会话的目标、讨论对象和待续步骤；确认前不会另建会话。" : "VicBot is checking earlier goals, current topics and pending steps. It will not create a new conversation before deciding."));
-    inner.append(panel);
+    main.append(panel);
   }
-  if (attention.length) inner.append(homeSection(t("homeNeedsYou"), attention.length, attention.map((task) => homeTaskRow(task, "attention")), t("homeNoAttention")));
-  if (active.length) inner.append(homeSection(t("homeActive"), Math.min(active.length, 4), active.slice(0, 4).map((task) => homeTaskRow(task, "active")), t("homeNoActive")));
-  if (recent.length) inner.append(homeSection(t("recentConversations"), null, recent.map((task) => homeTaskRow(task, "recent")), t("noConvs")));
-  if (!attention.length && !active.length && !recent.length) inner.append(homeSection(t("recentConversations"), null, [], t("noConvs")));
+  // What needs the person is the side column; the work in flight is the main column, so a busy
+  // day reads left to right instead of leaving half the canvas empty.
+  if (attention.length) side.append(homeSection(t("homeNeedsYou"), attention.length, attention.map((task) => homeTaskRow(task, "attention")), t("homeNoAttention")));
+  if (active.length) main.append(homeSection(t("homeActive"), Math.min(active.length, 4), active.slice(0, 4).map((task) => homeTaskRow(task, "active")), t("homeNoActive")));
+  if (recent.length || !active.length) main.append(homeSection(t("recentConversations"), null, recent.map((task) => homeTaskRow(task, "recent")), t("noConvs")));
+  inner.append(main);
+  if (side.childElementCount) inner.append(side);
+  else inner.classList.add("single");
   page.append(inner);
   return page;
 }
@@ -3235,6 +3304,9 @@ function renderThread(toBottom = false): void {
     const stick = toBottom || (wasDashboard && els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 200);
     const key = currentThreadKey();
     const switching = currentViewKey() !== renderedViewKey;
+    // The previous render's trailing nodes are still in the DOM; without this copy the list has
+    // already been replaced by the new one below, so nothing is ever removed.
+    const previousTrailing = threadTrailing;
     threadNodes.clear();
     threadRenderEntries = [];
     threadLeading = [];
@@ -3245,10 +3317,15 @@ function renderThread(toBottom = false): void {
     if (draftNotices.length) trailing.push(...draftNotices.splice(0).map((notice) => h("li", "host status draft-notice", notice)));
     threadTrailing = trailing;
     els.thread.classList.add("home-view");
+    host.classList.add("at-home");
     const existing = els.thread.querySelector<HTMLElement>(":scope > .home-dashboard");
-    if (existing) existing.replaceWith(dashboard);
-    else els.thread.replaceChildren(dashboard, ...trailing);
-    for (const node of threadTrailing) if (!node.isConnected) els.thread.append(node);
+    if (existing) {
+      existing.replaceWith(dashboard);
+      // The dashboard is replaced in place, so a trailing node from the previous render (the sending
+      // indicator, a draft notice) would otherwise stay connected and every repaint would add another.
+      for (const node of previousTrailing) if (!trailing.includes(node)) node.remove();
+    } else els.thread.replaceChildren(dashboard, ...trailing);
+    for (const node of trailing) if (!node.isConnected) els.thread.append(node);
     threadIndexUi.refresh();
     if (stick) els.thread.scrollTop = els.thread.scrollHeight;
     state.threadKey = key;
@@ -3257,6 +3334,7 @@ function renderThread(toBottom = false): void {
     return;
   }
   els.thread.classList.remove("home-view");
+  host.classList.remove("at-home");
   const stick = toBottom || els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 200;
   const key = currentThreadKey();
   const rebuild = key !== state.threadKey;
@@ -3429,6 +3507,8 @@ interface Activity {
 
 const activity = new Map<string, Activity>();
 const SHOWN_STEPS = 4;
+/** A phone shows the last two steps; the card is a status, not a log. */
+const shownSteps = (): number => (window.matchMedia("(max-width: 980px)").matches ? 2 : SHOWN_STEPS);
 /** The paused header already says this; repeating it as the last progress line adds nothing. */
 const PAUSE_STEP = new Set(["Waiting for your answer", "Waiting for your approval", "Waiting for a route"]);
 
@@ -3526,7 +3606,7 @@ function renderActivity(a: Activity): void {
     .map((s) => ({ ...s, text: getLang() === "zh" ? s.chinese ?? "" : s.text }))
     .filter((s) => s.text)
     .filter((s, i, all) => i === 0 || s.text !== all[i - 1]!.text || s.tone !== all[i - 1]!.tone);
-  if (!busy && ((final && !steps.length && a.loaded) || task.status === "needs_route" || (task.status === "waiting_input" && !steps.length))) {
+  if (!busy && ((final && task.status !== "blocked" && !steps.length && a.loaded) || task.status === "needs_route" || (task.status === "waiting_input" && !steps.length))) {
     a.el.className = "activity none";
     a.el.replaceChildren();
     a.rendered = false;
@@ -3564,16 +3644,20 @@ function renderActivity(a: Activity): void {
   }
   head.onclick = () => select(task.id);
   const nodes: HTMLElement[] = [head];
-  if (!pending && (!final || activeParts.length)) {
+  // A blocked task keeps its card so the escape hatch stays one click away; its stop control is a
+  // hard terminate, because a task that blocks in a loop may be woken again by what it left behind.
+  const blocked = task.status === "blocked";
+  if (!pending && (!final || activeParts.length || blocked)) {
     const list = h("ol", "a-steps");
-    const hidden = steps.length - SHOWN_STEPS;
+    const shown = shownSteps();
+    const hidden = steps.length - shown;
     if (hidden > 0) {
       const more = h("li", "a-more", t("progressEarlier", { n: hidden }));
       more.onclick = () => select(task.id);
       list.append(more);
     }
-    const firstAnimated = Math.max(0, steps.length - SHOWN_STEPS, previousSteps);
-    for (const [index, s] of steps.slice(-SHOWN_STEPS).entries()) {
+    const firstAnimated = Math.max(0, steps.length - shown, previousSteps);
+    for (const [index, s] of steps.slice(-shown).entries()) {
       const li = h("li", `a-step ${s.tone}`);
       if (firstAnimated + index >= previousSteps && (firstEntry || progress)) li.classList.add("step-enter");
       li.append(h("span", "a-ic"), document.createTextNode(`${s.child ? "↳ " : ""}${s.text}`));
@@ -3590,8 +3674,8 @@ function renderActivity(a: Activity): void {
     open.onclick = () => select(task.id);
     row.append(open);
     if (state.meta?.you.scope !== "notify") {
-      const stop = h("button", "small ghost danger", t(["working", "verifying", "queued"].includes(task.status) ? "stop" : "cancelTask"));
-      stop.onclick = () => stopTask(task);
+      const stop = h("button", "small ghost danger", t(blocked ? "terminateTask" : ["working", "verifying", "queued"].includes(task.status) ? "stop" : "cancelTask"));
+      stop.onclick = () => (blocked ? void terminateTask(task) : void stopTask(task));
       row.append(stop);
     }
     nodes.push(row);
@@ -3818,6 +3902,7 @@ function updateComposer(): void {
   const activeDir = getActiveProject();
   els.form.classList.toggle("to-task", !!task);
   els.form.classList.toggle("fresh", state.fresh || (work && !task));
+  els.form.classList.toggle("at-home", !task && atHome() && !state.fresh && !work);
   els.target.textContent = chosen
     ? (getLang() === "zh" ? `将发送到「${conversationLabel(chosen.id)}」` : `Send to ${conversationLabel(chosen.id)}`)
     : task
@@ -3839,7 +3924,11 @@ function updateComposer(): void {
   if (work && !task && activeDir && !els.cwd.value.trim()) els.cwd.value = activeDir;
   els.interruptWrap.hidden = !task || !["working", "verifying"].includes(task.status);
   if (!task) els.interrupt.checked = false;
-  els.input.placeholder = task
+  const stoppable = task && canStop(task) && state.meta?.you.scope !== "notify";
+  els.terminate.hidden = !stoppable;
+  els.terminate.title = t("terminateHint");
+  els.terminateLabel.textContent = t("terminateTask");
+  const placeholder = task
     ? ["working", "verifying"].includes(task.status)
       ? t("workingPlaceholder")
       : t("followUpPlaceholder")
@@ -3848,6 +3937,8 @@ function updateComposer(): void {
       : state.fresh
         ? t("freshPlaceholder")
         : t("homePlaceholder");
+  // The keyboard hint is desktop advice; on a phone it only pushes the textarea taller.
+  els.input.placeholder = window.matchMedia("(max-width: 980px)").matches ? placeholder.split("  ")[0]! : placeholder;
   preview();
 }
 
@@ -4298,7 +4389,7 @@ function renderDetailMeta(): void {
   else if (task.statusReason && !FINAL.includes(task.status) && !d.cards.some((c) => c.status === "open" && (c.kind === "question" || c.kind === "approval"))) {
     // The open question card below already carries the ask; repeating it in the banner makes the
     // same long question appear three times in one drawer.
-    banners.push(h("div", "banner", task.statusReason));
+    banners.push(h("div", "banner", hostChrome(task.statusReason)));
   }
   els.dBanners.replaceChildren(...banners);
   const scope = state.meta?.you.scope ?? "notify";
@@ -4309,6 +4400,8 @@ function renderDetailMeta(): void {
   els.dHandoff.textContent = t("handoff");
   els.dStop.hidden = FINAL.includes(task.status) || !writable;
   els.dStop.textContent = task.status === "waiting_input" || task.status === "blocked" || task.status === "queued" ? t("cancelTask") : t("stop");
+  els.dTerminate.hidden = !writable || !canStop(task);
+  els.dTerminate.textContent = t("terminateTask");
   els.dTrust.hidden = !dev || task.trust === "full" || !canGrant || (FINAL.includes(task.status) && task.status !== "done");
   els.dBrowser.hidden = !dev || task.status === "cancelled" || !writable || browserOff;
   els.dBrowser.textContent = task.meta.browser === "1" ? "Browser on" : "Browser off";
@@ -4379,6 +4472,26 @@ function refreshTeam(): void {
   }, 400);
 }
 
+/**
+ * A few strings are written by the engine in English. In a Chinese UI the chrome is translated; body
+ * text from the model is left exactly as written, so this never rewrites an answer.
+ */
+const HOST_CHROME: Record<string, string> = {
+  "Needs your answer": "需要你的回答",
+  "Approval needed": "需要你确认",
+  "Waiting for your answer": "等待你的回答",
+};
+function hostChrome(text: string): string {
+  if (getLang() !== "zh") return text;
+  const exact = HOST_CHROME[text.trim()];
+  if (exact) return exact;
+  const handoff = /^handed off to #(t[0-9a-f]{10}) \((\w+)\)$/.exec(text.trim());
+  if (handoff) return `已移交给 #${handoff[1]}（${routeLabel(handoff[2]!)}）`;
+  const paused = /^Paused for your input:\s*/.exec(text);
+  if (paused) return text.replace(paused[0], "等待你的回答：");
+  return text;
+}
+
 function sayNode(say: Team["discussion"][number], here: string): HTMLElement {
   const me = say.from === "You";
   const host = say.from.startsWith("VicBot");
@@ -4389,14 +4502,16 @@ function sayNode(say: Team["discussion"][number], here: string): HTMLElement {
   avatar.setAttribute("aria-hidden", "true");
   const bubble = h("div", "say-bubble");
   const head = h("div", "say-head");
-  head.append(h("span", "say-from", say.from), h("span", "say-to", `→ ${say.to}`), h("span", "ts", clock(say.ts)));
-  if (say.taskId !== here) {
+  // Simple mode reads as a conversation: the engine name and a raw task id are developer detail.
+  const from = isDevMode() ? say.from : say.from.replace(/\s*·\s*[\w.-]+$/, "");
+  head.append(h("span", "say-from", from), h("span", "say-to", `→ ${say.to}`), h("span", "ts", clock(say.ts)));
+  if (isDevMode() && say.taskId !== here) {
     const a = h("a", "say-task", `#${say.taskId}`);
     a.onclick = () => select(say.taskId);
     head.append(a);
   }
   const body = h("div", "say-text");
-  body.append(say.markdown ? markdown(say.text, onTask) : inline(say.text, onTask));
+  body.append(say.markdown ? markdown(hostChrome(say.text), onTask) : inline(hostChrome(say.text), onTask));
   bubble.append(head, body);
   li.append(avatar, bubble);
   return li;
@@ -5093,7 +5208,10 @@ function renderPaneBody(): void {
       const zh = tm.board.kind ? tm.board.language !== "en" : getLang() === "zh";
       const ol = h("ol", "disc");
       for (const say of tm.discussion) ol.append(sayNode(say, t.id));
-      els.pane.replaceChildren(tm.discussion.length ? ol : h("p", "hint", zh ? "暂时没有可显示的对话记录。" : "Nobody has said anything yet."), h("p", "hint", zh ? "按任务记录重建，不是实时逐字转录：显示你的消息、进展、待回答问题与最终结果。工具调用和内部交接在原始日志。" : "Reconstructed from the run record, not a live transcript: routing, plans, results, reviews and your notes. Tool calls are in the progress card and the raw log."));
+      const empty = h("p", "hint", zh ? "暂时没有可显示的对话记录。" : "Nobody has said anything yet.");
+      // Simple mode keeps the conversation; the explanation of how it was rebuilt is developer detail.
+      const note = isDevMode() ? [h("p", "hint", zh ? "按任务记录重建，不是实时逐字转录：显示你的消息、进展、待回答问题与最终结果。工具调用和内部交接在原始日志。" : "Reconstructed from the run record, not a live transcript: routing, plans, results, reviews and your notes. Tool calls are in the progress card and the raw log.")] : [];
+      els.pane.replaceChildren(tm.discussion.length ? ol : empty, ...note);
       els.pane.scrollTop = els.pane.scrollHeight;
       return;
     }
@@ -5478,12 +5596,17 @@ const decisionsUi = initDecisions({
   h,
   api,
   send,
-  clock,
   toast,
   isStreamOpen: () => source?.readyState === EventSource.OPEN,
   refreshTeam,
   upsertCard,
-  select,
+  conversationLabel,
+  conversationReferences,
+  openTask: (taskId, conversationId) => {
+    const target = conversationId ?? rootId(taskId);
+    if (state.view !== target) openConversation(target);
+    void select(taskId);
+  },
 });
 let missedWhileDown = false;
 let reconnectTimer: Timer | undefined;
@@ -5533,7 +5656,14 @@ async function recheckConnection(forceReconnect = false): Promise<void> {
   rechecking = true;
   try {
     try {
-      await authFetch("/v1/meta");
+      const res = await authFetch("/v1/meta");
+      // The probe already has /v1/meta in hand. Adopting its plugin snapshot here is what makes an
+      // install or removal on another device add or drop the plugin's page without a reload.
+      const probe = (await res.json().catch(() => null)) as { plugins?: Parameters<typeof setPluginStates>[0] } | null;
+      if (probe) {
+        setPluginStates(probe.plugins);
+        renderHostControls();
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return;
       setReachable(false);
@@ -5588,6 +5718,7 @@ async function resync(): Promise<boolean> {
     ]);
     if (meta) {
       state.meta = meta;
+      setPluginStates(meta.plugins);
       renderHostControls();
     }
     // A snapshot can be older than a live update that arrived while it was in flight. Never move
@@ -5748,29 +5879,67 @@ async function renderDevices(): Promise<void> {
   els.deviceList.replaceChildren(
     ...list.map((d) => {
       const li = h("li");
-      li.append(h("span", "", `${d.name} · ${d.scope}${d.revoked ? " · revoked" : ""} · seen ${d.lastSeen ? ago(d.lastSeen) : "never"}`));
+      const detail = h("div");
+      const scope = t(d.scope === "full" ? "deviceScopeFull" : d.scope === "notify" ? "deviceScopeNotify" : "deviceScopeStandard");
+      detail.append(h("strong", "", d.name), h("div", "hint", `${scope} · ${d.revoked
+        ? t("deviceRevoked")
+        : d.lastSeen ? t("deviceLastSeen", { time: ago(d.lastSeen) }) : t("deviceNeverSeen")}`));
+      li.append(detail);
       if (!d.revoked) {
-        const b = h("button", "small danger", "Revoke") as HTMLButtonElement;
+        const b = h("button", "small ghost danger", t("deviceRevoke"));
         b.type = "button";
         b.onclick = async () => {
-          await api(`/v1/devices/${d.id}/revoke`, {});
-          await renderDevices();
+          b.disabled = true;
+          try {
+            await api(`/v1/devices/${d.id}/revoke`, {});
+            await renderDevices();
+          } catch (error) {
+            setPanelError($("device-list-msg"), error);
+            b.disabled = false;
+          }
         };
         li.append(b);
       }
       return li;
     }),
   );
-  if (!list.length) els.deviceList.replaceChildren(h("li", "hint", "No paired devices. This browser is trusted because it is on this machine."));
+  if (!list.length) els.deviceList.replaceChildren(h("li", "hint", t("deviceEmpty")));
 }
 
-initWatches({ els, state, h, api, safeHttpUrl, setPanelError, openConversation });
+/**
+ * The old dialogs are Settings pages now. Each handle keeps the \`showModal\`/\`close\` shape their
+ * own module still calls, while Settings stays the only modal on screen.
+ */
+const libraryPanel = panelDialog({
+  show: () => settingsUiReady?.open("library"),
+  hide: () => settingsUiReady?.close(),
+  isOpen: () => settingsUiReady?.isOpen("library") === true,
+});
+const marketPanel = panelDialog({
+  show: () => settingsUiReady?.open("market"),
+  hide: () => settingsUiReady?.close(),
+  isOpen: () => settingsUiReady?.isOpen("market") === true,
+});
 
-initLibrary({ els, state, h, api, authFetch, setPanelError, safeHttpUrl, k, openConversation, rootId, markdown });
-els.libraryImportBtn.onclick = () => {
-  els.library.close();
-  els.paperBtn.click();
-};
+initWatches({
+  els, state, h, api, safeHttpUrl, setPanelError,
+  openConversation: (id) => {
+    $<HTMLDialogElement>("settings").close();
+    openConversation(id);
+  },
+});
+
+const alarmsUi = initAlarms({
+  els, h, api, setPanelError,
+  openConversation: (id) => {
+    $<HTMLDialogElement>("settings").close();
+    openConversation(id);
+  },
+  closePanel: () => settingsUiReady?.close(),
+  isPageVisible: () => settingsUiReady?.isOpen("market") === true && !$("market-page-alarms").hidden,
+});
+
+const libraryUi = initLibrary({ els, panel: libraryPanel, state, h, api, authFetch, setPanelError, safeHttpUrl, k, openConversation, rootId, markdown });
 
 // ── remote host connection (mobile / standalone desktop) ─────────────────
 
@@ -5788,7 +5957,7 @@ function showHostConnect(): void {
   if (!els.hostConnect.open) els.hostConnect.showModal();
 }
 
-els.hostBtn.onclick = showHostConnect;
+$<HTMLButtonElement>("device-switch-host").onclick = showHostConnect;
 els.hostConnectClose.onclick = () => els.hostConnect.close();
 els.hostConnectClear.onclick = () => changeConnection("", null);
 els.hostConnectGo.onclick = async () => {
@@ -5910,6 +6079,7 @@ interface UpdateStatusView {
   releaseUrl?: string | null;
   assetUrl?: string | null;
   releaseNotes?: string | null;
+  assets?: UpdateAsset[];
 }
 
 const UPDATE_DISMISS_KEY = "vicbot.update.dismissed";
@@ -5935,7 +6105,8 @@ function renderUpdateBanner(status: UpdateStatusView | null, forceShow = false):
   }
   const isRelease = status.channel === "release";
   const canApply = !isRelease && !status.dirty && !status.ahead && state.meta?.you.scope === "full";
-  const dlUrl = status.assetUrl || status.releaseUrl || null;
+  const matchedAsset = status.assets?.length ? clientReleaseAsset(status.assets) : null;
+  const dlUrl = matchedAsset?.url ?? (status.assets?.length ? status.releaseUrl : status.assetUrl) ?? status.releaseUrl ?? null;
   els.updateBannerText.textContent = isRelease
     ? t("updateAvailableRelease", { latest: status.latest, current: status.current ?? "" })
     : t("updateAvailableGit", { n: status.behind, current: status.current ?? "", latest: status.latest });
@@ -6003,68 +6174,21 @@ const directAccountPassword = $<HTMLInputElement>("direct-account-password");
 const directAccountSave = $<HTMLButtonElement>("direct-account-save");
 const directAccountStatus = $("direct-account-status");
 const deviceText = (en: string, zh: string) => getLang() === "zh" ? zh : en;
-const wecomBinding = $<HTMLDetailsElement>("wecom-kf-binding");
-const wecomStatus = $("wecom-kf-status");
-const wecomPair = $<HTMLButtonElement>("wecom-kf-pair");
-const wecomQr = $<HTMLImageElement>("wecom-kf-qr");
-const wecomPairPath = "/v1/wecom-kf/pair";
-let wecomWatch: ReturnType<typeof setTimeout> | undefined;
-
-async function showWecomStatus(offerExpiresAt?: number): Promise<void> {
-  const info = await api<{ enabled: boolean; bound: boolean; expiresAt: number | null }>(wecomPairPath);
-  if (!els.devices.open) return;
-  wecomBinding.hidden = !info.enabled;
-  if (!info.enabled) return;
-  if (offerExpiresAt && info.expiresAt === offerExpiresAt) {
-    wecomWatch = setTimeout(() => {
-      void showWecomStatus(offerExpiresAt).catch((err) => { wecomStatus.textContent = panelErrorText(err); });
-    }, 3_000);
-    return;
-  }
-  wecomQr.hidden = true;
-  wecomQr.removeAttribute("src");
-  wecomStatus.textContent = info.bound
-    ? deviceText("WeChat is linked. Send a message in the VicBot customer service chat.", "微信已绑定。现在可以在 VicBot 客服会话里发消息。")
-    : deviceText("Scan a pairing code with WeChat to link your account.", "生成二维码后，用微信扫一扫绑定。");
-}
-
-wecomPair.onclick = async () => {
-  clearTimeout(wecomWatch);
-  wecomPair.disabled = true;
-  try {
-    const offer = await api<{ qrDataUrl: string; expiresAt: number }>(wecomPairPath, {});
-    if (!els.devices.open) return;
-    wecomQr.src = offer.qrDataUrl;
-    wecomQr.hidden = false;
-    wecomStatus.textContent = deviceText(`Scan with WeChat and open the chat by ${clock(offer.expiresAt)}.`, `请用微信扫一扫，并在 ${clock(offer.expiresAt)} 前打开 VicBot 客服会话。`);
-    await showWecomStatus(offer.expiresAt);
-  } catch (error) {
-    wecomStatus.textContent = panelErrorText(error);
-  } finally {
-    wecomPair.disabled = false;
-  }
-};
-els.devices.addEventListener("close", () => clearTimeout(wecomWatch));
 els.devicesBtn.onclick = async () => {
+  const admin = state.meta?.you.scope === "full";
+  $("device-admin").hidden = !admin;
+  $("device-current-host").textContent = serverBase() || location.origin;
   els.codeOut.textContent = "";
   els.pairOffer.hidden = true;
+  $<HTMLDetailsElement>("device-address-details").open = false;
+  $("device-list-msg").textContent = "";
+  els.deviceList.replaceChildren();
   els.devices.showModal();
-  wecomBinding.hidden = true;
-  wecomBinding.open = false;
-  wecomBinding.querySelector("summary")!.textContent = deviceText("WeChat Customer Service", "微信客服");
-  wecomPair.textContent = deviceText("Generate WeChat QR code", "生成微信绑定二维码");
-  wecomQr.alt = deviceText("WeChat pairing QR code", "微信绑定二维码");
-  void showWecomStatus().catch(() => { wecomBinding.hidden = true; });
   directAccount.hidden = true;
   directAccount.open = false;
   directAccountPassword.value = "";
   directAccountStatus.textContent = "";
-  directAccount.querySelector("summary")!.textContent = deviceText("Direct connection account", "手机直连账号");
-  directAccount.querySelector(".hint")!.textContent = deviceText("Use this account in the mobile app. The password needs 12–256 characters.", "在手机 App 选择直连时使用。密码需要 12–256 个字符。");
-  const labels = directAccount.querySelectorAll("label span");
-  labels[0]!.textContent = deviceText("Username", "用户名");
-  labels[1]!.textContent = deviceText("Password", "密码");
-  directAccountSave.textContent = deviceText("Save account", "保存账号");
+  if (!admin) return;
   void api<{ username: string | null; addresses?: string[] }>("/v1/devices/direct").then(({ username, addresses }) => {
     directAccountUser.value = username ?? "";
     $("direct-account-addresses").replaceChildren(
@@ -6074,10 +6198,15 @@ els.devicesBtn.onclick = async () => {
     );
     directAccount.hidden = false;
   }).catch((err) => {
-    if (!(err instanceof ApiError && err.status === 404)) toast(panelErrorText(err));
+    if (!(err instanceof ApiError && err.status === 404)) setPanelError($("device-list-msg"), err);
   });
-  try { await renderDevices(); } catch (err) { toast(panelErrorText(err)); }
+  try { await renderDevices(); } catch (err) { setPanelError($("device-list-msg"), err); }
 };
+els.devices.addEventListener("close", () => {
+  directAccountPassword.value = "";
+  els.pairQr.removeAttribute("src");
+  els.pairUrl.textContent = "";
+});
 directAccountSave.onclick = async () => {
   const username = directAccountUser.value.trim();
   const password = directAccountPassword.value;
@@ -6103,15 +6232,17 @@ els.newCode.onclick = async () => {
     els.codeOut.textContent = deviceText(`${r.code} · expires at ${clock(r.expiresAt)}`, `${r.code} · ${clock(r.expiresAt)} 失效`);
     els.pairOffer.hidden = false;
     els.pairUrl.textContent = r.pairUrl ?? t("pairNoLink");
+    $("pair-offer-hint").hidden = !r.pairUrl;
     els.pairQr.hidden = !r.qrDataUrl;
-    els.pairQr.src = r.qrDataUrl ?? "";
-    els.pairCopyLink.disabled = !r.pairUrl;
+    if (r.qrDataUrl) els.pairQr.src = r.qrDataUrl;
+    else els.pairQr.removeAttribute("src");
+    els.pairCopyLink.hidden = !r.pairUrl;
     els.pairWarning.textContent = r.warning ?? "";
     els.pairAddresses.replaceChildren(
       ...r.addresses.map((address) => {
         const li = h("li");
         li.append(
-          h("span", "", `${address.label} · ${address.reachable ? (address.secure ? "HTTPS" : "HTTP") : "手机不可达"}`),
+          h("span", "", `${address.label} · ${address.reachable ? (address.secure ? "HTTPS" : "HTTP") : t("deviceUnreachable")}`),
           h("code", "", address.url),
           ...(address.note ? [h("span", "hint", address.note)] : []),
         );
@@ -6164,7 +6295,7 @@ els.profileSave.onclick = async () => {
 };
 
 initAppearance(els);
-initSettings({
+const settingsUi = initSettings({
   request: (path, method, body) => apiRequest(path, {
     method,
     ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
@@ -6181,12 +6312,18 @@ initSettings({
   openMessage: (id, conversationId) => void openSearchHit(id, conversationId),
   openLibrary: (id) => openLibrarySource(id),
 });
+settingsUiReady = settingsUi;
+settingsUi.onPanel("library", () => libraryUi.show());
 
 // ── wiring ───────────────────────────────────────────────────────────────
 
 els.form.onsubmit = (e) => {
   e.preventDefault();
   void submit();
+};
+els.terminate.onclick = () => {
+  const task = (state.sendTarget ? state.tasks.get(state.sendTarget) : null) ?? (state.view ? state.tasks.get(state.view) : null);
+  if (task) void terminateTask(task);
 };
 els.input.onkeydown = (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -6248,6 +6385,20 @@ async function stopTask(t: Task): Promise<void> {
     toast((err as Error).message);
   }
 }
+
+/**
+ * The hard stop. A blocked task can be re-woken by events it left behind; terminate clears them, so
+ * it is the escape hatch when a task keeps retrying the same failing step.
+ */
+async function terminateTask(task: Task): Promise<void> {
+  if (!confirm(t("terminateConfirm", { id: task.id, why: t("terminateHint") }))) return;
+  try {
+    await send({ type: "terminate", taskId: task.id });
+    toast(`#${task.id} · ${t("terminated")}`);
+  } catch (err) {
+    toast((err as Error).message);
+  }
+}
 els.dHandoff.onclick = async () => {
   const task = state.detail?.task;
   if (!task) return;
@@ -6280,6 +6431,7 @@ els.handoffDownload.onclick = () => {
 };
 els.handoffClose.onclick = () => els.handoff.close();
 els.dStop.onclick = () => state.detail && stopTask(state.detail.task);
+els.dTerminate.onclick = () => state.detail && void terminateTask(state.detail.task);
 els.dBrowser.onclick = async () => {
   const d = state.detail;
   if (!d) return;
@@ -6337,8 +6489,10 @@ async function refreshMeta(): Promise<void> {
   const meta = await loadMeta();
   if (!meta) return;
   state.meta = meta;
+  setPluginStates(meta.plugins);
   renderHostControls();
 }
+onPluginsChange(renderHostControls);
 setInterval(() => {
   for (const a of activity.values()) {
     const t = state.tasks.get(a.taskId);
@@ -6354,6 +6508,7 @@ async function boot(): Promise<void> {
   try {
     const [meta, tasks, thread, cards] = await Promise.all([api<Meta>("/v1/meta"), api<Task[]>("/v1/tasks"), api<ThreadRow[]>("/v1/thread"), api<Card[]>("/v1/cards")]);
     state.meta = meta;
+    setPluginStates(meta.plugins);
     for (const t of tasks) state.tasks.set(t.id, t);
     for (const c of cards) state.cards.set(c.id, c);
     state.rows.clear();
@@ -6396,7 +6551,17 @@ async function boot(): Promise<void> {
   }
 }
 
-initMarket({ els, state, h, api, safeHttpUrl, setPanelError, preview, refreshTeam });
+const marketUi = initMarket({
+  els, panel: marketPanel, onClose: (hook) => settingsUi.onClose(hook),
+  state, h, api, safeHttpUrl, setPanelError, preview, refreshTeam, clock,
+  put: (path, body) => apiRequest(path, { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+  openWechat: () => settingsUi.open("wechat"),
+  openMail: () => settingsUi.open("mail"),
+  openLibrary: () => settingsUi.open("library"),
+  onAlarmsPage: () => void alarmsUi.refresh(),
+});
+settingsUi.onPanel("market", () => marketUi.showList());
+settingsUi.onPanel("wechat", () => marketUi.refreshWechat());
 const threadIndexUi = initThreadIndex({
   thread: els.thread,
   row: (id) => state.rows.get(id),
@@ -6461,6 +6626,15 @@ async function registerShell(): Promise<void> {
   }
 }
 
+// A soft keyboard shrinks the visual viewport. Only then does the bottom tab bar step aside for
+// the composer; focus alone is not a keyboard, and a programmatic focus must not hide navigation.
+const visual = window.visualViewport;
+if (visual) {
+  const syncKeyboard = () => document.body.classList.toggle("composing", window.innerHeight - visual.height > 140);
+  visual.addEventListener("resize", syncKeyboard);
+  visual.addEventListener("scroll", syncKeyboard);
+}
+els.input.addEventListener("blur", () => document.body.classList.remove("composing"));
 els.cwd.oninput = scheduleDraftSave;
 els.browser.onchange = () => {
   updateComposer();
@@ -6485,6 +6659,7 @@ function setNav(open: boolean): void {
   navBtn.setAttribute("aria-expanded", String(open));
   if (restoreFocus) navBtn.focus();
   syncNarrowPanels();
+  syncTabs();
   if (open) sidebar.querySelector<HTMLElement>("button:not([hidden])")?.focus({ preventScroll: true });
 }
 navBtn.onclick = () => setNav(!document.body.classList.contains("nav-open"));
@@ -6500,6 +6675,70 @@ document.addEventListener("keydown", (e) => {
 });
 narrow.addEventListener("change", () => setNav(false));
 syncNarrowPanels();
+initGestures({
+  narrow,
+  navOpen: () => document.body.classList.contains("nav-open"),
+  setNav,
+  detailOpen: () => !els.detail.hidden,
+  openDetail: () => {
+    if (!els.headDetails.hidden) els.headDetails.click();
+  },
+  closeDetail: () => void select(null),
+  decisionDetailOpen: () => els.decisions.classList.contains("dq-detail-open"),
+  closeDecisionDetail: () => els.decisions.querySelector<HTMLButtonElement>(".dq-mobile-back")?.click(),
+  decisionPanel: els.decisions,
+  overlayOpen: () => !!document.querySelector("dialog[open]"),
+  thread: els.thread,
+  refresh: async () => {
+    await recheckConnection(true);
+    decisionsUi.load();
+  },
+  sidebar,
+  detail: els.detail,
+  scrim: $("scrim"),
+});
+
+/** Bottom tabs on a phone: the thumb reaches them, and the top bar keeps a title and a search. */
+function syncTabs(): void {
+  const bar = document.getElementById("tabbar");
+  if (!bar) return;
+  const nav = document.body.classList.contains("nav-open");
+  const home = atHome() && !state.fresh && !nav;
+  for (const button of bar.querySelectorAll<HTMLButtonElement>("button[data-tab]")) {
+    button.classList.toggle("on", (button.dataset.tab === "home" && home) || (button.dataset.tab === "chats" && nav));
+  }
+  const count = els.decisionsBtn.dataset.count ?? "";
+  const badge = document.getElementById("tab-decisions-count");
+  if (badge) {
+    badge.textContent = count;
+    badge.hidden = !count;
+  }
+}
+$("tabbar").addEventListener("click", (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-tab]");
+  if (!button) return;
+  switch (button.dataset.tab) {
+    case "home":
+      openConversation(null);
+      setNav(false);
+      break;
+    case "chats":
+      setNav(true);
+      break;
+    case "new":
+      startFresh();
+      setNav(false);
+      break;
+    case "decisions":
+      els.decisionsBtn.click();
+      break;
+    case "settings":
+      $<HTMLButtonElement>("settings-btn").click();
+      break;
+  }
+  syncTabs();
+});
+new MutationObserver(syncTabs).observe(els.decisionsBtn, { attributes: true, attributeFilter: ["data-count", "hidden"] });
 if (!/Mac|iPhone|iPad/.test(navigator.platform)) els.searchBtn.querySelector("kbd")?.replaceChildren("Ctrl K");
 
 window.addEventListener("pagehide", saveDraftNow);

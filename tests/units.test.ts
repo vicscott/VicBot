@@ -60,18 +60,20 @@ beforeEach(() => {
   seedTemplates();
 });
 
-test("the route mapping lives in the manifests: pi quick, codex explore/operate, omp build and deep", () => {
-  setHarnesses(installed(["pi", "codex", "omp"]));
+test("the route mapping lives in the manifests: codex executes, pi is the durable base, deepseek explores", () => {
+  setHarnesses(installed(["pi", "codex"]));
   const pickId = (r: "explore" | "build" | "operate", e: "quick" | "standard" | "deep", role: "worker" | "chair" | "verify" = "worker", exclude: string[] = []) => selectHarness({ route: r, effort: e, role, exclude })?.manifest.id;
-  expect(pickId("build", "quick")).toBe("pi");
-  expect(pickId("explore", "quick")).toBe("pi");
+  expect(pickId("build", "quick")).toBe("codex");
+  expect(pickId("explore", "quick")).toBe("codex");
   expect(pickId("explore", "standard")).toBe("codex");
   expect(pickId("operate", "standard")).toBe("codex");
-  expect(pickId("build", "standard")).toBe("omp");
-  expect(pickId("explore", "deep")).toBe("omp");
+  expect(pickId("build", "standard")).toBe("codex");
+  // Nothing claims deep work at a lower rank, so the durable base takes it.
+  expect(pickId("build", "deep")).toBe("pi");
+  expect(pickId("explore", "deep")).toBe("pi");
   expect(pickId("explore", "standard", "chair")).toBe("codex");
-  expect(pickId("build", "standard", "verify", ["omp"])).toBe("codex");
-  expect(pickId("explore", "standard", "verify", ["codex"])).not.toBe("codex");
+  expect(pickId("build", "standard", "verify")).toBe("codex");
+  expect(pickId("explore", "standard", "verify", ["codex"])).toBe("pi");
   setHarnesses(installed(["pi"]));
   expect(pickId("build", "deep")).toBe("pi");
   setHarnesses([]);
@@ -351,12 +353,11 @@ test("router: @harness designation parses syntax; natural language goes through 
 });
 
 test("web tasks go to a harness with web search; the reviewer still differs", () => {
-  setHarnesses(installed(["pi", "codex", "omp"]));
-  expect(selectHarness({ route: "explore", effort: "quick", role: "worker", web: true })?.manifest.id).toBe("omp");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "worker", web: true })?.manifest.id).toBe("omp");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "verify", web: true, exclude: ["omp"] })?.manifest.id).toBe("codex");
   setHarnesses(installed(["pi", "codex"]));
+  // omp used to be the web-capable default; without it, a web request falls back to the ranked worker.
+  expect(selectHarness({ route: "explore", effort: "quick", role: "worker", web: true })?.manifest.id).toBe("codex");
   expect(selectHarness({ route: "explore", effort: "standard", role: "worker", web: true })?.manifest.id).toBe("codex");
+  expect(selectHarness({ route: "explore", effort: "standard", role: "verify", web: true, exclude: ["codex"] })?.manifest.id).toBe("pi");
   const spec = { runId: "r", cwd: "/tmp", system: "S", prompt: "P", policy: policyFor("standard", "read", { toolCalls: 80, minutes: 15, cost: 1 }, true), resume: null, sessionDir: "/tmp/s" };
   expect(ompArgv(["omp"], spec, null)).toContain("--tools=read,grep,glob,web_search");
   expect(codexArgv(["codex"], spec)).toContain('web_search="live"');

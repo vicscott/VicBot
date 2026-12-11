@@ -13,7 +13,7 @@ import { Store, useStore } from "../src/store";
 
 const previousState = process.env.VICBOT_HARNESS_STATE;
 const roots: string[] = [];
-const manifests = ["pi", "codex", "omp"].map((id) =>
+const manifests = ["pi", "codex"].map((id) =>
   parseManifest(JSON.parse(readFileSync(join(import.meta.dir, "..", "harness", `${id}.json`), "utf8"))),
 );
 
@@ -91,7 +91,7 @@ test("worker preferences beat manifest order but not designation, availability o
   setHarnesses(installed());
   setHarnessPreference("explore", "standard", "pi");
   expect(selectHarness({ route: "explore", effort: "standard", role: "worker" })?.manifest.id).toBe("pi");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "worker", web: true })?.manifest.id).toBe("omp");
+  expect(selectHarness({ route: "explore", effort: "standard", role: "worker", web: true })?.manifest.id).toBe("codex");
   expect(selectHarness({ route: "explore", effort: "standard", role: "worker", designated: "codex" })?.manifest.id).toBe("codex");
   expect(selectHarness({ route: "explore", effort: "standard", role: "verify" })?.manifest.id).toBe("codex");
   expect(selectHarness({ route: "explore", effort: "standard", role: "chair" })?.manifest.id).toBe("codex");
@@ -99,30 +99,30 @@ test("worker preferences beat manifest order but not designation, availability o
   const unavailable = installed().map((item) => (item.manifest.id === "pi" ? { ...item, available: false } : item));
   setHarnesses(unavailable);
   expect(selectHarness({ route: "explore", effort: "standard", role: "worker" })?.manifest.id).toBe("codex");
-  setHarnesses(installed(["codex", "omp"]));
+  setHarnesses(installed(["codex"]));
   expect(selectHarness({ route: "explore", effort: "standard", role: "worker" })?.manifest.id).toBe("codex");
 });
 
 test("role defaults cover every role without leaking worker route preferences into review or chair", () => {
   setHarnesses(installed());
-  setHarnessPreference("explore", "standard", "omp");
+  setHarnessPreference("explore", "standard", "codex");
   setHarnessRolePreference("worker", "pi");
   setHarnessRolePreference("verify", "pi");
-  setHarnessRolePreference("chair", "omp");
+  setHarnessRolePreference("chair", "codex");
 
-  expect(selectHarness({ route: "explore", effort: "standard", role: "worker" })?.manifest.id).toBe("omp");
+  expect(selectHarness({ route: "explore", effort: "standard", role: "worker" })?.manifest.id).toBe("codex");
   expect(selectHarness({ route: "build", effort: "quick", role: "worker" })?.manifest.id).toBe("pi");
   expect(selectHarness({ route: "explore", effort: "standard", role: "verify" })?.manifest.id).toBe("pi");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "chair" })?.manifest.id).toBe("omp");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "verify", web: true })?.manifest.id).toBe("omp");
+  expect(selectHarness({ route: "explore", effort: "standard", role: "chair" })?.manifest.id).toBe("codex");
+  expect(selectHarness({ route: "explore", effort: "standard", role: "verify", web: true })?.manifest.id).toBe("codex");
   expect(selectHarness({ route: "explore", effort: "standard", role: "verify", designated: "codex" })?.manifest.id).toBe("codex");
 
   const unavailable = installed().map((item) => (item.manifest.id === "pi" ? { ...item, available: false } : item));
   setHarnesses(unavailable);
   expect(selectHarness({ route: "explore", effort: "standard", role: "verify" })?.manifest.id).toBe("codex");
   setHarnessRolePreference("verify", null);
-  expect(readHarnessState().rolePreferred).toEqual({ worker: "pi", chair: "omp" });
-  expect(JSON.parse(readFileSync(process.env.VICBOT_HARNESS_STATE!, "utf8")).rolePreferred).toEqual({ worker: "pi", chair: "omp" });
+  expect(readHarnessState().rolePreferred).toEqual({ worker: "pi", chair: "codex" });
+  expect(JSON.parse(readFileSync(process.env.VICBOT_HARNESS_STATE!, "utf8")).rolePreferred).toEqual({ worker: "pi", chair: "codex" });
 });
 
 test("role preferences are validated, readable by paired devices and writable only with full scope", async () => {

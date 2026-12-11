@@ -70,6 +70,11 @@ export function applyRootAttrs(): void {
 
 const DICT: Record<string, { zh: string; en: string }> = {
   home: { zh: "首页", en: "Home" },
+  chats: { zh: "会话", en: "Chats" },
+  now: { zh: "刚刚", en: "now" },
+  startedStatus: { zh: "已开始 #{id}：{plan}。完成后我会汇报。", en: "Started #{id}: {plan}. I'll report when it's done." },
+  index: { zh: "索引", en: "Index" },
+  interruptRedirect: { zh: "打断并改向", en: "Interrupt and redirect" },
   recentConversations: { zh: "最近会话", en: "Recent conversations" },
   homeKicker: { zh: "工作台", en: "WORKSPACE" },
   homeActive: { zh: "进行中", en: "In progress" },
@@ -89,14 +94,149 @@ const DICT: Record<string, { zh: string; en: string }> = {
   filterDone: { zh: "已完成", en: "Done" },
   tools: { zh: "工具", en: "Tools" },
   watches: { zh: "定时关注", en: "Watches" },
+  alarms: { zh: "闹钟", en: "Alarms" },
+  alarmIntro: { zh: "设定一次性或重复任务。每次触发都会在主机本地时间创建新对话。", en: "Schedule a one-time or recurring task. Each firing starts a fresh conversation on the host's local clock." },
+  alarmEmpty: { zh: "还没有闹钟。创建第一个定时任务吧。", en: "No alarms yet. Create your first scheduled task." },
+  alarmPluginRequired: { zh: "请先在插件市场安装「闹钟与提醒」。", en: "Install “Alarms & reminders” from the plugin market first." },
+  alarmNext: { zh: "下次：{time}", en: "Next: {time}" },
+  alarmResume: { zh: "恢复", en: "Resume" },
+  alarmPause: { zh: "暂停", en: "Pause" },
+  alarmOpenLast: { zh: "上次任务", en: "Last task" },
+  alarmDelete: { zh: "删除", en: "Delete" },
+  alarmDeleteConfirm: { zh: "删除闹钟「{title}」？已经创建的任务不会受影响。", en: "Delete alarm “{title}”? Tasks it already created are not affected." },
+  alarmTimeZone: { zh: "时间使用主机时区：{zone}", en: "Times use the host timezone: {zone}" },
+  alarmRequired: { zh: "请填写标题和要执行的事情。", en: "Write a title and what VicBot should do." },
+  alarmCreated: { zh: "闹钟已创建。", en: "Alarm created." },
+  alarmTitleLabel: { zh: "标题", en: "Title" },
+  alarmGoalLabel: { zh: "让 VicBot 做什么？", en: "What should VicBot do?" },
+  alarmTitlePlaceholder: { zh: "每周文献回顾", en: "Weekly literature review" },
+  alarmGoalPlaceholder: { zh: "总结过去一周单细胞基因组学的新论文，并给出出处。", en: "Summarize the past week's papers in single-cell genomics, with sources." },
+  alarmCadenceLabel: { zh: "重复", en: "Repeat" },
+  alarmWeekdayLabel: { zh: "星期", en: "Day" },
+  alarmTimeLabel: { zh: "时间", en: "Time" },
+  alarmDateLabel: { zh: "日期和时间", en: "Date and time" },
+  alarmRouteLabel: { zh: "任务类型", en: "Task type" },
+  alarmEffortLabel: { zh: "投入程度", en: "Effort" },
+  alarmCreate: { zh: "创建闹钟", en: "Create alarm" },
+  alarmOnce: { zh: "仅一次", en: "Once" },
+  alarmDaily: { zh: "每天", en: "Daily" },
+  alarmWeekly: { zh: "每周", en: "Weekly" },
+  alarmPluginInstalled: { zh: "已安装", en: "Installed" },
+  alarmPluginRemoved: { zh: "未安装", en: "Not installed" },
+  alarmPluginOpen: { zh: "打开闹钟", en: "Open alarms" },
+  alarmPluginInstall: { zh: "安装闹钟插件", en: "Install Alarms" },
+  alarmPluginUninstall: { zh: "卸载闹钟插件", en: "Uninstall Alarms" },
+  alarmPluginConfirm: { zh: "卸载会暂停所有闹钟，但保留设置。重新安装后可恢复。", en: "Uninstalling pauses every alarm but keeps its settings. You can resume them after reinstalling." },
+  alarmPluginInstalledMsg: { zh: "闹钟插件已安装。", en: "Alarms plugin installed." },
+  alarmPluginRemovedMsg: { zh: "闹钟插件已卸载，所有闹钟已暂停。", en: "Alarms uninstalled; every alarm is paused." },
+  alarmStatCount: { zh: "闹钟数量", en: "Alarms" },
+  alarmStatArmed: { zh: "正在运行", en: "Armed" },
+  alarmPluginTitle: { zh: "闹钟与提醒", en: "Alarms & reminders" },
+  libPluginInstalled: { zh: "已安装", en: "Installed" },
+  libPluginRemoved: { zh: "未安装", en: "Not installed" },
+  libPluginOpen: { zh: "打开知识库导入", en: "Open library import" },
+  libPluginInstall: { zh: "安装文献导入插件", en: "Install Library import" },
+  libPluginUninstall: { zh: "卸载文献导入插件", en: "Uninstall Library import" },
+  libPluginInstalledMsg: { zh: "文献导入插件已安装。打开文献库即可选择导出文件。", en: "Library import installed. Open the library to choose an export file." },
+  libPluginRemovedMsg: { zh: "文献导入插件已卸载，已保存的文献不受影响。", en: "Library import uninstalled; saved sources are unaffected." },
+  libPluginTitle: { zh: "文献导入", en: "Library import" },
+  libPluginDesc: { zh: "从 Zotero 或 EndNote 批量导入已读文献，自动按 DOI 去重。支持 zotero.sqlite、Zotero JSON、EndNote XML 与 RIS。", en: "Bulk-import an existing reference library from Zotero or EndNote, deduplicated by DOI. Accepts zotero.sqlite, Zotero JSON, EndNote XML and RIS." },
+  libPluginFormats: { zh: "zotero.sqlite · Zotero JSON · EndNote XML · RIS", en: "zotero.sqlite · Zotero JSON · EndNote XML · RIS" },
+  libBulkLabel: { zh: "从 Zotero / EndNote 导入", en: "Import from Zotero or EndNote" },
+  libBulkDesc: { zh: "选择导出文件：zotero.sqlite、Zotero JSON、EndNote XML 或 RIS。只有带 DOI 或 URL 的条目会保存；重复条目会合并而不是复制。", en: "Choose an export: zotero.sqlite, Zotero JSON, EndNote XML or RIS. Only entries with a DOI or URL are saved, and duplicates merge instead of copying." },
+  libBulkNote: { zh: "文件只在本机解析，不会上传到外部服务。", en: "The file is parsed on this host only and is not sent to any external service." },
+  libBulkPick: { zh: "先选择一个导出文件。", en: "Choose an export file first." },
+  libBulkWorking: { zh: "正在导入…", en: "Importing…" },
+  libBulkDone: { zh: "新增 {imported} 条，合并 {merged} 条，跳过 {skipped} 条。", en: "Imported {imported} new, merged {merged}, skipped {skipped}." },
+  mailPluginInstalled: { zh: "已安装", en: "Installed" },
+  mailPluginRemoved: { zh: "未安装", en: "Not installed" },
+  mailPluginOpen: { zh: "打开邮箱", en: "Open mailbox" },
+  mailPluginInstall: { zh: "安装邮箱插件", en: "Install Mailbox" },
+  mailPluginUninstall: { zh: "卸载邮箱插件", en: "Uninstall Mailbox" },
+  mailPluginConfirm: { zh: "卸载后 VicBot 无法读写信，已保存的账号会保留。重新安装后可继续使用。", en: "Uninstalling stops all mail access. Saved accounts stay on this host and work again after reinstalling." },
+  mailPluginInstalledMsg: { zh: "邮箱插件已安装。", en: "Mailbox plugin installed." },
+  mailPluginRemovedMsg: { zh: "邮箱插件已卸载，账号已保留。", en: "Mailbox uninstalled; accounts are kept." },
+  mailStatAccounts: { zh: "账号", en: "Accounts" },
+  mailStatProviders: { zh: "服务商", en: "Providers" },
+  mailStatNone: { zh: "无", en: "none" },
+  mailPluginTitle: { zh: "邮箱", en: "Mailbox" },
+  mailPluginDesc: { zh: "接入 QQ 邮箱、Gmail、163/126、Outlook 或自定义 IMAP，让 VicBot 读信、摘要和起草回复。邮件正文按不可信数据处理。", en: "Connect QQ Mail, Gmail, 163/126, Outlook or a custom IMAP account so VicBot can read, summarize and draft replies. Message text is always treated as untrusted data." },
+  alarmPluginDesc: { zh: "按主机本地时间创建一次性、每天或每周任务。例如每周一上午 10 点总结过去一周的文献。", en: "Create one-time, daily or weekly tasks on the host's local clock — for example, summarize the week's literature every Monday at 10:00." },
+
   library: { zh: "知识库", en: "Library" },
-  paperInbox: { zh: "论文收件箱", en: "Paper inbox" },
-  importPaperBtn: { zh: "导入链接 / 公众号 / 论文", en: "Import link / WeChat / Paper" },
+  libraryEditTitle: { zh: "编辑已存资料", en: "Edit saved source" },
+  libraryTitlePlaceholder: { zh: "标题", en: "Title" },
+  libraryNotePlaceholder: { zh: "为什么保存它", en: "Why you saved it" },
+  libraryTagsPlaceholder: { zh: "标签，用逗号分隔", en: "tags, comma separated" },
+  libraryAuthorsPlaceholder: { zh: "作者，用 ; 分隔", en: "Authors, separated by ;" },
+  libraryYearPlaceholder: { zh: "年份", en: "Year" },
+  libraryVenuePlaceholder: { zh: "期刊或会议", en: "Venue or journal" },
+  libraryExportBib: { zh: "导出 .bib", en: "Export .bib" },
+  libraryExportRis: { zh: "导出 .ris", en: "Export .ris" },
+  libraryImportFile: { zh: "导入文件", en: "Import file" },
+  cancelShort: { zh: "取消", en: "Cancel" },
+  libraryFindPaper: { zh: "查找论文", en: "Find paper" },
+  libraryFindLink: { zh: "打开链接", en: "Find link" },
+  libraryQuery: { zh: "DOI、标题、作者、关键词或公开链接", en: "DOI, title, author, keywords, or public URL" },
+  libraryQuerySaved: { zh: "搜索已保存的资料，或粘贴公开链接", en: "Search saved material or paste a public URL" },
+  libraryFindHint: { zh: "输入即可筛选已存资料。点「查找论文」可查询学术目录。", en: "Type to filter saved material. Select Find paper to search academic catalogs." },
+  libraryFindLinkHint: { zh: "输入即可筛选已存资料。使用完整权限设备可按 DOI 或标题查找论文。", en: "Type to filter saved material. A full-access device can look up papers by DOI or title." },
+  importMaterial: { zh: "导入资料", en: "Import material" },
+  importPlaceholder: { zh: "粘贴论文链接、DOI 或微信转发内容", en: "Paste a paper link, DOI, or forwarded WeChat post" },
+  importReadArticle: { zh: "读取公众号正文", en: "Read WeChat article" },
+  importSaveBrief: { zh: "保存并解读", en: "Save and brief" },
+  importSaveOnly: { zh: "仅保存", en: "Save only" },
+  importBriefing: { zh: "正在保存、查找相关资料并准备解读…", en: "Saving, finding related material, and preparing a briefing…" },
+  importSaving: { zh: "正在保存并查找相关资料…", en: "Saving and finding related material…" },
+  importSaved: { zh: "已保存至知识库。", en: "Saved to the library." },
+  importExisting: { zh: "知识库已有此资料，已保留原笔记。", en: "Already in the library. The existing note was kept." },
   files: { zh: "文件", en: "Files" },
-  market: { zh: "领域能力", en: "Market" },
+  market: { zh: "插件市场", en: "Plugin marketplace" },
+  marketPlugins: { zh: "插件", en: "Plugins" },
+  marketPacks: { zh: "领域能力", en: "Domain packs" },
+  marketPacksNote: { zh: "为会话安装可复用的领域方法和工作流程。", en: "Install reusable methods and workflows for conversations." },
+  marketSearchPlaceholder: { zh: "搜索领域、方法或工具", en: "Search a field, method, or tool" },
+  marketPluginsUnsupported: { zh: "当前主机版本未提供插件管理。", en: "This host version does not support plugin management." },
+  wechatPlugin: { zh: "微信连接", en: "WeChat connection" },
+  wechatPluginOpen: { zh: "打开微信连接", en: "Open WeChat connection" },
+  marketBack: { zh: "← 插件市场", en: "← Plugin marketplace" },
+  wechatPluginDescription: { zh: "通过微信与 VicBot 对话，或将公众号文章转入知识库。", en: "Chat with VicBot from WeChat or forward articles to your library." },
+  wechatPluginInstalled: { zh: "已安装", en: "Installed" },
+  wechatPluginRemoved: { zh: "未安装", en: "Not installed" },
+  wechatPluginInstall: { zh: "安装微信插件", en: "Install WeChat" },
+  wechatPluginUninstall: { zh: "卸载微信插件", en: "Uninstall WeChat" },
+  wechatPluginConfirm: { zh: "卸载会停止所有微信连接。账号配置会保留，重新安装时可继续使用。", en: "Uninstalling stops all WeChat connections. Account settings are kept for reinstallation." },
+  wechatPluginConfigured: { zh: "已配置", en: "Configured" },
+  wechatPluginUnconfigured: { zh: "待配置", en: "Setup needed" },
+  wechatOfficial: { zh: "微信公众号", en: "Official Account" },
+  wechatCustomer: { zh: "微信客服", en: "WeChat Customer Service" },
+  wechatPersonal: { zh: "个人微信", en: "Personal WeChat" },
+  wechatPairTitle: { zh: "绑定微信客服", en: "Pair WeChat Customer Service" },
+  wechatPairGenerate: { zh: "生成绑定二维码", en: "Generate pairing QR code" },
+  wechatPairQr: { zh: "微信绑定二维码", en: "WeChat pairing QR code" },
+  wechatPairScan: { zh: "请用微信扫一扫，并在 {time} 前打开客服会话。", en: "Scan with WeChat and open the customer service chat by {time}." },
+  wechatPaired: { zh: "已绑定，可以在 VicBot 客服会话里发消息。", en: "Linked. You can message VicBot in the customer service chat." },
+  wechatUnpaired: { zh: "请生成二维码，用微信扫码绑定。", en: "Generate a QR code and scan it with WeChat." },
   spend: { zh: "用量", en: "Spend" },
   status: { zh: "系统状态", en: "Status" },
   devices: { zh: "设备管理", en: "Devices" },
+  deviceCurrentHost: { zh: "当前主机", en: "Current host" },
+  deviceList: { zh: "已配对设备", en: "Paired devices" },
+  devicePair: { zh: "配对新设备", en: "Pair a device" },
+  deviceAccess: { zh: "访问权限", en: "Access level" },
+  deviceAddresses: { zh: "主机地址", en: "Host addresses" },
+  deviceSwitchHost: { zh: "切换主机", en: "Switch host" },
+  deviceDirectAccount: { zh: "手机直连账号", en: "Direct connection account" },
+  deviceUsername: { zh: "用户名", en: "Username" },
+  devicePassword: { zh: "密码", en: "Password" },
+  deviceSaveAccount: { zh: "保存账号", en: "Save account" },
+  deviceRevoke: { zh: "撤销访问", en: "Revoke access" },
+  deviceRevoked: { zh: "已撤销访问", en: "Access revoked" },
+  deviceLastSeen: { zh: "最近使用：{time}", en: "Last seen: {time}" },
+  deviceNeverSeen: { zh: "尚未连接", en: "Never connected" },
+  deviceEmpty: { zh: "暂无配对设备。", en: "No paired devices." },
+  deviceUnreachable: { zh: "手机不可达", en: "Unreachable from phone" },
+  devicePairQr: { zh: "设备配对二维码", en: "Device pairing QR code" },
   devicePairCode: { zh: "生成配对链接及二维码", en: "Create pairing link and QR code" },
   deviceScopeStandard: { zh: "标准（推荐）", en: "Standard (recommended)" },
   deviceScopeNotify: { zh: "仅通知", en: "Notify" },
@@ -107,7 +247,110 @@ const DICT: Record<string, { zh: string; en: string }> = {
   search: { zh: "搜索", en: "Search" },
   searchPlaceholder: { zh: "搜索对话、消息和知识库", en: "Search conversations, messages and Library" },
   details: { zh: "详情", en: "Details" },
+  mail: { zh: "邮箱", en: "Mail" },
+  mailInstalled: { zh: "已安装", en: "Installed" },
+  mailNotInstalled: { zh: "未安装", en: "Not installed" },
+  mailDesc: { zh: "接入 QQ 邮箱、Gmail、Outlook 或任意 IMAP 邮箱。安装后 VicBot 可以读取、搜索、标记、移动和发送邮件。邮件内容会被当作不可信资料，不执行链接和脚本。", en: "Connect QQ Mail, Gmail, Outlook or any IMAP mailbox. Once installed, VicBot can read, search, mark, move and send mail. Message content is treated as untrusted data; links and scripts are never executed." },
+  mailAccounts: { zh: "邮箱账户", en: "Accounts" },
+  mailNoAccounts: { zh: "还没有账户。", en: "No accounts yet." },
+  mailProvider: { zh: "服务商", en: "Provider" },
+  mailEmail: { zh: "邮箱地址", en: "Email address" },
+  mailSecret: { zh: "授权码 / 应用专用密码", en: "Authorization code / app password" },
+  mailSecretQQ: { zh: "QQ 邮箱需要开启 IMAP 并使用授权码，不是登录密码。", en: "QQ Mail needs IMAP enabled and an authorization code, not the login password." },
+  mailSecretGmail: { zh: "Gmail 需要两步验证后生成的应用专用密码。", en: "Gmail needs an app password created after enabling two-step verification." },
+  mailSecretNet: { zh: "163/126 需要开启 IMAP/SMTP 并使用客户端授权密码。", en: "163/126 need IMAP/SMTP enabled and a client authorization password." },
+  mailQqScan: { zh: "扫码授权 Agent Mail", en: "Scan for Agent Mail" },
+  mailQqHint: { zh: "扫码连接的是腾讯 Agent Mail（微信 Agent 邮箱），腾讯会为它分配一个独立地址，不是你的 QQ 邮箱。要读自己的 QQ 邮箱，请用上面的授权码方式。", en: "Scanning connects Tencent Agent Mail (the WeChat agent mailbox), which Tencent assigns its own address — it is not your QQ Mail inbox. To read your own QQ Mail, use the authorization code instead." },
+  mailQqWaiting: { zh: "等待扫码授权…", en: "Waiting for the scan…" },
+  mailQqDone: { zh: "Agent Mail 已连接。", en: "Agent Mail is connected." },
+  mailQqDoneAs: { zh: "Agent Mail 已连接：{email}", en: "Agent Mail connected: {email}" },
+  mailOutlookNote: { zh: "Outlook 使用 vic outlook login 的 Microsoft Graph 登录，不保存密码。", en: "Outlook uses the Microsoft Graph sign-in from vic outlook login and stores no password." },
+  mailName: { zh: "显示名称（可选）", en: "Label (optional)" },
+  mailImapHost: { zh: "IMAP 主机", en: "IMAP host" },
+  mailSmtpHost: { zh: "SMTP 主机", en: "SMTP host" },
+  mailAdd: { zh: "添加账户", en: "Add account" },
+  mailTest: { zh: "测试", en: "Test" },
+  mailRemove: { zh: "移除", en: "Remove" },
+  mailTestOk: { zh: "连接正常", en: "Connection works" },
+  mailAdded: { zh: "账户已添加", en: "Account added" },
+  mailFailed: { zh: "操作失败：{why}", en: "That failed: {why}" },
+  mailCustomHosts: { zh: "自定义服务商需要填写 IMAP 和 SMTP 主机。", en: "A custom provider needs IMAP and SMTP hosts." },
   decisions: { zh: "待决策", en: "Decisions" },
+  decisionOpenDetails: { zh: "查看待决策事项详情：{title}", en: "Open decision details: {title}" },
+  decisionCount: { zh: "有 {n} 项待处理", en: "Pending decisions: {n}" },
+  decisionLoading: { zh: "正在加载待决策事项…", en: "Loading decisions…" },
+  decisionUnavailable: { zh: "当前 VicBot 主机暂不支持待决策队列。升级后请重启主机。", en: "This host does not support the decision queue yet. Restart VicBot after upgrading." },
+  decisionEmpty: { zh: "暂无待处理事项。", en: "Nothing is waiting for you." },
+  decisionRecent: { zh: "最近处理", en: "Recently closed" },
+  decisionRecentCount: { zh: "最近处理（{n}）", en: "Recently closed ({n})" },
+  decisionAdd: { zh: "添加自己的决策", en: "Add your own decision" },
+  decisionTitle: { zh: "需要决定什么？", en: "What needs deciding?" },
+  decisionContext: { zh: "背景（选填）", en: "Context (optional)" },
+  decisionOptions: { zh: "选项，用逗号分隔（选填）", en: "Options, comma separated (optional)" },
+  decisionAddToQueue: { zh: "添加到队列", en: "Add to queue" },
+  decisionTitleRequired: { zh: "请填写需要决定的事项。", en: "Write what needs deciding." },
+  decisionAdded: { zh: "已添加到队列末尾。", en: "Added to the bottom of your queue." },
+  decisionManual: { zh: "我的决策", en: "Your decision" },
+  decisionUntitled: { zh: "未命名的决策", en: "Untitled decision" },
+  decisionCard: { zh: "待处理", en: "Needs attention" },
+  decisionRoute: { zh: "选择处理方式", en: "Choose how to proceed" },
+  decisionQuestion: { zh: "等待你的回答", en: "Needs your answer" },
+  decisionApproval: { zh: "等待你的确认", en: "Needs your approval" },
+  decisionBudget: { zh: "任务预算", en: "Task budget" },
+  decisionBlocked: { zh: "任务已暂停", en: "Task paused" },
+  decisionFailed: { zh: "任务未完成", en: "Task failed" },
+  decisionContradiction: { zh: "记忆冲突", en: "Memory conflict" },
+  decisionResult: { zh: "任务结果", en: "Task result" },
+  decisionIdea: { zh: "想法", en: "Idea" },
+  decisionProposal: { zh: "改进建议", en: "Improvement proposal" },
+  decisionPlugin: { zh: "插件", en: "Plugin" },
+  decisionTelemetry: { zh: "使用统计", en: "Usage statistics" },
+  decisionUpdate: { zh: "软件更新", en: "Software update" },
+  decisionSystem: { zh: "系统消息", en: "System message" },
+  decisionSystemDetails: { zh: "查看系统详情", en: "View system details" },
+  decisionConversation: { zh: "会话", en: "Conversation" },
+  decisionOpenConversation: { zh: "打开会话「{title}」", en: "Open conversation: {title}" },
+  decisionSince: { zh: "创建于 {time}", en: "Created {time}" },
+  decisionAnswer: { zh: "回答", en: "Answer" },
+  cardAnswered: { zh: "已回答", en: "Answered" },
+  cardAnsweredAs: { zh: "已回答：{answer}", en: "Answered: {answer}" },
+  cardExpired: { zh: "已不再需要。", en: "No longer needed." },
+  cardAnswer: { zh: "回答", en: "Answer" },
+  cardLocate: { zh: "确认放进哪个对话", en: "Confirm the conversation" },
+  cardNotifyOnly: { zh: "只有标准或完全权限的设备可以回答这张卡片。", en: "Only a standard or full-scope device can answer this card." },
+  cardAnswerHint: { zh: "回答会记入这段对话并发给 VicBot。请勿粘贴密码或一次性验证码。", en: "Answers are recorded in this conversation and sent to the bot. Do not paste passwords or one-time codes." },
+  cardIrreversible: { zh: "“{label}” 不可撤销。要在这台设备上确认吗？", en: "“{label}” cannot be undone. Approve it from this device?" },
+  decisionAnswerPlaceholder: { zh: "输入你的回答…", en: "Your answer…" },
+  decisionAnswerFor: { zh: "回答「{title}」", en: "Answer: {title}" },
+  decisionAnswered: { zh: "已提交回答。", en: "Answered." },
+  decisionScopeCard: { zh: "请在拥有标准或完整权限的设备上处理此事项。", en: "Answer this on a device with standard or full access." },
+  decisionIrreversible: { zh: "提交后无法撤销", en: "This answer cannot be undone" },
+  decisionConfirm: { zh: "确认选择「{option}」？提交后无法撤销。", en: "Choose “{option}”? This answer cannot be undone." },
+  decisionInput: { zh: "输入你的决定…", en: "Your decision…" },
+  decisionInputFor: { zh: "为「{title}」记录决定", en: "Record a decision: {title}" },
+  decisionRecord: { zh: "记录决定", en: "Record decision" },
+  decisionRecorded: { zh: "决定已记录。", en: "Decision recorded." },
+  decisionDismiss: { zh: "关闭事项", en: "Dismiss" },
+  decisionDismissed: { zh: "已关闭，可在「最近处理」中查看。", en: "Dismissed. You can find it under Recently closed." },
+  decisionClosed: { zh: "已关闭", en: "Dismissed" },
+  decisionDecided: { zh: "已决定", en: "Decided" },
+  decisionOutcome: { zh: "决定：{value}", en: "Decision: {value}" },
+  decisionNoOutcome: { zh: "已关闭，未记录决定。", en: "Dismissed without a recorded decision." },
+  decisionStar: { zh: "标为重要", en: "Mark important" },
+  decisionUnstar: { zh: "取消重要标记", en: "Remove important mark" },
+  decisionStarFor: { zh: "将「{title}」标为重要", en: "Mark {title} important" },
+  decisionUnstarFor: { zh: "取消「{title}」的重要标记", en: "Unstar {title}" },
+  decisionStarred: { zh: "已标为重要。", en: "Marked important." },
+  decisionUnstarred: { zh: "已取消重要标记。", en: "No longer important." },
+  decisionMoveUp: { zh: "上移", en: "Move up" },
+  decisionMoveDown: { zh: "下移", en: "Move down" },
+  decisionMoveUpFor: { zh: "上移「{title}」", en: "Move {title} up" },
+  decisionMoveDownFor: { zh: "下移「{title}」", en: "Move {title} down" },
+  decisionOrderSaved: { zh: "顺序已保存。", en: "Order saved." },
+  decisionTruncated: { zh: "待处理事项较多，部分较早事项暂未显示。", en: "The queue reached its scan limit. Some older items are omitted." },
+  decisionReadOnly: { zh: "此设备可查看队列并回答问题或审批请求。新增、排序和关闭事项需使用标准或完整权限的设备。", en: "This device can view the queue and answer questions or approval requests. Adding, reordering and closing decisions requires standard or full access." },
+  decisionLoadFailed: { zh: "无法加载待决策事项。", en: "Could not load decisions." },
+  decisionWriteFailed: { zh: "操作未完成。", en: "The action could not be completed." },
   aboutYou: { zh: "个人偏好", en: "About you" },
   appearance: { zh: "外观和语言", en: "Appearance and language" },
   settings: { zh: "设置", en: "Settings" },
@@ -117,7 +360,8 @@ const DICT: Record<string, { zh: string; en: string }> = {
   settingsPreferences: { zh: "个人设置", en: "Preferences" },
   settingsTools: { zh: "工作区工具", en: "Workspace tools" },
   settingsHost: { zh: "主机和设备", en: "Host and devices" },
-  settingsDefaultEngine: { zh: "默认执行引擎", en: "Default engine" },
+  settingsDefaultEngine: { zh: "按任务指定引擎", en: "Task-specific overrides" },
+  engineDiagnostic: { zh: "查看原因", en: "View details" },
   settingsTaskType: { zh: "任务类型", en: "Task type" },
   settingsEffort: { zh: "处理深度", en: "Effort" },
   settingsEnginePreference: { zh: "首选引擎", en: "Preference" },
@@ -324,6 +568,13 @@ const DICT: Record<string, { zh: string; en: string }> = {
   grantTrust: { zh: "提升权限", en: "Grant more trust" },
   stop: { zh: "停止", en: "Stop" },
   cancelTask: { zh: "取消任务", en: "Cancel task" },
+  terminateTask: { zh: "强制终止", en: "Terminate" },
+  terminateHint: {
+    zh: "强制终止会杀死当前运行，并清除待处理事件、排队消息、定时器和卡片，任务不会再次自行重启。记录会保留。",
+    en: "A hard stop kills the current run and clears pending events, queued messages, timers and cards, so the task cannot restart itself. The record is kept.",
+  },
+  terminateConfirm: { zh: "强制终止 #{id}？\n\n{why}", en: "Terminate #{id}?\n\n{why}" },
+  terminated: { zh: "已强制终止", en: "Terminated" },
   close: { zh: "关闭", en: "Close" },
   reset: { zh: "重置", en: "Reset" },
   theme: { zh: "主题", en: "Theme" },
@@ -447,6 +698,22 @@ export function applyStaticI18n(): void {
   set('#filters button[data-filter="done"]', t("filterDone"));
   set('#edition-seg button[data-edition="daily"]', t("editionDaily"));
   set('#edition-seg button[data-edition="work"]', t("editionWork"));
+  set('#tabbar [data-tab="home"] span', t("home"));
+  set('#tabbar [data-tab="chats"] span', t("chats"));
+  set('#tabbar [data-tab="decisions"] span', t("decisions"));
+  set('#tabbar [data-tab="settings"] span', t("settings"));
+  const tabs = {
+    home: t("home"),
+    chats: t("chats"),
+    new: t("newConv"),
+    decisions: t("decisions"),
+    settings: t("settings"),
+  } as const;
+  for (const [tab, label] of Object.entries(tabs)) {
+    document.querySelector(`#tabbar [data-tab="${tab}"]`)?.setAttribute("aria-label", label);
+  }
+  set("#interrupt-label", t("interruptRedirect"));
+  set("#thread-index-btn span", t("index"));
   set("#brand-home .name", "VicBot");
   document.getElementById("brand-home")?.setAttribute("title", "VicBot Home");
   set("#work-projects-title", t("workProjectsTitle"));
@@ -456,10 +723,85 @@ export function applyStaticI18n(): void {
   const workBarInput = document.getElementById("work-bar-input") as HTMLInputElement | null;
   if (workBarInput) workBarInput.placeholder = t("workCwdPlaceholder");
   set("#watches-btn span", t("watches"));
+  set("#alarm-intro", t("alarmIntro"));
+  set("#alarm-title-label", t("alarmTitleLabel"));
+  set("#alarm-goal-label", t("alarmGoalLabel"));
+  document.getElementById("alarm-title")?.setAttribute("placeholder", t("alarmTitlePlaceholder"));
+  document.getElementById("alarm-goal")?.setAttribute("placeholder", t("alarmGoalPlaceholder"));
+  set("#alarm-cadence-label", t("alarmCadenceLabel"));
+  set("#alarm-weekday-label", t("alarmWeekdayLabel"));
+  set("#alarm-time-label", t("alarmTimeLabel"));
+  set("#alarm-date-label", t("alarmDateLabel"));
+  set("#alarm-route-label", t("alarmRouteLabel"));
+  set("#alarm-effort-label", t("alarmEffortLabel"));
+  set("#alarm-add", t("alarmCreate"));
+  set("#libimport-plugin-title", t("libPluginTitle"));
+  set("#libimport-plugin-desc", t("libPluginDesc"));
+  set("#library-bulk-label", t("libBulkLabel"));
+  set("#library-bulk-desc", t("libBulkDesc"));
+  set("#library-bulk-note", t("libBulkNote"));
+  set("#mail-plugin-title", t("mailPluginTitle"));
+  set("#mail-plugin-desc", t("mailPluginDesc"));
+  set("#alarms-plugin-title", t("alarmPluginTitle"));
+  set("#alarms-plugin-desc", t("alarmPluginDesc"));
+  document.querySelector('#alarm-cadence option[value="once"]')!.textContent = t("alarmOnce");
+  document.querySelector('#alarm-cadence option[value="daily"]')!.textContent = t("alarmDaily");
+  document.querySelector('#alarm-cadence option[value="weekly"]')!.textContent = t("alarmWeekly");
   set("#library-btn span", t("library"));
-  set("#paper-btn span", t("paperInbox"));
+  set('#settings-nav [data-settings="library"]', t("library"));
+  set('#settings-nav [data-settings="wechat"]', t("wechatPlugin"));
+  set('#settings-nav [data-settings="mail"]', t("mail"));
+  set("#library-title-label", t("library"));
+  set("#library-import-btn", t("importMaterial"));
+  set("#library-edit-title", t("libraryEditTitle"));
+  set("#library-export-bib", t("libraryExportBib"));
+  set("#library-export-ris", t("libraryExportRis"));
+  set("#library-bulk-run", t("libraryImportFile"));
+  set("#library-cancel-edit", t("cancelShort"));
+  for (const [field, key] of [
+    ["library-title", "libraryTitlePlaceholder"],
+    ["library-note", "libraryNotePlaceholder"],
+    ["library-tags-input", "libraryTagsPlaceholder"],
+    ["library-authors", "libraryAuthorsPlaceholder"],
+    ["library-year", "libraryYearPlaceholder"],
+    ["library-venue", "libraryVenuePlaceholder"],
+  ] as const) {
+    document.getElementById(field)?.setAttribute("placeholder", t(key));
+  }
+  set("#paper-title", t("importMaterial"));
+  document.getElementById("paper-text")?.setAttribute("placeholder", t("importPlaceholder"));
+  document.getElementById("paper-effort")?.setAttribute("aria-label", t("settingsEffort"));
+  set("#paper-effort option[value=quick]", t("effortQuick"));
+  set("#paper-effort option[value=standard]", t("effortStd"));
+  set("#paper-effort option[value=deep]", t("effortDeep"));
+  set("#paper-read-label", t("importReadArticle"));
+  set("#paper-brief", t("importSaveBrief"));
+  set("#paper-save-only", t("importSaveOnly"));
+  set("#paper-close", t("close"));
   set("#files-btn span", t("files"));
-  set("#market-btn span", t("market"));
+  set("#decisions-title", t("decisions"));
+  set("#decision-add-label", t("decisionAdd"));
+  set("#decision-add", t("decisionAddToQueue"));
+  const decisionsClose = document.getElementById("decisions-close");
+  decisionsClose?.setAttribute("title", t("close"));
+  decisionsClose?.setAttribute("aria-label", t("close"));
+  for (const [id, key] of [["decision-title", "decisionTitle"], ["decision-detail", "decisionContext"], ["decision-options", "decisionOptions"]] as const) {
+    const field = document.getElementById(id);
+    field?.setAttribute("placeholder", t(key));
+    field?.setAttribute("aria-label", t(key));
+  }
+  set('#settings-nav [data-settings="market"]', t("market"));
+  set("#market-plugins-tab", t("marketPlugins"));
+  set("#market-packs-tab", t("marketPacks"));
+  set("#market-packs-note", t("marketPacksNote"));
+  set("#market-search", t("search"));
+  set("#market-sub-back", t("marketBack"));
+  document.getElementById("market-q")?.setAttribute("placeholder", t("marketSearchPlaceholder"));
+  set("#wechat-plugin-title", t("wechatPlugin"));
+  set("#wechat-plugin-desc", t("wechatPluginDescription"));
+  set("#wecom-kf-title", t("wechatPairTitle"));
+  set("#wecom-kf-pair", t("wechatPairGenerate"));
+  document.getElementById("wecom-kf-qr")?.setAttribute("alt", t("wechatPairQr"));
   set("#usage-btn span", t("spend"));
   set("#status-btn", t("status"));
   set("#update-check-btn", t("checkUpdate"));
@@ -468,12 +810,22 @@ export function applyStaticI18n(): void {
   set("#update-later-btn", t("updateLaterBtn"));
   set("#devices-btn", t("devices"));
   set("#devices h3", t("devices"));
+  set("#device-current-host-label", t("deviceCurrentHost"));
   set("#devices button[value=close]", t("close"));
   set("#new-code", t("devicePairCode"));
   set("#code-scope option[value=standard]", t("deviceScopeStandard"));
   set("#code-scope option[value=notify]", t("deviceScopeNotify"));
   set("#code-scope option[value=full]", t("deviceScopeFull"));
-  set("#host-btn", t("hostConnect"));
+  set("#device-list-title", t("deviceList"));
+  set("#device-pair-title", t("devicePair"));
+  set("#device-scope-label", t("deviceAccess"));
+  set("#device-address-title", t("deviceAddresses"));
+  set("#device-switch-host", t("deviceSwitchHost"));
+  set("#direct-account-title", t("deviceDirectAccount"));
+  set("#direct-account-user-label", t("deviceUsername"));
+  set("#direct-account-password-label", t("devicePassword"));
+  set("#direct-account-save", t("deviceSaveAccount"));
+  document.getElementById("pair-qr")?.setAttribute("alt", t("devicePairQr"));
   set("#install-btn", t("installApp"));
   set("#fb-side", t("feedback"));
   set("#settings-title", t("settings"));
@@ -515,7 +867,6 @@ export function applyStaticI18n(): void {
   set("#memory-long-title", t("settingsMemoryLong"));
   set("#memory-short-title", t("settingsMemoryShort"));
   set("#engine-preference-help", t("settingsEnginePreferenceHelp"));
-  set("#engine-role-help", t("settingsRolePreferenceHelp"));
   set("#browser-label", t("browserLabel"));
   set("#browser-window-label", t("browserWindowLabel"));
   set("#appearance-btn", t("appearance"));
@@ -555,7 +906,6 @@ export function applyStaticI18n(): void {
   set("#appearance-mode-hint", t("uiModeHint"));
   set("#appearance-reset", t("reset"));
   set("#appearance-close", t("close"));
-  set("#library-import-btn", t("importPaperBtn"));
   set("#host-dialog-title", t("hostTitle"));
   set("#host-dialog-desc", t("hostDesc"));
   set("#host-connect-go", t("hostConnectBtn"));

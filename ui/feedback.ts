@@ -8,7 +8,7 @@ export interface FeedbackDeps {
 }
 
 export function initFeedback({ $, h, api, panelErrorText }: FeedbackDeps): void {
-  const panel = $("fb-panel");
+  const panel = $<HTMLDialogElement>("fb-panel");
   const launch = $<HTMLButtonElement>("fb-launch");
   const launchWrap = $("fb-launch-wrap");
   const text = $<HTMLTextAreaElement>("fb-text");
@@ -19,15 +19,17 @@ export function initFeedback({ $, h, api, panelErrorText }: FeedbackDeps): void 
   launchWrap.hidden = localStorage.getItem(HIDE_KEY) === "1";
 
   const setOpen = (open: boolean) => {
-    panel.hidden = !open;
-    launch.setAttribute("aria-expanded", String(open));
     if (open) {
+      if (panel.open) return;
       msg.textContent = "";
+      panel.showModal();
+      launch.setAttribute("aria-expanded", "true");
       text.focus();
-    }
+    } else panel.close();
   };
 
-  launch.onclick = () => setOpen(panel.hasAttribute("hidden"));
+  panel.addEventListener("close", () => launch.setAttribute("aria-expanded", "false"));
+  launch.onclick = () => setOpen(!panel.open);
   $<HTMLButtonElement>("fb-close").onclick = () => setOpen(false);
   $<HTMLButtonElement>("fb-side").onclick = () => setOpen(true);
   $<HTMLButtonElement>("fb-hide").onclick = () => {
@@ -36,7 +38,6 @@ export function initFeedback({ $, h, api, panelErrorText }: FeedbackDeps): void 
     setOpen(false);
   };
   panel.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") setOpen(false);
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) sendBtn.click();
   });
   sendBtn.onclick = async () => {

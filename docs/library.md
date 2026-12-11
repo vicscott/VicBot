@@ -78,6 +78,8 @@ labeled **unverified**.
 - WeChat article URLs are canonicalized before dedupe: different `chksm`, `scene` and share
   parameters for the same article resolve to one row. If a card was saved as an article and a later
   read finds its paper, the row is upgraded in place and keeps the card's note and tags.
+- A forwarded card saves the note you actually wrote. A bare card — a title and a link, no
+  commentary — saves an empty note, because the title and the URL already are the row.
 - **An exact DOI is also a dedupe key.** Saving a DOI record whose URL differs from an existing row
   fills that row's blank metadata instead of creating a duplicate. Similar titles never merge, and a
   second DOI never overwrites the first.
@@ -238,6 +240,20 @@ upgrades an existing manual save to `cited` or `reported` where appropriate. The
 most 200 matching rows; search or a tag narrows the view, and the export always carries the whole
 library.
 
+## Bulk import (optional plugin)
+
+Importing an existing reference manager is opt-in. Open **Settings → Plugin marketplace → Plugins →
+Library import** and install it; only then does the library dialog gain an **Import from Zotero or
+EndNote** section. Removing the plugin hides that section and leaves every saved source in place.
+
+- Accepted files: `zotero.sqlite` (read-only), a Zotero JSON export, EndNote XML and RIS.
+- The format is detected from the file name and the leading bytes; the file is parsed on the host and
+  is never uploaded to an external service.
+- Each record goes through the same validation as a hand-saved source. Entries without a DOI or URL
+  are skipped, and duplicates merge by normalized URL or exact DOI instead of being copied.
+- The upload is capped at 64 MB. `vic library import-zotero` and `vic library import-endnote` need the
+  same plugin; without it they stop with a message pointing at the market.
+
 ## Deliberate limits
 
 - **No page bodies, PDFs or attachments.** The library stores URLs and metadata, not documents. Local
@@ -257,8 +273,8 @@ library.
   `\textbraceleft{}`/`\textbraceright{}`) and puts the URL in `\url{...}`; both formats replace line
   breaks and C0/C1 controls with spaces before writing a record. Saved authors, year, venue and DOI
   are included; RIS uses `TY  - JOUR` when a DOI or venue is present, otherwise `ELEC`. Citation keys
-  are generated (`vicbot<year><id suffix>`), not author-year keys. There is no import, no PDF export
-  and no annotation layer.
+  are generated (`vicbot<year><id suffix>`), not author-year keys. There is no PDF export and no
+  annotation layer; bulk import exists only through the optional plugin above.
 - **No support claim.** Status is reachability; it is not a judgement that the page supports a
   sentence, and it is not a substitute for the opt-in `retrieval` check's coverage result or the
   model-judged [support check](support.md).
@@ -269,6 +285,7 @@ library.
 
 - `src/lookup.ts` — one-box parsing, OpenAlex/PubMed/Crossref clients, sanitization, ranking and cache.
 - `src/library.ts` — validation, save/merge, DOI dedupe, edit, remove, guarded check, search and export.
+- `src/library-import.ts` — Zotero/EndNote parsers, install marker and the 64 MB upload path.
 - `src/types.ts` — `PaperLookupResult`, `PaperCandidate` and the optional metadata fields.
 - `src/store.ts` — the `library` table (`id`, `url` unique, JSON `data`, timestamps).
 - `src/server.ts` — `/v1/library` routes and scope rules.

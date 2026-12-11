@@ -359,6 +359,46 @@ test("the decision queue is exposed, mutable through events, and survives a rest
   expect(await waitExit(restarted)).toBe(0);
 });
 
+test("the default WeChat plugin can be removed and reinstalled across daemon restarts", async () => {
+  const testHome = home();
+  const port = await freePort();
+  const callbackPort = await freePort();
+  const env = {
+    VICBOT_RELAY_SSH: "",
+    VICBOT_TELEGRAM_TOKEN: "",
+    VICBOT_WECHAT_TOKEN: "local-test-token",
+    VICBOT_WECHAT_AES_KEY: "",
+    VICBOT_WECHAT_APP_ID: "",
+    VICBOT_WECHAT_APP_SECRET: "",
+    VICBOT_WECHAT_PUBLIC_HOST: `127.0.0.1:${callbackPort}`,
+    VICBOT_WECHAT_CALLBACK_HOST: "127.0.0.1",
+    VICBOT_WECHAT_CALLBACK_PORT: String(callbackPort),
+    VICBOT_WECHAT_PATH: "/wechat",
+    VICBOT_WECHAT_REQUIRE_SAFE: "0",
+    VICBOT_WECOM_TOKEN: "",
+    VICBOT_WEIXIN_BOT_TOKEN: "",
+  };
+  const path = "/v1/market/wechat-connection";
+  const callback = `http://127.0.0.1:${callbackPort}/wechat`;
+  const first = daemon(testHome, port, "null", env);
+  await healthy(port);
+  expect((await apiJson(port, path)).body).toMatchObject({ installed: true, officialAccount: true });
+  expect((await fetch(callback)).status).toBe(400);
+  expect((await apiJson(port, path, { method: "PUT", body: { installed: false } })).body).toMatchObject({ installed: false, officialAccount: true });
+  await expect(fetch(callback)).rejects.toThrow();
+  first.kill("SIGTERM");
+  expect(await waitExit(first)).toBe(0);
+
+  const restarted = daemon(testHome, port, "null", env);
+  await healthy(port);
+  expect((await apiJson(port, path)).body).toMatchObject({ installed: false, officialAccount: true });
+  await expect(fetch(callback)).rejects.toThrow();
+  expect((await apiJson(port, path, { method: "PUT", body: { installed: true } })).body).toMatchObject({ installed: true, officialAccount: true });
+  expect((await fetch(callback)).status).toBe(400);
+  restarted.kill("SIGTERM");
+  expect(await waitExit(restarted)).toBe(0);
+});
+
 test("paired devices keep their scope across a restart and full scope can revoke them", async () => {
   const dataDir = home();
   const port = await freePort();
@@ -424,6 +464,8 @@ test("paired devices keep their scope across a restart and full scope can revoke
   expect((await apiJson(port, "/v1/devices", { token: standard.token })).status).toBe(403);
   expect((await apiJson(port, "/v1/devices/code", { token: standard.token, body: { scope: "notify" } })).status).toBe(403);
   expect((await apiJson(port, "/v1/harness/reload", { token: standard.token, body: {} })).status).toBe(403);
+  expect((await apiJson(port, "/v1/market/wechat-connection", { token: standard.token })).status).toBe(200);
+  expect((await apiJson(port, "/v1/market/wechat-connection", { method: "PUT", token: standard.token, body: { installed: false } })).status).toBe(403);
 
   // Full sees the device records, can mint a code and reload plugins, and can revoke.
   const devices = await apiJson<{ id: string; scope: string; revoked: boolean }[]>(port, "/v1/devices", { token: full.token });

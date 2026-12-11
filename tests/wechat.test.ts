@@ -413,6 +413,26 @@ test("an article without a paper link keeps the card description and tags", asyn
   expect(db().tasks()).toEqual([]);
 });
 
+test("a forwarded card with no commentary saves no note", async () => {
+  const url = "https://mp.weixin.qq.com/s/bare-card";
+  const article: WechatArticle = {
+    url,
+    title: "WeChat article",
+    excerpt: "",
+    paperUrl: null,
+    fetched: false,
+    note: "Article page not read; only forwarded-card metadata is available.",
+  };
+  const result = await wechatInbox(url, { brief: false }, PAPER_ACTOR, {
+    article: async () => article,
+    readArticle: true,
+  });
+  // The card carries a title and a link, both already on the saved row; a note repeating them would
+  // read as if the person had written something.
+  expect(result.item.note).toBe("");
+  expect(result.item.url).toBe(url);
+});
+
 test("a paper link found in the forwarded text keeps the person's commentary and tags", async () => {
   const articleUrl = "https://mp.weixin.qq.com/s/fallback-card";
   const paperUrl = "https://example.org/paper-42.pdf";

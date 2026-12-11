@@ -661,6 +661,12 @@ export interface PaperIntakeOptions {
   wechatArticleUrl?: string;
   /** Provenance label for the saved row; defaults to the forwarded-post labels. */
   originDetail?: string;
+  /**
+   * The note to save when it differs from the forwarded post. A caller that labels the post for the
+   * parser (a forwarded WeChat card) passes the person's own words here, so the note holds them and
+   * not the labels.
+   */
+  note?: string;
 }
 
 export interface PaperIntakeResult {
@@ -688,7 +694,7 @@ export async function paperInbox(
       url: candidate.url,
       articleUrl: opts.wechatArticleUrl ?? opts.article?.url,
       title: candidate.title,
-      note: post.text,
+      note: opts.note ?? post.text,
       tags: post.tags,
       authors: candidate.authors,
       year: candidate.year,

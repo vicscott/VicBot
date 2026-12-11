@@ -1,0 +1,50 @@
+{
+  "id": "deepseek",
+  "name": "DeepSeek Harness",
+  "protocol": "1.0",
+  "entry": {
+    "kind": "in-process",
+    "module": "deepseek",
+    "cmd": [
+      "dsh"
+    ]
+  },
+  "probe": [
+    "--version"
+  ],
+  "capabilities": {
+    "approvals": false,
+    "steering": false,
+    "resume": "cursor",
+    "effort": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "sandbox": [
+      "read-only",
+      "workspace-write",
+      "danger-full-access"
+    ],
+    "images": false,
+    "system": "preamble",
+    "web": true
+  },
+  "routes": [
+    "explore",
+    "build",
+    "operate"
+  ],
+  "serves": [
+    {
+      "route": "explore"
+    }
+  ],
+  "roles": [
+    "worker",
+    "verify",
+    "chair"
+  ],
+  "rank": 9,
+  "cost": "subscription"
+}

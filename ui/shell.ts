@@ -81,7 +81,7 @@ function initHintFold(): void {
  */
 function initDialogClose(): void {
   for (const dialog of document.querySelectorAll<HTMLDialogElement>("dialog")) {
-    if (dialog.id === "search" || dialog.id === "mobile-connect" || dialog.querySelector(":scope > .dialog-close")) continue;
+    if (dialog.id === "search" || dialog.id === "mobile-connect" || dialog.id === "fb-panel" || dialog.querySelector(":scope > .dialog-close")) continue;
     const close = document.createElement("button");
     close.type = "button";
     close.className = "dialog-close ghost icon-btn";

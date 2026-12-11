@@ -137,6 +137,8 @@ test("release feed check pushes live SSE update events and opens one update card
     expect(status.latest).toBe("v9.9.0");
     expect(status.releaseUrl).toContain("releases/tag/v9.9.0");
     expect(status.assetUrl).toContain("VicBot-9.9.0");
+    expect(status.assets).toHaveLength(3);
+    expect(status.assets?.map((a) => a.name)).toContain("VicBot-9.9.0-win-x64.exe");
     expect(pushed).toHaveLength(1);
     expect(pushed[0]!.latest).toBe("v9.9.0");
 

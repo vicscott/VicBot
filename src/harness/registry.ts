@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { COMPILED, HARNESS_DIR, ROOT, USER_HARNESS_DIR } from "../config";
 import { killTree, spawnTree } from "../daemon/children";
 import * as codex from "./codex";
+import * as deepseek from "./deepseek";
 import { harnessHealth, resetHarnessHealth } from "./health";
 import { parseManifest } from "./manifest";
 import * as nullHarness from "./null";
@@ -18,6 +19,7 @@ const MODULES: Record<string, (m: Manifest) => Adapter> = {
   pi: pi.create,
   omp: omp.create,
   codex: codex.create,
+  deepseek: deepseek.create,
   null: nullHarness.create,
 };
 

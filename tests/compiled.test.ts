@@ -133,7 +133,7 @@ test("a compiled binary boots and runs its bundled surfaces outside the checkout
         VICBOT_PORT: String(port),
         VICBOT_HOST: "127.0.0.1",
         VICBOT_LOCAL_TRUST: "1",
-        VICBOT_HARNESSES: "pi,omp,codex,null",
+        VICBOT_HARNESSES: "pi,codex,null,deepseek",
         // Keep the probe deterministic and on the bundled in-process null harness.
         PATH: emptyBin,
       },
@@ -164,7 +164,7 @@ test("a compiled binary boots and runs its bundled surfaces outside the checkout
 
     const meta = (await (await fetch(`${baseUrl}/v1/meta`)).json()) as { harness?: { id: string; available: boolean }[] };
     const ids = (meta.harness ?? []).map((h) => h.id).sort();
-    expect(ids).toEqual(["codex", "null", "omp", "pi"]);
+    expect(ids).toEqual(["codex", "deepseek", "null", "pi"]);
     expect(meta.harness?.find((h) => h.id === "null")?.available).toBe(true);
 
     const templates = (await (await fetch(`${baseUrl}/v1/templates`)).json()) as { role: string }[];

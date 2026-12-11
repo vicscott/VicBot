@@ -46,7 +46,11 @@ export function settle(taskId: string, to: Status, reason?: string, patch: Parti
     store.expireCards(task.id, "question");
     report(task);
     if (task.parentId) store.enqueue(task.parentId, "child", { childId: task.id, status: to });
-    if (to !== "cancelled" && store.notes(task.id, "queued").length) store.enqueue(task.id, "note", { reason: "notes arrived while finishing" });
+    // A finished task delivers a note that arrived while it was finishing. A blocked or failed task
+    // must not: the same step that just failed would run again, and queueing the note here turns
+    // one deterministic failure into an endless retry. Those tasks wait for the person, whose next
+    // message enqueues its own note from the send path.
+    if (to === "done" && store.notes(task.id, "queued").length) store.enqueue(task.id, "note", { reason: "notes arrived while finishing" });
     store.ledger({ taskId: task.id, runId: null, action: `task.${to}`, initiator: "engine", device: null, detail: { reason: reason ?? null } });
   }
   kick();

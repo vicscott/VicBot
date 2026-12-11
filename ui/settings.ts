@@ -1,5 +1,6 @@
 import type { Effort, MemoryCandidate, MemoryIndexView, MemoryNoteView, MemoryRevision, MemorySearchView, MemoryView, Route, ShortMemoryView } from "../src/types";
 import { getLang, onUiPrefsChange, t } from "./i18n";
+import { onPluginsChange, pluginGatedPages, pluginOn } from "./plugins";
 
 export interface EngineView {
   id: string;
@@ -11,6 +12,13 @@ export interface EngineView {
   capabilities: { web: boolean };
   routes?: Route[];
   roles?: string[];
+}
+
+interface MailView {
+  installed: boolean;
+  accounts: { id: string; provider: string; email: string; label: string }[];
+  providers: { provider: string; note: string }[];
+  outlookReady: boolean;
 }
 
 interface EngineSettings {
@@ -32,10 +40,39 @@ const ROUTE_LABELS = { explore: "routeExplore", build: "routeBuild", operate: "r
 const EFFORT_LABELS = { quick: "effortQuick", standard: "effortStd", deep: "effortDeep" } as const;
 const element = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
-export function initSettings(options: SettingsOptions): void {
+const MAIL_PROVIDER_LABELS: Record<string, string> = {
+  qq: "QQ Mail",
+  "qq-oauth": "Agent Mail",
+  gmail: "Gmail",
+  net163: "163",
+  net126: "126",
+  outlook: "Outlook",
+  custom: "IMAP",
+};
+
+const mailProviderName = (provider: string): string => MAIL_PROVIDER_LABELS[provider] ?? provider;
+
+/** Settings is the only modal: every plugin page is a panel inside it, reached through this API. */
+export interface SettingsUi {
+  open(panel?: string): void;
+  close(): void;
+  /** True when Settings is open on this page (any page when \`panel\` is omitted). */
+  isOpen(panel?: string): boolean;
+  /** Runs \`hook\` each time the page becomes visible. */
+  onPanel(panel: string, hook: () => void): void;
+  /** Runs \`hook\` when Settings closes, so a page can drop timers it started. */
+  onClose(hook: () => void): void;
+  /** Hides a page whose capability the daemon does not offer. */
+  setAvailable(panel: string, available: boolean): void;
+}
+
+export function initSettings(options: SettingsOptions): SettingsUi {
   const dialog = element<HTMLDialogElement>("settings");
   const toggle = element<HTMLButtonElement>("settings-btn");
   const tabs = [...dialog.querySelectorAll<HTMLButtonElement>("[data-settings]")];
+  /** Page code lives in its own module, so a page asks to be told when it becomes visible. */
+  const panelHooks = new Map<string, Set<() => void>>();
+  const closeHooks = new Set<() => void>();
   const route = element<HTMLSelectElement>("engine-route");
   const effort = element<HTMLSelectElement>("engine-effort");
   const choice = element<HTMLSelectElement>("engine-choice");
@@ -51,6 +88,29 @@ export function initSettings(options: SettingsOptions): void {
   const memoryShortResults = element("memory-short-results");
   const memoryKind = element<HTMLSelectElement>("memory-kind");
   const memoryFilter = element<HTMLInputElement>("memory-filter");
+  const mailState = element("mail-state");
+  const mailDesc = element("mail-desc");
+  const mailAccountsSection = element("mail-accounts-section");
+  const mailAccounts = element("mail-accounts");
+  const mailForm = element<HTMLFormElement>("mail-add");
+  const mailProvider = element<HTMLSelectElement>("mail-provider");
+  const mailEmailWrap = element("mail-email-wrap");
+  const mailPasswordWrap = element("mail-password-wrap");
+  const mailImapWrap = element("mail-imap-wrap");
+  const mailSmtpWrap = element("mail-smtp-wrap");
+  const mailEmail = element<HTMLInputElement>("mail-email");
+  const mailPassword = element<HTMLInputElement>("mail-password");
+  const mailLabel = element<HTMLInputElement>("mail-label");
+  const mailImapHost = element<HTMLInputElement>("mail-imap-host");
+  const mailSmtpHost = element<HTMLInputElement>("mail-smtp-host");
+  const mailQqWrap = element("mail-qq-wrap");
+  const mailQqStart = element<HTMLButtonElement>("mail-qq-start");
+  const mailQqImg = element<HTMLImageElement>("mail-qq-img");
+  const mailQqMsg = element("mail-qq-msg");
+  const mailNote = element("mail-note");
+  const mailMessage = element("mail-message");
+  let mailView: MailView | null = null;
+  let mailBusy = false;
   const memoryLongSection = element("memory-long-section");
   const memoryShortSection = element("memory-short-section");
   const memoryBrowseNote = element("memory-browse-note");
@@ -83,15 +143,13 @@ export function initSettings(options: SettingsOptions): void {
     }
     choice.value = preferred;
     choice.disabled = !edit;
-    save.disabled = !edit;
+    save.disabled = !edit || choice.value === preferred;
+    choice.onchange = () => { save.disabled = !edit || choice.value === preferred; };
     reload.disabled = engineBusy || host?.scope !== "full";
     const effective = host?.mapping[`${route.value}/${effort.value}`];
     element("engine-effective").textContent = host
       ? t("settingsEngineEffective", { id: effective ? engineById.get(effective)?.name ?? effective : t("settingsEngineNone") })
       : "";
-    element("engine-preference-help").textContent = t("settingsEnginePreferenceHelp");
-    element("engine-install-note").textContent = t("settingsEngineInstallHelp");
-    element("engine-role-help").textContent = t("settingsRolePreferenceHelp");
 
     const roleBox = element("engine-roles");
     const roles: { id: string; label: string }[] = [
@@ -108,38 +166,24 @@ export function initSettings(options: SettingsOptions): void {
         (role.id !== "worker" || (!engine.routes || engine.routes.some((route) => route in ROUTE_LABELS))),
       );
       const li = document.createElement("li");
-      const name = document.createElement("strong");
-      name.textContent = role.label;
-      const detail = document.createElement("div");
-      detail.className = "hint";
-      if (serving.length) {
-        detail.textContent = serving.map((engine) => engine.name ?? engine.id).join(" · ");
-      } else {
-        const reasons = [...engineById.values()]
-          .filter((engine) => !engine.roles || engine.roles.includes(role.id))
-          .map((engine) => `${engine.name ?? engine.id}: ${engine.health?.problem ?? engine.problem ?? t(engine.available ? "settingsEngineDisabled" : "settingsEngineUnavailable")}`)
-          .slice(0, 3);
-        detail.textContent = `${t("settingsRoleNone")}${reasons.length ? ` — ${t("settingsRoleWhy", { why: reasons.join("; ") })}` : ""}`;
-      }
+      const label = h("label", "", role.label);
+      label.htmlFor = `engine-role-${role.id}`;
+      const detail = h("div", "engine-role-label");
+      detail.append(label);
+      if (!serving.length) detail.append(h("div", "hint", t("settingsRoleNone")));
       const form = document.createElement("form");
       form.className = "settings-form role-preference-form";
-      const label = document.createElement("label");
-      label.append(h("span", "", t("settingsRolePreference")));
       const select = document.createElement("select");
-      const candidates = [...engineById.values()].filter((engine) =>
-        !disabled.has(engine.id) && engine.available && (!engine.roles || engine.roles.includes(role.id)) &&
-        (role.id !== "worker" || (!engine.routes || engine.routes.some((route) => route in ROUTE_LABELS))),
-      );
-      select.append(new Option(t("settingsRoleAuto"), ""), ...candidates.map((engine) => new Option(engine.name ?? engine.id, engine.id)));
-      if (saved && !candidates.some((engine) => engine.id === saved)) select.add(new Option(t("settingsEngineUnavailableOption", { id: saved }), saved));
+      select.id = label.htmlFor;
+      select.append(new Option(t("settingsRoleAuto"), ""), ...serving.map((engine) => new Option(engine.name ?? engine.id, engine.id)));
+      if (saved && !serving.some((engine) => engine.id === saved)) select.add(new Option(t("settingsEngineUnavailableOption", { id: saved }), saved));
       select.value = saved;
       select.disabled = !edit;
       const saveRole = h("button", "primary small", t("settingsSave")) as HTMLButtonElement;
       saveRole.type = "submit";
       saveRole.disabled = !edit || saved === select.value;
       select.onchange = () => { saveRole.disabled = !edit || saved === select.value; };
-      label.append(select);
-      form.append(label, saveRole);
+      form.append(select, saveRole);
       form.onsubmit = (event) => {
         event.preventDefault();
         if (select.value === saved) return;
@@ -147,7 +191,7 @@ export function initSettings(options: SettingsOptions): void {
           await options.request("/v1/harness/roles", "PUT", { role: role.id, id: select.value || null });
         });
       };
-      li.append(name, detail, form);
+      li.append(detail, form);
       return li;
     }));
 
@@ -163,9 +207,17 @@ export function initSettings(options: SettingsOptions): void {
       name.textContent = engine?.name ?? id;
       const detail = document.createElement("div");
       detail.className = "hint";
-      detail.textContent = [t(`settingsEngine${status}`), engine?.version, engine?.capabilities.web ? t("settingsEngineWeb") : ""].filter(Boolean).join(" · ");
-      detail.title = engine?.health?.problem ?? engine?.problem ?? "";
-      meta.append(name, detail);
+      detail.textContent = [engine?.version, engine?.capabilities.web ? t("settingsEngineWeb") : ""].filter(Boolean).join(" · ");
+      const problem = engine?.health?.problem ?? engine?.problem;
+      const heading = h("div", "engine-name");
+      heading.append(name, h("span", `market-badge ${status === "Ready" ? "ok" : status === "Disabled" ? "quiet" : "warm"}`, t(`settingsEngine${status}`)));
+      meta.append(heading);
+      if (detail.textContent) meta.append(detail);
+      if (problem) {
+        const diagnostic = h("details", "engine-diagnostic");
+        diagnostic.append(h("summary", "", t("engineDiagnostic")), h("div", "hint", problem));
+        meta.append(diagnostic);
+      }
       row.append(meta);
       if (config && host?.scope === "full") {
         const action = document.createElement("button");
@@ -530,17 +582,88 @@ export function initSettings(options: SettingsOptions): void {
     }
   }
 
+  function tabFor(panel: string): HTMLButtonElement | undefined {
+    return tabs.find((button) => button.dataset.settings === panel);
+  }
+
+  /** A page is reachable when its nav entry exists and is not hidden. */
+  function available(panel: string): boolean {
+    const tab = tabFor(panel);
+    return !!tab && !tab.hidden;
+  }
+
+  /**
+   * Two independent gates decide whether a nav entry exists: what this daemon can do, and whether
+   * the plugin that owns the page is installed. Keeping them apart matters because the same page can
+   * fail either one, and a later change to one must not undo the other.
+   */
+  const capabilityGate = new Map<string, boolean>();
+  const pluginGate = new Map<string, boolean>();
+
+  function applyGate(panel: string): void {
+    const tab = tabFor(panel);
+    if (!tab) return;
+    const on = (capabilityGate.get(panel) ?? true) && (pluginGate.get(panel) ?? true);
+    if (tab.hidden === !on) return;
+    tab.hidden = !on;
+    if (!on && tab.getAttribute("aria-pressed") === "true") show("general");
+  }
+
+  /** Hides a page the daemon cannot offer, and leaves it if the person was already there. */
+  function setAvailable(panel: string, on: boolean): void {
+    capabilityGate.set(panel, on);
+    applyGate(panel);
+  }
+
+  /**
+   * A plugin owns a page here only when it is a default plugin, and only once it is installed; every
+   * other plugin is reached from the market's own subpages, never from this nav.
+   */
+  function syncPlugins(): void {
+    for (const [id, page] of pluginGatedPages()) {
+      pluginGate.set(page, pluginOn(id));
+      applyGate(page);
+    }
+  }
+
   function show(panel: string): void {
+    if (!available(panel)) panel = "general";
     for (const tab of tabs) {
       const active = tab.dataset.settings === panel;
       tab.setAttribute("aria-pressed", String(active));
-      element(tab.getAttribute("aria-controls")!).hidden = !active;
+      const target = tab.getAttribute("aria-controls");
+      if (target) element(target).hidden = !active;
     }
     if (panel === "engines") void engineAction();
     if (panel === "memory" && !memoryIndex) void loadMemory();
+    if (panel === "mail" && pluginOn("mail")) void loadMail();
+    for (const hook of panelHooks.get(panel) ?? []) hook();
+  }
+
+  function isOpen(panel?: string): boolean {
+    if (!dialog.open) return false;
+    if (!panel) return true;
+    const target = tabFor(panel)?.getAttribute("aria-controls");
+    return !!target && !element(target).hidden;
   }
 
   function localize(): void {
+    element("wechat-title").textContent = t("wechatPlugin");
+    element("mail-title").textContent = t("mail");
+    const mailTab = dialog.querySelector<HTMLButtonElement>('[data-settings="mail"]');
+    if (mailTab) mailTab.textContent = t("mail");
+    element("mail-accounts-title").textContent = t("mailAccounts");
+    element("mail-provider-label").textContent = t("mailProvider");
+    mailQqStart.textContent = t("mailQqScan");
+    element("mail-email-label").textContent = t("mailEmail");
+    element("mail-secret-label").textContent = t("mailSecret");
+    element("mail-name-label").textContent = t("mailName");
+    element("mail-imap-label").textContent = t("mailImapHost");
+    element("mail-smtp-label").textContent = t("mailSmtpHost");
+    element("mail-add-btn").textContent = t("mailAdd");
+    mailDesc.textContent = t("mailDesc");
+    mailState.textContent = t(mailView?.installed ? "mailInstalled" : "mailNotInstalled");
+    renderMailProvider();
     const previousRoute = route.value || "explore";
     const previousEffort = effort.value || "quick";
     route.replaceChildren(...Object.entries(ROUTE_LABELS).map(([id, key]) => new Option(t(key), id)));
@@ -551,12 +674,16 @@ export function initSettings(options: SettingsOptions): void {
     refreshMemoryView();
   }
 
-  toggle.onclick = () => {
-    show("general");
-    dialog.showModal();
-  };
+  function open(panel = "general"): void {
+    syncPlugins();
+    show(panel);
+    if (!dialog.open) dialog.showModal();
+  }
+
+  toggle.onclick = () => open("general");
   element<HTMLButtonElement>("settings-close").onclick = () => dialog.close();
   dialog.addEventListener("close", () => {
+    for (const hook of closeHooks) hook();
     ++session;
     config = null;
     engineBusy = false;
@@ -574,9 +701,6 @@ export function initSettings(options: SettingsOptions): void {
     memoryMessage.textContent = "";
     refreshMemoryView();
   });
-  element("settings-general").addEventListener("click", (event) => {
-    if (event.target instanceof Element && event.target.closest("button")) dialog.close();
-  }, true);
   for (const tab of tabs) tab.onclick = () => show(tab.dataset.settings!);
   route.onchange = effort.onchange = renderEngines;
   element<HTMLFormElement>("engine-routing").onsubmit = (event) => {
@@ -602,6 +726,145 @@ export function initSettings(options: SettingsOptions): void {
     memoryMessage.textContent = "";
     refreshMemoryView();
   };
+
+  function renderMail(): void {
+    const view = mailView;
+    if (!view) return;
+    mailState.textContent = t(view.installed ? "mailInstalled" : "mailNotInstalled");
+    mailAccountsSection.hidden = !view.installed;
+    const rows = view.accounts.map((account) => {
+      const li = document.createElement("li");
+      li.className = "mail-account";
+      const main = document.createElement("span");
+      main.className = "mail-account-main";
+      const who = document.createElement("b");
+      who.textContent = account.label || account.email;
+      const detail = document.createElement("span");
+      detail.className = "hint";
+      const provider = mailProviderName(account.provider);
+      const label = account.label || account.email;
+      // The label often already names the provider ("Agent Mail (scan)"); repeating it only adds noise.
+      detail.textContent = label.toLowerCase().includes(provider.toLowerCase()) ? account.email : `${provider} · ${account.email}`;
+      main.append(who, detail);
+      const test = document.createElement("button");
+      test.type = "button";
+      test.className = "small ghost";
+      test.textContent = t("mailTest");
+      test.onclick = () => void mailAction({ type: "test", account: account.id }, t("mailTestOk"));
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "small danger";
+      remove.textContent = t("mailRemove");
+      remove.onclick = () => void mailAction({ type: "account-remove", account: account.id });
+      li.append(main, test, remove);
+      return li;
+    });
+    mailAccounts.replaceChildren(...(rows.length ? rows : [Object.assign(document.createElement("li"), { className: "hint", textContent: t("mailNoAccounts") })]));
+    renderMailProvider();
+  }
+
+  function renderMailProvider(): void {
+    const provider = mailProvider.value;
+    const scan = provider === "qq-oauth";
+    mailQqWrap.hidden = !scan;
+    mailEmailWrap.hidden = provider === "outlook" || scan;
+    mailPasswordWrap.hidden = provider === "outlook" || scan;
+    mailImapWrap.hidden = provider !== "custom";
+    mailSmtpWrap.hidden = provider !== "custom";
+    element<HTMLButtonElement>("mail-add-btn").hidden = scan;
+    mailNote.textContent = t(
+      provider === "qq" ? "mailSecretQQ" : provider === "gmail" ? "mailSecretGmail" : provider === "outlook" ? "mailOutlookNote" : provider === "net163" || provider === "net126" ? "mailSecretNet" : provider === "qq-oauth" ? "mailQqHint" : "mailCustomHosts",
+    );
+  }
+
+  async function loadMail(): Promise<void> {
+    try {
+      mailView = await options.request<MailView>("/v1/mail");
+      mailMessage.textContent = "";
+      renderMail();
+    } catch (error) {
+      mailMessage.textContent = t("mailFailed", { why: (error as Error).message });
+    }
+  }
+
+  async function mailAction(body: Record<string, unknown>, done?: string): Promise<void> {
+    if (mailBusy) return;
+    mailBusy = true;
+    try {
+      const out = await options.request<MailView | { ok: true }>("/v1/mail", "POST", body);
+      if (out && (out as MailView).installed !== undefined) {
+        mailView = out as MailView;
+        renderMail();
+      }
+      mailMessage.textContent = done ?? "";
+    } catch (error) {
+      mailMessage.textContent = t("mailFailed", { why: (error as Error).message });
+    } finally {
+      mailBusy = false;
+    }
+  }
+
+  mailProvider.onchange = renderMailProvider;
+  mailQqStart.onclick = async () => {
+    mailQqStart.disabled = true;
+    mailQqMsg.textContent = t("mailQqWaiting");
+    try {
+      const login = await options.request<{ id: string; url: string; qr: string }>("/v1/mail", "POST", { type: "qq-login-start" });
+      mailQqImg.src = login.qr;
+      mailQqImg.hidden = false;
+      let done = false;
+      for (let i = 0; i < 300 && !done; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const status = await options.request<{ state: string; error?: string; account?: { email: string } }>("/v1/mail", "POST", { type: "qq-login-status", id: login.id });
+        if (status.state === "done") {
+          done = true;
+          mailQqMsg.textContent = status.account?.email ? t("mailQqDoneAs", { email: status.account.email }) : t("mailQqDone");
+          await loadMail();
+        } else if (status.state === "error") {
+          done = true;
+          mailQqMsg.textContent = t("mailFailed", { why: status.error ?? "" });
+        }
+      }
+    } catch (error) {
+      mailQqMsg.textContent = t("mailFailed", { why: (error as Error).message });
+    } finally {
+      mailQqStart.disabled = false;
+    }
+  };
+  mailForm.onsubmit = (event) => {
+    event.preventDefault();
+    const provider = mailProvider.value;
+    const body: Record<string, unknown> = { type: "account-add", provider, label: mailLabel.value.trim() || undefined };
+    if (provider !== "outlook") {
+      body.email = mailEmail.value.trim();
+      body.password = mailPassword.value;
+    }
+    if (provider === "custom") {
+      body.imap = { host: mailImapHost.value.trim(), port: 993 };
+      body.smtp = { host: mailSmtpHost.value.trim(), port: 465 };
+    }
+    void mailAction(body, t("mailAdded")).then(() => {
+      mailPassword.value = "";
+      if (mailView?.installed) void loadMail();
+    });
+  };
+
   localize();
+  syncPlugins();
   onUiPrefsChange(localize);
+  onPluginsChange(syncPlugins);
+  return {
+    open,
+    close: () => dialog.close(),
+    isOpen,
+    onPanel(panel, hook) {
+      const hooks = panelHooks.get(panel) ?? new Set<() => void>();
+      hooks.add(hook);
+      panelHooks.set(panel, hooks);
+    },
+    onClose(hook) {
+      closeHooks.add(hook);
+    },
+    setAvailable,
+  };
 }

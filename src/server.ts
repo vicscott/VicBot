@@ -8,11 +8,15 @@ import { ATTACHMENTS, AttachmentError, blobPath, previewAttachments, removeAttac
 import { SearchError, searchView, threadContext, threadPage } from "./search";
 import { logTail, systemView, SystemLogError } from "./system";
 import { browserView, closeBrowsers, grantFor, runBrowserAction, setTaskBrowser, BrowserError } from "./browser";
+import { mailGet, mailPost } from "./mailbox-http";
+import { mailboxInstalled } from "./mailbox";
+import { alarmPluginView, alarmsInstalled, createAlarm, listAlarms, pauseAlarm, removeAlarm, resumeAlarm, setAlarmsInstalled } from "./alarms";
+import { importBuffer, LIBRARY_IMPORT_MAX_BYTES, libraryImportInstalled, libraryImportView, LibraryImportError, setLibraryImportInstalled } from "./library-import";
 import { bus, deferBus } from "./bus";
 import { BOUNDS, dailyCapUsd, HOST, LIMITS, PORT, ROUTE_THRESHOLD, SNAPSHOT, VERSION } from "./config";
 import { acquireLock } from "./daemon/lock";
 import { watchDaemonControl } from "./daemon/control";
-import { RELAY_HEADER, relayConfig, startRelay, startReverseTunnel } from "./daemon/relay";
+import { RELAY_HEADER, relayConfig, startRelay } from "./daemon/relay";
 import { directConnectionInfo, loginDirect, setDirectLogin } from "./direct-login";
 import { installLifecycle, restartDaemon, shutdown, shutdownSignal, stopping } from "./daemon/lifecycle";
 import { analyzeFrame, conversationOf } from "./engine/frame";
@@ -26,10 +30,9 @@ import { lookupPapers, parseLookupQuery } from "./lookup";
 import { wechatInbox } from "./wechat-intake";
 import { articleDetail, understandArticle } from "./article-view";
 import { wechatConfigured } from "./wechat-config";
-import { startWechat } from "./wechat";
-import { safeWecomError, wecomKfConfig, wecomKfConfigured } from "./wecom-kf-config";
-import { activeWecomKfConfig, offerWecomKfPairing, startWecomKf, unbindWecomKf, wecomKfBinding } from "./wecom-kf";
-import { startWeixinBot } from "./weixin-bot";
+import { safeWecomError, wecomKfConfigured } from "./wecom-kf-config";
+import { activeWecomKfConfig, offerWecomKfPairing, unbindWecomKf, wecomKfBinding } from "./wecom-kf";
+import { wechatPluginInstalled, wechatPluginRuntime, wechatPluginView } from "./wechat-plugin";
 import { weixinBotConfigured } from "./weixin-bot-config";
 import { TRANSCRIPTION, TranscriptionError, transcribeRequest, transcriptionConfig } from "./transcribe";
 import { evidenceBibTeX, evidenceRIS } from "./bibliography";
@@ -43,7 +46,7 @@ import { canAutoResumePaused } from "./engine/pause";
 import { logEvent } from "./log";
 import { markRoute, openApiDocument } from "./openapi";
 import { pwaRoutes } from "./pwa";
-import { answerCard, assignRoute, cancel, editContract, grantTrust, intake, reframe, resolveQuote, setSnapshot, withdraw, type Actor, type IntakeOptions } from "./engine/tasks";
+import { answerCard, assignRoute, cancel, editContract, grantTrust, intake, reframe, resolveQuote, setSnapshot, terminate, withdraw, type Actor, type IntakeOptions } from "./engine/tasks";
 import { snapshotDetail, SnapshotError } from "./engine/snapshot";
 import { previewRestore, RestoreBusyError } from "./engine/restore";
 import { team } from "./engine/team";
@@ -165,7 +168,7 @@ function api(fn: Handler, opts: { scope?: Scope; open?: boolean } = {}) {
       return withCors(req, result instanceof Response ? result : Response.json(result));
     } catch (err) {
       const status =
-        err instanceof HttpError || err instanceof AttachmentError || err instanceof SearchError || err instanceof SystemLogError || err instanceof TranscriptionError
+        err instanceof HttpError || err instanceof AttachmentError || err instanceof SearchError || err instanceof SystemLogError || err instanceof TranscriptionError || err instanceof LibraryImportError
           ? err.status
           : 400;
       return withCors(req, Response.json({ error: (err as Error).message }, { status }));
@@ -355,6 +358,7 @@ function harnessMapping() {
 
 function meta(actor: Actor) {
   const view = harnessView();
+  const wechatInstalled = wechatPluginInstalled();
   return {
     version: VERSION,
     you: actor,
@@ -380,22 +384,31 @@ function meta(actor: Actor) {
       library: true,
       papers: true,
       market: true,
+      integrations: true,
       watches: true,
       sources: true,
       citations: true,
       browser: (() => {
         const view = browserView();
-        return { enabled: view.enabled, maxSessions: view.maxSessions, sessions: view.sessions.length };
+        return { enabled: view.enabled, engine: view.engine, maxSessions: view.maxSessions, sessions: view.sessions.length };
       })(),
       transcription: (() => {
         const cfg = transcriptionConfig();
         return { enabled: !!cfg, maxBytes: cfg?.maxBytes ?? TRANSCRIPTION.defaultBytes, model: cfg?.model ?? null };
       })(),
     },
+    // Optional plugins: the market is the only entry until the person installs one, so every other
+    // surface asks this state before showing its own entry.
+    plugins: {
+      wechat: wechatInstalled,
+      alarms: alarmsInstalled(),
+      mail: mailboxInstalled(),
+      libraryImport: libraryImportInstalled(),
+    },
     telegram: telegramReady(),
-    wechat: wechatConfigured(),
-    wecomKf: wecomKfConfigured(),
-    weixinBot: weixinBotConfigured(),
+    wechat: wechatInstalled && wechatConfigured(),
+    wecomKf: wechatInstalled && wecomKfConfigured(),
+    weixinBot: wechatInstalled && weixinBotConfigured(),
     market: (() => {
       const installs = db().marketInstalls();
       return { installed: installs.length, enabled: installs.filter((i) => i.enabled).length };
@@ -509,6 +522,10 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
     case "cancel":
       needWrite();
       result = cancel(str(b.taskId, "taskId"), actor);
+      break;
+    case "terminate":
+      needWrite();
+      result = terminate(str(b.taskId, "taskId"), actor);
       break;
     case "withdraw":
       needWrite();
@@ -682,6 +699,12 @@ function stream(req: Request, server: Server<unknown>): Response {
   return withCors(req, new Response(out, { headers: { "content-type": "text/event-stream", "cache-control": "no-store", connection: "keep-alive" } }));
 }
 
+function alarmId(raw: string): number {
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id < 1) throw new HttpError(400, "invalid alarm id");
+  return id;
+}
+
 function watchId(raw: string): number {
   const id = Number(raw);
   if (!Number.isInteger(id) || id <= 0 || !db().watch(id)) throw new HttpError(404, "no such watch");
@@ -698,7 +721,7 @@ function packId(raw: string): string {
   return raw;
 }
 
-export function routes(): Record<string, unknown> {
+export function routes(setWechatInstalled?: (installed: boolean) => void): Record<string, unknown> {
   return {
     ...pwaRoutes(),
     "/": index,
@@ -801,7 +824,7 @@ export function routes(): Record<string, unknown> {
       POST: api(async (req, actor) => submitFeedback((await body(req)) as { text: unknown; contact?: unknown; page?: unknown }, actor.device)),
     },
     /** Updates from the checkout's upstream branch: the last check, a fresh check, and a fast-forward plus restart. */
-    "/v1/update": api(() => ({ status: lastUpdateStatus(), enabled: updateCheckEnabled(), auto: process.env.VICBOT_AUTO_UPDATE === "1" }), { scope: "full" }),
+    "/v1/update": api(() => ({ status: lastUpdateStatus(), enabled: updateCheckEnabled(), auto: process.env.VICBOT_AUTO_UPDATE === "1" }), { scope: "standard" }),
     "/v1/update/check": {
       POST: api(async () => {
         const status = await checkForUpdate();
@@ -1157,6 +1180,64 @@ export function routes(): Record<string, unknown> {
       const params = new URL(req.url).searchParams;
       return marketView(params.get("q") ?? "", params.get("discipline") ?? "");
     }),
+    "/v1/market/wechat-connection": {
+      GET: api(() => wechatPluginView()),
+      PUT: api(async (req, actor) => {
+        const { installed } = await body(req);
+        if (typeof installed !== "boolean") throw new Error("installed must be true or false");
+        if (!setWechatInstalled) throw new HttpError(503, "WeChat plugin runtime is unavailable");
+        if (installed !== wechatPluginInstalled()) {
+          setWechatInstalled(installed);
+          db().ledger({ taskId: null, runId: null, action: installed ? "plugin.install" : "plugin.remove", initiator: "person", device: actor.device, detail: { plugin: "wechat-connection" } });
+        }
+        return wechatPluginView();
+      }, { scope: "full" }),
+    },
+    "/v1/market/alarms": {
+      GET: api(() => alarmPluginView()),
+      PUT: api(async (req, actor) => {
+        const { installed } = await body(req);
+        if (typeof installed !== "boolean") throw new Error("installed must be true or false");
+        if (installed !== alarmPluginView().installed) {
+          setAlarmsInstalled(installed);
+          db().ledger({ taskId: null, runId: null, action: installed ? "plugin.install" : "plugin.remove", initiator: "person", device: actor.device, detail: { plugin: "alarms" } });
+        }
+        return alarmPluginView();
+      }, { scope: "full" }),
+    },
+    "/v1/market/library-import": {
+      GET: api(() => libraryImportView()),
+      PUT: api(async (req, actor) => {
+        const { installed } = await body(req);
+        if (typeof installed !== "boolean") throw new Error("installed must be true or false");
+        if (installed !== libraryImportInstalled()) {
+          setLibraryImportInstalled(installed);
+          db().ledger({ taskId: null, runId: null, action: installed ? "plugin.install" : "plugin.remove", initiator: "person", device: actor.device, detail: { plugin: "library-import" } });
+        }
+        return libraryImportView();
+      }, { scope: "full" }),
+    },
+    "/v1/library/import": {
+      // Raw bytes with the file name in the query, so a large zotero.sqlite is not inflated by base64.
+      POST: api(async (req) => {
+        if (!libraryImportInstalled()) throw new LibraryImportError("the Library import plugin is not installed; install it from Settings → Plugin marketplace first", 403);
+        const name = new URL(req.url).searchParams.get("name")?.trim() || "import";
+        const bytes = new Uint8Array(await req.arrayBuffer());
+        if (bytes.byteLength > LIBRARY_IMPORT_MAX_BYTES) throw new LibraryImportError("the export is larger than 64 MB", 413);
+        if (bytes.byteLength === 0) throw new LibraryImportError("the export is empty");
+        return importBuffer(name, bytes);
+      }, { scope: "full" }),
+    },
+    "/v1/alarms": {
+      GET: api(() => ({ alarms: listAlarms(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone })),
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        return createAlarm({ title: str(b.title, "title"), goal: str(b.goal, "goal"), cadence: opt(b.cadence, ["once", "daily", "weekly"] as const, "cadence") ?? "weekly", at: str(b.at, "at"), weekday: b.weekday, route: opt(b.route, ["explore", "build", "operate"] as const, "route"), effort: opt(b.effort, ["quick", "standard", "deep"] as const, "effort") }, actor);
+      }, { scope: "full" }),
+    },
+    "/v1/alarms/:id/pause": { POST: api((req, actor) => pauseAlarm(alarmId(req.params.id!), actor), { scope: "full" }) },
+    "/v1/alarms/:id/resume": { POST: api((req, actor) => resumeAlarm(alarmId(req.params.id!), actor), { scope: "full" }) },
+    "/v1/alarms/:id/delete": { POST: api((req, actor) => { removeAlarm(alarmId(req.params.id!), actor); return { removed: true }; }, { scope: "full" }) },
     "/v1/market/:id/install": {
       POST: api(
         async (req, actor) => {
@@ -1306,6 +1387,10 @@ export function routes(): Record<string, unknown> {
         { scope: "standard" },
       ),
     },
+    "/v1/mail": {
+      GET: api((req, actor) => mailGet(new URL(req.url).searchParams, actor), { scope: "standard" }),
+      POST: api(async (req, actor) => mailPost(await body(req), actor), { scope: "full" }),
+    },
     "/v1/events": { POST: api(postEvent) },
     "/v1/devices": api(() => db().devices(), { scope: "full" }),
     "/v1/devices/code": {
@@ -1363,8 +1448,8 @@ async function acquireLockWaiting() {
 }
 
 /** Wraps API routes with CORS preflight OPTIONS handlers without altering `routes()` for OpenAPI. */
-function servedRoutes(): Record<string, unknown> {
-  const base = routes() as Record<string, unknown>;
+function servedRoutes(setWechatInstalled: (installed: boolean) => void): Record<string, unknown> {
+  const base = routes(setWechatInstalled);
   const out: Record<string, unknown> = {};
   for (const [path, entry] of Object.entries(base)) {
     if (path !== "/healthz" && !path.startsWith("/v1/")) {
@@ -1387,17 +1472,13 @@ export async function serve() {
   const cap = dailyCapUsd();
   if (cap.problem) throw new Error(cap.problem);
   const relaySettings = relayConfig();
-  const wecomSettings = wecomKfConfig();
   // Ownership first: a second daemon must not recover, mutate, or claim anything.
   const lock = await acquireLockWaiting();
   logEvent("info", "daemon.starting", { version: VERSION, port: PORT });
   type Served = { stop(force?: boolean): void; url: URL };
   let server: Served | null = null;
   let telegram: { stop(): void } | null = null;
-  let wechat: { stop(): void } | null = null;
-  let wecomKf: { stop(): void } | null = null;
-  let wecomTunnel: { stop(): void } | null = null;
-  let weixinBot: { stop(): void } | null = null;
+  const wechat = wechatPluginRuntime(relaySettings);
   let relay: { stop(): void } | null = null;
   let stopUpdateCheck: (() => void) | null = null;
   // Handlers go in before the first await: harness probes are third-party commands and can hang, and a
@@ -1406,7 +1487,7 @@ export async function serve() {
   const lifecycle = {
     server: { stop: (force?: boolean) => server?.stop(force) },
     lock: { path: lock.path, release: () => { try { closeControl?.(); } finally { lock.release(); } } },
-    services: [() => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), () => wechat?.stop(), () => wecomTunnel?.stop(), () => wecomKf?.stop(), () => weixinBot?.stop(), () => relay?.stop(), () => closeBrowsers()],
+    services: [() => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), wechat.stop, () => relay?.stop(), () => closeBrowsers()],
   };
   installLifecycle(lifecycle);
   try {
@@ -1441,8 +1522,9 @@ export async function serve() {
       hostname: HOST,
       port: PORT,
       idleTimeout: 0,
-      maxRequestBodySize: Math.max(ATTACHMENTS.maxRequestBytes, transcriptionConfig()?.maxBytes ?? 0) + 1024,
-      routes: servedRoutes() as never,
+      // The library-import upload is raw bytes and is the largest body this daemon accepts.
+      maxRequestBodySize: Math.max(ATTACHMENTS.maxRequestBytes, transcriptionConfig()?.maxBytes ?? 0, LIBRARY_IMPORT_MAX_BYTES) + 1024,
+      routes: servedRoutes(wechat.setInstalled) as never,
       fetch: (req) => (req.method === "OPTIONS" ? corsPreflight(req) : new Response("Not found", { status: 404 })),
       // Explicit: Bun defaults `development` to true when NODE_ENV is unset, which turns on the dev
       // server and its error pages. Production is the default here; VICBOT_DEV=1 opts in.
@@ -1455,16 +1537,7 @@ export async function serve() {
     askTelemetry();
     setRestart(restartDaemon);
     telegram = startTelegram();
-    wechat = startWechat();
-    wecomKf = startWecomKf();
-    if (wecomKf && wecomSettings?.relayPort) {
-      if (relaySettings && wecomSettings.relayPort !== relaySettings.port) {
-        wecomTunnel = startReverseTunnel(relaySettings.target, wecomSettings.relayPort, wecomSettings.callbackHost, wecomSettings.callbackPort, "wecom-kf");
-      } else {
-        console.warn("WeCom KF: the callback tunnel needs VICBOT_RELAY_SSH and a dedicated remote port.");
-      }
-    }
-    weixinBot = startWeixinBot();
+    wechat.start();
     stopUpdateCheck = scheduleStartupUpdateCheck();
     console.log(`VicBot ${VERSION} on ${server.url}`);
     for (const h of found) console.log(`  ${h.available ? "✓" : "✗"} ${h.manifest.id}${h.version ? ` (${h.version})` : ""}${h.problem ? ` — ${h.problem}` : ""}`);

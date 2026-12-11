@@ -194,6 +194,7 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `GET /v1/library/:id/article` | paired | Saved article/paper metadata, candidates, exact evidence, structured understanding and bounded text. Read-only; never fetches. Missing id returns `404`. |
 | `POST /v1/library/:id/article/understand` | standard | Start or reuse the evidence-checked article-understanding task from saved excerpts. `force:true` starts fresh. Never fetches the page again. |
 | `GET /v1/library/export?format=` | paired | BibTeX/RIS attachment; never fetches. |
+| `POST /v1/library/import?name=` | full | Reference-manager import (`application/octet-stream`). Only with the Library import plugin installed; 64 MB cap. |
 | `POST /v1/library/:id/update` | standard | Edit fields; blank clears, metadata becomes manual. |
 | `POST /v1/library/:id/delete` | standard | Delete the saved row only. |
 | `POST /v1/library/:id/check` | full | One guarded fetch; stores status, not the page. |
@@ -239,11 +240,13 @@ reload or a restart.
 ### Writes
 
 `POST /v1/events` is the single write endpoint. Its body is a discriminated union on `type`:
-`say`, `reframe`, `route`, `cancel`, `withdraw`, `contract`, `trust`, `snapshot`, `answer`,
+`say`, `reframe`, `route`, `cancel`, `terminate`, `withdraw`, `contract`, `trust`, `snapshot`, `answer`,
 `decision-add`, `decision-important`, `decision-move`, `decision-decide`, `decision-dismiss`,
 `preview`, `profile`, `keeper`. `say` accepts `snapshot: true` to capture the target task's
 workspace, or `false` to opt out explicitly, including when the daemon default is on; `snapshot`
-toggles the flag for future runs of an existing task.
+toggles the flag for future runs of an existing task. `cancel` stops a task and keeps its record;
+`terminate` is the hard stop that also clears pending events, queued notes, timers, cards and the
+worker lease, so a task that keeps retrying the same failing step cannot restart itself.
 
 `preview` returns `related` only for strong clues such as an explicit title, filename or quoted
 message. It is a composer shortcut, not an ownership decision: `say` runs a separate post-send

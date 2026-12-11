@@ -4,6 +4,7 @@ import { feedbackTick } from "../feedback";
 import { telemetryTick } from "../telemetry";
 import { updateTick } from "../update";
 import { watchTick } from "../watch";
+import { alarmTick } from "../alarms";
 import { db } from "../store";
 import { kick } from "./kick";
 import { runKeeper } from "./keeper";
@@ -47,6 +48,7 @@ export function startTimers(): void {
   timer ??= setInterval(() => {
     timerTick();
     watchTick();
+    alarmTick();
     const now = Date.now();
     if (now - telemetryCheckedAt >= TELEMETRY_CHECK_MS) {
       telemetryCheckedAt = now;

@@ -1,165 +1,18 @@
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { BrowserContext, Frame, Page } from "playwright-core";
 import { assertBrowserUrl, browserRequestAllowed, BrowserError } from "./browser-url";
 import type { Driver, RawElement, RawFrame, RawSnapshot, RawStatus, RefTarget } from "./browser";
-import { BROWSER } from "./config";
+import { BROWSER, HOME } from "./config";
+import { capture, type Captured } from "./browser-capture";
 
 /**
  * The Playwright adapter. Playwright is imported lazily so the daemon and its tests never load a
  * browser engine unless a task actually asks for one. `playwright-core` ships no browser: we use an
  * installed Chrome, Chromium or Edge, or an executable named by VICBOT_BROWSER_EXECUTABLE.
  */
-
-interface Captured {
-  text: string;
-  elements: RawElement[];
-  truncated: boolean;
-}
-
-/**
- * Runs inside the page. It marks interactive elements with `data-vicbot-ref`, which is what makes a
- * ref usable by the next action; the daemon renumbers them across frames. Values of password fields
- * are deliberately never read.
- */
-function capture(): Captured {
-  const SELECTOR = [
-    "a[href]",
-    "button",
-    "input",
-    "select",
-    "textarea",
-    "summary",
-    '[role="button"]',
-    '[role="link"]',
-    '[role="tab"]',
-    '[role="menuitem"]',
-    '[role="checkbox"]',
-    '[role="radio"]',
-    '[role="switch"]',
-    '[contenteditable="true"]',
-    '[contenteditable=""]',
-  ].join(",");
-  const clean = (value: string | null | undefined, max = 120): string => (value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
-  const labelOf = (el: Element): string => {
-    const isChoice = el instanceof HTMLInputElement && (el.type === "checkbox" || el.type === "radio");
-    const ownLabel = (): string => {
-      if (el.id) {
-        const labelled = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-        if (labelled) return clean(labelled.textContent);
-      }
-      const wrapped = el.closest("label");
-      if (wrapped) return clean(wrapped.textContent);
-      if (isChoice) {
-        const next = el.nextElementSibling;
-        if (next) {
-          const t = clean(next.textContent);
-          if (t) return t;
-        }
-        const parent = el.parentElement;
-        if (parent) {
-          const t = clean(parent.textContent);
-          if (t && t.length <= 100) return t;
-        }
-      }
-      return "";
-    };
-    const aria = clean(el.getAttribute("aria-label"));
-    const by = el.getAttribute("aria-labelledby");
-    const byText = by
-      ? clean(
-          by
-            .split(/\s+/)
-            .map((id) => document.getElementById(id)?.textContent ?? "")
-            .join(" "),
-        )
-      : "";
-    if (isChoice) {
-      // On survey/DUA platforms like REDCap, aria-labelledby often points to the shared question header
-      // while the actual option text ("First application", "Renewal") lives in <label> or next sibling.
-      // Put the option label first so truncation never hides which checkbox/radio is which.
-      const choiceText = ownLabel();
-      if (choiceText && byText && !byText.toLowerCase().includes(choiceText.toLowerCase())) {
-        return clean(`${choiceText} — ${byText}`);
-      }
-      if (choiceText) return choiceText;
-      if (aria) return aria;
-      if (byText) return byText;
-      return clean(el.getAttribute("value") || el.getAttribute("name") || "");
-    }
-    if (aria) return aria;
-    if (byText) return byText;
-    const explicit = ownLabel();
-    if (explicit) return explicit;
-    const own = clean((el as HTMLElement).innerText || el.textContent);
-    if (own) return own;
-    return clean(el.getAttribute("placeholder") || el.getAttribute("title") || el.getAttribute("name") || "");
-  };
-  const visible = (el: Element): boolean => {
-    if (el.closest("[hidden]")) return false;
-    const rect = el.getBoundingClientRect();
-    if (rect.width < 2 || rect.height < 2) return false;
-    const style = getComputedStyle(el);
-    return style.visibility !== "hidden" && style.display !== "none" && Number(style.opacity) > 0.05;
-  };
-  const PAYMENT = /(^|\s)cc-(number|name|csc|exp|exp-month|exp-year|type)(\s|$)|card ?number|cc[-_ ]?(num|number|no)\b|cvc\b|cvv\b|security code|expiry|expiration|billing zip/i;
-  // The daemon never reads an input's value; it only records whether the field is filled. A password
-  // or payment field is marked so the action layer can refuse to type into it.
-  const sensitiveOf = (el: HTMLElement, input: HTMLInputElement | null): RawElement["sensitive"] => {
-    if (input?.type === "password") return "password";
-    const autocomplete = (el.getAttribute("autocomplete") ?? "").toLowerCase();
-    const hint = `${el.getAttribute("name") ?? ""} ${el.id} ${el.getAttribute("placeholder") ?? ""}`;
-    return PAYMENT.test(autocomplete) || PAYMENT.test(hint) ? "payment" : null;
-  };
-  const found = Array.from(document.querySelectorAll(SELECTOR)).filter(
-    (el): el is HTMLElement => el instanceof HTMLElement && visible(el) && !(el instanceof HTMLInputElement && el.type === "hidden"),
-  );
-  // Prioritize form controls and buttons over navigation links when a portal page has >120 controls
-  // so submit buttons and required inputs at the bottom of long DUA/registration forms are never cut off.
-  const isFormControl = (el: HTMLElement): boolean => {
-    const tag = el.tagName.toLowerCase();
-    if (tag === "input" || tag === "select" || tag === "textarea" || tag === "button") return true;
-    const role = el.getAttribute("role");
-    return role === "button" || role === "checkbox" || role === "radio" || role === "switch";
-  };
-  let kept = found;
-  if (found.length > 120) {
-    const controls = found.filter(isFormControl);
-    const others = found.filter((el) => !isFormControl(el));
-    const budget = Math.max(0, 120 - controls.length);
-    const picked = new Set<HTMLElement>([...controls.slice(0, 120), ...others.slice(0, budget)]);
-    kept = found.filter((el) => picked.has(el));
-  }
-  kept.forEach((el, index) => el.setAttribute("data-vicbot-ref", `e${index}`));
-  const elements: RawElement[] = kept.map((el, index) => {
-    const field = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement ? el : null;
-    const input = el instanceof HTMLInputElement ? el : null;
-    const isChoice = input !== null && (input.type === "checkbox" || input.type === "radio");
-    const select = el instanceof HTMLSelectElement ? el : null;
-    const selectOptions = select
-      ? Array.from(select.options)
-          .map((o) => clean(o.textContent || o.label || o.value, 48))
-          .filter(Boolean)
-      : undefined;
-    const selectedOption = select && select.selectedIndex >= 0 ? clean(select.options[select.selectedIndex]?.textContent || select.value, 60) || null : null;
-    return {
-      index,
-      tag: el.tagName.toLowerCase(),
-      type: field ? (el.getAttribute("type") || el.tagName.toLowerCase()) : null,
-      label: labelOf(el),
-      text: clean(el.innerText || el.textContent, 160),
-      href: el instanceof HTMLAnchorElement ? el.getAttribute("href") : null,
-      placeholder: field ? el.getAttribute("placeholder") : null,
-      filled: field && !isChoice ? field.value.length > 0 : false,
-      sensitive: sensitiveOf(el, input),
-      disabled: (el as HTMLButtonElement).disabled === true || el.getAttribute("aria-disabled") === "true",
-      checked: isChoice ? input.checked : null,
-      required: field ? field.required || el.getAttribute("aria-required") === "true" : false,
-      ...(select ? { selected: selectedOption, options: selectOptions?.slice(0, 12), optionCount: select.options.length } : {}),
-    };
-  });
-  const bodyText = (document.body?.innerText || document.documentElement?.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
-  return { text: bodyText.slice(0, 40_000), elements, truncated: found.length > elements.length };
-}
 
 const CANDIDATE_PATHS = (): string[] => {
   if (process.platform === "darwin") {
@@ -182,8 +35,34 @@ const CANDIDATE_PATHS = (): string[] => {
   return ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium", "/usr/bin/microsoft-edge"];
 };
 
+let core: typeof import("playwright-core") | null = null;
+
+/**
+ * Playwright is an optional engine: ego lite is the default, so a packaged build leaves this
+ * dependency out and a source checkout resolves it normally. A compiled binary looks for a vendored
+ * copy next to the data directory before it gives up with an actionable message.
+ */
+async function playwrightCore(): Promise<typeof import("playwright-core")> {
+  if (core) return core;
+  const attempts: (() => Promise<unknown>)[] = [() => import("playwright-core")];
+  const dirs = [process.env.VICBOT_PLAYWRIGHT_DIR, join(HOME, "vendor", "node_modules", "playwright-core"), join(process.cwd(), "node_modules", "playwright-core")].filter((dir): dir is string => !!dir);
+  for (const dir of dirs) {
+    if (!existsSync(join(dir, "package.json"))) continue;
+    attempts.push(() => import(pathToFileURL(createRequire(join(dir, "package.json")).resolve("playwright-core")).href));
+  }
+  for (const attempt of attempts) {
+    try {
+      core = (await attempt()) as typeof import("playwright-core");
+      return core;
+    } catch {
+      // Try the next location; the final error names what to install.
+    }
+  }
+  throw new BrowserError("the Playwright engine needs the playwright-core package. Use ego lite, or install it into ~/.vicbot/vendor with `bun add playwright-core`, or set VICBOT_PLAYWRIGHT_DIR.");
+}
+
 async function launch(profileDir: string, headful: boolean): Promise<BrowserContext> {
-  const { chromium } = await import("playwright-core");
+  const { chromium } = await playwrightCore();
   const common: Record<string, unknown> = {
     headless: !headful,
     viewport: { width: 1280, height: 900 },
@@ -288,7 +167,7 @@ export async function createPlaywrightDriver(opts: { profileDir: string; headful
       for (const frame of frames) {
         let data: Captured;
         try {
-          data = (await frame.evaluate(capture)) as Captured;
+          data = (await frame.evaluate(capture as (arg: void) => Captured)) as Captured;
         } catch {
           continue;
         }

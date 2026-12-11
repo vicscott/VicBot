@@ -121,6 +121,8 @@ const HELP = `vicbot — VicBot（也可用 vic）
   vic library ls [query] [--tag tag]   saved sources, with provenance and retrieval status
   vic library find <DOI|title|author|topic|keywords|URL> [--add N]
                                      parse one box; show exact match or up to 3 candidates
+  vic library import-zotero <zotero.sqlite|export.json>
+  vic library import-endnote <export.xml|export.ris>
   vic library add <url> [--title t] [--note n] [--tag tag] [--task id]
                                      [--authors "A; B"] [--year y] [--venue v] [--doi d]
   vic library rm <id>
@@ -138,6 +140,7 @@ const HELP = `vicbot — VicBot（也可用 vic）
   vic export <id> [--out file] [--format md|json|html|bibtex|ris]
                                      the evidence bundle or its bibliography; writes the server's canonical form
   vic cancel <id>                    stop a task
+  vic terminate <id>                 force-stop a task and clear the events that could restart it
   vic route <text>                   preview the router's decision
   vic answer <card> [option] [--text t]
   vic cards                          open cards
@@ -163,6 +166,7 @@ const HELP = `vicbot — VicBot（也可用 vic）
                                      enable the browser for a task (trust decides act vs read)
   vic browser <task> <command> ...   drive that task's browser: open/snapshot/click/fill/press/
                                      select/wait/back/reload/screenshot/switch/status/close
+  vic mail status|install|accounts|add|list|read|send ...  optional mailbox plugin (QQ, Gmail, Outlook)
   vic outlook status|login|logout     Microsoft 365 / Outlook connector
   vic outlook mail list|search|folders|read|mark|move|archive|send ...
   vic outlook calendar list|add ...    calendar window and new events; see: vic outlook help
@@ -661,6 +665,11 @@ async function main(argv: string[]): Promise<void> {
     runSnapshotChild();
     return;
   }
+  if (argv[0] === "mail") {
+    const { mailCommand } = await import("./mailbox-cli");
+    await mailCommand(argv.slice(1));
+    return;
+  }
   if (argv[0] === "outlook") {
     const { outlookCommand } = await import("./outlook-cli");
     await outlookCommand(argv.slice(1));
@@ -1050,6 +1059,18 @@ async function main(argv: string[]): Promise<void> {
         if (view.matched !== view.total) console.log(`\n${view.matched} of ${view.total} saved sources.`);
         return;
       }
+      if (sub === "import-zotero" || sub === "import-endnote") {
+        const file = rest[1];
+        if (!file) throw new Error(`usage: vic library ${sub} <path>`);
+        const { importZotero, importEndNote, libraryImportInstalled } = await import("./library-import");
+        if (!libraryImportInstalled()) {
+          throw new Error("the Library import plugin is not installed. Install it from Settings → Plugin marketplace → 文献导入, then retry.");
+        }
+        const result = sub === "import-zotero" ? importZotero(file) : importEndNote(file);
+        console.log(`Imported ${result.imported} new, merged ${result.merged}, skipped ${result.skipped}.`);
+        for (const error of result.errors) console.log(`  skipped: ${error}`);
+        return;
+      }
       if (sub === "find") {
         const query = rest.slice(1).join(" ").trim();
         if (!query) throw new Error("usage: vic library find <DOI|title|author|topic|keywords|URL> [--add N]");
@@ -1316,6 +1337,9 @@ async function main(argv: string[]): Promise<void> {
     }
     case "cancel":
       console.log(line(await event<Task>({ type: "cancel", taskId: rest[0] })));
+      return;
+    case "terminate":
+      console.log(line(await event<Task>({ type: "terminate", taskId: rest[0] })));
       return;
     case "route":
       console.log(JSON.stringify(await event({ type: "preview", text }), null, 2));

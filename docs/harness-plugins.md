@@ -8,8 +8,31 @@ There are two entry kinds:
 
 - **`stdio`** — recommended for third parties. VicBot starts your program and talks to it in JSON lines.
   None of your code runs inside the daemon.
-- **`in-process`** — built-in adapters only (`pi`, `omp`, `codex`, `null`). VicBot does not load
-  third-party modules into the daemon.
+- **`in-process`** — built-in adapters only (`pi`, `omp`, `codex`, `deepseek`, `null`). VicBot does not
+  load third-party modules into the daemon.
+
+## Which built-in harness runs what
+
+The shipped manifests express one structure; a preference in Settings overrides it per route/effort
+slot, and a designation overrides everything for one task.
+
+| Harness | Role | What it serves |
+|---|---|---|
+| `deepseek` | exploration (opt-in) | `explore` workers, driven through `dsh --profile headless --json` with `--session-id` resume. Installed automatically once `dsh` is on `PATH`, but ranked below the defaults until a working DeepSeek key exists; prefer it in Settings or designate it per task. |
+| `codex` | default execution | `build` and `operate` workers at quick/standard effort, plus `verify` and `chair`. |
+| `pi` | durable base | deep effort, long conversations, `tune`, and the fallback whenever no higher-ranked harness matches. `pi` keeps its session on disk and resumes it by id, which is the durability the engine relies on for long tasks. |
+
+`omp` is no longer shipped by default. Its adapter stays in the binary, and a manifest kept at
+`plugins/harness/omp.json` can be copied to `~/.vicbot/harness/omp.json` and loaded with
+`vic harness reload` when you want it.
+
+`deepseek` is inert until `dsh` is on `PATH` (`npm i -g @deepseek-ai/dsh`) and a working DeepSeek key is
+available (`DEEPSEEK_API_KEY`, a `$DSH_HOME/.env`, or a key saved through dsh; VicBot passes a
+`--patch` overlay that re-enables the credential store the headless profile disables). Until then it
+is ranked below the defaults so exploration still runs on `codex`. Its headless profile accepts one task per process, writes NDJSON with
+`session`/`text`/`thinking`/`tool_call`/`tool_result`/`final` events, and resumes with `--session-id`.
+The DeepSeek Harness is a developer preview: projection field names can change between releases, so the
+adapter reads the documented fields defensively and drops an unknown event instead of failing the run.
 
 ## Where manifests are read from
 

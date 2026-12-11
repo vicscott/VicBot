@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import type { Budget, Effort, Route, Trust } from "./types";
 
 /** Keep in sync with package.json; tests/units.test.ts asserts it. */
-export const VERSION = "1.4.0";
+export const VERSION = "1.4.1";
 
 export const ROOT = resolve(import.meta.dir, "..");
 /** True inside a `bun build --compile` executable, whose bundle paths are not real directories. */
@@ -135,6 +135,8 @@ export const ROUTE_THRESHOLD = 0.5;
  */
 export const BROWSER = {
   enabled: process.env.VICBOT_BROWSER !== "0",
+  /** Which engine drives the browser pages: "" picks ego lite when its CLI is installed, else Playwright. */
+  engine: (process.env.VICBOT_BROWSER_ENGINE ?? "").trim().toLowerCase(),
   /** A Chrome/Chromium/Edge executable. Empty means detect an installed one. */
   executable: process.env.VICBOT_BROWSER_EXECUTABLE ?? "",
   /** Start visible. Useful for sites that refuse headless sign-in; needs a desktop session. */

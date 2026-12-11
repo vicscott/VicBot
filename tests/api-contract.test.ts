@@ -144,8 +144,16 @@ test("documented scope, security and SSE details match the served handlers", () 
       "POST /v1/harness/reload",
       "PUT /v1/harness/roles",
       "PUT /v1/harness/settings",
+      "PUT /v1/market/wechat-connection",
+      "POST /v1/mail",
+      "PUT /v1/market/alarms",
+      "PUT /v1/market/library-import",
+      "POST /v1/library/import",
+      "POST /v1/alarms",
+      "POST /v1/alarms/:id/pause",
+      "POST /v1/alarms/:id/resume",
+      "POST /v1/alarms/:id/delete",
       "GET /v1/telemetry",
-      "GET /v1/update",
       "POST /v1/update/apply",
       "POST /v1/update/check",
       "POST /v1/library/:id/check",
@@ -298,5 +306,5 @@ test("request bodies document the fields the handlers actually read", () => {
   const settings = doc.paths["/v1/harness/settings"].put as Json;
   expect(settings.requestBody.content["application/json"].schema.$ref).toBe("#/components/schemas/HarnessPreferenceInput");
   expect(properties("HarnessPreferenceInput")).toEqual(["route", "effort", "id"]);
-  expect((doc.components.schemas.EventRequest as Json).oneOf).toHaveLength(17);
+  expect((doc.components.schemas.EventRequest as Json).oneOf).toHaveLength(18);
 });

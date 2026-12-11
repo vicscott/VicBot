@@ -7,8 +7,10 @@ sign in to a dashboard, change a setting, check a plan, read a page that needs a
 sign-in or MFA step needs human control, an explicit handoff pauses the agent while the person works
 in a visible browser.
 
-The browser is **per task**, not per machine. Two conversations never share cookies, and a run gets a
-short-lived token for its own task only.
+The browser is **per task**, not per machine. With the Playwright engine two conversations never share
+cookies; with ego lite each task gets its own Space and its own pages, but the Spaces read one browser
+profile, so the person's sign-ins are visible to every task. A run gets a short-lived token for its own
+task only.
 
 ## Turning it on
 
@@ -179,15 +181,42 @@ For local development, `VICBOT_BROWSER_ALLOWED_HOSTS` names extra hosts (exact n
 
 ## Requirements and configuration
 
-`playwright-core` is a dependency, but it ships no browser. VicBot detects an installed Google Chrome,
+VicBot drives pages through one of two engines; `GET /v1/browser` reports the `engine` in use.
+
+### ego lite (default when installed)
+
+If the `ego-browser` CLI that ships with [ego lite](https://lite.ego.app) is on `PATH` (or in
+`~/.local/bin`), VicBot uses it. Each task gets its own named ego TaskSpace, so the agent's pages stay
+in a Space and the person's own tabs are untouched. The Space is visible in the ego app, which makes a
+manual handoff natural: the person watches and takes over the same browser.
+
+Two trade-offs are deliberate and worth knowing:
+
+- **Spaces are not separate logins.** Every Space reads the same browser profile, so a task sees any
+  site the person is signed in to in ego lite. VicBot's URL policy and its per-field refusal still
+  apply, but the cookie isolation the Playwright engine provides does not.
+- **No subresource filtering.** The ego API does not let the daemon abort individual requests, so a
+  page can load a subresource from a host the navigation check would not have reached. The navigation
+  and redirect checks still run before every load.
+
+Same-origin iframes are captured and clickable; cross-origin iframes are visible to ego's own
+selectors but are not part of a snapshot. ego lite runs on macOS and Windows, not on a headless Linux
+server.
+
+### Playwright (fallback)
+
+`playwright-core` is optional in a packaged build: ego lite is the default engine, so the Playwright adapter is left out of the binary and loaded only when a task uses it. A source checkout resolves it from `node_modules`; a compiled binary looks in `$VICBOT_PLAYWRIGHT_DIR`, then `~/.vicbot/vendor/node_modules/playwright-core`, then the working directory. The fallback still ships no browser: VicBot detects an installed Google Chrome,
 Chromium, Microsoft Edge or Brave; set `VICBOT_BROWSER_EXECUTABLE` to an exact path if detection fails.
-The daemon runs headless by default.
+Each task gets its own profile directory, so cookies never cross conversations. The daemon runs
+headless by default.
 
 | Variable | Effect |
 |---|---|
 | `VICBOT_BROWSER=0` | Turn the capability off for the whole daemon. Sessions and grants stop. |
-| `VICBOT_BROWSER_EXECUTABLE` | Path to a Chrome/Chromium/Edge binary. |
-| `VICBOT_BROWSER_HEADFUL=1` | Start visible instead of headless. Needs a desktop session; a headless Linux server has no display. |
+| `VICBOT_BROWSER_ENGINE` | `ego` or `playwright`. Empty (default) prefers ego lite when its CLI is installed, else Playwright. |
+| `VICBOT_EGO_BROWSER` | The `ego-browser` executable. Empty means `PATH`, then `~/.local/bin`. |
+| `VICBOT_BROWSER_EXECUTABLE` | Path to a Chrome/Chromium/Edge binary (Playwright engine). |
+| `VICBOT_BROWSER_HEADFUL=1` | Playwright: start visible instead of headless. Needs a desktop session. ego lite is always visible. |
 | `VICBOT_BROWSER_PROXY` | Proxy server for the browser, e.g. `http://127.0.0.1:8080`. |
 | `VICBOT_BROWSER_ALLOWED_HOSTS` | Comma-separated hosts that may be reached even though they are local or private. |
 | `VICBOT_BROWSER_ALLOW_PRIVATE=1` | Disable the private-address rule. Development only. |

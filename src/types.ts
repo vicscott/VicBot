@@ -1275,6 +1275,27 @@ export interface TimerRow {
   status: "armed" | "fired" | "cancelled";
 }
 
+export type AlarmCadence = "once" | "daily" | "weekly";
+
+/** A scheduled task owned by the optional Alarms plugin. Times are host-local wall-clock values. */
+export interface Alarm {
+  id: number;
+  title: string;
+  goal: string;
+  cadence: AlarmCadence;
+  atMinute: number;
+  weekday: number | null;
+  status: "armed" | "paused" | "done";
+  route: Route;
+  effort: Effort;
+  nextAt: number;
+  lastRunAt: number | null;
+  lastTaskId: string | null;
+  lastNote: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export type WatchCadence = "daily" | "weekly";
 
 /** Where a completed watch run is sent after it lands in Home. */
@@ -2116,6 +2137,13 @@ export interface MarketView {
   installed: number;
   enabled: number;
   problems: MarketProblem[];
+}
+
+export interface WechatPluginView {
+  installed: boolean;
+  officialAccount: boolean;
+  customerService: boolean;
+  personalWeChat: boolean;
 }
 
 /** What a task pinned at creation: the pack id/version and the skills matched to its goal. Later turns resolve the id against the current enabled install; `version` is the historical selection. */

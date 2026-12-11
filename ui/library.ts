@@ -1,12 +1,16 @@
 import type { ArticleClaim, ArticleDetail, ArticleEvidence, ArticleMemoryStatus, ArticleRecovery, ArticleUnderstanding, DataDescription, LibraryView, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, Task } from "../src/types";
+import { getLang, t } from "./i18n";
+import type { PanelDialog } from "./panel";
+import { onPluginsChange, pluginOn } from "./plugins";
 
 type MakeElement = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) => HTMLElementTagNameMap[K];
 type LibraryApi = <T>(path: string, body?: unknown) => Promise<T>;
 type AuthFetch = (path: string, init?: RequestInit) => Promise<Response>;
 
 export interface LibraryElements {
+  /** Sidebar shortcut to this page; the page itself is one of the Settings pages. */
   libraryBtn: HTMLButtonElement;
-  paperBtn: HTMLButtonElement;
+  libraryImportBtn: HTMLButtonElement;
   paper: HTMLDialogElement;
   paperFormEl: HTMLFormElement;
   paperText: HTMLTextAreaElement;
@@ -17,13 +21,16 @@ export interface LibraryElements {
   paperClose: HTMLButtonElement;
   paperMsg: HTMLElement;
   paperResult: HTMLElement;
-  library: HTMLDialogElement;
   libraryFormEl: HTMLFormElement;
   libraryQ: HTMLInputElement;
   librarySearch: HTMLButtonElement;
   libraryInterpret: HTMLElement;
   libraryCandidates: HTMLElement;
   libraryTags: HTMLElement;
+  libraryBulk: HTMLDetailsElement;
+  libraryBulkFile: HTMLInputElement;
+  libraryBulkRun: HTMLButtonElement;
+  libraryBulkMsg: HTMLElement;
   libraryList: HTMLUListElement;
   libraryMsg: HTMLElement;
   libraryForm: HTMLElement;
@@ -39,7 +46,6 @@ export interface LibraryElements {
   libraryCancelEdit: HTMLButtonElement;
   libraryExportBib: HTMLButtonElement;
   libraryExportRis: HTMLButtonElement;
-  libraryClose: HTMLButtonElement;
 }
 
 export interface LibraryState {
@@ -52,6 +58,8 @@ export interface LibraryState {
 
 export interface LibraryDeps {
   els: LibraryElements;
+  /** The Settings page this module fills, used exactly like the dialog it used to be. */
+  panel: PanelDialog;
   state: LibraryState;
   h: MakeElement;
   api: LibraryApi;
@@ -65,6 +73,215 @@ export interface LibraryDeps {
 }
 
 let openSavedSource: ((id: string) => void) | null = null;
+
+/** The intake labels ("Title: …", "WeChat article: …") older forwarded rows stored as their note. */
+const NOTE_LABEL = /^(?:title|wechat article|article|url|link|标题|公众号文章|文章|链接)\s*[:：]\s*/i;
+
+/** Page text is saved as evidence; it is not something the person wrote. */
+const EXCERPT_LABEL = /^article excerpt \(page text, unverified\)[:：]?$/i;
+
+/**
+ * Chinese for this page's own sentences, keyed by the English text the code writes.
+ *
+ * One source of truth per message: a sentence with no entry stays English, so a missed translation
+ * is visible instead of silently becoming an empty label.
+ */
+const LIB_ZH: Record<string, string> = {
+  // retrieval status and provenance
+  "not checked": "未检查",
+  reachable: "可访问",
+  "reachable {code}": "可访问 {code}",
+  failed: "失败",
+  "failed {code}": "失败 {code}",
+  "reachable · no readable text": "可访问 · 无可读正文",
+  "blocked by policy": "被策略拦截",
+  "saved manually": "手动保存",
+  "cited in an answer": "在回答中被引用",
+  "reported fetch (unverified)": "执行端报告的抓取（未验证）",
+  "seen in the source ledger": "在来源台账中看到",
+  "from #{id}": "来自 #{id}",
+  "Direct URL": "直接链接",
+  // lookup interpretation
+  "A public URL; no catalog request was made": "公开链接；未检索学术目录",
+  "Title search: “{title}”": "标题检索：“{title}”",
+  "Title search: “{title}” by {author}": "标题检索：“{title}”，作者 {author}",
+  "Works by {author}": "{author} 的著作",
+  "Works by {author} in {year}": "{author} 在 {year} 年的著作",
+  "Keyword search: {terms}": "关键词检索：{terms}",
+  "by {author}": "作者 {author}",
+  "Topic search: “{topic}”": "主题检索：“{topic}”",
+  "Topic search: “{topic}” ({year})": "主题检索：“{topic}”（{year}）",
+  "best match — confirm before saving": "最匹配的一条 — 保存前请确认",
+  "candidate matches — confirm before saving": "候选结果 — 保存前请确认",
+  "exact identifier": "精确标识",
+  "direct link": "直接链接",
+  "No matching paper was found.": "没有找到匹配的论文。",
+  // candidates
+  "Exact DOI": "精确 DOI",
+  "Direct link": "直接链接",
+  Saved: "已保存",
+  "Save to library": "保存到知识库",
+  "Already in your library.": "知识库中已有。",
+  "Read-only device.": "只读设备。",
+  "Enter a DOI, title, author, keywords or public URL.": "请输入 DOI、标题、作者、关键词或公开链接。",
+  "Finding…": "正在查找…",
+  "Looking up the paper…": "正在检索这篇论文…",
+  "Exact identifier found. Save it to the library.": "找到精确标识，保存即可入库。",
+  "Confirm this is the paper you meant before saving.": "保存前请确认这就是你要的论文。",
+  "Saving…": "正在保存…",
+  "Saved “{title}”.": "已保存“{title}”。",
+  "Already saved under the same DOI: “{title}”.": "相同 DOI 已保存：“{title}”。",
+  "Already saved; merged the fields.": "已保存过，已合并字段。",
+  // rows and actions
+  "Save changes": "保存修改",
+  Edit: "编辑",
+  Remove: "移除",
+  "Read article": "读取正文",
+  "Reading…": "正在读取…",
+  "Refresh article": "刷新正文",
+  "Loading the saved article evidence…": "正在加载已保存的正文证据…",
+  Understand: "解读",
+  "Understand again": "重新解读",
+  "Check link": "检查链接",
+  "Check again": "重新检查",
+  "checked {when}": "检查于 {when}",
+  "Structured brief": "结构化简报",
+  "Article metadata & understanding": "文章元数据与解读",
+  // article panel
+  "Research question": "研究问题",
+  Conclusions: "结论",
+  Methods: "方法",
+  Findings: "发现",
+  Limitations: "局限",
+  Data: "数据",
+  "WeChat commentary": "公众号评论",
+  "VicBot commentary": "VicBot 评论",
+  "Not stated in the evidence": "证据中未提及",
+  "Not stated in the supplied evidence.": "提供的证据中未提及。",
+  "No dataset or data source was stated in the supplied evidence.": "提供的证据中未说明数据集或数据来源。",
+  Dataset: "数据集",
+  "Source article": "原文链接",
+  "Extracted article text": "已提取的正文",
+  "No readable page evidence was stored. Re-forward with Read WeChat page enabled to extract it.": "没有保存到可读的正文证据。重新转发时勾选“读取公众号正文”即可提取。",
+  "Open understanding": "打开解读",
+  "Understanding: {status}": "解读：{status}",
+  "Understanding {id}: {status}": "解读 {id}：{status}",
+  "Understanding {id} started ({status}).": "已开始解读 {id}（{status}）。",
+  "Paper search: {status}": "论文检索：{status}",
+  "Queries: {list}": "检索词：{list}",
+  "Keywords: {list}": "关键词：{list}",
+  "First author: {value}": "第一作者：{value}",
+  "Corresponding authors: {value}": "通讯作者：{value}",
+  "First affiliation: {value}": "第一单位：{value}",
+  "Account: {value}": "账号：{value}",
+  "Author: {value}": "作者：{value}",
+  "Published: {value}": "发布：{value}",
+  "Source: {value}": "来源：{value}",
+  "Sample: {value}": "样本：{value}",
+  "Variables: {value}": "变量：{value}",
+  "Availability: {value}": "可获取性：{value}",
+  "Type: {type} · forwarded card only": "类型：{type} · 仅转发的卡片",
+  "Type: {type} · page extracted": "类型：{type} · 已提取页面",
+  "Evidence saved. Choose Understand to extract the research question, conclusions, methods, data and gaps.": "证据已保存。点“解读”可提取研究问题、结论、方法、数据与空白。",
+  "Starting article understanding from the saved evidence…": "正在从已保存的证据开始解读…",
+  "Starting…": "正在启动…",
+  "{count} saved evidence excerpt": "{count} 条已保存证据摘录",
+  "{count} saved evidence excerpts": "{count} 条已保存证据摘录",
+  // list, empty states, messages
+  "{count} saved": "已保存 {count} 条",
+  "{matched} of {total} saved": "{total} 条中 {matched} 条",
+  " · full at {cap}": " · 已达上限 {cap}",
+  "Showing the first {shown} of {total} matches. Search or pick a tag to narrow; export carries the whole library.": "显示前 {shown} 条（共 {total} 条匹配）。可用检索或标签缩小范围；导出包含整个知识库。",
+  "No saved sources match this search.": "没有符合这次检索的已存资料。",
+  "No saved sources yet. Paste a URL or enter a DOI, title, author or keywords above and choose Find paper.": "还没有已存资料。在上方粘贴链接，或输入 DOI、标题、作者或关键词，然后点“查找论文”。",
+  "This saved source is no longer available.": "这条已存资料已不存在。",
+  "Clear the tag filter": "清除标签筛选",
+  "Removed from the library.": "已从知识库移除。",
+  "Saved changes.": "修改已保存。",
+  "Remove “{title}” from the saved library?": "要从知识库移除“{title}”吗？",
+  "Checking…": "正在检查…",
+  "Fetching once with the guarded fetcher. Only the result is stored.": "用受控抓取器读取一次，只保存结果。",
+  "Fetch once with the guarded fetcher; stores the result, not the page.": "用受控抓取器抓取一次，只保存结果，不保存页面。",
+  "Read only the saved excerpts and extract the research question, conclusions, methods, data, findings, limitations and gaps.": "只读取已保存的摘录，提取研究问题、结论、方法、数据、发现、局限与空白。",
+  ". Reachability is not support.": "。可访问并不代表有论据支持。",
+};
+
+/** The current language's text for one of this page's sentences. */
+const L = (en: string): string => (isZh() ? LIB_ZH[en] ?? en : en);
+
+/** The same, with {name} placeholders filled from \`vars\`. */
+const LF = (en: string, vars: Record<string, string | number>): string => {
+  const template = isZh() ? LIB_ZH[en] ?? en : en;
+  return template.replace(/\{(\w+)\}/g, (_, key: string) => String(vars[key] ?? ""));
+};
+
+/** Provenance labels the daemon writes into a saved row. */
+const ORIGIN_DETAILS: Record<string, string> = {
+  "forwarded wechat article": "转发的公众号文章",
+  "forwarded post": "转发的帖子",
+  "forwarded social post": "转发的社交帖",
+  "saved from home chat": "从首页对话保存",
+  "saved from a pasted url": "从粘贴的链接保存",
+};
+
+/** "WeChat article" is the intake's fallback, not a title, so it never becomes the row's heading. */
+const PLACEHOLDER_TITLE = /^(?:wechat article|untitled(?: paper)?(?:\s*[—-].*)?|公众号文章|未命名(?:论文)?)$/i;
+
+function isZh(): boolean {
+  return getLang() === "zh";
+}
+
+function clipText(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max - 1) + "…" : text;
+}
+
+function originDetailText(detail: string): string {
+  if (!isZh()) return detail;
+  const known = ORIGIN_DETAILS[detail.trim().toLowerCase()];
+  if (known) return known;
+  const lookup = /^found via (.+) lookup$/i.exec(detail.trim());
+  return lookup ? "来自 " + lookup[1] + " 检索" : detail;
+}
+
+/**
+ * The row's heading: the paper's own title when there is one, then the person's words, then the URL.
+ * A forwarded card with no commentary therefore reads as its link instead of three identical rows
+ * all titled "WeChat article".
+ */
+function libraryTitle(item: SavedSource): string {
+  for (const candidate of [item.articlePaper?.title, item.articleMetadata?.title, item.title]) {
+    const clean = candidate?.trim();
+    if (clean && !PLACEHOLDER_TITLE.test(clean)) return clean;
+  }
+  const spoken = displayedNote(item.note, item.title?.trim() ?? "", item.url).split("\n")[0]?.trim();
+  return spoken ? clipText(spoken, 120) : item.url;
+}
+
+/**
+ * What the person actually wrote.
+ *
+ * A forwarded card used to save the intake's own bookkeeping as the note — "Title: …" and
+ * "WeChat article: …" — and both values already appear on the row. Those lines are dropped here so
+ * an existing row reads as the person's words; anything else in the note is kept exactly as written.
+ */
+function displayedNote(note: string, title: string, url: string): string {
+  const shown = new Set([title.trim().toLowerCase(), url.trim().toLowerCase()]);
+  const kept: string[] = [];
+  for (const line of note.split("\n")) {
+    const body = line.trim();
+    // The excerpt is page text kept as evidence; the article panel shows it, so the row does not.
+    if (EXCERPT_LABEL.test(body)) break;
+    if (!body) {
+      if (kept.length) kept.push("");
+      continue;
+    }
+    const unlabeled = body.replace(NOTE_LABEL, "").trim().toLowerCase();
+    if (shown.has(body.toLowerCase()) || shown.has(unlabeled)) continue;
+    kept.push(body);
+  }
+  while (kept.at(-1) === "") kept.pop();
+  return kept.join("\n");
+}
 
 function articleMemoryLabel(status: ArticleMemoryStatus["status"], en: boolean): string {
   return ({
@@ -96,8 +313,8 @@ interface PaperIntakeView {
   paperFound?: boolean;
 }
 
-export function initLibrary(deps: LibraryDeps): void {
-  const { els, state, h, api, authFetch, setPanelError, safeHttpUrl, k, openConversation, rootId, markdown: renderMarkdown } = deps;
+export function initLibrary(deps: LibraryDeps): { show(): void } {
+  const { els, panel, state, h, api, authFetch, setPanelError, safeHttpUrl, k, openConversation, rootId, markdown: renderMarkdown } = deps;
   let libraryFilterTimer: ReturnType<typeof setTimeout> | undefined;
   let libraryRenderSeq = 0;
   let libraryLookupSeq = 0;
@@ -105,15 +322,15 @@ export function initLibrary(deps: LibraryDeps): void {
   function libraryStatusText(item: SavedSource): string {
     switch (item.status) {
       case "reachable":
-        return item.httpStatus !== null ? `reachable ${item.httpStatus}` : "reachable";
+        return item.httpStatus !== null ? LF("reachable {code}", { code: item.httpStatus }) : L("reachable");
       case "unreadable":
-        return "reachable · no readable text";
+        return L("reachable · no readable text");
       case "blocked":
-        return "blocked by policy";
+        return L("blocked by policy");
       case "failed":
-        return item.httpStatus !== null ? `failed ${item.httpStatus}` : "failed";
+        return item.httpStatus !== null ? LF("failed {code}", { code: item.httpStatus }) : L("failed");
       default:
-        return "not checked";
+        return L("not checked");
     }
   }
 
@@ -126,15 +343,15 @@ export function initLibrary(deps: LibraryDeps): void {
           : item.origin === "observed"
             ? "seen in the source ledger"
             : "saved manually";
-    const detail = item.originDetail && item.originDetail.toLowerCase() !== how.toLowerCase() ? item.originDetail : null;
-    return [how, item.rootId ? `from #${item.rootId}` : null, detail].filter(Boolean).join(" · ");
+    const detail = item.originDetail && item.originDetail.toLowerCase() !== how ? originDetailText(item.originDetail) : null;
+    return [L(how), item.rootId ? LF("from #{id}", { id: item.rootId }) : null, detail].filter(Boolean).join(" · ");
   }
 
   function libraryProviderLabel(provider: PaperCandidate["provider"]): string {
     if (provider === "openalex") return "OpenAlex";
     if (provider === "crossref") return "Crossref";
     if (provider === "pubmed") return "PubMed";
-    return "Direct URL";
+    return L("Direct URL");
   }
 
   function libraryInterpretation(parsed: PaperLookupParsed): string {
@@ -142,28 +359,32 @@ export function initLibrary(deps: LibraryDeps): void {
       case "doi":
         return `DOI ${parsed.doi}`;
       case "url":
-        return "A public URL; no catalog request was made";
+        return L("A public URL; no catalog request was made");
       case "title":
-        return parsed.author ? `Title search: “${parsed.title}” by ${parsed.author}` : `Title search: “${parsed.title}”`;
+        return parsed.author
+          ? LF("Title search: “{title}” by {author}", { title: parsed.title ?? "", author: parsed.author })
+          : LF("Title search: “{title}”", { title: parsed.title ?? "" });
       case "author":
-        return `Works by ${parsed.author}${parsed.year ? ` in ${parsed.year}` : ""}`;
+        return parsed.year
+          ? LF("Works by {author} in {year}", { author: parsed.author ?? "", year: parsed.year })
+          : LF("Works by {author}", { author: parsed.author ?? "" });
       case "keywords": {
-        const terms = [parsed.keywords, parsed.author ? `by ${parsed.author}` : null, parsed.venue, parsed.year ? String(parsed.year) : null]
+        const terms = [parsed.keywords, parsed.author ? LF("by {author}", { author: parsed.author }) : null, parsed.venue, parsed.year ? String(parsed.year) : null]
           .filter((value): value is string => !!value)
           .join(" · ");
-        return `Keyword search: ${terms}`;
+        return LF("Keyword search: {terms}", { terms });
       }
       case "topic":
-        return `Topic search: “${parsed.topic ?? ""}”${parsed.year ? ` (${parsed.year})` : ""}`;
+        return parsed.year
+          ? LF("Topic search: “{topic}” ({year})", { topic: parsed.topic ?? "", year: parsed.year })
+          : LF("Topic search: “{topic}”", { topic: parsed.topic ?? "" });
     }
   }
 
   function resetLibraryFindButton(): void {
     const scope = state.meta?.you.scope ?? "notify";
     els.librarySearch.disabled = false;
-    els.librarySearch.textContent = scope === "full" ? "Find paper" : "Find link";
-    els.librarySearch.title =
-      scope === "full" ? "Look up a DOI, title, author, keywords or URL" : "A pasted URL resolves locally; DOI and text lookup need a full-scope device.";
+    els.librarySearch.textContent = t(scope === "full" ? "libraryFindPaper" : "libraryFindLink");
   }
 
   function clearLibraryLookup(): void {
@@ -185,9 +406,9 @@ export function initLibrary(deps: LibraryDeps): void {
       a.rel = "noreferrer noopener";
       head.append(a);
     } else head.append(h("span", "lib-cand-title", candidate.title));
-    if (result.exact) head.append(h("span", "lib-cand-badge exact", candidate.match === "doi" ? "Exact DOI" : "Direct link"));
+    if (result.exact) head.append(h("span", "lib-cand-badge exact", L(candidate.match === "doi" ? "Exact DOI" : "Direct link")));
     head.append(h("span", "lib-cand-badge", libraryProviderLabel(candidate.provider)));
-    if (candidate.savedId) head.append(h("span", "lib-cand-badge saved", "Saved"));
+    if (candidate.savedId) head.append(h("span", "lib-cand-badge saved", L("Saved")));
     card.append(head);
 
     const citation = [
@@ -203,13 +424,13 @@ export function initLibrary(deps: LibraryDeps): void {
     const actions = h("div", "lib-btns");
     const scope = state.meta?.you.scope ?? "notify";
     if (scope !== "notify" && !candidate.savedId) {
-      const save = h("button", "small primary", "Save to library");
+      const save = h("button", "small primary", L("Save to library"));
       save.type = "button";
       save.onclick = () => void saveCandidate(candidate);
       actions.append(save);
     }
-    if (candidate.savedId) actions.append(h("span", "hint", "Already in your library."));
-    else if (scope === "notify") actions.append(h("span", "hint", "Read-only device."));
+    if (candidate.savedId) actions.append(h("span", "hint", L("Already in your library.")));
+    else if (scope === "notify") actions.append(h("span", "hint", L("Read-only device.")));
     if (actions.childElementCount) card.append(actions);
     return card;
   }
@@ -218,30 +439,26 @@ export function initLibrary(deps: LibraryDeps): void {
     state.libraryLookup = result;
     els.libraryInterpret.hidden = false;
     const kind = result.exact
-      ? result.parsed.kind === "url"
-        ? "direct link"
-        : "exact identifier"
-      : result.candidates.length === 1
-        ? "best match — confirm before saving"
-        : "candidate matches — confirm before saving";
+      ? L(result.parsed.kind === "url" ? "direct link" : "exact identifier")
+      : L(result.candidates.length === 1 ? "best match — confirm before saving" : "candidate matches — confirm before saving");
     els.libraryInterpret.textContent = `${libraryInterpretation(result.parsed)} · ${kind}`;
     const nodes = result.candidates.map((candidate) => libraryCandidateNode(candidate, result));
     if (result.note) nodes.push(h("p", "hint lib-cand-note", result.note));
-    if (!result.candidates.length && !result.note) nodes.push(h("p", "hint lib-cand-note", "No matching paper was found."));
+    if (!result.candidates.length && !result.note) nodes.push(h("p", "hint lib-cand-note", L("No matching paper was found.")));
     els.libraryCandidates.replaceChildren(...nodes);
   }
 
   async function findLibrary(): Promise<void> {
     const query = els.libraryQ.value.trim();
     if (!query) {
-      els.libraryMsg.textContent = "Enter a DOI, title, author, keywords or public URL.";
+      els.libraryMsg.textContent = L("Enter a DOI, title, author, keywords or public URL.");
       els.libraryQ.focus();
       return;
     }
     const seq = ++libraryLookupSeq;
     els.librarySearch.disabled = true;
-    els.librarySearch.textContent = "Finding…";
-    els.libraryMsg.textContent = "Looking up the paper…";
+    els.librarySearch.textContent = L("Finding…");
+    els.libraryMsg.textContent = L("Looking up the paper…");
     try {
       const result = await api<PaperLookupResult>("/v1/library/lookup", { query });
       if (seq !== libraryLookupSeq) return;
@@ -249,11 +466,11 @@ export function initLibrary(deps: LibraryDeps): void {
       const allSaved = result.candidates.length > 0 && result.candidates.every((candidate) => candidate.savedId);
       els.libraryMsg.textContent = result.candidates.length
         ? allSaved
-          ? "Already in your library."
+          ? L("Already in your library.")
           : result.exact
-            ? "Exact identifier found. Save it to the library."
-            : "Confirm this is the paper you meant before saving."
-        : result.note ?? "No matching paper was found.";
+            ? L("Exact identifier found. Save it to the library.")
+            : L("Confirm this is the paper you meant before saving.")
+        : result.note ?? L("No matching paper was found.");
     } catch (err) {
       if (seq !== libraryLookupSeq) return;
       state.libraryLookup = null;
@@ -267,7 +484,7 @@ export function initLibrary(deps: LibraryDeps): void {
 
   async function saveCandidate(candidate: PaperCandidate): Promise<void> {
     if ((state.meta?.you.scope ?? "notify") === "notify") return;
-    els.libraryMsg.textContent = "Saving…";
+    els.libraryMsg.textContent = L("Saving…");
     try {
       const r = await api<{ item: SavedSource; created: boolean; mergedBy?: "url" | "doi" }>("/v1/library", {
         url: candidate.url,
@@ -287,11 +504,12 @@ export function initLibrary(deps: LibraryDeps): void {
         renderLibraryLookup({ ...current, candidates });
       }
       await renderLibrary();
+      const savedAs = r.item.title ?? r.item.url;
       els.libraryMsg.textContent = r.created
-        ? `Saved “${r.item.title ?? r.item.url}”.`
+        ? LF("Saved “{title}”.", { title: savedAs })
         : r.mergedBy === "doi"
-          ? `Already saved under the same DOI: “${r.item.title ?? r.item.url}”.`
-          : "Already saved; merged the fields.";
+          ? LF("Already saved under the same DOI: “{title}”.", { title: savedAs })
+          : L("Already saved; merged the fields.");
     } catch (err) {
       setPanelError(els.libraryMsg, err);
     }
@@ -308,7 +526,7 @@ export function initLibrary(deps: LibraryDeps): void {
     els.libraryVenue.value = "";
     els.libraryDoi.value = "";
     els.libraryForm.hidden = true;
-    els.librarySave.textContent = "Save changes";
+    els.librarySave.textContent = L("Save changes");
     els.libraryCancelEdit.hidden = true;
   }
 
@@ -323,7 +541,7 @@ export function initLibrary(deps: LibraryDeps): void {
     els.libraryVenue.value = item.venue ?? "";
     els.libraryDoi.value = item.doi ?? "";
     els.libraryForm.hidden = false;
-    els.librarySave.textContent = "Save changes";
+    els.librarySave.textContent = L("Save changes");
     els.libraryCancelEdit.hidden = false;
     els.libraryTitle.focus();
     els.libraryForm.scrollIntoView({ block: "nearest" });
@@ -334,7 +552,7 @@ export function initLibrary(deps: LibraryDeps): void {
     li.dataset.source = item.id;
     const head = h("div", "lib-head");
     const href = safeHttpUrl(item.url);
-    const title = item.articlePaper?.title?.trim() || item.articleMetadata?.title?.trim() || item.title?.trim() || item.url;
+    const title = libraryTitle(item);
     if (href) {
       const a = h("a", "lib-title", title);
       a.href = href;
@@ -367,16 +585,17 @@ export function initLibrary(deps: LibraryDeps): void {
     }
     meta.append(h("span", "lib-prov", libraryOriginText(item)));
     li.append(meta);
-    if (item.note) li.append(h("p", "lib-note", item.note));
+    const note = item.note ? displayedNote(item.note, item.title?.trim() ?? "", item.url) : "";
+    if (note) li.append(h("p", "lib-note", note));
 
     if (item.articleMetadata || item.articlePaper || item.articleEvidence?.length || item.articleUnderstanding) li.append(articleSummaryNode(item));
 
     const detail = h("div", "lib-detail");
     if (item.doi) detail.append(h("code", "lib-doi", `doi:${item.doi}`));
-    detail.append(h("code", "lib-url", item.url));
+    if (item.url !== title) detail.append(h("code", "lib-url", item.url));
     if (item.checkedAt) {
       const bits = [
-        `checked ${new Date(item.checkedAt).toLocaleString()}`,
+        LF("checked {when}", { when: new Date(item.checkedAt).toLocaleString(isZh() ? "zh-CN" : "en") }),
         item.httpStatus !== null ? `HTTP ${item.httpStatus}` : null,
         item.contentType,
         item.bytes ? `${k(item.bytes)} B` : null,
@@ -390,22 +609,22 @@ export function initLibrary(deps: LibraryDeps): void {
     const scope = state.meta?.you.scope ?? "notify";
     const actions = h("div", "lib-btns");
     if (scope !== "notify") {
-      const edit = h("button", "ghost small", "Edit");
+      const edit = h("button", "ghost small", L("Edit"));
       edit.type = "button";
       edit.onclick = () => editLibrary(item);
-      const remove = h("button", "ghost small danger", "Remove");
+      const remove = h("button", "ghost small danger", L("Remove"));
       remove.type = "button";
       remove.onclick = () => void removeLibrary(item);
       actions.append(edit, remove);
     }
     if (item.articleMetadata || item.articlePaper || item.articleEvidence?.length || item.articleUnderstanding) {
-      const read = h("button", "small", "Read article");
+      const read = h("button", "small", L("Read article"));
       read.type = "button";
       read.onclick = () => {
         const host = h("div", "lib-article-detail");
         read.disabled = true;
-        read.textContent = "Reading…";
-        host.append(h("p", "hint", "Loading the saved article evidence…"));
+        read.textContent = L("Reading…");
+        host.append(h("p", "hint", L("Loading the saved article evidence…")));
         read.after(host);
         void api<ArticleDetail>(`/v1/library/${encodeURIComponent(item.id)}/article`)
           .then((detail) => {
@@ -417,22 +636,22 @@ export function initLibrary(deps: LibraryDeps): void {
           })
           .finally(() => {
             read.disabled = false;
-            read.textContent = "Refresh article";
+            read.textContent = L("Refresh article");
           });
       };
       actions.append(read);
       if (scope !== "notify" && item.articleEvidence?.length) {
-        const understand = h("button", "small", item.understandingTaskId ? "Understand again" : "Understand");
+        const understand = h("button", "small", L(item.understandingTaskId ? "Understand again" : "Understand"));
         understand.type = "button";
-        understand.title = "Read only the saved excerpts and extract the research question, conclusions, methods, data, findings, limitations and gaps.";
+        understand.title = L("Read only the saved excerpts and extract the research question, conclusions, methods, data, findings, limitations and gaps.");
         understand.onclick = () => void understandSaved(item, understand);
         actions.append(understand);
       }
     }
     if (scope === "full") {
-      const check = h("button", "small", item.status === "unchecked" ? "Check link" : "Check again");
+      const check = h("button", "small", L(item.status === "unchecked" ? "Check link" : "Check again"));
       check.type = "button";
-      check.title = "Fetch once with the guarded fetcher; stores the result, not the page.";
+      check.title = L("Fetch once with the guarded fetcher; stores the result, not the page.");
       check.onclick = () => void checkSaved(item, check);
       actions.append(check);
     }
@@ -444,7 +663,7 @@ export function initLibrary(deps: LibraryDeps): void {
     const box = h("details", "lib-article");
     const brief = item.articleUnderstanding?.briefText;
     box.open = !!brief;
-    box.append(h("summary", "", brief ? "Structured brief" : "Article metadata & understanding"));
+    box.append(h("summary", "", L(brief ? "Structured brief" : "Article metadata & understanding")));
     if (brief) {
       const rendered = h("div", "lib-brief");
       rendered.append(renderMarkdown(brief, (id) => openConversation(rootId(id))));
@@ -457,10 +676,10 @@ export function initLibrary(deps: LibraryDeps): void {
     const metadata = item.articleMetadata;
     if (metadata) {
       const rows: string[] = [];
-      if (metadata.accountName) rows.push(`Account: ${metadata.accountName}${metadata.accountAlias ? ` (${metadata.accountAlias})` : ""}`);
-      if (metadata.author) rows.push(`Author: ${metadata.author}`);
-      if (metadata.publishedAt) rows.push(`Published: ${metadata.publishedAt}`);
-      rows.push(`Type: ${metadata.articleType} · ${metadata.source === "forwarded_card" ? "forwarded card only" : "page extracted"}`);
+      if (metadata.accountName) rows.push(LF("Account: {value}", { value: `${metadata.accountName}${metadata.accountAlias ? ` (${metadata.accountAlias})` : ""}` }));
+      if (metadata.author) rows.push(LF("Author: {value}", { value: metadata.author }));
+      if (metadata.publishedAt) rows.push(LF("Published: {value}", { value: metadata.publishedAt }));
+      rows.push(LF(metadata.source === "forwarded_card" ? "Type: {type} · forwarded card only" : "Type: {type} · page extracted", { type: metadata.articleType }));
       if (metadata.description) rows.push(metadata.description);
       box.append(h("p", "lib-article-meta", rows.join("\n")));
     }
@@ -478,9 +697,9 @@ export function initLibrary(deps: LibraryDeps): void {
     const recovery = item.articleRecovery;
     if (recovery && recovery.status !== "unneeded") {
       const recoveryBox = h("div", "lib-article-recovery");
-      recoveryBox.append(h("strong", "", `Paper search: ${recovery.status}`));
+      recoveryBox.append(h("strong", "", LF("Paper search: {status}", { status: recovery.status })));
       if (recovery.reason) recoveryBox.append(h("p", "hint", recovery.reason));
-      if (recovery.queries.length) recoveryBox.append(h("p", "hint", `Queries: ${recovery.queries.join(" · ")}`));
+      if (recovery.queries.length) recoveryBox.append(h("p", "hint", LF("Queries: {list}", { list: recovery.queries.join(" · ") })));
       for (const candidate of recovery.candidates) {
         const row = h("div", "lib-article-candidate");
         const href = safeHttpUrl(candidate.url);
@@ -506,7 +725,7 @@ export function initLibrary(deps: LibraryDeps): void {
     const box = h("details", "lib-article");
     const brief = detail.understanding?.briefText;
     box.open = !!brief;
-    box.append(h("summary", "", brief ? "Structured brief" : "Article metadata & understanding"));
+    box.append(h("summary", "", L(brief ? "Structured brief" : "Article metadata & understanding")));
     if (brief) {
       const rendered = h("div", "lib-brief");
       rendered.append(renderMarkdown(brief, (id) => openConversation(rootId(id))));
@@ -535,9 +754,9 @@ export function initLibrary(deps: LibraryDeps): void {
     const recovery = detail.recovery;
     if (recovery && recovery.status !== "unneeded") {
       const recoveryBox = h("div", "lib-article-recovery");
-      recoveryBox.append(h("strong", "", `Paper search: ${recovery.status}`));
+      recoveryBox.append(h("strong", "", LF("Paper search: {status}", { status: recovery.status })));
       if (recovery.reason) recoveryBox.append(h("p", "hint", recovery.reason));
-      if (recovery.queries.length) recoveryBox.append(h("p", "hint", `Queries: ${recovery.queries.join(" · ")}`));
+      if (recovery.queries.length) recoveryBox.append(h("p", "hint", LF("Queries: {list}", { list: recovery.queries.join(" · ") })));
       for (const candidate of recovery.candidates) {
         const row = h("div", "lib-article-candidate");
         const href = safeHttpUrl(candidate.url);
@@ -554,40 +773,40 @@ export function initLibrary(deps: LibraryDeps): void {
       box.append(recoveryBox);
     }
     if (detail.understanding) box.append(understandingNode(detail.understanding));
-    else if (detail.evidence.length) box.append(h("p", "hint", "Evidence saved. Choose Understand to extract the research question, conclusions, methods, data and gaps."));
+    else if (detail.evidence.length) box.append(h("p", "hint", L("Evidence saved. Choose Understand to extract the research question, conclusions, methods, data and gaps.")));
     return box;
   }
 
   function understandingNode(understanding: ArticleUnderstanding): HTMLElement {
     const box = h("div", "lib-understanding");
     const generated = understanding.generatedAt ? ` · ${new Date(understanding.generatedAt).toLocaleString()}` : "";
-    box.append(h("strong", "", `Understanding: ${understanding.status}${generated}`));
+    box.append(h("strong", "", `${LF("Understanding: {status}", { status: understanding.status })}${generated}`));
     if (understanding.firstAuthor || understanding.correspondingAuthors?.length || understanding.firstAffiliation) {
       box.append(h("p", "lib-article-meta", [
-        understanding.firstAuthor ? `First author: ${understanding.firstAuthor}` : null,
-        understanding.correspondingAuthors?.length ? `Corresponding authors: ${understanding.correspondingAuthors.join("; ")}` : null,
-        understanding.firstAffiliation ? `First affiliation: ${understanding.firstAffiliation}` : null,
+        understanding.firstAuthor ? LF("First author: {value}", { value: understanding.firstAuthor }) : null,
+        understanding.correspondingAuthors?.length ? LF("Corresponding authors: {value}", { value: understanding.correspondingAuthors.join("; ") }) : null,
+        understanding.firstAffiliation ? LF("First affiliation: {value}", { value: understanding.firstAffiliation }) : null,
       ].filter(Boolean).join("\n")));
     }
     if (understanding.researchQuestion) {
       const question = h("section", "lib-understanding-section");
-      question.append(h("h5", "", "Research question"));
+      question.append(h("h5", "", L("Research question")));
       question.append(claimNode({ text: understanding.researchQuestion, evidenceIds: understanding.researchQuestionEvidenceIds }));
       box.append(question);
     }
     box.append(
-      claimsSection("Conclusions", understanding.conclusions),
-      claimsSection("Methods", understanding.methods),
+      claimsSection(L("Conclusions"), understanding.conclusions),
+      claimsSection(L("Methods"), understanding.methods),
       dataSection(understanding.data),
-      claimsSection("Findings", understanding.findings),
-      claimsSection("Limitations", understanding.limitations),
-      claimsSection("WeChat commentary", understanding.wechatCommentary ?? []),
-      claimsSection("VicBot commentary", understanding.vicbotCommentary ?? []),
+      claimsSection(L("Findings"), understanding.findings),
+      claimsSection(L("Limitations"), understanding.limitations),
+      claimsSection(L("WeChat commentary"), understanding.wechatCommentary ?? []),
+      claimsSection(L("VicBot commentary"), understanding.vicbotCommentary ?? []),
     );
-    if (understanding.keywords?.length) box.append(h("p", "lib-understanding-keywords", `Keywords: ${understanding.keywords.join(", ")}`));
+    if (understanding.keywords?.length) box.append(h("p", "lib-understanding-keywords", LF("Keywords: {list}", { list: understanding.keywords.join(", ") })));
     if (understanding.gaps?.length) {
       const gaps = h("section", "lib-understanding-section lib-understanding-gaps");
-      gaps.append(h("h5", "", "Not stated in the evidence"));
+      gaps.append(h("h5", "", L("Not stated in the evidence")));
       const list = h("ul");
       list.replaceChildren(...understanding.gaps.map((gap) => h("li", "", gap)));
       gaps.append(list);
@@ -599,7 +818,7 @@ export function initLibrary(deps: LibraryDeps): void {
   function claimsSection(title: string, claims: ArticleClaim[]): HTMLElement {
     const section = h("section", "lib-understanding-section");
     section.append(h("h5", "", title));
-    if (!claims.length) section.append(h("p", "hint", "Not stated in the supplied evidence."));
+    if (!claims.length) section.append(h("p", "hint", L("Not stated in the supplied evidence.")));
     else {
       const list = h("ul");
       list.replaceChildren(...claims.map(claimNode));
@@ -617,16 +836,16 @@ export function initLibrary(deps: LibraryDeps): void {
 
   function dataSection(data: DataDescription[]): HTMLElement {
     const section = h("section", "lib-understanding-section");
-    section.append(h("h5", "", "Data"));
-    if (!data.length) section.append(h("p", "hint", "No dataset or data source was stated in the supplied evidence."));
+    section.append(h("h5", "", L("Data")));
+    if (!data.length) section.append(h("p", "hint", L("No dataset or data source was stated in the supplied evidence.")));
     for (const dataset of data) {
       const row = h("div", "lib-understanding-data");
-      row.append(h("strong", "", dataset.name ?? "Dataset"));
+      row.append(h("strong", "", dataset.name ?? L("Dataset")));
       const lines = [
-        dataset.source ? `Source: ${dataset.source}` : null,
-        dataset.sample ? `Sample: ${dataset.sample}` : null,
-        dataset.variables?.length ? `Variables: ${dataset.variables.join(", ")}` : null,
-        dataset.availability ? `Availability: ${dataset.availability}` : null,
+        dataset.source ? LF("Source: {value}", { value: dataset.source }) : null,
+        dataset.sample ? LF("Sample: {value}", { value: dataset.sample }) : null,
+        dataset.variables?.length ? LF("Variables: {value}", { value: dataset.variables.join(", ") }) : null,
+        dataset.availability ? LF("Availability: {value}", { value: dataset.availability }) : null,
       ].filter((line): line is string => !!line);
       if (lines.length) row.append(h("p", "", lines.join("\n")));
       if (dataset.evidenceIds.length) row.append(h("span", "lib-evidence-ids", dataset.evidenceIds.map((id) => `[${id}]`).join(" ")));
@@ -641,11 +860,11 @@ export function initLibrary(deps: LibraryDeps): void {
     const task = detail.understandingTask;
     if (task) {
       const row = h("div", "row paper-task");
-      row.append(h("span", "hint", `Understanding ${task.id}: ${task.status}${task.statusReason ? ` · ${task.statusReason}` : ""}`));
-      const open = h("button", "small primary", "Open understanding");
+      row.append(h("span", "hint", `${LF("Understanding {id}: {status}", { id: task.id, status: task.status })}${task.statusReason ? ` · ${task.statusReason}` : ""}`));
+      const open = h("button", "small primary", L("Open understanding"));
       open.type = "button";
       open.onclick = () => {
-        els.library.close();
+        panel.close();
         openConversation(rootId(task.id));
       };
       row.append(open);
@@ -653,17 +872,17 @@ export function initLibrary(deps: LibraryDeps): void {
     }
     if (detail.evidence.length) {
       const evidence = h("details", "lib-article-evidence");
-      evidence.append(h("summary", "", `${detail.evidence.length} saved evidence excerpt${detail.evidence.length === 1 ? "" : "s"}`));
+      evidence.append(h("summary", "", LF(detail.evidence.length === 1 ? "{count} saved evidence excerpt" : "{count} saved evidence excerpts", { count: detail.evidence.length })));
       evidence.append(...detail.evidence.map(evidenceNode));
       nodes.push(evidence);
     }
     if (detail.content) {
       const content = h("details", "lib-article-content");
-      content.append(h("summary", "", "Extracted article text"));
+      content.append(h("summary", "", L("Extracted article text")));
       content.append(h("pre", "", detail.content));
       nodes.push(content);
     }
-    if (!detail.evidence.length) nodes.push(h("p", "hint", "No readable page evidence was stored. Re-forward with Read WeChat page enabled to extract it."));
+    if (!detail.evidence.length) nodes.push(h("p", "hint", L("No readable page evidence was stored. Re-forward with Read WeChat page enabled to extract it.")));
     host.replaceChildren(...nodes);
   }
 
@@ -673,7 +892,7 @@ export function initLibrary(deps: LibraryDeps): void {
     box.append(h("p", "", evidence.text));
     const href = safeHttpUrl(evidence.sourceUrl);
     if (href) {
-      const link = h("a", "hint", "Source article");
+      const link = h("a", "hint", L("Source article"));
       link.href = href;
       link.target = "_blank";
       link.rel = "noreferrer noopener";
@@ -684,18 +903,18 @@ export function initLibrary(deps: LibraryDeps): void {
 
   async function understandSaved(item: SavedSource, button: HTMLButtonElement): Promise<void> {
     button.disabled = true;
-    button.textContent = "Starting…";
-    els.libraryMsg.textContent = "Starting article understanding from the saved evidence…";
+    button.textContent = L("Starting…");
+    els.libraryMsg.textContent = L("Starting article understanding from the saved evidence…");
     try {
       const force = item.articleUnderstanding?.status === "complete" || item.articleUnderstanding?.status === "partial";
       const result = await api<{ item: SavedSource; task: Task }>(`/v1/library/${encodeURIComponent(item.id)}/article/understand`, { effort: "standard", force });
       await renderLibrary();
       const row = h("div", "row paper-task");
-      row.append(h("span", "hint", `Understanding ${result.task.id} started (${result.task.status}).`));
-      const open = h("button", "small primary", "Open understanding");
+      row.append(h("span", "hint", LF("Understanding {id} started ({status}).", { id: result.task.id, status: result.task.status })));
+      const open = h("button", "small primary", L("Open understanding"));
       open.type = "button";
       open.onclick = () => {
-        els.library.close();
+        panel.close();
         openConversation(rootId(result.task.id));
       };
       row.append(open);
@@ -703,7 +922,7 @@ export function initLibrary(deps: LibraryDeps): void {
     } catch (err) {
       setPanelError(els.libraryMsg, err);
       button.disabled = false;
-      button.textContent = item.understandingTaskId ? "Understand again" : "Understand";
+      button.textContent = L(item.understandingTaskId ? "Understand again" : "Understand");
     }
   }
 
@@ -718,8 +937,8 @@ export function initLibrary(deps: LibraryDeps): void {
     state.library = view;
     const scope = state.meta?.you.scope ?? "notify";
     els.librarySearch.hidden = scope === "notify";
-    els.libraryQ.placeholder =
-      scope === "full" ? "DOI, title, author, keywords or public URL" : "Paste a public URL, or search saved sources";
+    els.libraryQ.placeholder = t(scope === "full" ? "libraryQuery" : "libraryQuerySaved");
+    document.getElementById("library-find-hint")!.textContent = t(scope === "full" ? "libraryFindHint" : "libraryFindLinkHint");
     resetLibraryFindButton();
     if (scope === "notify" || !state.libraryEditing) els.libraryForm.hidden = true;
 
@@ -727,7 +946,7 @@ export function initLibrary(deps: LibraryDeps): void {
     if (state.libraryTag) {
       const clear = h("button", "tag on", `#${state.libraryTag} ✕`);
       clear.type = "button";
-      clear.title = "Clear the tag filter";
+      clear.title = L("Clear the tag filter");
       clear.onclick = () => {
         state.libraryTag = null;
         void refreshLibrary();
@@ -750,21 +969,23 @@ export function initLibrary(deps: LibraryDeps): void {
       const shown = view.items.slice(0, 200);
       els.libraryList.replaceChildren(...shown.map(libraryNode));
       if (view.items.length > shown.length)
-        els.libraryList.append(h("li", "lib-empty", `Showing the first ${shown.length} of ${view.items.length} matches. Search or pick a tag to narrow; export carries the whole library.`));
+        els.libraryList.append(h("li", "lib-empty", LF("Showing the first {shown} of {total} matches. Search or pick a tag to narrow; export carries the whole library.", { shown: shown.length, total: view.items.length })));
     } else
       els.libraryList.replaceChildren(
         h(
           "li",
           "lib-empty",
           view.total
-            ? "No saved sources match this search."
-            : "No saved sources yet. Paste a URL or enter a DOI, title, author or keywords above and choose Find paper.",
+            ? L("No saved sources match this search.")
+            : L("No saved sources yet. Paste a URL or enter a DOI, title, author or keywords above and choose Find paper."),
         ),
       );
 
     const filtered = Boolean(q || state.libraryTag);
-    const count = filtered ? `${view.matched} of ${view.total} saved` : `${view.total} saved`;
-    els.libraryMsg.textContent = `${count}${view.total >= view.cap ? ` · full at ${view.cap}` : ""}`;
+    const count = filtered
+      ? LF("{matched} of {total} saved", { matched: view.matched, total: view.total })
+      : LF("{count} saved", { count: view.total });
+    els.libraryMsg.textContent = `${count}${view.total >= view.cap ? LF(" · full at {cap}", { cap: view.cap }) : ""}`;
   }
 
   function openLibraryItem(id: string): void {
@@ -776,7 +997,7 @@ export function initLibrary(deps: LibraryDeps): void {
         void renderLibrary().then(() => {
           const matched = els.libraryList.querySelector<HTMLElement>(`[data-source="${CSS.escape(id)}"]`);
           if (!matched) {
-            els.libraryMsg.textContent = "This saved source is no longer available.";
+            els.libraryMsg.textContent = L("This saved source is no longer available.");
             return;
           }
           matched.scrollIntoView({ block: "center" });
@@ -789,8 +1010,8 @@ export function initLibrary(deps: LibraryDeps): void {
       target.classList.add("flash");
       setTimeout(() => target.classList.remove("flash"), 1600);
     };
-  openSavedSource = openLibraryItem;
-    if (!els.library.open) els.libraryBtn.click();
+    openSavedSource = openLibraryItem;
+    if (!panel.open) panel.showModal();
     opened();
   }
 
@@ -804,27 +1025,27 @@ export function initLibrary(deps: LibraryDeps): void {
 
   async function checkSaved(item: SavedSource, button: HTMLButtonElement): Promise<void> {
     button.disabled = true;
-    button.textContent = "Checking…";
-    els.libraryMsg.textContent = "Fetching once with the guarded fetcher. Only the result is stored.";
+    button.textContent = L("Checking…");
+    els.libraryMsg.textContent = L("Fetching once with the guarded fetcher. Only the result is stored.");
     try {
       const r = await api<SavedSource>(`/v1/library/${item.id}/check`, {});
       await renderLibrary();
       const httpError = r.httpStatus !== null ? `HTTP ${r.httpStatus}` : "";
-      els.libraryMsg.textContent = `${libraryStatusText(r)}${r.checkError && r.checkError !== httpError ? ` · ${r.checkError}` : ""}. Reachability is not support.`;
+      els.libraryMsg.textContent = `${libraryStatusText(r)}${r.checkError && r.checkError !== httpError ? ` · ${r.checkError}` : ""}${L(". Reachability is not support.")}`;
     } catch (err) {
       setPanelError(els.libraryMsg, err);
       button.disabled = false;
-      button.textContent = item.status === "unchecked" ? "Check link" : "Check again";
+      button.textContent = L(item.status === "unchecked" ? "Check link" : "Check again");
     }
   }
 
   async function removeLibrary(item: SavedSource): Promise<void> {
-    if (!window.confirm(`Remove “${item.title ?? item.url}” from the saved library?`)) return;
+    if (!window.confirm(LF("Remove “{title}” from the saved library?", { title: item.title ?? item.url }))) return;
     try {
       await api(`/v1/library/${item.id}/delete`, {});
       if (state.libraryEditing === item.id) resetLibraryForm();
       await renderLibrary();
-      els.libraryMsg.textContent = "Removed from the library.";
+      els.libraryMsg.textContent = L("Removed from the library.");
     } catch (err) {
       setPanelError(els.libraryMsg, err);
     }
@@ -843,7 +1064,7 @@ export function initLibrary(deps: LibraryDeps): void {
     const year = els.libraryYear.value.trim();
     const venue = els.libraryVenue.value.trim();
     const doi = els.libraryDoi.value.trim();
-    els.libraryMsg.textContent = "Saving…";
+    els.libraryMsg.textContent = L("Saving…");
     try {
       await api<SavedSource>(`/v1/library/${state.libraryEditing}/update`, {
         title: els.libraryTitle.value,
@@ -856,7 +1077,7 @@ export function initLibrary(deps: LibraryDeps): void {
       });
       resetLibraryForm();
       await renderLibrary();
-      els.libraryMsg.textContent = "Saved changes.";
+      els.libraryMsg.textContent = L("Saved changes.");
     } catch (err) {
       setPanelError(els.libraryMsg, err);
     }
@@ -888,15 +1109,56 @@ export function initLibrary(deps: LibraryDeps): void {
     }
   }
 
-  els.libraryBtn.onclick = () => {
+  /** Library import is a plugin: until it is installed the dialog carries no import entry at all. */
+  function syncBulkImport(): void {
+    const on = pluginOn("libraryImport");
+    els.libraryBulk.hidden = !on;
+    if (!on) {
+      els.libraryBulk.open = false;
+      els.libraryBulkFile.value = "";
+      els.libraryBulkMsg.textContent = "";
+    }
+  }
+
+  async function importBulkFile(): Promise<void> {
+    const file = els.libraryBulkFile.files?.[0];
+    if (!file) {
+      els.libraryBulkMsg.textContent = t("libBulkPick");
+      return;
+    }
+    els.libraryBulkRun.disabled = true;
+    els.libraryBulkMsg.textContent = t("libBulkWorking");
+    try {
+      const res = await authFetch(`/v1/library/import?name=${encodeURIComponent(file.name)}`, {
+        method: "POST",
+        headers: { "content-type": "application/octet-stream" },
+        body: file,
+      });
+      const result = (await res.json().catch(() => ({}))) as { imported?: number; merged?: number; skipped?: number; errors?: string[]; error?: string };
+      if (!res.ok) throw new Error(result.error ?? res.statusText);
+      const counts = { imported: result.imported ?? 0, merged: result.merged ?? 0, skipped: result.skipped ?? 0 };
+      els.libraryBulkMsg.textContent = `${t("libBulkDone", { imported: String(counts.imported), merged: String(counts.merged), skipped: String(counts.skipped) })}${result.errors?.[0] ? ` ${result.errors[0]}` : ""}`;
+      els.libraryBulkFile.value = "";
+      await refreshLibrary();
+    } catch (err) {
+      setPanelError(els.libraryBulkMsg, err);
+    } finally {
+      els.libraryBulkRun.disabled = false;
+    }
+  }
+
+  /** Resets the page before it is shown; the Settings nav calls this through \`onPanel\`. */
+  function show(): void {
+    syncBulkImport();
     resetLibraryForm();
     clearLibraryLookup();
     els.libraryQ.value = "";
     state.libraryTag = null;
     els.libraryMsg.textContent = "";
-    els.library.showModal();
     void refreshLibrary();
-  };
+  }
+
+  els.libraryBtn.onclick = () => panel.showModal();
   els.libraryFormEl.onsubmit = (e) => e.preventDefault();
   els.librarySearch.onclick = () => void findLibrary();
   els.libraryQ.oninput = () => {
@@ -916,40 +1178,39 @@ export function initLibrary(deps: LibraryDeps): void {
   els.libraryCancelEdit.onclick = resetLibraryForm;
   els.libraryExportBib.onclick = () => void downloadLibrary("bibtex");
   els.libraryExportRis.onclick = () => void downloadLibrary("ris");
-  els.libraryClose.onclick = () => els.library.close();
+  els.libraryBulkRun.onclick = () => void importBulkFile();
+  onPluginsChange(syncBulkImport);
 
   function renderPaperIntake(r: PaperIntakeView): void {
     const nodes: HTMLElement[] = [];
+    const zh = getLang() === "zh";
     const head = h("div", "paper-saved");
     head.append(h("strong", "", r.item.title ?? r.item.url));
-    head.append(h("div", "hint", `${r.created ? "saved as a new record" : "already saved; existing note kept"} · ${r.item.id} · ${r.item.url}`));
+    head.append(h("div", "hint", r.item.url));
     if (r.article) {
-      head.append(h("div", "hint", `WeChat article: ${r.article.url}`));
-      if (!r.article.fetched) head.append(h("div", "hint", `Article read: ${r.article.note ?? "could not read the article"}`));
-      if (r.paperFound === false) head.append(h("div", "hint", "No paper link was selected; structured metadata and article understanding are still available."));
-      if (r.recoveryStatus === "candidates") head.append(h("div", "hint", "Possible papers are listed in Library → Read article. None was selected automatically."));
+      if (r.article.url !== r.item.url) head.append(h("div", "hint", r.article.url));
+      if (!r.article.fetched) head.append(h("div", "hint", zh ? "已保存公众号卡片信息。" : "Saved the WeChat article card."));
+      if (r.recoveryStatus === "candidates") head.append(h("div", "hint", zh ? "可在知识库的文章详情中查看候选论文。" : "See possible paper matches in the library article details."));
     }
     if (r.lookupNote) head.append(h("div", "hint", r.lookupNote));
     nodes.push(head);
 
-    nodes.push(h("h4", "", r.matches.length ? `${r.matches.length} related saved record${r.matches.length === 1 ? "" : "s"}` : "No related saved records"));
+    nodes.push(h("h4", "", zh ? `相关资料（${r.matches.length}）` : `Related saved records (${r.matches.length})`));
     if (r.matches.length) {
       for (const m of r.matches) {
         const row = h("div", "paper-match");
         row.append(h("div", "paper-match-title", m.item.title ?? m.item.url));
-        row.append(h("div", "hint", `Why recalled: ${m.why.join("; ")}`));
         if (m.excerpt) row.append(h("blockquote", "paper-excerpt", m.excerpt));
         nodes.push(row);
       }
-    } else nodes.push(h("p", "hint", "No saved record shares a title, author, tag, venue or distinctive term with this paper. The library only holds what you saved."));
+    }
 
     if (r.notes.length) {
-      nodes.push(h("h4", "", `${r.notes.length} related memory note${r.notes.length === 1 ? "" : "s"}`));
+      nodes.push(h("h4", "", zh ? `相关记忆（${r.notes.length}）` : `Related memory notes (${r.notes.length})`));
       for (const n of r.notes) {
         const row = h("div", "paper-match");
         const position = n.chunks > 0 ? ` · chunk ${n.ord + 1}/${n.chunks}` : "";
         row.append(h("div", "paper-match-title", `${n.note.key} [${n.note.subject}]${position}`));
-        row.append(h("div", "hint", `Why recalled: ${n.why.join("; ")}`));
         row.append(h("blockquote", "paper-excerpt", n.excerpt));
         nodes.push(row);
       }
@@ -957,11 +1218,11 @@ export function initLibrary(deps: LibraryDeps): void {
 
     if (r.task) {
       const row = h("div", "row paper-task");
-      row.append(h("span", "hint", `Briefing ${r.task.id} started.`));
-      const open = h("button", "small primary", "Open briefing");
+      const open = h("button", "small primary", zh ? "打开论文简报" : "Open briefing");
       open.type = "button";
       open.onclick = () => {
         els.paper.close();
+        panel.close();
         openConversation(rootId(r.task!.id));
       };
       row.append(open);
@@ -969,38 +1230,36 @@ export function initLibrary(deps: LibraryDeps): void {
     }
     if (r.understandingTask) {
       const row = h("div", "row paper-task");
-      row.append(h("span", "hint", `Article understanding ${r.understandingTask.id} started (${r.understandingTask.status}).`));
-      const open = h("button", "small primary", "Open understanding");
+      const open = h("button", "small primary", zh ? "打开文章解读" : "Open article analysis");
       open.type = "button";
       open.onclick = () => {
         els.paper.close();
+        panel.close();
         openConversation(rootId(r.understandingTask!.id));
       };
       row.append(open);
       nodes.push(row);
     } else if (r.article?.fetched) {
-      nodes.push(h("p", "hint", "No readable evidence was available for content understanding. The saved card metadata remains in Library."));
+      nodes.push(h("p", "hint", zh ? "已保存文章信息，暂无可用于解读的正文。" : "Article details saved. No readable text is available for analysis."));
     }
     els.paperResult.replaceChildren(...nodes);
   }
 
-  async function runPaperInbox(brief: boolean): Promise<void> {
+  async function importMaterial(brief: boolean): Promise<void> {
     const text = els.paperText.value.trim();
     if (!text) {
-      els.paperMsg.textContent = "Paste the forwarded post first.";
+      els.paperMsg.textContent = t("importPlaceholder");
       els.paperText.focus();
       return;
     }
     if (els.paperBrief.disabled || els.paperSaveOnly.disabled) return;
     els.paperBrief.disabled = true;
     els.paperSaveOnly.disabled = true;
-    els.paperMsg.textContent = brief ? "Saving, recalling related records, and starting paper/article understanding…" : "Saving and recalling related records…";
+    els.paperMsg.textContent = t(brief ? "importBriefing" : "importSaving");
     els.paperResult.replaceChildren();
     try {
       const r = await api<PaperIntakeView>("/v1/papers", { text, effort: els.paperEffort.value, brief, read: els.paperRead.checked });
-      els.paperMsg.textContent = r.created
-        ? "Saved as a new record."
-        : `Already saved; its existing note was kept. Your post was used for recall${r.task ? " and the briefing" : ""}.`;
+      els.paperMsg.textContent = t(r.created ? "importSaved" : "importExisting");
       els.paperText.value = "";
       renderPaperIntake(r);
       void refreshLibrary();
@@ -1012,7 +1271,7 @@ export function initLibrary(deps: LibraryDeps): void {
     }
   }
 
-  els.paperBtn.onclick = () => {
+  els.libraryImportBtn.onclick = () => {
     els.paperMsg.textContent = "";
     els.paperResult.replaceChildren();
     els.paper.showModal();
@@ -1020,12 +1279,14 @@ export function initLibrary(deps: LibraryDeps): void {
   };
   els.paperFormEl.onsubmit = (e) => e.preventDefault();
   els.paperClose.onclick = () => els.paper.close();
-  els.paperBrief.onclick = () => void runPaperInbox(true);
-  els.paperSaveOnly.onclick = () => void runPaperInbox(false);
+  els.paperBrief.onclick = () => void importMaterial(true);
+  els.paperSaveOnly.onclick = () => void importMaterial(false);
   els.paperText.onkeydown = (e) => {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
-      void runPaperInbox(true);
+      void importMaterial(true);
     }
   };
+
+  return { show };
 }

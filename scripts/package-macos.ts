@@ -39,7 +39,7 @@ mkdirSync(RESOURCES_DIR, { recursive: true });
 
 // 1. Compile single-file `vic` executable with bundled UI & templates.
 const vicBin = join(MACOS_DIR, "vic");
-run(["bun", "build", "--compile", `--target=${TARGET}`, join(ROOT, "src", "cli.ts"), "--outfile", vicBin]);
+run(["bun", "build", "--compile", "--minify", "--external", "playwright-core", `--target=${TARGET}`, join(ROOT, "src", "cli.ts"), "--outfile", vicBin]);
 chmodSync(vicBin, 0o755);
 
 // 2. Write Finder/Spotlight launcher script that starts the daemon if needed and opens VicBot UI.

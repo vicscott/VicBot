@@ -6,6 +6,7 @@ import { DB_PATH } from "./config";
 import { humanizeSourcePaths, presentTask, presentThreadRow } from "./references";
 import { FINAL } from "./types";
 import type {
+  Alarm,
   Attachment,
   AttachmentRef,
   AttachmentStatus,
@@ -57,6 +58,8 @@ CREATE INDEX IF NOT EXISTS library_updated ON library(updated_at DESC);
 CREATE TABLE IF NOT EXISTS market (id TEXT PRIMARY KEY, data TEXT NOT NULL, installed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS watches (id INTEGER PRIMARY KEY AUTOINCREMENT, goal TEXT NOT NULL, cadence TEXT NOT NULL, at_minute INTEGER NOT NULL, weekday INTEGER, status TEXT NOT NULL DEFAULT 'armed', delivery TEXT NOT NULL DEFAULT 'none', next_at INTEGER NOT NULL, last_run_at INTEGER, last_task_id TEXT, last_note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS watches_due ON watches(status, next_at);
+CREATE TABLE IF NOT EXISTS alarms (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, goal TEXT NOT NULL, cadence TEXT NOT NULL, at_minute INTEGER NOT NULL, weekday INTEGER, status TEXT NOT NULL DEFAULT 'armed', route TEXT NOT NULL, effort TEXT NOT NULL, next_at INTEGER NOT NULL, last_run_at INTEGER, last_task_id TEXT, last_note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS alarms_due ON alarms(status, next_at);
 CREATE TABLE IF NOT EXISTS watch_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, watch_id INTEGER NOT NULL, task_id TEXT NOT NULL, chat_id TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, last_error TEXT, created_at INTEGER NOT NULL, sent_at INTEGER, UNIQUE(task_id, chat_id));
 CREATE INDEX IF NOT EXISTS watch_deliveries_due ON watch_deliveries(status, next_at);
 CREATE TABLE IF NOT EXISTS thread (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, author TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, task_id TEXT, card_id TEXT, pointer TEXT, delivery TEXT NOT NULL, quote TEXT, frame TEXT, attachments TEXT);
@@ -592,6 +595,12 @@ export class Store {
     for (const id of ids) this.db.query("UPDATE inbox SET status = 'done' WHERE id = ?").run(id);
   }
 
+  /** Marks every pending or claimed event as done without deleting the record. A terminated task
+   *  must not be restarted by an event it never consumed, but the history of what arrived stays. */
+  finishInboxFor(taskId: string): number {
+    return this.db.query("UPDATE inbox SET status = 'done' WHERE task_id = ? AND status IN ('pending','claimed')").run(taskId).changes;
+  }
+
   requeueClaimed(): number {
     return this.db.query("UPDATE inbox SET status = 'pending' WHERE status = 'claimed'").run().changes;
   }
@@ -677,6 +686,45 @@ export class Store {
   deleteWatch(id: number): boolean {
     this.db.query("DELETE FROM watch_deliveries WHERE watch_id = ?").run(id);
     return this.db.query("DELETE FROM watches WHERE id = ?").run(id).changes === 1;
+  }
+
+  // ── alarms (optional scheduled tasks) ──────────────────────────────────
+
+  addAlarm(a: Omit<Alarm, "id" | "lastRunAt" | "lastTaskId" | "lastNote" | "createdAt" | "updatedAt">): Alarm {
+    const now = Date.now();
+    const res = this.db
+      .query("INSERT INTO alarms (title, goal, cadence, at_minute, weekday, status, route, effort, next_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(a.title, a.goal, a.cadence, a.atMinute, a.weekday, a.status, a.route, a.effort, a.nextAt, now, now);
+    return this.alarm(Number(res.lastInsertRowid))!;
+  }
+
+  alarm(id: number): Alarm | null {
+    const row = this.db.query("SELECT * FROM alarms WHERE id = ?").get(id) as Row | null;
+    return row ? toAlarm(row) : null;
+  }
+
+  alarms(): Alarm[] {
+    return (this.db.query("SELECT * FROM alarms ORDER BY status, next_at, id").all() as Row[]).map(toAlarm);
+  }
+
+  dueAlarms(now: number): Alarm[] {
+    return (this.db.query("SELECT * FROM alarms WHERE status = 'armed' AND next_at <= ? ORDER BY next_at").all(now) as Row[]).map(toAlarm);
+  }
+
+  claimAlarm(id: number, expectedNextAt: number, nextAt: number, now: number, done: boolean): boolean {
+    return this.db.query("UPDATE alarms SET next_at = ?, last_run_at = ?, last_note = NULL, status = ?, updated_at = ? WHERE id = ? AND status = 'armed' AND next_at = ?").run(nextAt, now, done ? "done" : "armed", now, id, expectedNextAt).changes === 1;
+  }
+
+  patchAlarm(id: number, patch: Partial<Pick<Alarm, "status" | "nextAt" | "lastTaskId" | "lastNote">>): Alarm | null {
+    const alarm = this.alarm(id);
+    if (!alarm) return null;
+    const next = { ...alarm, ...patch, updatedAt: Date.now() };
+    this.db.query("UPDATE alarms SET status = ?, next_at = ?, last_task_id = ?, last_note = ?, updated_at = ? WHERE id = ?").run(next.status, next.nextAt, next.lastTaskId, next.lastNote, next.updatedAt, id);
+    return this.alarm(id);
+  }
+
+  deleteAlarm(id: number): boolean {
+    return this.db.query("DELETE FROM alarms WHERE id = ?").run(id).changes === 1;
   }
 
   // ── watch delivery outbox ──────────────────────────────────────────────
@@ -1623,6 +1671,26 @@ function toMemoryEffect(r: Row): MemoryEffectRow {
     attempts: r.attempts as number,
     status: r.status as "pending" | "skipped",
     error: (r.error as string | null) ?? null,
+  };
+}
+
+function toAlarm(r: Row): Alarm {
+  return {
+    id: Number(r.id),
+    title: String(r.title),
+    goal: String(r.goal),
+    cadence: r.cadence as Alarm["cadence"],
+    atMinute: Number(r.at_minute),
+    weekday: r.weekday === null ? null : Number(r.weekday),
+    status: r.status as Alarm["status"],
+    route: r.route as Alarm["route"],
+    effort: r.effort as Alarm["effort"],
+    nextAt: Number(r.next_at),
+    lastRunAt: r.last_run_at === null ? null : Number(r.last_run_at),
+    lastTaskId: r.last_task_id === null ? null : String(r.last_task_id),
+    lastNote: r.last_note === null ? null : String(r.last_note),
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
   };
 }
 

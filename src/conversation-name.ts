@@ -1,23 +1,50 @@
 import type { Task } from "./types";
 
-const STOP = new Set("a an and the of to for about please help me my this that read explain summarize review remember check continue update untitled 请 帮 我 你 上次 继续 并 及 其 的 和 了 一下 以及 内容 延伸 阅读 记忆 记住 解读 总结 整理".split(" "));
-const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
+const MAX_TITLE = 56;
+const URL = /https?:\/\/[^\s<>，。；！？）”]+/giu;
+const GENERIC = /^(?:untitled(?: article)?|this paper|wechat article|wechat reading|paper (?:intake|reading|briefing)|公众号文章|公众号阅读|论文收件箱|论文阅读|所提供材料未说明。?|not stated in the supplied material\.?)$/iu;
 
-export function conversationName(task: Pick<Task, "title" | "createdAt"> & Partial<Pick<Task, "result">>, language?: string): string {
+function cleanTitle(raw: string): string {
+  return raw.replace(/\[([^\]\n]+)\]\(https?:\/\/[^)\s]+\)/giu, "$1")
+    .replace(URL, " ")
+    .replace(/\{\{[^}]*\}\}|#?\bt[0-9a-f]{10}\b|#null:[^\s]+|\b[a-f0-9]{12,}\b/giu, " ")
+    .replace(/[\p{Cf}\p{Cc}]/gu, " ")
+    .replace(/^\s*#+\s+|[*_`]+/g, "")
+    .replace(/\s+/g, " ")
+    .replace(/^[\s:：,，;；|·「“]+|[\s:：,，;；|·」”]+$/g, "");
+}
+
+function clipTitle(text: string): string {
+  const chars = [...text];
+  if (chars.length <= MAX_TITLE) return text;
+  const prefix = chars.slice(0, MAX_TITLE - 1).join("");
+  const boundary = prefix.lastIndexOf(" ");
+  return `${boundary >= MAX_TITLE - 12 && !/\p{Script=Han}/u.test(prefix) ? prefix.slice(0, boundary) : prefix.trimEnd()}…`;
+}
+
+export function conversationName(task: Pick<Task, "title" | "createdAt"> & Partial<Pick<Task, "goal" | "result">>, language?: string): string {
   const zh = language ? language === "zh" : /\p{Script=Han}/u.test(task.title);
-  const paperTitle = task.result?.match(/\*\*(?:论文标题|Paper title)\*\*\s+_([^_\n]+)_/iu)?.[1];
-  const title = (paperTitle || task.title)
-    .replace(/https?:\/\/\S+|\{\{[^}]*\}\}|#?\bt[0-9a-f]{10}\b|#null:[^\s]+/giu, " ")
-    .replace(/[\p{Cf}\p{Cc}]/gu, " ");
-  const words = new Map<string, string>();
-  for (const { segment, isWordLike } of segmenter.segment(title)) {
-    const key = segment.toLowerCase();
-    if (!isWordLike || STOP.has(key) || !/\p{L}/u.test(segment) || /^[\da-f]{12,}$/i.test(segment)) continue;
-    if (!words.has(key)) words.set(key, segment.length > 18 ? `${segment.slice(0, 17)}…` : segment);
-    if (words.size === 3) break;
-  }
-  const wechat = task.title.includes("mp.weixin.qq.com/");
-  const topic = [...words.values()].join(" ") || (wechat ? (zh ? "公众号 阅读" : "WeChat reading") : zh ? "会话" : "Conversation");
+  const reportTitle = task.result?.match(/^\s*(?:[-*]\s+)?\*\*(?:论文标题|Paper title)\*\*[^\S\r\n]*[:：]?[^\S\r\n]*([^\r\n]+)/imu)?.[1];
+  const articleTitle = task.result?.match(/^\s*(?:[-*]\s+)?\*\*(?:公众号标题|WeChat article)\*\*[^\S\r\n]*[:：]?[^\S\r\n]*([^\r\n]+)/imu)?.[1];
+  const template = task.goal ?? task.title;
+  const readingTitle = template.match(/^(?:阅读并记忆《([^》]+)》|Read and remember “([^”]+)”)/iu);
+  const paperTitle = template.match(/^Paper briefing:\s*(.+?)(?: — explain what this paper contributes|$)/iu)?.[1];
+  const savedTitle = task.title.match(/^\s*(?:title|文章标题|论文标题)\s*[:：]\s*([^\r\n]+)/iu)?.[1];
+  const original = cleanTitle(task.title);
+  const request = original
+    .replace(/^(?:请(?:你)?(?:帮我|给我)?|麻烦(?:你)?(?:帮我)?|帮我|给我)\s*/u, "")
+    .replace(/^(?:please\s+)?(?:could you\s+|can you\s+|help me\s+|please\s+)/iu, "")
+    .trim();
+  const reportLabels = [reportTitle, articleTitle].map((value) => value?.replace(/\s*\(\[(?:来源|Source)\]\([^)]+\)\)\s*$/iu, ""));
+  const title = [...reportLabels, readingTitle?.[1] ?? readingTitle?.[2], paperTitle, savedTitle, readingTitle || paperTitle ? "" : request || original]
+    .map((value) => value ? cleanTitle(value) : "")
+    .find((value) => /\p{L}/u.test(value) && !GENERIC.test(value));
+  if (title) return clipTitle(title);
+  const topic = /mp\.weixin\.qq\.com\//i.test(task.title) || /^(?:wechat|公众号)/i.test(original)
+    ? zh ? "公众号阅读" : "WeChat reading"
+    : /(?:doi\.org|arxiv\.org)\//i.test(task.title) || /^(?:paper|论文)/i.test(original)
+      ? zh ? "论文阅读" : "Paper reading"
+      : zh ? "会话" : "Conversation";
   if (!Number.isFinite(task.createdAt) || task.createdAt <= 0) return topic;
   const date = new Date(task.createdAt);
   const month = String(date.getMonth() + 1).padStart(2, "0");

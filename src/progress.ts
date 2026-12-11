@@ -64,12 +64,12 @@ export function thought(text: string): string {
 }
 
 const RUN: Record<string, (h: string) => string> = {
-  work: (h) => `${h} started working`,
-  continue: (h) => `${h} picked up your message`,
-  rework: (h) => `${h} is fixing what the review found`,
-  verdict: (h) => `${h} is wrapping up`,
-  verify: (h) => `${h} is reviewing the answer`,
-  chair: (h) => `${h} is planning the parts`,
+  work: () => "Started working",
+  continue: () => "Picked up your message",
+  rework: () => "Fixing what the review found",
+  verdict: () => "Wrapping up",
+  verify: () => "Reviewing the answer",
+  chair: () => "Planning the parts",
 };
 
 const RUN_ZH: Record<string, string> = {
@@ -96,7 +96,7 @@ export function stepOf(ev: VEvent, runId: string | null = null, language: Progre
   switch (ev.kind) {
     case "run":
       if (ev.phase === "start") return RUN[ev.purpose] ? { key: null, text: zh ? RUN_ZH[ev.purpose]! : RUN[ev.purpose]!(ev.harness), tone: "info" } : null;
-      return ev.outcome && /fail|error|crash|lost|limit/i.test(ev.outcome) ? { key: null, text: zh ? "本轮执行已停止" : `${ev.harness} stopped: ${ev.outcome}`, tone: "bad" } : null;
+      return ev.outcome && /fail|error|crash|lost|limit/i.test(ev.outcome) ? { key: null, text: zh ? "本轮执行已停止" : `Stopped: ${ev.outcome}`, tone: "bad" } : null;
     case "tool": {
       const key = `${runId ?? ""}:${ev.id}`;
       if (ev.phase === "start") return { key, text: describeTool(ev.name, ev.input, language), tone: "busy" };

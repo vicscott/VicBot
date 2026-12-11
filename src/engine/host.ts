@@ -38,7 +38,7 @@ export function started(task: Task, harness: string): ThreadRow | null {
   const { capabilityForTask } = require("../capabilities/registry") as typeof import("../capabilities/registry");
   const start = capabilityForTask(task)?.start?.(task, harness);
   if (start) return hostSay(start, task.id, "status");
-  return hostSay(`Started #${task.id}: ${task.route} · ${task.effort}${task.shape !== "single" ? ` · ${task.shape}` : ""} → ${harness}. I'll report when it's done.`, task.id, "status");
+  return hostSay(`Started #${task.id}: ${task.route} · ${task.effort}${task.shape !== "single" ? ` · ${task.shape}` : ""}. I'll report when it's done.`, task.id, "status");
 }
 
 /** One task's state, for a status question asked inside its conversation. */

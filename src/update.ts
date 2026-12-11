@@ -39,6 +39,8 @@ export interface UpdateStatus {
   assetUrl?: string | null;
   /** Short plain-text summary of release notes. */
   releaseNotes?: string | null;
+  /** Every published installer, so a phone can download its own platform rather than the host's. */
+  assets?: UpdateAsset[];
   checkedAt: number | null;
 }
 
@@ -50,7 +52,7 @@ export const UPDATE_ENV_KEYS = [
   "VICBOT_UPDATE_FEED_URL",
 ] as const;
 
-const DEFAULT_INTERVAL_MIN = 360; // 6 hours
+const DEFAULT_INTERVAL_MIN = 30; // a tagged release reaches idle clients within half an hour
 let last: UpdateStatus | null = null;
 let busyUpdating = false;
 let startupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -85,6 +87,7 @@ function empty(problem: string | null, supported = false, channel?: "git" | "rel
     releaseUrl: null,
     assetUrl: null,
     releaseNotes: null,
+    assets: [],
     checkedAt: Date.now(),
   };
 }
@@ -112,9 +115,14 @@ export function compareSemver(a: string, b: string): number {
   return x.pre.localeCompare(y.pre);
 }
 
-interface ReleaseAsset {
+export interface ReleaseAsset {
   name?: string;
   browser_download_url?: string;
+}
+
+export interface UpdateAsset {
+  name: string;
+  url: string;
 }
 
 /** Picks the best matching installer/binary download URL for the current platform and CPU architecture. */
@@ -205,6 +213,11 @@ export async function checkReleaseFeed(opts: { feedUrl?: string | null; currentV
           .slice(0, 8)
       : [];
     const releaseUrl = (data.html_url ?? data.url ?? null) && /^https?:\/\//i.test(String(data.html_url ?? data.url)) ? String(data.html_url ?? data.url) : null;
+    const assets = Array.isArray(data.assets)
+      ? data.assets
+          .filter((a): a is ReleaseAsset & { name: string; browser_download_url: string } => typeof a.name === "string" && typeof a.browser_download_url === "string" && /^https?:\/\//i.test(a.browser_download_url))
+          .map((a) => ({ name: a.name, url: a.browser_download_url }))
+      : [];
     const assetUrl =
       (data.assetUrl && /^https?:\/\//i.test(data.assetUrl) ? data.assetUrl : null) ??
       (Array.isArray(data.assets) ? pickReleaseAsset(data.assets) : null);
@@ -223,6 +236,7 @@ export async function checkReleaseFeed(opts: { feedUrl?: string | null; currentV
       releaseUrl,
       assetUrl,
       releaseNotes: noteLines.join("\n").slice(0, 1200) || null,
+      assets,
       checkedAt: Date.now(),
     };
   } catch (err) {
@@ -284,6 +298,7 @@ export async function checkForUpdate(opts: { fetch?: typeof fetch } = {}): Promi
     releaseUrl: null,
     assetUrl: null,
     releaseNotes: null,
+    assets: [],
     checkedAt: Date.now(),
   };
   if (last.behind > 0) pushUpdate(last);

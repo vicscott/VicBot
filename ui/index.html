@@ -35,7 +35,7 @@
       </nav>
       <div class="app-bar-actions">
         <button id="search-btn" class="ghost small search-btn" type="button" hidden title="Search conversations and messages (⌘K / Ctrl-K)"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></svg><span>Search</span><kbd>⌘K</kbd></button>
-        <button id="decisions-btn" class="ghost small" type="button" hidden>Decisions</button>
+        <button id="decisions-btn" class="ghost small" type="button" aria-haspopup="dialog" hidden>Decisions</button>
         <button id="settings-btn" class="ghost small icon-btn" type="button" title="Settings" aria-label="Settings" aria-haspopup="dialog">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 6h3m4 0h9M4 12h9m4 0h3M4 18h4m4 0h8" /><circle cx="9" cy="6" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="10" cy="18" r="2" /></svg>
         </button>
@@ -171,7 +171,7 @@
         <div class="target-row">
           <span id="target" class="target">Home · VicBot decides where this goes</span>
           <button type="button" id="target-clear" class="ghost small" hidden><svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg><span>New conversation</span></button>
-          <label id="interrupt-wrap" class="interrupt" hidden><input type="checkbox" id="interrupt" /> stop the current run and redirect</label>
+          <label id="interrupt-wrap" class="interrupt" hidden><input type="checkbox" id="interrupt" /> <span id="interrupt-label">Interrupt and redirect</span></label>
         </div>
         <div id="related" class="related-panel" aria-label="Related conversations" hidden>
           <div class="related-copy">
@@ -225,10 +225,37 @@
             <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="3" width="7" height="12" rx="3.5" /><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M9 21h6" /></svg>
             <span id="voice-label">Voice</span>
           </button>
+          <button type="button" id="terminate" class="ghost small danger terminate-btn" hidden title="Stop this task for good">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 21h18L12 3Z"/><path d="M12 9v5M12 17h.01"/></svg>
+            <span id="terminate-label">Terminate</span>
+          </button>
           <button type="submit" id="send" class="primary" title="Send" aria-label="Send"><svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5.5 11.5 6.5-6.5 6.5 6.5"/></svg></button>
         </div>
       </form>
     </main>
+
+    <nav id="tabbar" aria-label="Main sections">
+      <button type="button" data-tab="home" class="on" aria-label="Home">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-4.5v-6h-5v6H5a1 1 0 0 1-1-1Z" /></svg>
+        <span>Home</span>
+      </button>
+      <button type="button" data-tab="chats" aria-label="Conversations">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h16M4 12h16M4 17.5h10" /></svg>
+        <span>Chats</span>
+      </button>
+      <button type="button" data-tab="new" class="tab-new" aria-label="New conversation">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+      </button>
+      <button type="button" data-tab="decisions" aria-label="Decisions">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h14v15H5z" /><path d="m8.5 12 2.2 2.2 4.8-5" /></svg>
+        <span>Decisions</span>
+        <b id="tab-decisions-count" hidden></b>
+      </button>
+      <button type="button" data-tab="settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4m4 0h8M4 17h8m4 0h4" /><circle cx="10" cy="7" r="2" /><circle cx="14" cy="17" r="2" /></svg>
+        <span>Settings</span>
+      </button>
+    </nav>
 
     <div
       id="resizer-detail"
@@ -257,6 +284,7 @@
           <button id="d-trust" class="small">Grant more trust</button>
           <button id="d-browser" class="small">Browser</button>
           <button id="d-stop" class="small danger">Stop</button>
+          <button id="d-terminate" class="small danger" title="Stop this task for good: kills the run and clears everything that could restart it">Terminate</button>
         </div>
       </header>
       <div id="d-cards"></div>
@@ -331,60 +359,21 @@
       </form>
     </dialog>
 
-    <dialog id="library">
-      <form method="dialog" id="library-form-el">
-        <h3>Saved sources</h3>
-        <p class="hint">A durable library, separate from any conversation. A lookup is not evidence and does not fetch the page; checking a link fetches it once and stores only the result. Reachable does not mean the page supports a claim.</p>
-        <div class="lib-find">
-          <div class="lib-search">
-            <input id="library-q" type="search" placeholder="DOI, title, author, keywords or public URL" maxlength="500" autocomplete="off" spellcheck="false" />
-            <button type="button" id="library-search" class="small primary">Find paper</button>
-          </div>
-          <p class="hint lib-find-hint">Typing filters your saved sources. <strong>Find paper</strong> sends a DOI, title, author or keyword phrase to OpenAlex (then PubMed when it has no usable result); a DOI record falls back to Crossref. A pasted URL resolves locally. Saved notes stay on this host. Finding by DOI or text needs a full-scope device.</p>
-          <p id="library-interpret" class="lib-interpret" hidden></p>
-          <div id="library-candidates" class="lib-candidates"></div>
-        </div>
-        <div id="library-tags" class="lib-tags"></div>
-        <ul id="library-list" class="lib-list"></ul>
-        <p id="library-msg" class="hint"></p>
-        <div id="library-form" hidden>
-          <h4>Edit saved source</h4>
-          <input id="library-url" placeholder="https://…" spellcheck="false" maxlength="2000" disabled />
-          <input id="library-title" placeholder="Title" maxlength="300" />
-          <textarea id="library-note" rows="2" maxlength="4000" placeholder="Why you saved it"></textarea>
-          <input id="library-tags-input" placeholder="tags, comma separated" maxlength="300" />
-          <div class="lib-meta-edit">
-            <input id="library-authors" placeholder="Authors, separated by ;" maxlength="3000" />
-            <input id="library-year" placeholder="Year" inputmode="numeric" maxlength="4" />
-            <input id="library-venue" placeholder="Venue or journal" maxlength="300" />
-            <input id="library-doi" placeholder="DOI" maxlength="300" spellcheck="false" />
-          </div>
-          <div class="row">
-            <button type="button" id="library-save" class="small primary">Save changes</button>
-            <button type="button" id="library-cancel-edit" class="small ghost">Cancel</button>
-          </div>
-        </div>
-        <div class="row lib-actions">
-          <button type="button" id="library-import-btn" class="small primary">Import link / WeChat / Paper</button>
-          <button type="button" id="library-export-bib" class="small">Export .bib</button>
-          <button type="button" id="library-export-ris" class="small">Export .ris</button>
-          <button type="button" id="library-close" class="small">Close</button>
-        </div>
-      </form>
-    </dialog>
+
+
+
 
     <dialog id="paper">
       <form method="dialog" id="paper-form-el">
-        <h3>Paper inbox</h3>
-        <p class="hint">Forward a post that links a paper. VicBot saves one durable library record, recalls related saved records and memory notes with the exact reason for each match, and can start a briefing that quotes those records. WeChat article pages stay unfetched unless “Read WeChat page” is checked.</p>
-        <textarea id="paper-text" rows="4" maxlength="8000" placeholder="Paste the post, e.g. “New paper on retrieval: https://arxiv.org/abs/2401.12345 #RAG”"></textarea>
+        <h3 id="paper-title">Import material</h3>
+        <textarea id="paper-text" rows="4" maxlength="8000" placeholder="Paste a paper link, DOI, or forwarded WeChat post"></textarea>
         <div class="row">
           <select id="paper-effort" aria-label="Briefing effort">
             <option value="quick">Quick</option>
             <option value="standard" selected>Standard</option>
             <option value="deep">Deep</option>
           </select>
-          <label class="hint" title="Fetch one public mp.weixin.qq.com page and look for 阅读原文 / DOI links. Article pages are not crawled otherwise."><input type="checkbox" id="paper-read"> Read WeChat page</label>
+          <label class="hint"><input type="checkbox" id="paper-read"> <span id="paper-read-label">Read WeChat article</span></label>
           <button type="button" id="paper-brief" class="small primary">Save &amp; brief</button>
           <button type="button" id="paper-save-only" class="small">Save only</button>
           <button type="button" id="paper-close" class="small">Close</button>
@@ -473,30 +462,26 @@
       <p id="search-msg" class="hint" role="status"></p>
     </dialog>
 
-    <dialog id="decisions">
-      <h3>Decisions</h3>
-      <p class="hint">Everything waiting for you, in your order. Stars and order are yours alone: they are never sent to a model, a check, or an evidence bundle. Open cards always stay in this queue — reordering cannot hide a real bot question — and you can answer them here.</p>
+    <dialog id="decisions" aria-labelledby="decisions-title">
+      <button type="button" id="decisions-close" class="dialog-close" aria-label="Close" title="Close" autofocus>×</button>
+      <h3 id="decisions-title">Decisions</h3>
       <div id="decisions-body" class="dq-body">
         <ul id="decisions-list" class="dq-list"></ul>
-        <p id="decisions-msg" class="hint" role="status"></p>
-        <div id="decisions-recent-wrap" hidden>
-          <h4>Recently closed by you</h4>
+        <div id="decisions-msg" class="hint" role="status"></div>
+        <details id="decisions-recent-wrap" class="dq-fold dq-section" hidden>
+          <summary id="decisions-recent-label">Recently closed</summary>
           <ul id="decisions-recent" class="dq-list dq-recent"></ul>
-        </div>
-      </div>
-      <div id="decision-add-wrap" class="dq-add">
-        <h4>Add your own decision</h4>
-        <p class="hint">For a choice no bot is waiting on. Record the outcome when you have decided; it moves to Recent.</p>
-        <input id="decision-title" placeholder="What needs deciding?" maxlength="200" aria-label="Decision title" />
-        <textarea id="decision-detail" rows="2" placeholder="Context (optional)" maxlength="4000" aria-label="Decision context"></textarea>
-        <input id="decision-options" placeholder="Options, comma separated (optional)" aria-label="Decision options" />
-        <div class="row">
-          <button type="button" id="decision-add" class="small">Add to queue</button>
-          <span id="decision-add-msg" class="hint" role="status"></span>
-        </div>
-      </div>
-      <div class="row">
-        <button type="button" id="decisions-close" class="small">Close</button>
+        </details>
+        <details id="decision-add-wrap" class="dq-fold dq-section dq-add">
+          <summary id="decision-add-label">Add your own decision</summary>
+          <input id="decision-title" placeholder="What needs deciding?" maxlength="200" aria-label="Decision title" />
+          <textarea id="decision-detail" rows="2" placeholder="Context (optional)" maxlength="4000" aria-label="Decision context"></textarea>
+          <input id="decision-options" placeholder="Options, comma separated (optional)" aria-label="Decision options" />
+          <div class="row">
+            <button type="button" id="decision-add" class="small">Add to queue</button>
+            <div id="decision-add-msg" class="hint" role="status"></div>
+          </div>
+        </details>
       </div>
     </dialog>
 
@@ -507,6 +492,10 @@
         <button type="button" data-settings="general" aria-controls="settings-general" aria-pressed="true">General</button>
         <button type="button" data-settings="engines" aria-controls="settings-engines" aria-pressed="false">Execution engines</button>
         <button type="button" data-settings="memory" aria-controls="settings-memory" aria-pressed="false">Memory</button>
+        <button type="button" data-settings="wechat" aria-controls="settings-wechat" aria-pressed="false" hidden>WeChat</button>
+        <button type="button" data-settings="mail" aria-controls="settings-mail" aria-pressed="false" hidden>Mail</button>
+        <button type="button" data-settings="library" aria-controls="settings-library" aria-pressed="false" hidden>Library</button>
+        <button type="button" data-settings="market" aria-controls="settings-market" aria-pressed="false" hidden>Plugin marketplace</button>
       </nav>
       <div id="settings-general" class="settings-panel">
         <section class="settings-group">
@@ -517,14 +506,11 @@
         <section class="settings-group">
           <h4 id="settings-tools-title">Workspace tools</h4>
           <button id="watches-btn" class="tool" type="button" hidden><span>Watches</span></button>
-          <button id="paper-btn" class="tool" type="button" hidden><span>Paper inbox</span></button>
           <button id="files-btn" class="tool" type="button" hidden><span>Files</span></button>
-          <button id="market-btn" class="tool" type="button" hidden><span>Market</span></button>
           <button id="usage-btn" class="tool" type="button" hidden><span>Spend</span></button>
         </section>
         <section class="settings-group">
           <h4 id="settings-host-title">Host and devices</h4>
-          <button id="host-btn" class="tool" type="button">Host connection</button>
           <button id="status-btn" class="tool" type="button" hidden>Status</button>
           <button id="devices-btn" class="tool" type="button" hidden>Devices</button>
           <button id="update-check-btn" class="tool" type="button" hidden>Check update</button>
@@ -533,8 +519,19 @@
         </section>
       </div>
       <div id="settings-engines" class="settings-panel" hidden>
-        <section class="settings-section">
-          <h4 id="engine-routing-title">Default engine</h4>
+        <section class="settings-section engine-section">
+          <div class="settings-section-head">
+            <h4 id="engine-installed-title">Installed engines</h4>
+            <button id="engine-reload" type="button" class="ghost small" disabled>Rescan</button>
+          </div>
+          <ul id="engine-list" class="settings-list"></ul>
+        </section>
+        <section class="settings-section engine-section">
+          <h4 id="engine-roles-title">Role defaults</h4>
+          <ul id="engine-roles" class="settings-list"></ul>
+        </section>
+        <details class="engine-section engine-overrides">
+          <summary id="engine-routing-title">Task-specific overrides</summary>
           <form id="engine-routing" class="settings-form">
             <label><span id="engine-route-label">Task type</span><select id="engine-route"></select></label>
             <label><span id="engine-effort-label">Effort</span><select id="engine-effort"></select></label>
@@ -543,18 +540,7 @@
           </form>
           <p id="engine-effective" class="hint"></p>
           <p id="engine-preference-help" class="hint"></p>
-        </section>
-        <section class="settings-section">
-          <div class="settings-section-head">
-            <h4 id="engine-installed-title">Installed engines</h4>
-            <button id="engine-reload" type="button" class="ghost small" disabled>Rescan</button>
-          </div>
-          <ul id="engine-list" class="settings-list"></ul>
-          <div class="settings-section-head"><h4 id="engine-roles-title">Role coverage</h4></div>
-          <p id="engine-role-help" class="hint"></p>
-          <ul id="engine-roles" class="settings-list"></ul>
-          <p id="engine-install-note" class="hint"></p>
-        </section>
+        </details>
         <p id="engine-message" class="settings-message" role="status"></p>
       </div>
       <div id="settings-memory" class="settings-panel" hidden>
@@ -589,6 +575,215 @@
           <ul id="memory-short-results" class="settings-list memory-results"></ul>
         </section>
         <p id="memory-browse-note" class="hint" role="status"></p>
+      </div>
+      <div id="settings-mail" class="settings-panel" hidden>
+        <section class="settings-section">
+          <div class="settings-section-head">
+            <h4 id="mail-title">Mailbox</h4>
+            <span id="mail-state" class="market-badge"></span>
+          </div>
+          <p id="mail-desc" class="hint"></p>
+        </section>
+        <section id="mail-accounts-section" class="settings-section" hidden>
+          <h4 id="mail-accounts-title">Accounts</h4>
+          <ul id="mail-accounts" class="settings-list"></ul>
+          <form id="mail-add" class="settings-form">
+            <label><span id="mail-provider-label">Provider</span>
+              <select id="mail-provider">
+                <option value="qq">QQ Mail (authorization code)</option>
+                <option value="qq-oauth">Agent Mail (scan)</option>
+                <option value="gmail">Gmail</option>
+                <option value="net163">163 Mail</option>
+                <option value="net126">126 Mail</option>
+                <option value="outlook">Outlook / Microsoft 365</option>
+                <option value="custom">Custom IMAP</option>
+              </select>
+            </label>
+            <div id="mail-qq-wrap" class="mail-qq" hidden>
+              <button type="button" id="mail-qq-start" class="small">Scan for Agent Mail</button>
+              <img id="mail-qq-img" alt="" hidden />
+              <p id="mail-qq-msg" class="hint"></p>
+            </div>
+            <label id="mail-email-wrap"><span id="mail-email-label">Email address</span><input id="mail-email" type="email" autocomplete="username" /></label>
+            <label id="mail-password-wrap"><span id="mail-secret-label">Authorization code / app password</span><input id="mail-password" type="password" autocomplete="current-password" /></label>
+            <label><span id="mail-name-label">Label (optional)</span><input id="mail-label" /></label>
+            <label id="mail-imap-wrap" hidden><span id="mail-imap-label">IMAP host</span><input id="mail-imap-host" placeholder="imap.example.com" /></label>
+            <label id="mail-smtp-wrap" hidden><span id="mail-smtp-label">SMTP host</span><input id="mail-smtp-host" placeholder="smtp.example.com" /></label>
+            <div class="mail-form-foot">
+              <p id="mail-note" class="hint"></p>
+              <button type="submit" id="mail-add-btn" class="primary small">Add account</button>
+            </div>
+          </form>
+          <p id="mail-message" class="settings-message" role="status"></p>
+        </section>
+      </div>
+      <div id="settings-wechat" class="settings-panel" hidden>
+        <section class="settings-section">
+          <div class="settings-section-head">
+            <h4 id="wechat-title">WeChat connection</h4>
+            <span id="wechat-state" class="market-badge"></span>
+          </div>
+          <p id="wechat-desc" class="hint"></p>
+          <ul id="wechat-channels" class="settings-list"></ul>
+          <details id="wecom-kf-binding" class="market-details" hidden>
+            <summary id="wecom-kf-title">WeChat Customer Service pairing</summary>
+            <p id="wecom-kf-status" class="hint" role="status"></p>
+            <button id="wecom-kf-pair" type="button" class="small">Generate QR code</button>
+            <img id="wecom-kf-qr" width="180" height="180" alt="" hidden />
+          </details>
+          <p id="wechat-message" class="settings-message" role="status"></p>
+        </section>
+      </div>
+      <div id="settings-library" class="settings-panel" hidden>
+        <form id="library-form-el">
+          <div class="lib-heading">
+            <h3 id="library-title-label">Library</h3>
+            <button type="button" id="library-import-btn" class="small primary">Import material</button>
+          </div>
+          <div class="lib-find">
+            <div class="lib-search">
+              <input id="library-q" type="search" placeholder="DOI, title, author, keywords or public URL" maxlength="500" autocomplete="off" spellcheck="false" />
+              <button type="button" id="library-search" class="small primary">Find paper</button>
+            </div>
+            <p id="library-find-hint" class="hint lib-find-hint"></p>
+            <p id="library-interpret" class="lib-interpret" hidden></p>
+            <div id="library-candidates" class="lib-candidates"></div>
+          </div>
+          <details id="library-bulk" class="lib-bulk" hidden>
+            <summary id="library-bulk-label">Import from Zotero or EndNote</summary>
+            <p id="library-bulk-desc" class="hint"></p>
+            <input id="library-bulk-file" type="file" accept=".json,.sqlite,.xml,.ris,.enw,.txt" />
+            <div class="row">
+              <button type="button" id="library-bulk-run" class="small primary">Import file</button>
+            </div>
+            <p id="library-bulk-msg" class="hint" role="status"></p>
+            <p id="library-bulk-note" class="hint"></p>
+          </details>
+          <div id="library-tags" class="lib-tags"></div>
+          <ul id="library-list" class="lib-list"></ul>
+          <p id="library-msg" class="hint"></p>
+          <div id="library-form" hidden>
+            <h4 id="library-edit-title">Edit saved source</h4>
+            <input id="library-url" placeholder="https://…" spellcheck="false" maxlength="2000" disabled />
+            <input id="library-title" placeholder="Title" maxlength="300" />
+            <textarea id="library-note" rows="2" maxlength="4000" placeholder="Why you saved it"></textarea>
+            <input id="library-tags-input" placeholder="tags, comma separated" maxlength="300" />
+            <div class="lib-meta-edit">
+              <input id="library-authors" placeholder="Authors, separated by ;" maxlength="3000" />
+              <input id="library-year" placeholder="Year" inputmode="numeric" maxlength="4" />
+              <input id="library-venue" placeholder="Venue or journal" maxlength="300" />
+              <input id="library-doi" placeholder="DOI" maxlength="300" spellcheck="false" />
+            </div>
+            <div class="row">
+              <button type="button" id="library-save" class="small primary">Save changes</button>
+              <button type="button" id="library-cancel-edit" class="small ghost">Cancel</button>
+            </div>
+          </div>
+          <div class="row lib-actions">
+            <button type="button" id="library-export-bib" class="small">Export .bib</button>
+            <button type="button" id="library-export-ris" class="small">Export .ris</button>
+          </div>
+        </form>
+      </div>
+      <div id="settings-market" class="settings-panel" hidden>
+        <div id="market-list-view">
+          <div id="market-tabs" class="market-tabs" role="group" aria-label="Plugin marketplace">
+            <button id="market-plugins-tab" type="button" aria-controls="market-plugins" aria-pressed="true">Plugins</button>
+            <button id="market-packs-tab" type="button" aria-controls="market-packs" aria-pressed="false">Domain packs</button>
+          </div>
+            <section id="market-plugins">
+              <article id="wechat-plugin" class="market-item" hidden>
+                <div class="market-head">
+                  <h4 id="wechat-plugin-title">WeChat connection</h4>
+                  <span id="wechat-plugin-state" class="market-badge"></span>
+                </div>
+                <p id="wechat-plugin-desc" class="market-summary"></p>
+                <div class="market-actions">
+                  <button id="wechat-plugin-open" type="button" class="small" hidden></button>
+                  <button id="wechat-plugin-action" type="button" class="small ghost" hidden></button>
+                </div>
+              </article>
+              <article id="alarms-plugin" class="market-item" hidden>
+                <div class="market-head">
+                  <h4 id="alarms-plugin-title">Alarms &amp; reminders</h4>
+                  <span id="alarms-plugin-state" class="market-badge"></span>
+                </div>
+                <p id="alarms-plugin-desc" class="market-summary"></p>
+                <ul id="alarms-plugin-stats" class="settings-list"></ul>
+                <div class="market-actions">
+                  <button id="alarms-plugin-open" type="button" class="small" hidden></button>
+                  <button id="alarms-plugin-action" type="button" class="small ghost" hidden></button>
+                </div>
+              </article>
+              <article id="mail-plugin" class="market-item" hidden>
+                <div class="market-head">
+                  <h4 id="mail-plugin-title">Mailbox</h4>
+                  <span id="mail-plugin-state" class="market-badge"></span>
+                </div>
+                <p id="mail-plugin-desc" class="market-summary"></p>
+                <ul id="mail-plugin-stats" class="settings-list"></ul>
+                <div class="market-actions">
+                  <button id="mail-plugin-open" type="button" class="small" hidden></button>
+                  <button id="mail-plugin-action" type="button" class="small ghost" hidden></button>
+                </div>
+              </article>
+              <p id="mail-plugin-msg" class="hint" role="status"></p>
+              <article id="libimport-plugin" class="market-item" hidden>
+                <div class="market-head">
+                  <h4 id="libimport-plugin-title">Library import</h4>
+                  <span id="libimport-plugin-state" class="market-badge"></span>
+                </div>
+                <p id="libimport-plugin-desc" class="market-summary"></p>
+                <p id="libimport-plugin-meta" class="market-meta"></p>
+                <div class="market-actions">
+                  <button id="libimport-plugin-open" type="button" class="small" hidden></button>
+                  <button id="libimport-plugin-action" type="button" class="small ghost" hidden></button>
+                </div>
+              </article>
+              <p id="libimport-plugin-msg" class="hint" role="status"></p>
+              <p id="alarms-plugin-msg" class="hint" role="status"></p>
+              <p id="market-plugins-msg" class="hint" role="status"></p>
+            </section>
+            <section id="market-packs" hidden>
+              <p id="market-packs-note" class="hint">Methods and workflows used in conversations.</p>
+              <div class="market-search">
+                <input id="market-q" type="search" placeholder="Search a field, skill or tool" />
+                <button type="button" id="market-search" class="small">Search</button>
+              </div>
+              <div id="market-disciplines" class="market-chips"></div>
+              <ul id="market-list" class="market-list"></ul>
+              <p id="market-msg" class="hint" role="status"></p>
+            </section>
+
+        </div>
+        <div id="market-sub" hidden>
+          <button id="market-sub-back" type="button" class="ghost small"></button>
+          <h4 id="market-sub-title"></h4>
+          <div id="market-sub-body">
+            <section id="market-page-alarms" class="market-plugin-page" hidden>
+
+        <p id="alarm-intro" class="hint">Schedule a one-time or recurring task. Each firing starts a fresh conversation on the host's local clock.</p>
+        <ul id="alarm-list" class="alarm-list"></ul>
+        <form id="alarm-form" class="alarm-form">
+          <label><span id="alarm-title-label">Title</span><input id="alarm-title" maxlength="160" placeholder="Weekly literature review" /></label>
+          <label><span id="alarm-goal-label">What should VicBot do?</span><textarea id="alarm-goal" rows="3" maxlength="4000" placeholder="Summarize the past week's papers in single-cell genomics, with sources."></textarea></label>
+          <div class="alarm-form-row">
+            <label><span id="alarm-cadence-label">Repeat</span><select id="alarm-cadence"><option value="weekly">Weekly</option><option value="daily">Daily</option><option value="once">Once</option></select></label>
+            <label id="alarm-weekday-wrap"><span id="alarm-weekday-label">Day</span><select id="alarm-weekday"></select></label>
+            <label id="alarm-at-wrap"><span id="alarm-time-label">Time</span><input id="alarm-at" type="time" value="10:00" /></label>
+            <label id="alarm-date-wrap" hidden><span id="alarm-date-label">Date and time</span><input id="alarm-date" type="datetime-local" /></label>
+          </div>
+          <div class="alarm-form-row">
+            <label><span id="alarm-route-label">Task type</span><select id="alarm-route"></select></label>
+            <label><span id="alarm-effort-label">Effort</span><select id="alarm-effort"></select></label>
+          </div>
+          <p id="alarm-msg" class="hint" role="status"></p>
+          <button type="submit" id="alarm-add" class="primary small">Create alarm</button>
+        </form>
+
+            </section>
+          </div>
+        </div>
       </div>
     </dialog>
 
@@ -627,22 +822,7 @@
       </form>
     </dialog>
 
-    <dialog id="market">
-      <form method="dialog">
-        <h3>Domain packs</h3>
-        <p class="hint">Install the working style of a field: a specialist bot, task-matched skills, reading and tool links. Packs are declarative — they run no code and cannot change trust, budget, checks or verdict rules. Executable harness plugins are installed separately with <code>vic harness</code>.</p>
-        <div class="market-search">
-          <input id="market-q" type="search" placeholder="Search a field, skill or tool" />
-          <button type="button" id="market-search" class="small">Search</button>
-        </div>
-        <div id="market-disciplines" class="market-chips"></div>
-        <ul id="market-list" class="market-list"></ul>
-        <p id="market-msg" class="hint"></p>
-        <div class="row">
-          <button class="small" value="close">Close</button>
-        </div>
-      </form>
-    </dialog>
+
 
     <dialog id="host-connect">
       <form method="dialog" id="host-connect-form">
@@ -694,48 +874,63 @@
       </form>
     </dialog>
 
-    <dialog id="devices">
+    <dialog id="devices" aria-labelledby="devices-title">
       <form method="dialog">
-        <h3>Devices</h3>
-        <ul id="device-list"></ul>
-        <div class="row">
-          <select id="code-scope">
-            <option value="standard">standard</option>
-            <option value="notify">notify</option>
-            <option value="full">full</option>
-          </select>
-          <button type="button" id="new-code" class="small">New pairing code</button>
-          <code id="code-out"></code>
+        <h3 id="devices-title">Devices</h3>
+        <p class="device-host"><span id="device-current-host-label">Current host</span><code id="device-current-host"></code></p>
+        <div id="device-admin" class="device-body" hidden>
+          <section class="device-section">
+            <h4 id="device-list-title">Paired devices</h4>
+            <ul id="device-list" class="settings-list"></ul>
+            <p id="device-list-msg" class="hint" role="status"></p>
+          </section>
+          <section class="device-section">
+            <h4 id="device-pair-title">Pair a device</h4>
+            <div class="device-pair-controls">
+              <label><span id="device-scope-label">Access level</span>
+                <select id="code-scope">
+                  <option value="standard">Standard</option>
+                  <option value="notify">Notify</option>
+                  <option value="full">Full access</option>
+                </select>
+              </label>
+              <button type="button" id="new-code" class="small primary">Generate pairing link and QR code</button>
+            </div>
+            <p id="code-out" class="hint" role="status"></p>
+            <div id="pair-offer" hidden>
+              <img id="pair-qr" alt="Pairing QR code" width="180" height="180" />
+              <div>
+                <p id="pair-offer-hint" class="hint"></p>
+                <p id="pair-url" class="pair-link"></p>
+                <button type="button" id="pair-copy-link" class="small">Copy pairing link</button>
+                <p id="pair-warning" class="hint"></p>
+              </div>
+              <details id="device-address-details">
+                <summary id="device-address-title">Host addresses</summary>
+                <ul id="pair-addresses" class="settings-list"></ul>
+              </details>
+            </div>
+          </section>
+          <details id="direct-account" class="device-section" hidden>
+            <summary id="direct-account-title">Direct connection account</summary>
+            <ul id="direct-account-addresses" class="settings-list"></ul>
+            <div class="device-pair-controls">
+              <label><span id="direct-account-user-label">Username</span><input id="direct-account-user" autocomplete="username" maxlength="64" /></label>
+              <label><span id="direct-account-password-label">Password</span><input id="direct-account-password" type="password" autocomplete="new-password" minlength="12" maxlength="256" /></label>
+              <button type="button" class="small" id="direct-account-save">Save account</button>
+            </div>
+            <p id="direct-account-status" class="hint" role="status"></p>
+          </details>
         </div>
-        <div id="pair-offer" hidden>
-          <p id="pair-offer-hint" class="hint"></p>
-          <img id="pair-qr" alt="Pairing QR code" width="180" height="180" />
-          <p id="pair-url" class="hint pair-link"></p>
-          <div class="row"><button type="button" id="pair-copy-link" class="small">Copy pairing link</button></div>
-          <ul id="pair-addresses" class="settings-list"></ul>
-          <p id="pair-warning" class="hint"></p>
+        <div class="device-footer">
+          <button type="button" id="device-switch-host" class="small ghost">Switch host</button>
+          <button id="devices-close" class="small" value="close">Close</button>
         </div>
-        <details id="direct-account">
-          <summary></summary>
-          <p class="hint"></p>
-          <ul id="direct-account-addresses" class="settings-list"></ul>
-          <label><span></span><input id="direct-account-user" autocomplete="username" maxlength="64" /></label>
-          <label><span></span><input id="direct-account-password" type="password" autocomplete="new-password" maxlength="256" /></label>
-          <button type="button" class="small" id="direct-account-save"></button>
-          <p id="direct-account-status" class="hint" role="status"></p>
-        </details>
-        <details id="wecom-kf-binding" hidden>
-          <summary></summary>
-          <p id="wecom-kf-status" class="hint" role="status"></p>
-          <div class="row"><button id="wecom-kf-pair" type="button" class="small"></button></div>
-          <img id="wecom-kf-qr" width="180" height="180" alt="" hidden />
-        </details>
-        <button class="small" value="close">Close</button>
       </form>
     </dialog>
 
     <div id="fb" class="fb">
-      <section id="fb-panel" class="fb-panel" role="dialog" aria-modal="false" aria-labelledby="fb-title" hidden>
+      <dialog id="fb-panel" class="fb-panel" aria-labelledby="fb-title">
         <header class="fb-head">
           <h3 id="fb-title">Send feedback</h3>
           <button type="button" id="fb-close" class="ghost icon-btn fb-x" aria-label="Close feedback"><svg class="ui-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
@@ -747,7 +942,7 @@
           <span id="fb-msg" class="hint" role="status"></span>
           <button type="button" id="fb-send" class="small primary">Send</button>
         </div>
-      </section>
+      </dialog>
       <div id="fb-launch-wrap" class="fb-launch-wrap">
         <button type="button" id="fb-launch" class="fb-launch" aria-controls="fb-panel" aria-expanded="false">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2Z" /></svg>

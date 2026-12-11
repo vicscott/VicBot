@@ -2,21 +2,77 @@
   "id": "codex",
   "name": "Codex",
   "protocol": "1.0",
-  "entry": { "kind": "in-process", "module": "codex", "cmd": ["codex"] },
-  "probe": ["--version"],
+  "entry": {
+    "kind": "in-process",
+    "module": "codex",
+    "cmd": [
+      "codex"
+    ]
+  },
+  "probe": [
+    "--version"
+  ],
   "capabilities": {
     "approvals": false,
     "steering": false,
     "resume": "cursor",
-    "effort": ["low", "medium", "high"],
-    "sandbox": ["read-only", "workspace-write", "danger-full-access"],
+    "effort": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "sandbox": [
+      "read-only",
+      "workspace-write",
+      "danger-full-access"
+    ],
     "images": true,
     "system": "preamble",
     "web": false
   },
-  "routes": ["explore", "build", "operate"],
-  "serves": [{ "route": "explore" }, { "route": "operate" }, { "role": "chair" }, { "role": "verify" }],
-  "roles": ["worker", "verify", "chair", "tune"],
-  "rank": 3,
+  "routes": [
+    "explore",
+    "build",
+    "operate"
+  ],
+  "serves": [
+    {
+      "route": "build",
+      "effort": "quick"
+    },
+    {
+      "route": "build",
+      "effort": "standard"
+    },
+    {
+      "route": "operate",
+      "effort": "quick"
+    },
+    {
+      "route": "operate",
+      "effort": "standard"
+    },
+    {
+      "route": "explore",
+      "effort": "quick"
+    },
+    {
+      "route": "explore",
+      "effort": "standard"
+    },
+    {
+      "role": "verify"
+    },
+    {
+      "role": "chair"
+    }
+  ],
+  "roles": [
+    "worker",
+    "verify",
+    "chair",
+    "tune"
+  ],
+  "rank": 1,
   "cost": "subscription"
 }

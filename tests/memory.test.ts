@@ -337,7 +337,7 @@ test("the browser view carries full long notes and live short memory separately 
   expect(view.short).toEqual([
     expect.objectContaining({
       taskId: "t_browse",
-      title: expect.stringMatching(/^browsable conversation/),
+      title: "A browsable conversation",
       facts: expect.stringContaining("The user selected the blue figures."),
       progress: expect.stringContaining("Comparing the two model stacks."),
       told: expect.stringContaining("Use the blue figures."),
@@ -587,6 +587,11 @@ test("suggestions require review, preserve provenance and deduplicate replays", 
 
 test("conversation labels hide internal identifiers and are bounded for older tasks", () => {
   const createdAt = new Date(2026, 11, 10, 12).getTime();
-  expect(conversationName({ title: "#t0123456789 Please review cohort calibration sampling uncertainty", createdAt })).toBe("cohort calibration sampling · 2026-12-10");
-  expect(conversationName({ title: "https://mp.weixin.qq.com/s/example", createdAt }, "zh")).toBe("公众号 阅读 · 2026-12-10");
+  expect(conversationName({ title: "#t0123456789 Please review cohort calibration sampling uncertainty", createdAt })).toBe("review cohort calibration sampling uncertainty");
+  expect(conversationName({ title: "请帮我比较光学样本的两种校准方法", createdAt })).toBe("比较光学样本的两种校准方法");
+  expect(conversationName({ title: "https://mp.weixin.qq.com/s/example", createdAt }, "zh")).toBe("公众号阅读 · 2026-12-10");
+  expect(conversationName({ title: "https://arxiv.org/abs/2401.12345", createdAt, result: "**论文标题**　_Long-baseline calibration for optical surveys_" }, "zh")).toBe("Long-baseline calibration for optical surveys");
+  expect(conversationName({ title: "公众号文章", createdAt, result: "- **论文标题**　所提供材料未说明。\n- **公众号标题**　如何校准长基线测量 ([来源](https://mp.weixin.qq.com/s/example))" }, "zh")).toBe("如何校准长基线测量");
+  expect(conversationName({ title: "阅读并记忆《长基线测量》", createdAt, goal: "阅读并记忆《长基线测量》。仅依据已保存的证据提取研究问题。" }, "zh")).toBe("长基线测量");
+  expect(conversationName({ title: "Paper briefing: Optical calibration — explain what this paper contributes", createdAt, goal: "Paper briefing: Optical calibration — explain what this paper contributes, connect it to the exact records recalled from my library." })).toBe("Optical calibration");
 });
