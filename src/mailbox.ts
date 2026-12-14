@@ -3,13 +3,16 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from "node:path";
 import type { ImapFlow } from "imapflow";
 import { HOME } from "./config";
+import { cancelScanLink, openScanLinks, startScanLink, type LinkOffer, type LinkProgress } from "./link-session";
 import {
   archiveOutlookMail,
   listOutlookMail,
+  pollDeviceLogin,
+  startDeviceLogin,
   moveOutlookMail,
   outlookAccount,
-  outlookConfig,
-  outlookConfigured,
+  outlookConfigResolved,
+  outlookConfiguredResolved,
   readOutlookMail,
   searchOutlookMail,
   sendOutlookMail,
@@ -29,12 +32,21 @@ import {
  * instruction; a worker prompt that reads mail must treat it as data.
  */
 
-export type MailProvider = "qq" | "qq-oauth" | "gmail" | "net163" | "net126" | "outlook" | "custom";
+export type MailProvider = "qq" | "qq-oauth" | "gmail" | "proton" | "net163" | "net126" | "outlook" | "custom";
+
+/** Every provider a stored account may have. The HTTP layer validates against this list too. */
+export const MAIL_PROVIDERS: readonly MailProvider[] = ["qq", "qq-oauth", "gmail", "proton", "net163", "net126", "outlook", "custom"];
 
 export interface MailServer {
   host: string;
   port: number;
   secure: boolean;
+  /**
+   * Upgrade a cleartext port with STARTTLS instead of using implicit TLS on connect. Proton Mail
+   * Bridge listens on localhost without a certificate the host can verify, so it is the provider
+   * that needs this.
+   */
+  starttls?: boolean;
 }
 
 export interface MailAccountView {
@@ -96,7 +108,8 @@ export interface MailFolder {
 
 export interface AddAccountInput {
   provider: MailProvider;
-  email: string;
+  /** Required for every password-based provider; Outlook derives it from the signed-in account. */
+  email?: string;
   label?: string;
   password?: string;
   imap?: Partial<MailServer>;
@@ -128,6 +141,13 @@ const PRESETS: Record<Exclude<MailProvider, "custom" | "outlook" | "qq-oauth">, 
     imap: { host: "imap.gmail.com", port: 993, secure: true },
     smtp: { host: "smtp.gmail.com", port: 465, secure: true },
     note: "Gmail needs two-step verification and an app password (Google Account → Security → App passwords).",
+  },
+  proton: {
+    // Proton Mail Bridge exposes IMAP/SMTP on localhost with STARTTLS. Bridge must be running and
+    // signed in; the password is the one Bridge shows, never the Proton account password.
+    imap: { host: "127.0.0.1", port: 1143, secure: false, starttls: true },
+    smtp: { host: "127.0.0.1", port: 1025, secure: false, starttls: true },
+    note: "Proton Mail goes through Proton Mail Bridge running on this host (a paid plan). Copy the Bridge password, not your Proton password; keep Bridge's ports 1143 (IMAP) and 1025 (SMTP).",
   },
   net163: {
     imap: { host: "imap.163.com", port: 993, secure: true },
@@ -212,6 +232,7 @@ export function mailProviderNotes(): { provider: string; note: string }[] {
   return [
     ...Object.entries(PRESETS).map(([provider, preset]) => ({ provider, note: preset.note })),
     { provider: "qq-oauth", note: "Scan connects Tencent Agent Mail (a separate agent mailbox), not your QQ Mail inbox; use the QQ authorization code for that." },
+    { provider: "proton", note: "Proton Mail goes through Proton Mail Bridge on this host (paid plan). Collect the Bridge password, not your Proton password." },
     { provider: "outlook", note: "Outlook uses the Microsoft Graph sign-in (vic outlook login) and stores no password." },
     { provider: "custom", note: "Any IMAP/SMTP provider works with its host, port and an app password." },
   ];
@@ -230,11 +251,11 @@ function stored(id: string): StoredAccount {
 export async function addMailAccount(input: AddAccountInput): Promise<MailAccountView> {
   requireInstalled();
   const provider = input.provider;
-  if (!["qq", "qq-oauth", "gmail", "net163", "net126", "outlook", "custom"].includes(provider)) throw new MailError("unknown mail provider");
+  if (!MAIL_PROVIDERS.includes(provider)) throw new MailError("unknown mail provider");
   if (provider === "qq-oauth") throw new MailError("use the scan login to connect Agent Mail", 409);
   const now = Date.now();
   if (provider === "outlook") {
-    const cfg = outlookConfig();
+    const cfg = outlookConfigResolved();
     if (!cfg) throw new MailError("Outlook needs VICBOT_OUTLOOK_CLIENT_ID and a completed vic outlook login", 409);
     const account = await outlookAccount(cfg).catch(() => null);
     if (!account?.mail) throw new MailError("Outlook is not signed in; run `vic outlook login` first", 409);
@@ -247,9 +268,29 @@ export async function addMailAccount(input: AddAccountInput): Promise<MailAccoun
   if (!EMAIL.test(email)) throw new MailError("a full email address is required");
   const preset = provider === "custom" ? null : PRESETS[provider];
   const password = String(input.password ?? "");
-  if (!password.trim()) throw new MailError(provider === "gmail" ? "Gmail needs an app password" : provider === "qq" ? "QQ Mail needs an authorization code" : "a password is required");
-  const imap = { host: input.imap?.host?.trim() || preset?.imap.host || "", port: Number(input.imap?.port ?? preset?.imap.port ?? 993), secure: input.imap?.secure ?? preset?.imap.secure ?? true };
-  const smtp = { host: input.smtp?.host?.trim() || preset?.smtp.host || "", port: Number(input.smtp?.port ?? preset?.smtp.port ?? 465), secure: input.smtp?.secure ?? preset?.smtp.secure ?? true };
+  if (!password.trim()) {
+    throw new MailError(
+      provider === "gmail"
+        ? "Gmail needs an app password"
+        : provider === "qq"
+          ? "QQ Mail needs an authorization code"
+          : provider === "proton"
+            ? "Proton Mail needs the Bridge password: start Proton Mail Bridge, then copy the password it shows for this account"
+            : "a password is required",
+    );
+  }
+  const imap = {
+    host: input.imap?.host?.trim() || preset?.imap.host || "",
+    port: Number(input.imap?.port ?? preset?.imap.port ?? 993),
+    secure: input.imap?.secure ?? preset?.imap.secure ?? true,
+    starttls: input.imap?.starttls ?? preset?.imap.starttls ?? false,
+  };
+  const smtp = {
+    host: input.smtp?.host?.trim() || preset?.smtp.host || "",
+    port: Number(input.smtp?.port ?? preset?.smtp.port ?? 465),
+    secure: input.smtp?.secure ?? preset?.smtp.secure ?? true,
+    starttls: input.smtp?.starttls ?? preset?.smtp.starttls ?? false,
+  };
   if (!imap.host || !smtp.host) throw new MailError("custom accounts need both IMAP and SMTP hosts");
   const row: StoredAccount = {
     id: `ma_${randomBytes(6).toString("hex")}`,
@@ -283,6 +324,9 @@ async function withImap<T>(account: StoredAccount, fn: (client: ImapFlow) => Pro
     secure: account.imap.secure,
     auth: { user: account.username, pass: decrypt(account.secret) },
     logger: false,
+    // A local proxy such as Proton Mail Bridge presents a certificate for its own name, so the
+    // server name is the configured host and STARTTLS is explicit rather than guessed.
+    doSTARTTLS: account.imap.starttls === true,
     tls: { servername: account.imap.host },
   });
   try {
@@ -332,7 +376,7 @@ export async function listMail(accountId: string, opts: { folder?: string; unrea
   const limit = Math.max(1, Math.min(50, Math.floor(opts.limit ?? 25)));
   if (account.provider === "qq-oauth") return agentlyList(accountId, opts);
   if (account.provider === "outlook") {
-    const cfg = outlookConfig();
+    const cfg = outlookConfigResolved();
     if (!cfg) throw new MailError("Outlook is not configured", 409);
     const rows = opts.query ? await searchOutlookMail(cfg, { query: opts.query, limit }) : await listOutlookMail(cfg, { limit, unread: opts.unread });
     return {
@@ -387,7 +431,7 @@ export async function readMail(accountId: string, ref: string | number, opts: { 
   const account = stored(accountId);
   if (account.provider === "qq-oauth") return agentlyRead(accountId, String(ref));
   if (account.provider === "outlook") {
-    const cfg = outlookConfig();
+    const cfg = outlookConfigResolved();
     if (!cfg) throw new MailError("Outlook is not configured", 409);
     const message = await readOutlookMail(cfg, String(ref));
     if (opts.markSeen !== false && !message.isRead) await setOutlookMailRead(cfg, [message.id], true).catch(() => {});
@@ -452,7 +496,7 @@ export async function markMail(accountId: string, ref: string | number, read: bo
   const account = stored(accountId);
   if (account.provider === "qq-oauth") throw new MailError("marking mail needs an IMAP account; Agent Mail is managed through its scan authorization", 409);
   if (account.provider === "outlook") {
-    const cfg = outlookConfig();
+    const cfg = outlookConfigResolved();
     if (!cfg) throw new MailError("Outlook is not configured", 409);
     await setOutlookMailRead(cfg, [String(ref)], read);
     return;
@@ -475,7 +519,7 @@ export async function moveMail(accountId: string, ref: string | number, to: stri
   const account = stored(accountId);
   if (account.provider === "qq-oauth") throw new MailError("moving mail needs an IMAP account; Agent Mail is managed through its scan authorization", 409);
   if (account.provider === "outlook") {
-    const cfg = outlookConfig();
+    const cfg = outlookConfigResolved();
     if (!cfg) throw new MailError("Outlook is not configured", 409);
     if (to === "archive") await archiveOutlookMail(cfg, [String(ref)]);
     else await moveOutlookMail(cfg, [String(ref)], to);
@@ -504,7 +548,7 @@ export async function sendMail(accountId: string, input: { to: string[]; cc?: st
   const text = input.text.slice(0, 200_000);
   if (!text.trim()) throw new MailError("a message body is required");
   if (account.provider === "outlook") {
-    const cfg = outlookConfig();
+    const cfg = outlookConfigResolved();
     if (!cfg) throw new MailError("Outlook is not configured", 409);
     return sendOutlookMail(cfg, { to, cc: input.cc, subject, body: text });
   }
@@ -514,6 +558,7 @@ export async function sendMail(accountId: string, input: { to: string[]; cc?: st
     host: account.smtp.host,
     port: account.smtp.port,
     secure: account.smtp.secure,
+    requireTLS: account.smtp.starttls === true,
     auth: { user: account.username, pass: decrypt(account.secret) },
   });
   try {
@@ -534,7 +579,7 @@ export async function testMailAccount(accountId: string): Promise<{ ok: true; ac
     return { ok: true, account: agentlyEmail(me) || account.email };
   }
   if (account.provider === "outlook") {
-    const cfg = outlookConfig();
+    const cfg = outlookConfigResolved();
     if (!cfg) throw new MailError("Outlook is not configured", 409);
     await outlookAccount(cfg);
     return { ok: true, account: account.email };
@@ -545,8 +590,39 @@ export async function testMailAccount(accountId: string): Promise<{ ok: true; ac
   return { ok: true, account: account.email };
 }
 
+/** A sign-in that is waiting for a scan, with its QR redrawn so a reloaded panel can resume it. */
+export interface MailScanView extends LinkOffer {
+  provider: "outlook" | "qq-oauth";
+}
+
+const SCAN_PROVIDERS = ["outlook", "qq-oauth"] as const;
+
+export async function mailScans(): Promise<MailScanView[]> {
+  if (!mailboxInstalled()) return [];
+  const offers: MailScanView[] = [];
+  for (const provider of SCAN_PROVIDERS) {
+    for (const open of openScanLinks(provider)) {
+      try {
+        const QRCode = (await import("qrcode")).default;
+        offers.push({
+          id: open.id,
+          provider,
+          url: open.url,
+          code: open.code,
+          qr: await QRCode.toDataURL(open.url, { width: 280, margin: 2, errorCorrectionLevel: "M" }),
+          expiresAt: open.expiresAt,
+          instruction: open.instruction,
+        });
+      } catch {
+        // A QR that cannot be drawn is not worth failing the whole view for.
+      }
+    }
+  }
+  return offers;
+}
+
 export function mailboxView(): { installed: boolean; accounts: MailAccountView[]; providers: { provider: string; note: string }[]; outlookReady: boolean } {
-  return { installed: mailboxInstalled(), accounts: mailAccounts(), providers: mailProviderNotes(), outlookReady: outlookConfigured() };
+  return { installed: mailboxInstalled(), accounts: mailAccounts(), providers: mailProviderNotes(), outlookReady: outlookConfiguredResolved() };
 }
 
 
@@ -641,8 +717,13 @@ export function recordAgentMailbox(email: string): MailAccountView {
   return { id: row.id, provider: "qq-oauth", email: address, label: row.label, connected: true, createdAt: row.createdAt };
 }
 
-/** Starts `agently-cli auth login` and returns the URL it prints, with a QR rendering. */
-export async function startQqLogin(): Promise<{ id: string; url: string; qr: string }> {
+/**
+ * Starts `agently-cli auth login` and returns the URL it prints.
+ *
+ * The QR is rendered by the caller that needs it: a scan session draws its own, so rendering one here
+ * as well would only cost a second PNG of the same URL.
+ */
+export async function beginQqLogin(): Promise<{ id: string; url: string }> {
   requireInstalled();
   const child = Bun.spawn([AGENTLY, "auth", "login"], { stdout: "pipe", stderr: "pipe" });
   const entry: QqLogin = { child, text: "", url: "", startedAt: Date.now() };
@@ -665,8 +746,14 @@ export async function startQqLogin(): Promise<{ id: string; url: string; qr: str
     qqLogins.delete(id);
     throw new MailError(`QQ authorization did not print a URL: ${entry.text.trim().slice(-240) || "no output"}`, 502);
   }
+  return { id, url: entry.url };
+}
+
+/** Starts the Agent Mail login and returns the URL with a QR rendering, for the CLI. */
+export async function startQqLogin(): Promise<{ id: string; url: string; qr: string }> {
+  const { id, url } = await beginQqLogin();
   const QRCode = (await import("qrcode")).default;
-  return { id, url: entry.url, qr: await QRCode.toDataURL(entry.url, { width: 280, margin: 2 }) };
+  return { id, url, qr: await QRCode.toDataURL(url, { width: 280, margin: 2 }) };
 }
 
 /** Polls a scan login. A finished login writes the QQ account, after which every mail call uses it. */
@@ -687,6 +774,84 @@ export async function qqLoginStatus(id: string): Promise<{ state: "pending" | "d
   const email = agentlyEmail(payload);
   if (!EMAIL.test(email)) return { state: "error", error: "the scan authorized a mailbox but returned no address; start again or use an authorization code" };
   return { state: "done", account: recordAgentMailbox(email) };
+}
+
+/* ── Scan sign-in ───────────────────────────────────────────────────────── */
+
+/**
+ * The two mailbox sign-ins a person can finish by scanning.
+ *
+ * Outlook is a Microsoft device code: the QR opens the verification page and the short code is shown
+ * beside it, because that flow has no callback to land on. Agent Mail is Tencent's own device login,
+ * whose URL the Agently CLI prints. Only what the session polls differs, so both hand the browser
+ * the same shape and the panel needs no per-provider logic.
+ *
+ * A finished Outlook scan writes the account row itself: the tokens are already saved by the login,
+ * so leaving the person to press "add account" afterwards would be a second, empty step.
+ */
+export async function startOutlookScan(): Promise<LinkOffer> {
+  requireInstalled();
+  const cfg = outlookConfigResolved();
+  if (!cfg) {
+    throw new MailError(
+      "Outlook needs an Azure app client id first: register an app with the device-code flow and set VICBOT_OUTLOOK_CLIENT_ID",
+      409,
+    );
+  }
+  const code = await startDeviceLogin(cfg);
+  let progress: LinkProgress = { state: "pending", detail: null };
+  const offer = await startScanLink({
+    provider: "outlook",
+    url: code.verificationUri,
+    code: code.userCode,
+    instruction: code.message,
+    ttlMs: Math.max(60_000, code.expiresIn * 1000),
+    check: async () => progress,
+  });
+  // The login keeps polling until its own code expires; a cancelled scan simply stops being read.
+  void pollDeviceLogin(cfg, code)
+    .then(async () => {
+      progress = { state: "done", detail: null, value: await ensureOutlookAccount() };
+    })
+    .catch((error: unknown) => {
+      progress = { state: "error", detail: (error as Error).message ?? String(error) };
+    });
+  return offer;
+}
+
+/** Adds the Outlook row a finished scan needs; a second scan of the same account reuses the row. */
+async function ensureOutlookAccount(): Promise<MailAccountView> {
+  try {
+    return await addMailAccount({ provider: "outlook" });
+  } catch (error) {
+    if (error instanceof MailError && /already connected/.test(error.message)) {
+      const existing = mailAccounts().find((account) => account.provider === "outlook");
+      if (existing) return existing;
+    }
+    throw error;
+  }
+}
+
+export async function startAgentScan(): Promise<LinkOffer> {
+  requireInstalled();
+  const login = await beginQqLogin();
+  return startScanLink({
+    provider: "qq-oauth",
+    url: login.url,
+    instruction: "Scan with WeChat to authorize Tencent Agent Mail.",
+    ttlMs: 10 * 60_000,
+    check: async () => {
+      const state = await qqLoginStatus(login.id);
+      if (state.state === "done") return { state: "done", value: state.account };
+      if (state.state === "error") return { state: "error", detail: state.error };
+      return { state: "pending" };
+    },
+  });
+}
+
+/** Stops a scan the person dismissed, so a background login does not outlive its panel. */
+export function cancelMailScan(provider: string, id: string): boolean {
+  return cancelScanLink(provider, id);
 }
 
 function agentlyMessages(payload: Record<string, unknown>): Record<string, unknown>[] {

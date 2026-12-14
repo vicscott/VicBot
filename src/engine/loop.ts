@@ -5,6 +5,7 @@ import { browserEnabled, browserView, grantBrowser, revokeBrowserRun } from "../
 import { LIMITS } from "../config";
 import { buildBundle } from "../context/bundle";
 import { project } from "../context/project";
+import { decisionsForRender, decisionsForRoot, digestFor, digestFromBundle, observeCandidate, rememberDigest, type InputDigest, type ProvidedPage } from "../consistency";
 import { observationRecord, suppliedContext } from "../evidence";
 import type { Installed } from "../harness/registry";
 import type { ServeRole } from "../harness/types";
@@ -49,7 +50,11 @@ import {
 import { researchContract, researchPlan, researchSubquestions, researchTemplate, synthesisParts, type ResearchPart } from "./research";
 import { rememberRoutingKeywords } from "./routing-index";
 import { requestsDiscussion } from "../router";
-import { defaultTrust, lowerTrust, noHarnessHint, noHarnessReason, policyFor, selectHarness } from "./policy";
+import { chooseHarness, defaultTrust, lowerTrust, noHarnessHint, noHarnessReason, policyFor, selectHarness } from "./policy";
+import { childGate, closeAfterRefusal } from "../bots/child";
+import { SEALED, attemptById, currentAttempt, endAttemptById, mayOpenAttempt, openAttempt, permissionProblem, submissionProblem, type Attempt } from "./attempt";
+import { candidateOf, candidateToken, describeCandidate, parseCandidateToken, sameCandidate, type CandidateId } from "./candidate";
+import { consumeTraces, currentTrace, endSpan, endTrace, markTrace, openTracesForTask, startSpan } from "../trace";
 import { sessionDir, strictResume } from "./session";
 import { settle } from "./settle";
 import type { CaptureResult } from "./snapshot";
@@ -84,13 +89,27 @@ async function holdBeforeRescanRegistration(): Promise<void> {
 }
 
 interface TurnCtx {
+  /** The attempt this turn runs under. Issued at the scheduler entry, never by the executor. */
+  attempt?: Attempt | null;
   notes: Note[];
   extra: { name: string; text: string; source?: string; chars?: number }[];
   initiator: string;
+  /** The event kinds that caused this turn, so the scheduler can judge whether they justify a try. */
+  kinds?: string[];
   origin?: RunPurpose;
   priorFinal?: string | null;
   baseline?: Baseline | null;
   synthesis?: boolean;
+  /** The request that caused this turn, taken from the event batch. Never inferred from the task. */
+  traceId?: string | null;
+  /** Every request this turn consumed, not only the one charged for the run. */
+  traces?: string[];
+  /**
+   * The request this turn's prompt answers when it is not the event's own trace: a worker dispatched
+   * by the front desk is the continuation of the message the front desk already consumed. Used only
+   * to label the recall a prompt causes — never to charge, consume or close that request.
+   */
+  serves?: string | null;
 }
 
 /**
@@ -178,6 +197,21 @@ function short(text: string, n = 600): string {
   return text.length > n ? text.slice(0, n - 1) + "…" : text;
 }
 
+/**
+ * A note that arrived during a run becomes one event, under the request that wrote it.
+ *
+ * The wake used to enqueue a bare `note` here: no note id, no dedupe key and no trace. Two requests in
+ * the queue then shared one untraceable wake, and the turn it started could not say which message it
+ * was answering. One note, one event, and the note's own trace — the same rule the write path follows.
+ */
+function enqueueQueuedNotes(taskId: string): void {
+  const store = db();
+  for (const note of store.notes(taskId, "queued")) {
+    if (note.mode === "fold") continue;
+    store.enqueue(taskId, "note", { noteId: note.id, initiator: "person" }, "note:" + note.id, note.traceId ?? null);
+  }
+}
+
 /** A rescan that could not finish is an incomplete record, never an empty clean tree. */
 function incompleteChanges(reason: string): SnapshotChanges {
   return { observedAt: Date.now(), complete: false, reason, added: 0, modified: 0, deleted: 0, paths: [], truncated: false };
@@ -187,7 +221,55 @@ function incompleteChanges(reason: string): SnapshotChanges {
 export async function wake(taskId: string, batch: InboxEvent[]): Promise<void> {
   const store = db();
   let task = store.task(taskId);
-  if (!task || task.status === "cancelled") return;
+  if (!task) return;
+  // Which request asked for this turn, decided from the events themselves. A batch shares one execution,
+  // so it is charged to the first request in it; the other requests in the batch are closed by
+  // `settle` when the task rests, which is what "the turn answered them" means.
+  // Every request in the batch, oldest first. The turn is charged to the first one — it is the request
+  // that caused the execution — and the others are linked to the same run instead of being billed again.
+  // The same list is what the ending may close: a request that arrived after this batch is still waiting.
+  const traces = [...new Set(batch.map((event) => event.traceId).filter((id): id is string => typeof id === "string" && !!id))];
+  const originTrace = traces[0] ?? null;
+  // A finished task does not run again because an old or repeated event arrived. The event is kept as
+  // a note on the record and nothing else changes: no attempt, no run, no status. This check is before
+  // the permission check on purpose — "this helper is finished" is a different answer from "this
+  // helper may not run", and answering the second when the first is true is how a completed task was
+  // turned into a blocked one.
+  if (SEALED.includes(task.status)) {
+    const kinds = new Set(batch.map((e) => e.kind));
+    // Only a bare repeat is stale. A note, an answer, a verify or a rework is a person asking for the
+    // next turn, and that is how a finished task legitimately continues; a start that arrives with
+    // nothing else is the same request being handed over twice.
+    const stale = [...kinds].every((kind) => kind === "start" || kind === "child");
+    if (stale) {
+      store.event(task.id, null, { kind: "permit", action: "refused", reason: `ignored ${[...kinds].join(", ")} on a ${task.status} task` });
+      return;
+    }
+    // A finished task that is being continued is reopened here, once, before any permission is asked:
+    // the status and the permission must not disagree, and "done" is not a state work can run in.
+    // A cancelled task is not reopened by a message; that takes an explicit retry.
+    if (task.status === "done" || task.status === "failed") {
+      const reopened = store.transition(task.id, [task.status], "working", {}, "a new message continues this task");
+      if (reopened) task = reopened;
+    }
+  }
+  // A child runs only while it is still authorised and still funded. The check is here, at every
+  // start, because creation is one moment and revocation, cancellation, expiry and a spent budget all
+  // happen afterwards. Nothing below this line runs for a refused child: no harness, no tool, no
+  // write, no note.
+  const gate = childGate(task);
+  if (!gate.ok) {
+    // A closed instance is a decision about the work, so the child ends cancelled and the instance stays
+    // closed. Everything else the gate refuses — a withdrawn permission, a spent budget, a passed
+    // deadline — is a condition a person can act on: closing the instance there turns "ask for the
+    // permission again" into "this helper is gone", which is the wrong answer for a loan the person may
+    // simply re-grant.
+    if (gate.status === "cancelled" || gate.status === "failed") {
+      closeAfterRefusal(task, gate.reason ?? "this helper may not run", gate.status === "failed" ? "failed" : "blocked");
+    }
+    settle(task.id, gate.status ?? "blocked", gate.reason ?? "this helper may not run");
+    return;
+  }
   const renewal = task.renewals;
   if (batch.some((e) => e.kind === "child")) {
     coordinate(task);
@@ -200,7 +282,87 @@ export async function wake(taskId: string, batch: InboxEvent[]): Promise<void> {
   }
   const amendedStart = batch.find((event) => event.kind === "start" && Array.isArray(event.payload.amendmentIds));
   if (amendedStart) batch = [amendedStart];
-  if (batch.some((e) => e.kind === "verify")) return finish(task, null, task.result ?? "");
+  if (batch.some((e) => e.kind === "verify")) {
+    // A verify event asks for work that a specific attempt produced to be checked. It is not a licence
+    // to run, so it never mints one: the attempt it names has to exist and be current, or the event is a
+    // late message about work that is no longer this task's. When a person asks again after a review
+    // was blocked, the candidate is re-attributed to the attempt that will now judge it — the result is
+    // unchanged, and the new attempt is what may publish it.
+    const pending = task.meta.pendingResult ?? null;
+    const owner = task.meta.pendingAttempt ?? null;
+    // A person asking for the check again is an explicit request and may reopen a task whose attempt was
+    // revoked; a bare verify event is not, and `authorise` refuses it. That distinction is the whole of
+    // "a stale message does not renew a permission", and it is decided once, here, for both the issuance
+    // and the takeover.
+    const rest = batch.filter((event) => event.kind !== "verify");
+    const current = candidateOf(task.meta);
+    const authority = verifyAuthority(batch, current);
+    if (authority.person && authority.bound && !authority.matches) {
+      // A decision about one candidate met another. Nothing here is this decision's to publish, to clear
+      // or to close: the newer candidate keeps its producer and its attempt, and the record says which
+      // candidate the person was looking at.
+      store.event(task.id, null, {
+        kind: "permit",
+        action: "refused",
+        ...(current ? { attemptId: current.attemptId } : {}),
+        reason: authority.reason,
+      });
+      // And the verification branch ends here. Falling through to the issuance would hand the decision to
+      // whatever attempt is current — for a candidate B whose attempt is still running, `authorise`
+      // returns that very attempt, the takeover sees "same attempt" and publishes B, which is exactly the
+      // defect the review reproduced. A decision about a candidate that is gone borrows nothing.
+      if (!rest.length) {
+        const live = currentAttempt(task.id);
+        if (!live || (live.state !== "issued" && live.state !== "running")) {
+          settle(task.id, "blocked", `verification stopped: ${authority.reason}`);
+        }
+        return;
+      }
+      // The batch carried more than the stale decision. The rest is a request in its own right: it is
+      // handled below, on its own terms, and decides the task's next state itself — never through the
+      // verification, and never dropped.
+      batch = rest;
+      task = store.task(taskId) ?? task;
+    } else {
+      // The task is only parked here when the verification was the whole batch. With something else in
+      // hand the refusal is recorded and the rest decides the task's state, so it cannot be blocked and
+      // then moved again with a second notice.
+      const verifying = authorise(task, authority.person && authority.matches ? ["verify", "retry"] : ["verify"], "verify", { park: rest.length === 0, traceId: originTrace });
+      /** Why the verification could not run, or null when it did. */
+      let refused: string | null = null;
+      if (!verifying) {
+        refused = authority.person ? "the attempt could not be reopened for this check" : "no permission is open for this check";
+      } else if (pending !== null) {
+        const takeover = candidateTakeover(owner, verifying, authority);
+        if (takeover.ok) {
+          db().patchTask(task.id, { meta: { ...(db().task(task.id) ?? task).meta, pendingAttempt: verifying.attemptId } });
+          return finish(task, null, pending, false, verifying.attemptId);
+        }
+        refused = takeover.reason;
+        // The candidate is not this attempt's to publish. It is dropped rather than kept for a later
+        // message — keeping it is how the same text became a new attempt's result on the next try — and the
+        // record says which attempt produced it and why it could not be taken over.
+        clearPending(task.id, owner);
+        store.event(task.id, null, {
+          kind: "permit",
+          action: "refused",
+          ...(owner ? { attemptId: owner } : {}),
+          reason: `the candidate result was not taken over: ${takeover.reason}`,
+        });
+      }
+      if (refused === null) return finish(task, null, pending ?? task.result ?? "", false, verifying!.attemptId);
+      if (!rest.length) {
+        settle(task.id, "blocked", `verification stopped: ${refused}`);
+        return;
+      }
+      // The verification could not run, and the batch carried something else: a person's message or start
+      // is a request in its own right. It is neither dropped nor allowed to stand in as the authorisation
+      // the verification lacked — it is handled below, on its own terms, and decides the task's next state
+      // itself, so the task is not parked here and then moved again.
+      batch = rest;
+      task = store.task(taskId) ?? task;
+    }
+  }
   let work = batch.filter((e) => e.kind !== "child");
   if (task.status === "needs_route" && work.some((e) => e.kind === "note" || e.kind === "answer")) {
     // The earlier plan could not be routed (for example no chair was installed). A new message is
@@ -229,7 +391,16 @@ export async function wake(taskId: string, batch: InboxEvent[]): Promise<void> {
   }
   if (!work.length || !task.route || task.status === "waiting_child") return;
   const start = work.find((e) => e.kind === "start");
-  const ctx: TurnCtx = { notes: [], extra: [], initiator: "engine" };
+  // The attempt is issued by the turn itself (see `turn`), not here: a wake that decides not to run a
+  // turn must not leave a live permission behind, and a turn that runs two harness runs must not spend
+  // its authorisation on the first of them.
+  const kinds = [...new Set(batch.map((event) => event.kind))];
+  // A dispatched worker arrives with its own start event and no trace of its own: the message's
+  // request was already consumed by the front desk. The id travels in the payload for labelling only.
+  const inherited = batch
+    .map((event) => (event.payload as Record<string, unknown> | undefined)?.recallOrigin)
+    .find((value): value is string => typeof value === "string" && !!value);
+  const ctx: TurnCtx = { notes: [], extra: [], initiator: "engine", kinds, traceId: originTrace, traces, serves: originTrace ?? inherited ?? null };
   const capability = capabilityForTask(task);
   const capabilityId = capabilityRequestId(task);
   if ((start || work.some((event) => event.kind === "note")) && capabilityReady(task)) {
@@ -316,7 +487,8 @@ export async function wake(taskId: string, batch: InboxEvent[]): Promise<void> {
       kind: "notice",
       text: `Research plan (${template.label}): ${plan.map((p) => p.key).join(", ")}; the final answer is synthesized and citation-checked.`,
     });
-    const bad = createChildren(task, plan);
+    // The request this turn is serving: the attempt's own trace, never "the newest open trace".
+    const bad = createChildren(task, plan, undefined, ctx.attempt?.traceId ?? start?.traceId ?? null);
     if (bad) settle(task.id, "blocked", bad);
     return;
   }
@@ -340,7 +512,185 @@ export async function wake(taskId: string, batch: InboxEvent[]): Promise<void> {
   await turn(task, purpose, ctx);
 }
 
+/**
+ * One try at the task: the turn, not the run.
+ *
+ * An attempt authorises *one execution*, and an execution is a turn — the worker run and, when the
+ * contract asks for it, the reviewer run that follows under the same authorisation. Issuing it here
+ * is what lets a review turn inherit the permission the work turn was granted instead of minting a
+ * second one, and closing it here is what keeps an attempt from being spent by the first of two runs.
+ *
+ * The executor never calls this. It receives an attempt id and may only use it.
+ */
+/**
+ * The scheduler's question, asked once: may this task run now, and under which attempt?
+ *
+ * Only this file asks it. The executor receives an attempt id and may use it or be refused; it never
+ * mints one, because an execution that can authorise itself is not authorised at all.
+ */
+/**
+ * Identity and authorisation, re-checked wherever a late result could still be published.
+ *
+ * Called before verification starts, after it returns and before anything is written from it. The
+ * candidate result is a proposal until this answers null three times.
+ */
+function stillAuthorised(taskId: string, attemptId: string): string | null {
+  const problem = submissionProblem(taskId, attemptId);
+  if (problem) return problem;
+  const task = db().task(taskId);
+  if (!task) return "the task no longer exists";
+  return permissionProblem(task);
+}
+
+/**
+ * Drops the candidate result a verification was working from, if it is still the one that attempt owns.
+ *
+ * Ownership matters: a refusal from an old attempt must not delete the candidate a newer attempt has
+ * already staged. When `owner` is given, a candidate recorded under a different attempt is left alone.
+ */
+function clearPending(taskId: string, owner: string | null = null): void {
+  const task = db().task(taskId);
+  if (!task) return;
+  const stored = task.meta.pendingAttempt ?? null;
+  if (owner !== null && stored !== null && stored !== owner) return;
+  const meta = { ...task.meta };
+  if (!("pendingResult" in meta) && !("pendingAttempt" in meta) && !("pendingSince" in meta)) return;
+  delete meta.pendingResult;
+  delete meta.pendingAttempt;
+  delete meta.pendingSince;
+  db().patchTask(taskId, { meta });
+}
+
+/** The same meta without the candidate keys, for the write that accepts a result. */
+function withoutPending(meta: Record<string, string>, owner: string | null = null): Record<string, string> {
+  const next = { ...meta };
+  if (owner !== null && (meta.pendingAttempt ?? null) !== owner) return next;
+  delete next.pendingResult;
+  delete next.pendingAttempt;
+  delete next.pendingSince;
+  return next;
+}
+
+/**
+ * Whether an attempt may take over a candidate result another attempt produced.
+ *
+ * The candidate belongs to whoever produced it. Taking it over is allowed in exactly two situations, and
+ * neither of them is "a verify message arrived": the producing attempt expired because the process that
+ * issued it is gone (a restart decides nothing about the work), or a person explicitly asked for the work
+ * to be checked again. A superseded or revoked attempt is a decision, and a decision is not undone by a
+ * later message.
+ */
+/**
+ * Who asked for the check, and whether that is enough to reopen a closed permission.
+ *
+ * The **verify event** is the only event that can carry a person's request to re-check a candidate. Asking
+ * "did anyone in this batch come from the person" was the fifth review's finding: a note about table
+ * fonts arrived in the same batch as an engine verify, and the revoked attempt's candidate was published
+ * as though the person had asked for it. A note, a start, an answer or any other user event says nothing
+ * about this task's candidate.
+ *
+ * One judgement, used by the issuance in `authorise` and by the takeover below, because two
+ * implementations of "the person allowed it" are two answers waiting to disagree.
+ */
+function verifyAuthority(
+  batch: readonly { kind: string; payload: Record<string, unknown> }[],
+  current: CandidateId | null,
+): { person: boolean; matches: boolean; bound: boolean; reason: string } {
+  const persons = batch.filter((event) => event.kind === "verify" && event.payload?.initiator === "person");
+  if (!persons.length) return { person: false, matches: false, bound: false, reason: "no person asked for this check" };
+  // A decision carries the candidate it was made about. Without one (an older event, or a person asking
+  // through another door) the person is asking about whatever is staged now — the behaviour this stage
+  // keeps. With one, it is about *that* candidate and nothing else: between the card and the turn a newer
+  // attempt can stage its own result, and approving it was never what the person said.
+  //
+  // A batch can carry several person verifies — an old card and a later request — so the question is
+  // whether *any* of them is about the candidate the task holds now. Only when every one of them is bound
+  // to something else is the batch a decision about a candidate that is gone.
+  const boundEvents = persons.map((event) => parseCandidateToken(event.payload?.candidate));
+  if (boundEvents.some((bound) => sameCandidate(bound, current))) {
+    return { person: true, matches: true, bound: true, reason: `a person asked for ${describeCandidate(current)} again` };
+  }
+  if (boundEvents.some((bound) => bound === null)) {
+    return { person: true, matches: true, bound: false, reason: "a person asked for this check again" };
+  }
+  return {
+    person: true,
+    matches: false,
+    bound: true,
+    reason: `the person's decision was about ${describeCandidate(boundEvents[0] ?? null)}, and the task now holds ${describeCandidate(current)}`,
+  };
+}
+
+function candidateTakeover(
+  owner: string | null,
+  verifying: Attempt,
+  authority: { person: boolean; reason: string },
+): { ok: true } | { ok: false; reason: string } {
+  if (!owner) return { ok: true };
+  if (owner === verifying.attemptId) return { ok: true };
+  const original = attemptById(owner);
+  if (!original) {
+    return authority.person
+      ? { ok: true }
+      : { ok: false, reason: "the attempt that produced it no longer exists" };
+  }
+  // A swept attempt means the process that issued it died. The work was not refused, so a restart may
+  // hand the candidate to the attempt that is now able to check it.
+  if (original.state === "expired") return { ok: true };
+  if (authority.person) return { ok: true };
+  if (original.state === "revoked") return { ok: false, reason: "the permission for the attempt that produced it was revoked" };
+  if (original.state === "failed") return { ok: false, reason: "the attempt that produced it was superseded" };
+  return { ok: false, reason: `the attempt that produced it is ${original.state}` };
+}
+
+function authorise(task: Task, kinds: readonly string[], purpose: string, options: { park?: boolean; traceId?: string | null } = {}): Attempt | null {
+  const live = currentAttempt(task.id);
+  if (live && (live.state === "issued" || live.state === "running")) return live;
+  const policy = mayOpenAttempt(task, kinds);
+  if (!policy.ok) {
+    // A late start (or any other event) that arrives after the permission was taken away does not renew
+    // it. The task is parked with the reason so it is not silently retried forever — through `settle`,
+    // so its parent hears about a block exactly once, like every other ending.
+    //
+    // `park: false` is for a caller that still has other work in hand: the refusal is recorded, and the
+    // state is left for whatever the batch actually asked for, so a task is not parked and then moved on
+    // in the same turn.
+    db().event(task.id, null, { kind: "permit", action: "refused", reason: policy.reason ?? "no new attempt" });
+    if (options.park !== false) settle(task.id, "blocked", policy.reason ?? "no new attempt");
+    return null;
+  }
+  return openAttempt(task, Date.now(), `${purpose}: ${kinds.join(",")}`, purpose, options.traceId ?? currentTrace());
+}
+
 async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void> {
+  const owned = !ctx.attempt;
+  const running = ctx.attempt ?? authorise(task, ctx.kinds?.length ? ctx.kinds : [purpose], purpose, { traceId: ctx.traceId ?? null });
+  if (!running) return;
+  // The attempt records the request that caused it, so its span belongs to that request. Looking up
+  // "the newest trace of this task" was the guess that merged two people's turns: a queued note from
+  // one conversation and a verification from another share a task but not a request.
+  const trace = running.traceId ?? currentTrace();
+  // Consuming is what makes a request answerable: from here until an ending, this turn is the work this
+  // message asked for. A request that no turn has taken up cannot be closed by somebody else's settle.
+  const consumed: string[] = ctx.traces?.length ? ctx.traces : ctx.traceId ? [ctx.traceId] : [];
+  if (consumed.length) consumeTraces(consumed, running.attemptId, Date.now(), { taskId: task.id });
+  const attemptSpan = trace ? startSpan({ traceId: trace, kind: "attempt", taskId: task.id, attemptId: running.attemptId, detail: purpose }) : null;
+  try {
+    await turnBody(task, purpose, { ...ctx, attempt: running });
+  } finally {
+    if (attemptSpan) endSpan(attemptSpan, { status: db().task(task.id)?.status ?? "unknown" });
+    // Only the turn that issued the attempt closes it, and only while it is still open: a revocation, a
+    // refusal or a `settle` that reached a terminal status has already ended it, and that decision is
+    // not overwritten by the turn winding down.
+    if (!owned) return;
+    const after = db().task(task.id);
+    const live = currentAttempt(task.id);
+    if (!live || live.attemptId !== running.attemptId || (live.state !== "issued" && live.state !== "running")) return;
+    endAttemptById(running.attemptId, after?.status === "done" ? "succeeded" : after && after.status === "queued" ? "succeeded" : "failed", `turn ended: ${after?.status ?? "gone"}`);
+  }
+}
+
+async function turnBody(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void> {
   const latestAsk = latestPersonRequest(task);
   const store = db();
   const origin = ctx.origin ?? purpose;
@@ -364,16 +714,20 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
     }
   };
   let delivered = false;
+  /** What this turn actually put in front of the executor, for the answer it is about to produce. */
+  let turnDigest: InputDigest | null = null;
   try {
   if (scansBlocked()) {
     markShutdownAbort(task.id);
     releaseNotes();
     return;
   }
-  const h = selectHarness({ route: task.route!, effort: task.effort, role: serveRole, designated: task.designated, web: task.web });
+  const choice = chooseHarness({ route: task.route!, effort: task.effort, role: serveRole, designated: task.designated, web: task.web }, task);
+  const h = choice.h;
   if (!h) {
     const gap = { route: task.route!, effort: task.effort, role: serveRole as ServeRole, designated: task.designated };
-    const why = noHarnessReason(gap);
+    // The resolver's sentence names what each harness lacked; the policy's names what to install.
+    const why = choice.reason ? `${choice.reason} (${noHarnessReason(gap)})` : noHarnessReason(gap);
     const hint = noHarnessHint(gap) ?? "Install one, or pick another route.";
     if (roundReview) stopPlanDiscussion(task, why);
     else if (ctx.synthesis && discussion) blockDiscussionSynthesis(task, why);
@@ -489,17 +843,23 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
           : ctx.synthesis
           ? SYNTHESIS_ASK
           : ASK[purpose];
+    // What this turn may show of the person's files: the opening of each, plus any page they
+    // named. The same object is what the digest below describes, so the record cannot drift from it.
+    const turnAttachments = promptsForTurn(root.id, latestAsk);
     const bundle = buildBundle({
       task,
       template,
       kind: plan.kind,
+      // The request this turn serves, and the attempt that opened it: the recall rows are tied to
+      // these instead of to a timestamp window. Absent when neither is known.
+      origin: { trace: ctx.attempt?.traceId ?? ctx.traceId ?? currentTrace() ?? ctx.serves, attempt: ctx.attempt?.attemptId },
       ask: verdictCwd === null ? `${ask}\n${TAG_ONLY_VERDICT}` : ask,
       notes: ctx.notes,
       extra: extraForTurn,
       latestRequest: latestAsk,
       lastResult: task.result ?? lastWorkRun(task.id)?.final ?? null,
       remaining: remaining(root),
-      attachments: promptsForTurn(root.id),
+      attachments: turnAttachments,
       browser: browserCapable,
       maxChars: discussion || participant
         ? LIMITS.contextChars + DISCUSSION_RECORD_CHARS
@@ -508,6 +868,47 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
           : undefined,
     });
     const proj = project(bundle, h.manifest);
+    // One line of the prompt is the host's own statement of what is decided; the pages are the ones
+    // this turn chose. Together they are the facts an answer is checked against — never the prompt.
+    // One constructor, shared with the controlled test: the comparison set is what the authorized
+    // read selected before the budget ran, so a decision the cut removed is still compared — while
+    // the projection says it was not delivered.
+    turnDigest = digestFromBundle({
+      rootId: root.id,
+      ask: latestAsk,
+      obtained: bundle.obtained,
+      provided: bundle.provided,
+      pages: turnAttachments.pages.map((page): ProvidedPage => {
+        // The label the model actually reads: the file's number and name, then the page of the
+        // file's own total. Matching that is reading the prompt; matching an internal id would guess.
+        // The label the model reads, section name included: a section excerpt is not the same label as
+        // a single page, and the record has to describe the one that was actually rendered.
+        // Read from the renderer's own record of what it kept, not by searching the prompt for a
+        // label: a label quoted inside a page's text is not the page section being present.
+        const provided = bundle.provided.pages.includes(`${page.id}#p${page.page}`);
+        return {
+          attachment: page.id,
+          fileIndex: page.fileIndex,
+          section: page.section,
+          pageEnd: page.pageEnd,
+          version: page.version,
+          page: page.page,
+          pageCount: page.pageCount,
+          chars: provided ? page.text.length : 0,
+          // The ceiling this page actually had for this turn, not the global one: with two pages the
+          // share is smaller, and a record that says 1800 would overstate what was offered.
+          truncatedTo: page.limit,
+          pageChars: page.pageChars,
+          state: provided ? "provided" : "trimmed",
+        };
+      }),
+      gaps: [
+        ...turnAttachments.pageNotes,
+        // A prompt that carries the file list but no page section is a turn that only saw the names
+        // (the front desk): it must not be recorded as if the page had been shown.
+        ...(!turnAttachments.pages.length && !turnAttachments.pageNotes.length && /attachment-list/.test(proj.prompt) ? ["本轮只提供文件名清单，没有页段"] : []),
+      ],
+    });
     // The run row is written only when the capture succeeds and the task moves to working. Other-
     // wise a scan in progress would be visible as a running run while the task is still resting.
     const run: Run = {
@@ -539,6 +940,8 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
       final: null,
       startedAt: Date.now(),
       endedAt: null,
+      // Bound here, once: from this line the run can only ever act as the attempt that issued it.
+      attemptId: ctx.attempt?.attemptId,
     };
     return { trust, policy, plan, browserTask, browserCapable, template, bundle, proj, run };
   });
@@ -561,6 +964,9 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
       store.putRun(run);
       admission.release();
       store.event(task.id, run.id, { kind: "run", runId: run.id, phase: "end", harness: harnessId, purpose, outcome });
+      // No harness ever ran. The attempt is closed by the turn that issued it, which is what keeps a
+      // stop from being recorded as a second decision: the task's own status (cancelled, interrupted) is
+      // what the next turn reads, and the attempt row stays consistent with it.
       releaseNotes();
       return outcome;
     };
@@ -643,6 +1049,7 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
     admission.release();
   }
   store.event(task.id, run.id, { kind: "run", runId: run.id, phase: "start", harness: harnessId, purpose, promptKind: plan.kind, templateHash: template.hash });
+  if (turnDigest) rememberDigest(run.id, turnDigest);
   store.event(task.id, run.id, { kind: "context", promptKind: plan.kind, chars: (proj.system?.length ?? 0) + proj.prompt.length, stableChars: proj.stableChars, cut: bundle.cut });
   if (purpose === "work" && trust !== "read" && !h.manifest.capabilities.sandbox.length) {
     store.event(task.id, run.id, { kind: "notice", text: `${harnessId} has no sandbox: ${trust} trust is enforced by its tool list and working root only.` });
@@ -742,6 +1149,10 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
       cost: fresh.cost + ex.usage.cost,
     });
     store.event(task.id, run.id, { kind: "run", runId: run.id, phase: "end", harness: harnessId, purpose, outcome });
+    // The attempt is deliberately *not* closed here. One try may be two runs — a worker and the
+    // reviewer that checks it — and closing on the first run refused the second one the authorisation
+    // it was already granted, which is how every reviewed task started reporting "review unavailable".
+    // The turn that issued the attempt closes it, by id, when it returns.
     recordUsageNotice(task.id, run.id, ex, policy.maxCost);
     store.ledger({ taskId: task.id, runId: run.id, action: "run.end", initiator: ctx.initiator, device: null, detail: { outcome, toolCalls: ex.toolCalls, input: ex.usage.input, cacheRead: ex.usage.cacheRead, cost: ex.usage.cost } });
   };
@@ -759,6 +1170,24 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
   const replacedArticle = !!run.brief?.articleRequestId && !articleRequestCurrent(run.brief, after);
   if (interrupted.delete(task.id) || after.status === "cancelled" || replacedArticle) {
     return endRun(after.status === "cancelled" ? "cancelled" : replacedArticle ? "replaced" : "interrupted");
+  }
+  // The permission ended while this ran. Nothing from this run is published — not the result, not its
+  // files, not its finding — and what it actually spent is charged in endRun above. This is checked
+  // after the cancel branch on purpose: a person's cancel is a decision about the work and keeps its
+  // own outcome, while a revocation is the end of an authorisation and is reported as that.
+  if (ex.refused) {
+    const asking = run.attemptId ?? null;
+    endRun(`refused: ${ex.refused}`);
+    store.event(task.id, run.id, { kind: "permit", action: "refused", reason: ex.refused });
+    // A run that was superseded while it was unwinding may not touch the task's state either: the
+    // work belongs to the newer attempt now, and only that attempt's own execution may end it. What
+    // the old run did spend is already charged, and the refusal says why its result was dropped.
+    const live = currentAttempt(task.id);
+    if (asking !== null && live && live.attemptId !== asking) return;
+    // The status change is asked for as the run that was refused, so a newer attempt — if one has
+    // already been authorised — is not closed by an execution that is no longer the current one.
+    settle(task.id, ex.refusedStatus ?? "cancelled", `stopped: ${ex.refused}`, {}, { attemptId: asking });
+    return;
   }
   const browserHandoff = browserEnabled(task) ? browserView().sessions.find((session) => session.taskId === task.id)?.handoff : null;
   if (browserHandoff) {
@@ -819,7 +1248,7 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
   if (!read.verdict && purpose !== "verdict" && !chatPass && !triageEmptyFallback) {
     endRun("no-verdict");
     store.event(task.id, run.id, { kind: "notice", text: `No verdict (${read.note}). Asking once for it.` });
-    return turn(store.task(task.id)!, "verdict", { notes: [], extra: ctx.extra, initiator: "engine", origin, priorFinal: ex.final, baseline, synthesis: ctx.synthesis });
+    return turn(store.task(task.id)!, "verdict", { notes: [], extra: ctx.extra, initiator: "engine", origin, priorFinal: ex.final, baseline, synthesis: ctx.synthesis, attempt: ctx.attempt });
   }
   const verdict: Verdict =
     read.verdict ??
@@ -832,6 +1261,18 @@ async function turn(task: Task, purpose: RunPurpose, ctx: TurnCtx): Promise<void
   store.event(task.id, run.id, { kind: "verdict", decision: verdict.decision, reason: verdict.reason, source: read.source });
   if (read.source !== "file") store.ledger({ taskId: task.id, runId: run.id, action: "verdict.fallback", initiator: "engine", device: null, detail: { source: read.source, note: chatPass ? "chat reply delivered without a verdict tag" : (read.note ?? null) } });
   const text = stripVerdict((purpose === "verdict" && ctx.priorFinal ? ctx.priorFinal : ex.final) ?? "");
+  // Observe before delivery and change nothing: the answer below is the same string either way.
+  observeCandidate({
+    taskId: task.id,
+    runId: run.id,
+    // The request this turn served: the attempt's own trace, the batch's, then the ambient one. The
+    // same expression the recall rows use, so the two can be joined without guessing.
+    traceId: ctx.attempt?.traceId ?? ctx.traceId ?? currentTrace(),
+    answer: text,
+    // A verdict turn that restates the previous answer delivers text this run did not write, so the
+    // comparison would be against the wrong input.
+    attribution: purpose === "verdict" && ctx.priorFinal ? "prior-run" : "this-run",
+  });
   await gate(store.task(task.id)!, run, verdict, origin, baseline, text, ctx.synthesis === true);
   } finally {
     // Any early return or exception before the run transitioned leaves the read notes deliverable.
@@ -847,7 +1288,10 @@ async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseli
   if (origin === "chair") {
     if (task.meta[DISCUSSION_ROUND_REVIEW]) return concludeDiscussionRound(task, run, v);
     if (v.decision === "pass" && v.plan) {
-      const bad = createChildren(task, v.plan, v.cast);
+      // The chair run that produced this plan names the request it was asked by. A run without an
+      // attempt is not possible here (the turn opened one); the fallback keeps legacy rows working.
+      const requestTrace = (run.attemptId ? attemptById(run.attemptId)?.traceId : null) ?? currentTrace();
+      const bad = createChildren(task, v.plan, v.cast, requestTrace);
       if (bad) {
         const why = `the chair's plan was invalid: ${bad}`;
         store.event(task.id, run.id, { kind: "notice", text: why });
@@ -919,7 +1363,7 @@ async function gate(task: Task, run: Run, v: Verdict, origin: RunPurpose, baseli
       }
       if (store.notes(task.id, "queued").some((n) => n.mode !== "fold")) {
         store.transition(task.id, OPEN, "queued", { result: final }, "new messages arrived during the run");
-        store.enqueue(task.id, "note", {});
+        enqueueQueuedNotes(task.id);
         kick();
         return;
       }
@@ -1149,10 +1593,13 @@ export function dispatchTriagePlan(
       source: "engine",
     });
   }
+  // The front desk's request is the one this worker answers. It cannot be the event's trace — that
+  // request is already consumed by the triage attempt — so it rides in the payload for labelling.
+  const dispatchedFrom = opts.runId ? (attemptById(store.run(opts.runId)?.attemptId ?? "")?.traceId ?? null) : null;
   store.enqueue(
     task.id,
     "start",
-    { initiator: "person", ...(extraCtx.length ? { context: extraCtx } : {}) },
+    { initiator: "person", ...(dispatchedFrom ? { recallOrigin: dispatchedFrom } : {}), ...(extraCtx.length ? { context: extraCtx } : {}) },
     `triage-dispatch:${task.id}:${opts.runId ?? Date.now()}`,
   );
   kick();
@@ -1208,7 +1655,9 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
       candidates: candidates.map((candidate) => candidate.id),
       plan: resolveDispatchPlan(task, { ...decision, route: decision.route === "operate" ? "explore" : decision.route }, latestAsk),
     });
-    store.transition(task.id, OPEN, "waiting_input", { meta: { ...task.meta, triageMode: "locate", triageLocating: "1", pendingTriagePlan: pending, ...(memoryNotice ? { memoryNotice } : {}) } }, "waiting for you to choose the conversation");
+    // Same rule for "which conversation does this continue?": the question is the triage's answer,
+      // and a conversation nobody can open is a question nobody can answer.
+      store.transition(task.id, OPEN, "waiting_input", { meta: { ...task.meta, triageMode: "locate", triageLocating: "1", triageDone: "1", pendingTriagePlan: pending, ...(memoryNotice ? { memoryNotice } : {}) } }, "waiting for you to choose the conversation");
     const zh = task.meta.language === "zh" || /\p{Script=Han}/u.test(latestAsk);
     openCard({
       taskId: task.id,
@@ -1365,7 +1814,7 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
       if (memoryNotice) hostSay(memoryNotice, task.id, "status");
       if (store.notes(task.id, "queued").some((n) => n.mode !== "fold")) {
         store.transition(task.id, OPEN, "queued", { result: reply, meta: { ...task.meta, triageDone: "1", triageMode: "reply" } }, "new messages arrived during triage");
-        store.enqueue(task.id, "note", {});
+        enqueueQueuedNotes(task.id);
         kick();
         return;
       }
@@ -1399,7 +1848,10 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
           OPEN,
           "waiting_input",
           {
-            meta: { ...task.meta, triageMode: "confirm", pendingTriagePlan: pending },
+            // A gate is a finished triage that is waiting for the person. Leaving `triageDone` unset
+            // made the client treat the conversation as still being sorted: it hid it from every list and
+            // refused to open it, so the card asking for approval could only be answered from the CLI.
+            meta: { ...task.meta, triageMode: "confirm", triageDone: "1", pendingTriagePlan: pending },
           },
           "awaiting your confirmation",
         );
@@ -1496,9 +1948,47 @@ async function handleTriageGate(task: Task, run: Run, v: Verdict, origin: RunPur
   }
 }
 
-/** Verification, then done. Deterministic checks, then a review on another harness, then the person. */
-export async function finish(task: Task, run: Run | null, result: string, artifactDelivered = false): Promise<void> {
+/**
+ * Verification, then done. Deterministic checks, then a review on another harness, then the person.
+ *
+ * The review is part of the try that produced the result, so it runs under that try's authorisation.
+ * When the result arrived with a run, the run's own attempt is used; when verification is resumed after
+ * a restart there is no run left to ask, so the scheduler issues one here — this function *is* the
+ * scheduler's tail, and the reviewer it starts still has to name the attempt it is running as.
+ */
+export async function finish(
+  task: Task,
+  run: Run | null,
+  result: string,
+  artifactDelivered = false,
+  attemptId: string | null = run?.attemptId ?? null,
+): Promise<void> {
   const store = db();
+  // The identity gate, before anything at all is written. Verification is the last place a result can
+  // be published, and the review found it accepting work from an attempt that had already been
+  // replaced, revoked or never had the capability. `finish` does not mint an attempt: a request to
+  // verify without one is refused, not authorised.
+  const refuse = (why: string): void => {
+    store.event(task.id, run?.id ?? null, { kind: "permit", action: "refused", ...(attemptId ? { attemptId } : {}), reason: why });
+  };
+  // A refusal parks the task only when nothing else holds a permission for it: a newer attempt owns the
+  // task and will report for itself, and parking it here would take work away from the execution that
+  // is entitled to it. When nothing is live the task goes to `blocked` — one terminal notice to its
+  // parent and a state a person can act on, instead of a `verifying` row that will never speak again.
+  const park = (why: string): void => {
+    const live = currentAttempt(task.id);
+    if (live && (live.state === "issued" || live.state === "running")) return;
+    settle(task.id, "blocked", `verification was refused: ${why}`);
+  };
+  if (!attemptId) {
+    refuse("verification was asked for without an attempt to submit under");
+    return park("no attempt");
+  }
+  const entry = stillAuthorised(task.id, attemptId);
+  if (entry) {
+    refuse(entry);
+    return park(entry);
+  }
   if (!articleRequestCurrent(run?.brief, store.task(task.id) ?? task)) return;
   const capabilityUnavailable = (): void => {
     const current = store.task(task.id) ?? task;
@@ -1525,11 +2015,16 @@ export async function finish(task: Task, run: Run | null, result: string, artifa
       return reworkOrEscalate(task, [{ id: "discussion-trace", detail }], result);
     }
   }
-  if (!store.transition(task.id, OPEN, "verifying", { result })) return;
+  // The candidate is kept apart from the accepted result. Until a check passes and the attempt that
+  // produced it is still the one that may run, it is not the task's answer: the review's probe read it
+  // out of `Task.result` while it was still only a proposal.
+  const before = store.task(task.id) ?? task;
+  const pendingMeta = { ...before.meta, pendingResult: result, pendingAttempt: attemptId, pendingSince: String(Date.now()) };
+  if (!store.transition(task.id, OPEN, "verifying", { meta: pendingMeta })) return;
   const current = store.task(task.id)!;
   // The verdict belongs to the brief this run was given. A contract edited after the run started
   // must not retroactively judge work the worker never saw; the next turn uses the new contract.
-  const pinned: Task = run?.brief ? { ...current, contract: run.brief.contract } : current;
+  const pinned: Task = { ...current, result, ...(run?.brief ? { contract: run.brief.contract } : {}) };
   if (run?.brief && briefChanged(run.brief, current)) {
     store.event(current.id, run.id, { kind: "notice", text: "The contract changed after this run started; this verdict uses the brief the run was given. The next turn uses the current contract." });
   }
@@ -1543,9 +2038,18 @@ export async function finish(task: Task, run: Run | null, result: string, artifa
         },
       }
     : pinned;
-  const { outcomes, human, artifacts } = await verify(reviewTask, (check) => (check.kind === "support" ? supportReview(reviewTask, check, result) : review(reviewTask, check, result)));
+  const { outcomes, human, artifacts } = await verify(reviewTask, (check) => (check.kind === "support" ? supportReview(reviewTask, check, result, undefined, attemptId) : review(reviewTask, check, result, attemptId)));
   const now = store.task(task.id)!;
   if (now.status === "cancelled") return;
+  // Verification awaits — a reviewer can take minutes — and the attempt that started it can be replaced
+  // or revoked in that window. Nothing below this line may run for an execution that is no longer the
+  // one that may act: no check rows that read as a pass, no artifact receipts, no memory, no result.
+  const late = stillAuthorised(task.id, attemptId);
+  if (late) {
+    refuse(late);
+    clearPending(task.id, attemptId);
+    return park(late);
+  }
   for (const o of outcomes) recordCheck(pinned, run, o.check.id, o.check.kind, o.ok, o.detail, o.receipt);
   if (artifacts.length) {
     // The receipt is the direct observation: path, size and SHA-256. It does not replace a check
@@ -1612,9 +2116,16 @@ export async function finish(task: Task, run: Run | null, result: string, artifa
       for (const check of delivery.checks) recordCheck(pinned, run, check.id, check.kind ?? "capability", check.ok, check.detail);
       if (failed.length) return reworkOrEscalate({ ...now, contract: pinned.contract }, failed.map((check) => ({ id: check.id, detail: check.detail })), result);
       const final = delivery.result;
+      // Re-checked once more, at the write itself: `settle` checks again inside its transaction, so a
+      // permission lost during delivery cannot publish this result either.
+      const drifted = stillAuthorised(task.id, attemptId);
+      if (drifted) {
+        refuse(drifted);
+        return park(drifted);
+      }
       scoreLast(now, true);
       if (suggestions.length) stageMemory(now, suggestions, now.id, "plugin");
-      settle(task.id, "done", undefined, { result: final });
+      settle(task.id, "done", undefined, { result: final, meta: withoutPending(store.task(task.id)!.meta, attemptId) }, { attemptId, actor: "executor" });
       commitStagedMemory(task.id, { device: "engine", scope: "full" });
       return;
     } catch (err) {
@@ -1623,7 +2134,13 @@ export async function finish(task: Task, run: Run | null, result: string, artifa
     }
   }
   scoreLast(now, true);
-  settle(task.id, "done", outcomes.length ? `${outcomes.length} check(s) passed` : undefined, { result });
+  settle(
+    task.id,
+    "done",
+    outcomes.length ? `${outcomes.length} check(s) passed` : undefined,
+    { result, meta: withoutPending(store.task(task.id)!.meta, attemptId) },
+    { attemptId, actor: "executor" },
+  );
 }
 
 function recordCheck(
@@ -1734,7 +2251,9 @@ function blockOnReview(task: Task, why: string): void {
       { id: "close", label: "Close it" },
     ],
     allowText: true,
-    data: { retryCheckpoint: "verify", ...(strict ? { retryPlanReview: "1" } : {}) },
+    // The card is about the candidate on screen. Pin it here, so the answer is a decision about *this*
+    // piece of work even if a newer attempt stages its own before the answer is processed.
+    data: { retryCheckpoint: "verify", ...(strict ? { retryPlanReview: "1" } : {}), ...(candidateToken(candidateOf(task.meta)) ? { retryCandidate: candidateToken(candidateOf(task.meta))! } : {}) },
   });
 }
 
@@ -1922,6 +2441,7 @@ async function startVerifyRun(
   checkId: string,
   ask: string,
   extra: { name: string; text: string; source?: string; chars?: number }[],
+  attemptId: string | null,
   preset?: Installed,
 ): Promise<VerifyAttempt> {
   const store = db();
@@ -1929,6 +2449,7 @@ async function startVerifyRun(
   if ((latest ?? current).status === "cancelled") {
     return { ran: false, blocked: false, detail: "the task was cancelled; the review did not start" };
   }
+
   const worker = current.harness;
   const h = preset ?? reviewerFor(current);
   if (!h) {
@@ -1949,6 +2470,13 @@ async function startVerifyRun(
         ? `${admission.detail} The work is not failed, but the check cannot run.`
         : "no budget left for the review; the work is not failed, but the check cannot run";
     return { ran: false, blocked: true, detail };
+  }
+  // A reviewer runs under the authorisation of the try it is checking, never its own. A review started
+  // with no attempt to its name would be a second permission minted by the code whose work is being
+  // checked — and the checks that would refuse it for a different reason have already answered above,
+  // so "no authorisation" is never reported in place of "no reviewer" or "no budget".
+  if (!attemptId) {
+    return { ran: false, blocked: true, detail: "no authorisation is open for this review" };
   }
   const needsWorkspaceTools = current.route === "build" || current.contract.artifacts.length > 0;
   const verdictCwd = store.hasReaderLease(current.id) || parallelPlanReader(current) ? null : current.cwd;
@@ -1999,6 +2527,7 @@ async function startVerifyRun(
       final: null,
       startedAt: Date.now(),
       endedAt: null,
+      attemptId,
     });
     admission.retain(run.id);
     return { policy, template, proj, session, run };
@@ -2075,7 +2604,7 @@ async function startVerifyRun(
 }
 
 /** The independent review: another harness when one is installed, read trust, a fresh session. */
-export async function review(task: Task, check: Extract<Check, { kind: "judge" }>, result: string): Promise<{ ok: boolean; detail: string; blocked?: boolean }> {
+export async function review(task: Task, check: Extract<Check, { kind: "judge" }>, result: string, attemptId: string | null = null): Promise<{ ok: boolean; detail: string; blocked?: boolean }> {
   const store = db();
   const current = store.task(task.id) ?? task;
   const worker = current.harness;
@@ -2102,7 +2631,7 @@ export async function review(task: Task, check: Extract<Check, { kind: "judge" }
   // failure of the work, and sending the worker back cannot fix a review that never happened.
   let last = "";
   for (let attemptNo = 1; attemptNo <= 2; attemptNo++) {
-    const attempt = await startVerifyRun(current, check.id, ASK.verify, extras);
+    const attempt = await startVerifyRun(current, check.id, ASK.verify, extras, attemptId);
     if (!attempt.ran) {
       if (attempt.timedOut) {
         const who = attempt.harness ?? "reviewer";
@@ -2141,7 +2670,13 @@ export async function review(task: Task, check: Extract<Check, { kind: "judge" }
  * labels, then score in the daemon. A missing reviewer blocks; a missing or malformed block fails
  * closed. The result is model judgement, not proof, and no page body is persisted.
  */
-export async function supportReview(task: Task, check: SupportCheck, result: string, fetcher: PageFetcher = fetchPage): Promise<SupportOutcome> {
+export async function supportReview(
+  task: Task,
+  check: SupportCheck,
+  result: string,
+  fetcher: PageFetcher = fetchPage,
+  attemptId: string | null = null,
+): Promise<SupportOutcome> {
   const store = db();
   const current = store.task(task.id) ?? task;
   const prepared = await prepareSupport(current.result ?? result, current.id, check, fetcher);
@@ -2151,7 +2686,7 @@ export async function supportReview(task: Task, check: SupportCheck, result: str
   if (!h) {
     return { ok: false, blocked: true, detail: reviewerUnavailable(current, check.id) };
   }
-  const attempt = await startVerifyRun(current, check.id, supportPrompt(packet), [], h);
+  const attempt = await startVerifyRun(current, check.id, supportPrompt(packet), [], attemptId, h);
   if (!attempt.ran) return { ok: false, blocked: attempt.blocked, detail: attempt.detail };
   const ran = attempt.value;
   const parsed = parseSupportReview(ran.final, packet);

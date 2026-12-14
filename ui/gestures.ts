@@ -49,6 +49,16 @@ export function initGestures(host: GestureHost): void {
   indicator.setAttribute("aria-hidden", "true");
   document.body.append(indicator);
   const pullText = (busy: boolean) => document.documentElement.lang.toLowerCase().startsWith("zh") ? (busy ? "正在刷新…" : "松开刷新") : busy ? "Refreshing…" : "Release to refresh";
+  /**
+   * Takes the pill away.
+   *
+   * The pill is shown by its own text — an empty one is display:none — so every path that ends a pull
+   * has to clear the text, or the last thing it said stays pinned over the header until a reload.
+   */
+  const hideIndicator = (): void => {
+    indicator.textContent = "";
+    indicator.style.transform = "";
+  };
 
   const clearInline = (): void => {
     host.sidebar.style.transition = "";
@@ -59,7 +69,7 @@ export function initGestures(host: GestureHost): void {
     host.detail.style.transform = "";
     host.decisionPanel.style.transition = "";
     host.decisionPanel.style.transform = "";
-    indicator.style.transform = "";
+    hideIndicator();
   };
 
   const begin = (event: TouchEvent): void => {
@@ -168,15 +178,17 @@ export function initGestures(host: GestureHost): void {
       if (progress > COMMIT || velocity > 0.45) host.closeDecisionDetail();
     } else if (mode === "pull") {
       const distance = Math.min(96, Math.max(0, (lastY - startY) * 0.55));
-      indicator.style.transform = "";
       if (distance > 48 && !refreshing) {
         refreshing = true;
         indicator.textContent = pullText(true);
         indicator.style.transform = "translate(-50%, 0)";
         void host.refresh().catch(() => {}).finally(() => {
           refreshing = false;
-          indicator.style.transform = "";
+          hideIndicator();
         });
+      } else if (!refreshing) {
+        // Released short of the threshold: the finger let go, so the invitation to release goes too.
+        hideIndicator();
       }
     }
     mode = "none";

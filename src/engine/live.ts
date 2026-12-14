@@ -45,6 +45,22 @@ export function killRun(taskId: string): boolean {
   return true;
 }
 
+/**
+ * Stops the process without calling it an interruption.
+ *
+ * A revocation and a person's cancel both end a run, and they are not the same fact: the first is the
+ * end of an authorisation and is reported as such, the second is a decision about the work. Marking a
+ * revocation as interrupted would let the cancel branch claim it and lose the reason.
+ */
+export function stopRun(taskId: string): boolean {
+  const handle = live.get(taskId);
+  const scan = scans.get(taskId);
+  if (!handle && !scan) return false;
+  handle?.kill();
+  scan?.();
+  return true;
+}
+
 /** Forget a deliberately stopped run so the next task lifetime does not inherit its interruption. */
 export function clearInterrupted(taskId: string): void {
   interrupted.delete(taskId);

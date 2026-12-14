@@ -8,7 +8,7 @@ import { articleEvidenceContext, articleUnderstandingContract, recordFromSource 
 import { ARTICLE_LIMITS, emptyArticleRecord, makeArticleEvidence, mergeArticleEvidence, storeArticleContent } from "./article-store";
 import { parseArticleContent } from "./article-parser";
 import { recoverArticlePaper, needsArticleRecovery } from "./article-recovery";
-import { isGenericArticleTitle } from "./wechat-identity";
+import { canonicalWechatArticleUrl, isGenericArticleTitle } from "./wechat-identity";
 import { saveSource, updateArticleSource } from "./library";
 import type { LookupDeps } from "./lookup";
 import { paperInbox } from "./papers";
@@ -175,12 +175,51 @@ async function readPdf(url: string, title: string | null = null, known: ArticleR
 
 const ARTICLE_LIMITS_EXCERPT = 2400;
 
+/**
+ * The identity a WeChat article page is served to.
+ *
+ * `mp.weixin.qq.com` answers a non-browser user agent with 环境异常 — a verification wall with no
+ * article in it — and the identical request with a browser user agent with the whole page. The
+ * article is public and the request is the person's own forward, so this fetch says it is the browser
+ * the page is written for. `wechat-article.ts` reads the same host the same way.
+ */
+export const WECHAT_PAGE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
+/** A wall dressed as a page: WeChat's verification prompt, a rate limit, or a withdrawn article. */
+const PAGE_WALL = /^(?:环境异常|当前环境异常|参数错误|访问过于频繁|该内容已被发布者删除|此内容因违规无法查看)/u;
+
+/**
+ * The link to read a WeChat article from, when it is not the one on file.
+ *
+ * `mp.weixin.qq.com` serves an article only to the signed share link that carried it: take away
+ * `chksm` and the rest of the share parameters — which is exactly what the canonical identity the
+ * library dedupes on does — and the same article answers with a captcha redirect, in a browser and out
+ * of one alike. So the read goes back to the URL the person sent. The article stays filed under the
+ * canonical URL, and the evidence it produces is stamped with that one.
+ */
+function signedWechatUrl(task: Task, source: SavedSource): string | null {
+  const sent = task.meta.articleUrl?.trim();
+  const stored = source.articleUrl ?? source.url;
+  if (!sent || sent === stored || !isWechatArticleUrl(sent) || !isWechatArticleUrl(stored)) return null;
+  const a = canonicalWechatArticleUrl(sent);
+  const b = canonicalWechatArticleUrl(stored);
+  // Only when both name the same article: a reading task steered to a new link files that link's own
+  // source, and mixing the two would read one article into another's record.
+  return a && b && a === b ? sent : null;
+}
+
 async function readHtml(source: SavedSource, deps: ArticlePreparationDeps = {}): Promise<FetchedArticle> {
-  const page = await (deps.page ?? fetchPage)(source.url, { maxBytes: 2_000_000 });
+  const wechat = isWechatArticleUrl(source.url);
+  const page = await (deps.page ?? fetchPage)(source.url, { maxBytes: 2_000_000, ...(wechat ? { userAgent: WECHAT_PAGE_UA } : {}) });
   if (!page.html) throw new Error(page.error ?? "the page had no readable HTML content");
   const finalUrl = page.finalUrl ?? source.url;
   const parsed = parseArticleContent(page.html, finalUrl);
   if (!parsed.record.evidence.length) throw new Error("the page had no extractable article text");
+  // A 200 that is not the article. The wall has text, and text is what the parser extracts, so it has
+  // to be refused here — saving it would file a verification notice as the article body.
+  const head = (parsed.record.evidence[0]?.text ?? "").trim();
+  const walled = PAGE_WALL.test(head) || (wechat && !parsed.record.metadata.title && parsed.record.content.textChars < 300);
+  if (walled) throw new Error("the page answered with a verification notice instead of the article");
   if (!parsed.record.metadata.title) parsed.record.metadata.title = page.title ?? source.title;
   if (parsed.record.paper) parsed.record.paper.url = finalUrl;
   return { ...parsed, html: page.html, finalUrl };
@@ -348,23 +387,42 @@ export async function prepareArticleReading(task: Task, deps: ArticlePreparation
   if (!source.articleEvidence?.length) {
     let record: ArticleRecord;
     let failure: string | null = null;
+    const isPdf = /\.pdf(?:$|[?#])/i.test(source.url);
+    const signedUrl = isPdf ? null : signedWechatUrl(task, source);
+    const readSource = signedUrl ? { ...source, url: signedUrl, articleUrl: signedUrl } : source;
     try {
-      const wechat = isWechatArticleUrl(source.articleUrl ?? source.url);
-      if (wechat) record = await (deps.browser ?? readWithBrowser)(task, source);
-      else if (!/\.pdf(?:$|[?#])/i.test(source.url)) {
-        fetched = await readHtml(source, deps);
+      // Every HTML page is read directly first, a WeChat article included: the page the intake just
+      // took this article's title from was read that way a moment ago, and a headless browser is
+      // exactly what WeChat meets with a captcha. The browser below stays the fallback for a body that
+      // only appears after scripts run.
+      if (!isPdf) {
+        fetched = await readHtml(readSource, deps);
         record = fetched.record;
-      }
-      else {
+      } else {
         record = await (deps.pdf ?? readPdf)(source.url, source.title, recordFromSource(source).paper);
       }
     } catch (err) {
       failure = (err as Error).message;
-      if (/\.pdf(?:$|[?#])/i.test(source.url)) throw err;
+      if (isPdf) throw err;
       if (!active()) throw new Error("the article request was replaced before preparation finished");
-      record = await (deps.browser ?? readWithBrowser)(task, source);
+      try {
+        record = await (deps.browser ?? readWithBrowser)(task, readSource);
+      } catch (browserErr) {
+        // Two reads failed for two different reasons and the person is the one who sent the link: say
+        // both, in their language, and leave them a way forward instead of an internal sentence.
+        const browser = (browserErr as Error).message;
+        throw new Error(request.language === "zh"
+          ? `没能读到这篇文章的正文。直接抓取失败：${failure}；浏览器兜底也失败：${browser}。可以把正文粘贴过来，或稍后重试。`
+          : `The article body could not be read. The direct fetch failed: ${failure}; the browser fallback failed too: ${browser}. Paste the text in, or try again later.`);
+      }
     }
     if (!active()) throw new Error("the article request was replaced before preparation finished");
+    // The signed link was fetched; the article is filed under its canonical URL, so its own evidence has
+    // to name that one or it will later be mistaken for evidence from a linked paper.
+    if (signedUrl) {
+      const filedUnder = source.url;
+      record = { ...record, evidence: record.evidence.map((item) => ({ ...item, sourceUrl: filedUnder })) };
+    }
     if (isWechatArticleUrl(source.articleUrl ?? source.url) && (record.paper?.url || record.paper?.doi || record.paper?.arxiv)) {
       const linked = await readLinkedPaper(record, deps);
       if (linked.record) {

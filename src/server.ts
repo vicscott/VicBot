@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import index from "../ui/index.html";
 import { allowedHosts, authenticate, createPairCode, redeemPairCode, revokeDevice } from "./auth";
 import { pairingOffer } from "./pairing";
-import { ATTACHMENTS, AttachmentError, blobPath, previewAttachments, removeAttachment, searchAttachments, startupAttachments, taskAttachments, unclaimedView, uploadAttachment } from "./attachments";
+import { ATTACHMENTS, AttachmentError, attachmentPage, blobPath, indexRefs, previewAttachments, removeAttachment, searchAttachments, startupAttachments, taskAttachments, unclaimedView, uploadAttachment } from "./attachments";
 import { SearchError, searchView, threadContext, threadPage } from "./search";
 import { logTail, systemView, SystemLogError } from "./system";
 import { browserView, closeBrowsers, grantFor, runBrowserAction, setTaskBrowser, BrowserError } from "./browser";
@@ -20,12 +20,18 @@ import { RELAY_HEADER, relayConfig, startRelay } from "./daemon/relay";
 import { directConnectionInfo, loginDirect, setDirectLogin } from "./direct-login";
 import { installLifecycle, restartDaemon, shutdown, shutdownSignal, stopping } from "./daemon/lifecycle";
 import { analyzeFrame, conversationOf } from "./engine/frame";
+import { applyOutboundProxy } from "./outbound";
+import { markPainted, markVisible, messageDigest, traceById, traceView } from "./trace";
 import { conversationName } from "./conversation-name";
 import { controlMemory, correctMemory, memoryRevisions, reviewMemoryCandidate } from "./memory-commit";
 import { openCard, withQuote } from "./engine/host";
 import { citationsFor } from "./citations";
 import { addDecision, decideManual, decisionsView, dismissManual, moveDecision, setDecisionImportant } from "./engine/decisions";
 import { annotateSaved, checkSource, exportLibrary, libraryView, removeSource, saveSource, updateSource } from "./library";
+import { answerProposal, backfillKeywordOffers, kgDetail, kgList, kgRebuild, kgUpdate } from "./kg";
+import { drainWikiQueue } from "./wiki";
+import { sweepOrphans } from "./bots/ephemeral";
+import { sweepAttempts } from "./engine/attempt";
 import { lookupPapers, parseLookupQuery } from "./lookup";
 import { wechatInbox } from "./wechat-intake";
 import { articleDetail, understandArticle } from "./article-view";
@@ -46,7 +52,7 @@ import { canAutoResumePaused } from "./engine/pause";
 import { logEvent } from "./log";
 import { markRoute, openApiDocument } from "./openapi";
 import { pwaRoutes } from "./pwa";
-import { answerCard, assignRoute, cancel, editContract, grantTrust, intake, reframe, resolveQuote, setSnapshot, terminate, withdraw, type Actor, type IntakeOptions } from "./engine/tasks";
+import { answerCard, assignRoute, cancel, editContract, grantTrust, intake, reframe, repairParkedTriage, resolveQuote, setSnapshot, terminate, withdraw, type Actor, type IntakeOptions } from "./engine/tasks";
 import { snapshotDetail, SnapshotError } from "./engine/snapshot";
 import { previewRestore, RestoreBusyError } from "./engine/restore";
 import { team } from "./engine/team";
@@ -56,10 +62,28 @@ import { harnesses, loadHarnesses, reloadHarnesses } from "./harness/registry";
 import { route as decide } from "./router";
 import { db } from "./store";
 import { replayThenFollow, trackStream } from "./streams";
-import { startTelegram } from "./telegram";
+import { restartTelegram, startTelegram, stopTelegram } from "./telegram";
 import { telegramReady } from "./telegram-config";
+import { disconnectTelegramChat, connectTelegramBot, startTelegramBind, telegramInstalled, telegramViewWithBot, setTelegramInstalled, setTelegramRestart } from "./telegram-plugin";
+import {
+  bindFeishuByCode,
+  feishuInstalled,
+  feishuPlugin,
+  feishuView,
+  handleFeishuMessage,
+  handleFeishuOauth,
+  readFeishuEvent,
+  saveFeishuApp,
+  saveFeishuPublicUrl,
+  setFeishuInstalled,
+  startFeishuScan,
+  unbindFeishuUser,
+  FeishuError,
+} from "./feishu";
+import { disconnectX, handleXCallback, saveXClient, saveXPublicUrl, setXInstalled, startXScan, xInstalled, xPost, xTimeline, xView, XError } from "./x";
+import { pollScanLink, cancelScanLink } from "./link-session";
 import { seedTemplates } from "./templates";
-import { usageView } from "./usage";
+import { usageRequests, usageView } from "./usage";
 import { EFFORTS, ROUTES, TRUSTS, type BusMessage, type Effort, type Route, type Scope, type Trust } from "./types";
 import { runKeeper } from "./wake/keeper";
 import { deferWake } from "./wake/kick";
@@ -69,10 +93,14 @@ import { harnessSettings, setDisabled, setHarnessPreference, setHarnessRolePrefe
 import type { ServeRole } from "./harness/types";
 import { submitFeedback } from "./feedback";
 import { applyUpdate, blockedReason, checkForUpdate, lastUpdateStatus, offerUpdate, scheduleStartupUpdateCheck, setRestart, updateCheckEnabled } from "./update";
+import { cancelInstall, installRunning, installState, startInstall, updateHostView } from "./update-install";
 import { buildTelemetryReport, setTelemetry, shouldAskTelemetry, telemetryStatus } from "./telemetry";
 import { refreshHarnesses, startHarnessWatch, stopHarnessWatch } from "./harness/watch";
 import { createWatch, listWatches, pauseWatch, removeWatch, resumeWatch, setWatchDelivery, watchSourceMemory } from "./watch";
 import { busy, settleOrphans, startWorker } from "./wake/worker";
+
+/** One delivery id, one message. Said the same way wherever it is found. */
+const DELIVERY_CONFLICT = "this delivery id was already used for a different message; nothing was executed";
 
 class HttpError extends Error {
   constructor(
@@ -106,6 +134,26 @@ function extraAllowedOrigins(): Set<string> {
 export function isAllowedCrossOrigin(origin: string | null): boolean {
   if (!origin) return false;
   return NATIVE_ORIGINS.has(origin) || extraAllowedOrigins().has(origin);
+}
+
+const escapeHtml = (text: string): string =>
+  text.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char] ?? char);
+
+/**
+ * The page a phone lands on after approving an OAuth scan.
+ *
+ * It is deliberately plain and self-contained: a redirect page is shown in whatever browser opened
+ * the consent screen, often a map or messenger webview with no session, and it must not load a
+ * script or a font to say one sentence.
+ */
+function oauthPage(plugin: string, ok: boolean, detail: string): Response {
+  const title = ok ? `${plugin} connected` : `${plugin} was not connected`;
+  const body = `<!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>${escapeHtml(title)}</title><style>
+:root{color-scheme:light dark}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;background:#f6f5f2;color:#1d1d1f}
+main{max-width:34rem}h1{font-size:1.25rem;margin:0 0 .5rem}p{margin:0;color:#4a4a4f}mark{background:#fde7a8}
+@media (prefers-color-scheme:dark){body{background:#131315;color:#f2f2f4}p{color:#a9a9b0}}
+</style></head><body><main><h1>${escapeHtml(title)}</h1><p>${escapeHtml(detail)}</p></main></body></html>`;
+  return new Response(body, { status: ok ? 200 : 400, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
 }
 
 function withCors(req: Request, res: Response): Response {
@@ -168,7 +216,7 @@ function api(fn: Handler, opts: { scope?: Scope; open?: boolean } = {}) {
       return withCors(req, result instanceof Response ? result : Response.json(result));
     } catch (err) {
       const status =
-        err instanceof HttpError || err instanceof AttachmentError || err instanceof SearchError || err instanceof SystemLogError || err instanceof TranscriptionError || err instanceof LibraryImportError
+        err instanceof HttpError || err instanceof AttachmentError || err instanceof SearchError || err instanceof SystemLogError || err instanceof TranscriptionError || err instanceof LibraryImportError || err instanceof FeishuError || err instanceof XError
           ? err.status
           : 400;
       return withCors(req, Response.json({ error: (err as Error).message }, { status }));
@@ -183,6 +231,29 @@ async function body(req: Request): Promise<Record<string, unknown>> {
   const parsed: unknown = await req.json();
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("expected a JSON object");
   return parsed as Record<string, unknown>;
+}
+
+/**
+ * A body that a client may legitimately omit.
+ *
+ * The two client reports are POSTs with no content, a JSON object, or a JSON object plus a measurement.
+ * None of those is an error, and a report must never fail a send because of its envelope.
+ */
+async function optionalBody(req: Request): Promise<Record<string, unknown> | null> {
+  const type = req.headers.get("content-type") ?? "";
+  if (!type.includes("application/json")) return null;
+  try {
+    const parsed: unknown = await req.json();
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The client's own millisecond measurement, when it sent one. A number, or nothing at all. */
+function clientMsOf(body: Record<string, unknown> | null): number | null {
+  const value = body?.clientMs;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 3_600_000 ? Math.round(value * 100) / 100 : null;
 }
 
 function str(v: unknown, field: string): string {
@@ -404,6 +475,9 @@ function meta(actor: Actor) {
       alarms: alarmsInstalled(),
       mail: mailboxInstalled(),
       libraryImport: libraryImportInstalled(),
+      telegram: telegramInstalled(),
+      feishu: feishuInstalled(),
+      x: xInstalled(),
     },
     telegram: telegramReady(),
     wechat: wechatInstalled && wechatConfigured(),
@@ -459,7 +533,10 @@ function taskDetail(id: string) {
  */
 export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
   const id = typeof b.id === "string" && b.id ? `${actor.device}:${b.id.slice(0, 80)}` : null;
-  if (id) {
+  // A message is looked up by its delivery id *and* by what it was. Every other event type is what its
+  // id says it is; a say is only the same say if the text and the options that change the work match,
+  // and that digest is computed inside the case, where those options exist.
+  if (id && b.type !== "say") {
     const prior = db().idempotent(id);
     if (prior !== undefined) return prior;
   }
@@ -484,10 +561,25 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
         mode: b.mode === "unattended" ? "unattended" : "interactive",
         interrupt: b.interrupt === true,
         attachments: attachmentIdsOf(b.attachments),
+        // The client's own id for this message. It is the trace identity and the dedupe key: the HTTP
+        // idempotency id when the client sends one, otherwise a value the client minted for the message.
+        clientMsgId: typeof b.clientMsgId === "string" && b.clientMsgId ? b.clientMsgId : id ?? undefined,
         browser: b.browser === true,
         browserMode: b.browserMode === "headful" ? "headful" : b.browserMode === "headless" ? "headless" : undefined,
         snapshot: typeof b.snapshot === "boolean" ? b.snapshot : undefined,
       };
+      // One name, one request: the delivery id says which delivery this is, and the digest says which
+      // message. A client that reused the id for different text, or for the same text with snapshot
+      // turned on, meets a conflict instead of the first message's stored answer.
+      const digest = messageDigest(text, options);
+      if (id) {
+        // A delivery id is a name for one message. Reused for different words or for an option that changes
+        // the work, it is a conflict — not a replay, and not a new task under a new client id, which is what
+        // falling through to `intake` used to do before `remember` replaced the first message's record.
+        const seen = db().delivery(id, digest);
+        if (seen.state === "replay") return seen.response;
+        if (seen.state === "conflict") throw new HttpError(409, DELIVERY_CONFLICT);
+      }
       if (id && b.interrupt !== true) {
         result = deferBus(() =>
           deferWake(() =>
@@ -496,10 +588,15 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
                 const store = db();
                 // Re-read inside the write transaction: two requests with the same id can both pass
                 // the cheap lookup above before either reaches this point.
-                const prior = store.idempotent(id);
-                if (prior !== undefined) return prior;
+                // Re-read inside the write transaction: two requests with the same id can both pass the
+                // lookup above before either reaches this point, and one of them is a different message.
+                const seen = store.delivery(id, digest);
+                if (seen.state === "replay") return seen.response;
+                if (seen.state === "conflict") throw new HttpError(409, DELIVERY_CONFLICT);
                 const out = intake(text, options, actor);
-                store.remember(id, out);
+                // A refused identity is not a stored outcome: remembering it would make the conflict
+                // permanent for a delivery id that was never executed.
+                if (!out.conflict) store.remember(id, out, digest);
                 return out;
               }),
             ),
@@ -633,7 +730,10 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
     default:
       throw new Error(`unknown event type ${String(b.type)}`);
   }
-  if (id && !recorded) db().remember(id, result);
+  if (id && !recorded && !(result as { conflict?: string } | null)?.conflict) db().remember(id, result);
+  // A client message id reused for different content is refused, not executed: the first message's task,
+  // spans and answer stay its own. 409 rather than 200, because nothing was accepted.
+  if ((result as { conflict?: string } | null)?.conflict) throw new HttpError(409, String((result as { conflict: string }).conflict));
   return result;
 }
 
@@ -824,7 +924,18 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       POST: api(async (req, actor) => submitFeedback((await body(req)) as { text: unknown; contact?: unknown; page?: unknown }, actor.device)),
     },
     /** Updates from the checkout's upstream branch: the last check, a fresh check, and a fast-forward plus restart. */
-    "/v1/update": api(() => ({ status: lastUpdateStatus(), enabled: updateCheckEnabled(), auto: process.env.VICBOT_AUTO_UPDATE === "1" }), { scope: "standard" }),
+    "/v1/update": api(
+      () => ({
+        status: lastUpdateStatus(),
+        enabled: updateCheckEnabled(),
+        auto: process.env.VICBOT_AUTO_UPDATE === "1",
+        // What this host could install, and how far the last attempt got: the banner needs both to
+        // offer a button that would actually work here.
+        host: updateHostView(),
+        install: installState(),
+      }),
+      { scope: "standard" },
+    ),
     "/v1/update/check": {
       POST: api(async () => {
         const status = await checkForUpdate();
@@ -835,6 +946,21 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
     "/v1/update/apply": {
       POST: api(() => applyUpdate(), { scope: "full" }),
     },
+    /**
+     * Downloading and installing the published release, one click from the banner.
+     *
+     * Starting and cancelling share a route because they act on one attempt: a cancel cannot edit a
+     * finished install, and a start cannot join one already running.
+     */
+    "/v1/update/install": {
+      POST: api(async (req) => {
+        const b = await body(req);
+        if (b.action === "cancel") return { install: cancelInstall() };
+        if (b.action !== undefined && b.action !== "start") throw new HttpError(400, "action must be start or cancel");
+        if (installRunning()) throw new HttpError(409, "an install is already running");
+        return { install: startInstall({ allowUnverified: b.allowUnverified === true }) };
+      }, { scope: "full" }),
+    },
     /** Usage statistics: the stored answer and the exact report that would be sent next. */
     "/v1/telemetry": api(() => ({ ...telemetryStatus(), preview: buildTelemetryReport() }), { scope: "full" }),
     "/v1/telemetry/enable": {
@@ -844,7 +970,7 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       POST: api((_req, actor) => setTelemetryBy(false, actor), { scope: "full" }),
     },
     "/v1/stream": markRoute(stream, "paired"),
-    "/v1/thread": api((req) => db().thread(Number(new URL(req.url).searchParams.get("after") ?? 0) || 0, 300)),
+    "/v1/thread": api((req) => indexRefs(db().thread(Number(new URL(req.url).searchParams.get("after") ?? 0) || 0, 300))),
     "/v1/thread/page": api((req) => threadPage(new URL(req.url).searchParams)),
     /**
      * Local search over conversations and messages, plus a bounded window around one message.
@@ -861,6 +987,55 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
     "/v1/tasks": api(() => db().tasks()),
     /** Recorded spend across every conversation. Read-only and honest about missing usage. */
     "/v1/usage": api(() => usageView()),
+    /**
+     * The Requests view: one row per run over a chosen window, plus that window's totals. Same
+     * numbers as `/v1/usage`, opened up, because a total nobody can unpack has to be taken on faith.
+     */
+    /**
+     * The trace of one request: receipts, attempts, runs, tools and the stages between them.
+     *
+     * Read by the Usage page, by the acceptance scripts and by the person asking "where did this go".
+     * It carries ids, kinds, timings and counters — never a prompt, an answer or a file body.
+     */
+    "/v1/trace/:traceId": api((req) => {
+      const view = traceView(String(req.params.traceId ?? ""));
+      if (!view) throw new HttpError(404, "no such trace");
+      return view;
+    }),
+    "/v1/trace/:traceId/visible": {
+      POST: api(async (req) => {
+        // The client telling us a person could read the answer, with its own monotonic measurement. Only
+        // the first report wins, and only for a trace that exists: a UI that retries must not move the
+        // number later.
+        const traceId = String(req.params.traceId ?? "");
+        if (!traceById(traceId)) throw new HttpError(404, "no such trace");
+        const body = await optionalBody(req);
+        markVisible(traceId, { clientMs: clientMsOf(body) });
+        return { ok: true, traceId };
+      }, { open: true }),
+    },
+    "/v1/trace/:traceId/painted": {
+      POST: api(async (req) => {
+        const traceId = String(req.params.traceId ?? "");
+        if (!traceById(traceId)) throw new HttpError(404, "no such trace");
+        const body = await optionalBody(req);
+        // A browser cannot observe its own compositor, so this number is an estimate unless the client
+        // says otherwise. The flag is stored, not implied.
+        markPainted(traceId, { clientMs: clientMsOf(body), estimate: body?.estimate !== false });
+        return { ok: true, traceId };
+      }, { open: true }),
+    },
+    "/v1/usage/requests": api((req) => {
+      const params = new URL(req.url).searchParams;
+      return usageRequests({
+        period: params.get("period"),
+        q: params.get("q"),
+        harness: params.get("harness"),
+        outcome: params.get("outcome"),
+        limit: params.get("limit"),
+        offset: params.get("offset"),
+      });
+    }),
     "/v1/tasks/:id": api((req) => taskDetail(req.params.id!)),
     /**
      * The captured file list for one run. Contents and hashes stay on the daemon; a missing manifest
@@ -990,6 +1165,70 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
      * saving, editing and removing need a standard device; checking a URL is network egress from the
      * host and needs full scope. An export is built from the saved rows and never fetches.
      */
+
+    /**
+     * The concept graph. Reading needs any paired device; naming, hiding and rebuilding need
+     * standard, because a rename is a preference and a rebuild only re-derives an index.
+     */
+    "/v1/kg": {
+      GET: api((req) => {
+        const params = new URL(req.url).searchParams;
+        const sortParam = params.get("sort") ?? "recent";
+        const sort = sortParam === "count" || sortParam === "label" ? sortParam : "recent";
+        return kgList({
+          q: params.get("q") ?? undefined,
+          kind: params.get("kind") ?? undefined,
+          sort,
+          all: params.get("all") === "1",
+          limit: params.get("limit") ? Number(params.get("limit")) : undefined,
+        });
+      }),
+    },
+    "/v1/kg/rebuild": {
+      POST: api(() => kgRebuild(), { scope: "standard" }),
+    },
+    "/v1/kg/proposal/:id": {
+      POST: api(
+        async (req) => {
+          const id = str(req.params.id, "id");
+          if (!/^kp_[0-9a-f]{12}$/.test(id)) throw new HttpError(400, "invalid keyword offer id");
+          const b = await body(req);
+          const list = (value: unknown): string[] => (Array.isArray(value) ? value.map((v) => String(v)).filter(Boolean).slice(0, 24) : []);
+          const view = answerProposal(id, {
+            selected: list(b.selected),
+            custom: list(b.custom),
+            explicit: list(b.explicit),
+            skipped: b.skipped === true,
+          });
+          if (!view) throw new HttpError(404, "that keyword offer does not exist");
+          return view;
+        },
+        { scope: "standard" },
+      ),
+    },
+    "/v1/kg/:id": {
+      GET: api((req) => {
+        const detail = kgDetail(str(req.params.id, "id"));
+        if (!detail) throw new HttpError(404, "no such concept");
+        return detail;
+      }),
+      POST: api(
+        async (req) => {
+          const b = await body(req);
+          const kind = ["topic", "method", "dataset", "tool", "person", "venue", "field"].includes(String(b.kind ?? "")) ? (String(b.kind) as Parameters<typeof kgUpdate>[1]["kind"]) : undefined;
+          const node = kgUpdate(str(req.params.id, "id"), {
+            label: typeof b.label === "string" ? b.label : undefined,
+            pinned: typeof b.pinned === "boolean" ? b.pinned : undefined,
+            hidden: typeof b.hidden === "boolean" ? b.hidden : undefined,
+            confirmed: typeof b.confirmed === "boolean" ? b.confirmed : undefined,
+            kind,
+          });
+          if (!node) throw new HttpError(404, "no such concept");
+          return node;
+        },
+        { scope: "standard" },
+      ),
+    },
     "/v1/library": {
       GET: api((req) => {
         const params = new URL(req.url).searchParams;
@@ -1166,6 +1405,8 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         });
       }),
     },
+    /** One page of one file, as text, for the person to check against their copy. */
+    "/v1/attachments/:id/pages/:page": api((req) => attachmentPage(req.params.id!, req.params.page!)),
     "/v1/attachments/:id/delete": {
       POST: api((req) => ({ removed: removeAttachment(req.params.id!) }), { scope: "standard" }),
     },
@@ -1192,6 +1433,168 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         }
         return wechatPluginView();
       }, { scope: "full" }),
+    },
+    /**
+     * The three connection plugins share one shape: GET is the view, PUT is installation, and POST
+     * carries the actions (save credentials, start a scan, poll it, disconnect). Keeping them
+     * identical is what lets the market card and the plugin page stay generic.
+     */
+    "/v1/market/telegram": {
+      GET: api(() => telegramViewWithBot()),
+      PUT: api(async (req, actor) => {
+        const { installed } = await body(req);
+        if (typeof installed !== "boolean") throw new Error("installed must be true or false");
+        if (installed !== telegramInstalled()) {
+          setTelegramInstalled(installed);
+          if (installed) restartTelegram();
+          else stopTelegram();
+          db().ledger({ taskId: null, runId: null, action: installed ? "plugin.install" : "plugin.remove", initiator: "person", device: actor.device, detail: { plugin: "telegram" } });
+        }
+        return telegramViewWithBot();
+      }, { scope: "full" }),
+      POST: api(async (req) => {
+        const input = await body(req);
+        const type = String(input.type ?? "");
+        if (type === "token") {
+          const bot = await connectTelegramBot(String(input.token ?? ""));
+          // A token saved into an already-installed plugin must start the poll here: installation
+          // happened when there was nothing to poll with, so nothing would ever retry on its own.
+          restartTelegram();
+          return { bot, view: await telegramViewWithBot() };
+        }
+        if (type === "scan-start") return startTelegramBind();
+        if (type === "scan-status") return pollScanLink("telegram", String(input.id ?? ""));
+        if (type === "scan-cancel") return { cancelled: cancelScanLink("telegram", String(input.id ?? "")) };
+        if (type === "chat-remove") {
+          disconnectTelegramChat(String(input.chat ?? ""));
+          return { view: await telegramViewWithBot() };
+        }
+        throw new Error(`unknown Telegram action: ${type}`);
+      }, { scope: "full" }),
+    },
+    "/v1/market/feishu": {
+      GET: api(() => feishuView()),
+      PUT: api(async (req, actor) => {
+        const { installed } = await body(req);
+        if (typeof installed !== "boolean") throw new Error("installed must be true or false");
+        if (installed !== feishuInstalled()) {
+          feishuPlugin.setInstalled(installed);
+          db().ledger({ taskId: null, runId: null, action: installed ? "plugin.install" : "plugin.remove", initiator: "person", device: actor.device, detail: { plugin: "feishu" } });
+        }
+        return feishuView();
+      }, { scope: "full" }),
+      POST: api(async (req) => {
+        const input = await body(req);
+        const type = String(input.type ?? "");
+        if (type === "save-app") {
+          const bot = await saveFeishuApp({
+            appId: String(input.appId ?? ""),
+            appSecret: String(input.appSecret ?? ""),
+            verificationToken: typeof input.verificationToken === "string" ? input.verificationToken : undefined,
+            encryptKey: typeof input.encryptKey === "string" ? input.encryptKey : undefined,
+          });
+          return { bot, view: feishuView() };
+        }
+        if (type === "scan-start") return startFeishuScan();
+        if (type === "scan-status") {
+          const result = await pollScanLink("feishu", String(input.id ?? ""));
+          return { ...result, view: result.state === "done" ? feishuView() : undefined };
+        }
+        if (type === "scan-cancel") return { cancelled: cancelScanLink("feishu", String(input.id ?? "")) };
+        // The address Feishu calls back on, saved from the page: a loopback URL is refused here
+        // rather than printed and rejected later by Feishu.
+        if (type === "public-url") return { ...saveFeishuPublicUrl(typeof input.url === "string" ? input.url : null), view: feishuView() };
+        if (type === "bind-code") {
+          const user = await bindFeishuByCode(String(input.code ?? ""));
+          return { user, view: feishuView() };
+        }
+        if (type === "unbind") {
+          unbindFeishuUser(String(input.openId ?? ""));
+          return { view: feishuView() };
+        }
+        throw new Error(`unknown Feishu action: ${type}`);
+      }, { scope: "full" }),
+    },
+    "/v1/market/x": {
+      GET: api(() => xView()),
+      PUT: api(async (req, actor) => {
+        const { installed } = await body(req);
+        if (typeof installed !== "boolean") throw new Error("installed must be true or false");
+        if (installed !== xInstalled()) {
+          setXInstalled(installed);
+          db().ledger({ taskId: null, runId: null, action: installed ? "plugin.install" : "plugin.remove", initiator: "person", device: actor.device, detail: { plugin: "x" } });
+        }
+        return xView();
+      }, { scope: "full" }),
+      POST: api(async (req) => {
+        const input = await body(req);
+        const type = String(input.type ?? "");
+        if (type === "save-client") {
+          await saveXClient({ clientId: String(input.clientId ?? ""), clientSecret: typeof input.clientSecret === "string" ? input.clientSecret : undefined });
+          return { view: xView() };
+        }
+        if (type === "scan-start") return startXScan();
+        if (type === "scan-status") {
+          const result = await pollScanLink("x", String(input.id ?? ""));
+          return { ...result, view: result.state === "done" ? xView() : undefined };
+        }
+        if (type === "scan-cancel") return { cancelled: cancelScanLink("x", String(input.id ?? "")) };
+        // X refuses a plain-http redirect URI, so this one insists on https.
+        if (type === "public-url") return { ...saveXPublicUrl(typeof input.url === "string" ? input.url : null), view: xView() };
+        if (type === "disconnect") {
+          disconnectX();
+          return { view: xView() };
+        }
+        if (type === "post") return xPost(String(input.text ?? ""));
+        if (type === "timeline") return { posts: await xTimeline(Number(input.limit ?? 10) || 10) };
+        throw new Error(`unknown X action: ${type}`);
+      }, { scope: "full" }),
+    },
+    /**
+     * Feishu's event webhook.
+     *
+     * Open at the transport level because Feishu has no device token, and closed at the content
+     * level: the handler refuses every event until a verification token or encrypt key is saved, and
+     * only serves people who bound themselves by scanning an authorization code.
+     */
+    "/v1/feishu/event": {
+      POST: api(async (req) => {
+        const payload = await body(req);
+        const parsed = await readFeishuEvent(payload);
+        if (parsed.challenge) return { challenge: parsed.challenge };
+        if (parsed.message) {
+          // Feishu retries a slow callback; answering first keeps its delivery log clean.
+          void handleFeishuMessage(parsed.message).catch((error: unknown) => console.warn(`Feishu: ${(error as Error).message}`));
+        }
+        return { ok: true };
+      }, { open: true }),
+    },
+    /** Where Feishu lands after the scan. It renders a page, not JSON, because a phone browser shows it. */
+    "/v1/feishu/oauth/callback": {
+      GET: api(async (req) => {
+        const params = new URL(req.url).searchParams;
+        const error = params.get("error_description") ?? params.get("error");
+        if (error) return oauthPage("Feishu", false, error);
+        try {
+          const user = await handleFeishuOauth(params.get("code") ?? "", params.get("state") ?? "");
+          return oauthPage("Feishu", true, `${user.name} is connected. You can close this page.`);
+        } catch (err) {
+          return oauthPage("Feishu", false, (err as Error).message);
+        }
+      }, { open: true }),
+    },
+    "/v1/x/oauth/callback": {
+      GET: api(async (req) => {
+        const params = new URL(req.url).searchParams;
+        const error = params.get("error_description") ?? params.get("error");
+        if (error) return oauthPage("X", false, error);
+        try {
+          const user = await handleXCallback(params.get("code") ?? "", params.get("state") ?? "");
+          return oauthPage("X", true, `@${user.username} is connected. You can close this page.`);
+        } catch (err) {
+          return oauthPage("X", false, (err as Error).message);
+        }
+      }, { open: true }),
     },
     "/v1/market/alarms": {
       GET: api(() => alarmPluginView()),
@@ -1468,6 +1871,14 @@ function servedRoutes(setWechatInstalled: (installed: boolean) => void): Record<
 }
 
 export async function serve() {
+  // Before any outbound request: a host behind a local proxy cannot reach the network without this,
+  // and every connector would fail with a certificate error that names no cause.
+  try {
+    const proxy = applyOutboundProxy();
+    if (proxy) console.log(`Outbound HTTPS goes through ${proxy}.`);
+  } catch (error) {
+    console.warn(`Ignoring the outbound proxy: ${(error as Error).message}`);
+  }
   // Refuse a bad guard value instead of starting without the limit the operator asked for.
   const cap = dailyCapUsd();
   if (cap.problem) throw new Error(cap.problem);
@@ -1487,7 +1898,7 @@ export async function serve() {
   const lifecycle = {
     server: { stop: (force?: boolean) => server?.stop(force) },
     lock: { path: lock.path, release: () => { try { closeControl?.(); } finally { lock.release(); } } },
-    services: [() => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), wechat.stop, () => relay?.stop(), () => closeBrowsers()],
+    services: [() => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), wechat.stop, feishuPlugin.stop, () => relay?.stop(), () => closeBrowsers()],
   };
   installLifecycle(lifecycle);
   try {
@@ -1518,6 +1929,43 @@ export async function serve() {
     }
     const found = await loadHarnesses();
     const orphans = settleOrphans();
+    // Answers given while the offer was missing from some branches are already on screen and cannot be
+    // asked again. Bounded and insert-once, so a restart is not a new set of pickers every time.
+    try {
+      const caught = backfillKeywordOffers();
+      if (caught) console.log(`Keyword offers: ${caught} earlier answer(s) caught up.`);
+    } catch (err) {
+      console.warn("VicBot: could not catch up earlier keyword offers:", err instanceof Error ? err.message : err);
+    }
+    // A question an earlier release parked at the front desk without marking its triage finished is
+    // in the record and invisible to the client, which hides an unfinished triage. The question cannot
+    // be asked again; the flag can be written now.
+    try {
+      const parked = repairParkedTriage();
+      if (parked) console.log(`Parked triage: ${parked} earlier question(s) made visible again.`);
+    } catch (err) {
+      console.warn("VicBot: could not repair earlier parked triage:", err instanceof Error ? err.message : err);
+    }
+    // A queue that filled while the daemon was down is not a lost queue: it is work waiting for a
+    // process. Bounded, so a large queue is drained across restarts rather than in one boot.
+    // A child whose parent is gone must not stay running and billable across a restart.
+    try {
+      const orphans = sweepOrphans();
+      if (orphans) console.log(`Temporary bots: ${orphans} ended because their parent is gone or their deadline passed.`);
+      // An execution attempt is a permission issued by a process. After a restart no process holds
+      // one, so every attempt left open is expired before the queue resumes: a resumed task opens a
+      // new attempt, and a late event cannot present the old one as authorisation.
+      const stale = sweepAttempts();
+      if (stale) console.log(`Execution attempts: ${stale} expired because the process that issued them is gone.`);
+    } catch (err) {
+      console.warn("VicBot: could not sweep temporary bots:", err instanceof Error ? err.message : err);
+    }
+    try {
+      const wiki = drainWikiQueue(3);
+      if (wiki.applied || wiki.remaining) console.log(`Wiki queue: ${wiki.applied} applied, ${wiki.conflicts} conflict(s), ${wiki.remaining} waiting.`);
+    } catch (err) {
+      console.warn("VicBot: could not drain the wiki queue:", err instanceof Error ? err.message : err);
+    }
     server = Bun.serve({
       hostname: HOST,
       port: PORT,
@@ -1536,8 +1984,11 @@ export async function serve() {
     relay = startRelay(relaySettings);
     askTelemetry();
     setRestart(restartDaemon);
+    // A newly connected chat needs the bridge rebuilt; the plugin page has no other way to apply it.
+    setTelegramRestart(restartTelegram);
     telegram = startTelegram();
     wechat.start();
+    feishuPlugin.start();
     stopUpdateCheck = scheduleStartupUpdateCheck();
     console.log(`VicBot ${VERSION} on ${server.url}`);
     for (const h of found) console.log(`  ${h.available ? "✓" : "✗"} ${h.manifest.id}${h.version ? ` (${h.version})` : ""}${h.problem ? ` — ${h.problem}` : ""}`);

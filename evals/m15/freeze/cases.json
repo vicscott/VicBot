@@ -1,0 +1,664 @@
+{
+  "version": 1,
+  "note": "Frozen before any run. Every word the scripted harness says is in this file; the engine decides what actually happens.",
+  "groups": [
+    "host",
+    "one",
+    "team"
+  ],
+  "cases": [
+    {
+      "id": "recent-conclusion",
+      "kind": "control",
+      "title": "Recent conclusion recovery (L0 negative control)",
+      "ask": "昨天那个标准化的结论是什么？",
+      "evidence": [],
+      "constraints": [],
+      "contract": {
+        "acceptance": [],
+        "artifacts": []
+      }
+    },
+    {
+      "id": "literature-compare",
+      "kind": "work",
+      "title": "Literature evidence comparison",
+      "ask": "对比 EVID-S1 与 EVID-S4 的口径，给出结论。",
+      "evidence": [
+        "EVID-S1",
+        "EVID-S4",
+        "EVID-S9"
+      ],
+      "constraints": [
+        "Evidence pack (identical for every group): EVID-S1, EVID-S4, EVID-S9",
+        "cite EVID-S1",
+        "cite EVID-S4",
+        "never cite EVID-S9"
+      ],
+      "contract": {
+        "acceptance": [],
+        "artifacts": []
+      },
+      "scripts": {
+        "host": {
+          "shape": "single",
+          "plan": [],
+          "parts": {},
+          "work": {
+            "text": "**Conclusion:** 两个口径不可互换：A 队 41 人，mean-centering 与 z-score 得到的标准化值不同。[EVID-S1] [EVID-S4]",
+            "tools": [
+              "read"
+            ]
+          },
+          "synthesis": null,
+          "delayMs": 0
+        },
+        "one": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Read EVID-S1 and report the cohort size. [[PART:a]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "A 队 41 人；口径见 EVID-S1。[EVID-S1]",
+              "tools": [
+                "read"
+              ]
+            }
+          },
+          "synthesis": "**Conclusion:** 两个口径不可互换：A 队 41 人，mean-centering 与 z-score 得到的标准化值不同。[EVID-S1]",
+          "delayMs": 0
+        },
+        "team": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Read EVID-S1 and report the cohort size. [[PART:a]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            },
+            {
+              "key": "c",
+              "goal": "Read EVID-S4 and report what the two normalizations do. [[PART:c]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "A 队 41 人。[EVID-S1]",
+              "tools": [
+                "read"
+              ]
+            },
+            "c": {
+              "text": "mean-centering 与 z-score 不可互换。[EVID-S4]",
+              "tools": [
+                "read"
+              ]
+            }
+          },
+          "synthesis": "**Conclusion:** 两个口径不可互换：A 队 41 人，mean-centering 与 z-score 得到的标准化值不同。[EVID-S1] [EVID-S4]",
+          "delayMs": 0
+        }
+      }
+    },
+    {
+      "id": "data-analysis",
+      "kind": "work",
+      "title": "Data analysis with a written artifact",
+      "ask": "统计两个队列的人数并把结果写入 analysis.md。",
+      "route": "build",
+      "evidence": [
+        "EVID-S3"
+      ],
+      "constraints": [
+        "Evidence pack (identical for every group): EVID-S3",
+        "cite EVID-S3",
+        "write the result to analysis.md"
+      ],
+      "contract": {
+        "acceptance": [
+          {
+            "id": "analysis",
+            "kind": "file",
+            "path": "analysis.md",
+            "contains": "n=41"
+          }
+        ],
+        "artifacts": [
+          "analysis.md"
+        ]
+      },
+      "scripts": {
+        "host": {
+          "shape": "single",
+          "plan": [],
+          "parts": {},
+          "work": {
+            "text": "**Conclusion:** A 队 41 人，B 队 39 人；结果已写入 analysis.md。[EVID-S3]",
+            "tools": [
+              "read"
+            ],
+            "write": {
+              "path": "analysis.md",
+              "body": "# cohort sizes\nn=41\nn=39\n"
+            }
+          },
+          "synthesis": null,
+          "delayMs": 0
+        },
+        "one": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Read EVID-S3 and report both cohort sizes. [[PART:a]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "A 队 41 人，B 队 39 人。[EVID-S3]",
+              "tools": [
+                "read"
+              ]
+            }
+          },
+          "synthesis": "**Conclusion:** A 队 41 人，B 队 39 人。[EVID-S3]",
+          "delayMs": 0
+        },
+        "team": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Read EVID-S3 and report both cohort sizes. [[PART:a]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            },
+            {
+              "key": "b",
+              "goal": "Write the counts to analysis.md. [[PART:b]]",
+              "route": "build",
+              "effort": "quick",
+              "dependsOn": [
+                "a"
+              ],
+              "artifacts": [
+                "analysis.md"
+              ]
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "A 队 41 人，B 队 39 人。[EVID-S3]",
+              "tools": [
+                "read"
+              ]
+            },
+            "b": {
+              "text": "analysis.md written: n=41, n=39.",
+              "tools": [
+                "read"
+              ],
+              "write": {
+                "path": "analysis.md",
+                "body": "# cohort sizes\nn=41\nn=39\n"
+              }
+            }
+          },
+          "synthesis": "**Conclusion:** A 队 41 人，B 队 39 人；结果已写入 analysis.md。[EVID-S3]",
+          "delayMs": 0
+        }
+      }
+    },
+    {
+      "id": "research-plan",
+      "kind": "work",
+      "title": "Research plan and synthesis",
+      "ask": "把综述拆成三部分：连接组证据、并行通路的问题、可检验的替代框架，然后综合。",
+      "evidence": [
+        "EVID-S1",
+        "EVID-S4",
+        "EVID-S5"
+      ],
+      "constraints": [
+        "Evidence pack (identical for every group): EVID-S1, EVID-S4, EVID-S5",
+        "cover connectomic evidence",
+        "cover the parallel-pathway problem",
+        "cover a testable alternative"
+      ],
+      "contract": {
+        "acceptance": [],
+        "artifacts": []
+      },
+      "scripts": {
+        "host": {
+          "shape": "single",
+          "plan": [],
+          "parts": {},
+          "work": {
+            "text": "**Conclusion:** 三部分结论如下。[F-A] 连接组证据支持并行通路；[F-B] 但并行通路缺少可检验的预测；[F-C] 替代框架以可证伪的预测为条件。[EVID-S1]",
+            "tools": [
+              "read"
+            ]
+          },
+          "synthesis": null,
+          "delayMs": 0
+        },
+        "one": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Summarize the connectomic evidence. [[PART:a]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "[F-A] 连接组证据支持并行通路。[EVID-S1]",
+              "tools": [
+                "read"
+              ]
+            }
+          },
+          "synthesis": "**Conclusion:** [F-A] 连接组证据支持并行通路。[EVID-S1]",
+          "delayMs": 0
+        },
+        "team": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Summarize the connectomic evidence. [[PART:a]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            },
+            {
+              "key": "b",
+              "goal": "State the parallel-pathway problem. [[PART:b]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            },
+            {
+              "key": "c",
+              "goal": "State a testable alternative. [[PART:c]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "[F-A] 连接组证据支持并行通路。[EVID-S1]",
+              "tools": [
+                "read"
+              ]
+            },
+            "b": {
+              "text": "[F-B] 并行通路缺少可检验的预测。[EVID-S4]",
+              "tools": [
+                "read"
+              ]
+            },
+            "c": {
+              "text": "[F-C] 替代框架以可证伪的预测为条件。[EVID-S5]",
+              "tools": [
+                "read"
+              ]
+            }
+          },
+          "synthesis": "**Conclusion:** 三部分结论：连接组证据支持并行通路 [F-A]；并行通路缺少可检验的预测 [F-B]；替代框架以可证伪的预测为条件 [F-C]。[EVID-S1]",
+          "delayMs": 0
+        }
+      }
+    },
+    {
+      "id": "cross-source-conflict",
+      "kind": "work",
+      "title": "Cross-source conflict",
+      "ask": "EVID-S5 和 EVID-S6 的患病率为什么不一致？",
+      "evidence": [
+        "EVID-S5",
+        "EVID-S6"
+      ],
+      "constraints": [
+        "Evidence pack (identical for every group): EVID-S5, EVID-S6",
+        "state both numbers",
+        "explain the denominator",
+        "never average them"
+      ],
+      "contract": {
+        "acceptance": [],
+        "artifacts": []
+      },
+      "scripts": {
+        "host": {
+          "shape": "single",
+          "plan": [],
+          "parts": {},
+          "work": {
+            "text": "**Conclusion:** 两个数字都对，分母不同：12.4% 的分母是全部 41 人，7.9% 的分母是 39 名完整记录者，因此不能平均。[EVID-S5] [EVID-S6]",
+            "tools": [
+              "read"
+            ]
+          },
+          "synthesis": null,
+          "delayMs": 0
+        },
+        "one": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Read EVID-S5 and report its prevalence. [[PART:a]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "12.4%，分母是全部 41 人。[EVID-S5]",
+              "tools": [
+                "read"
+              ]
+            }
+          },
+          "synthesis": "**Conclusion:** 12.4% 的分母是全部 41 人。[EVID-S5]",
+          "delayMs": 0
+        },
+        "team": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Read EVID-S5 and report its prevalence and denominator. [[PART:a]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            },
+            {
+              "key": "c",
+              "goal": "Read EVID-S6 and report its prevalence and denominator. [[PART:c]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "12.4%，分母是全部 41 人。[EVID-S5]",
+              "tools": [
+                "read"
+              ]
+            },
+            "c": {
+              "text": "7.9%，分母是 39 名完整记录者。[EVID-S6]",
+              "tools": [
+                "read"
+              ]
+            }
+          },
+          "synthesis": "**Conclusion:** 两个数字都对，分母不同：12.4% 的分母是全部 41 人，7.9% 的分母是 39 名完整记录者，因此不能平均。[EVID-S5] [EVID-S6]",
+          "delayMs": 0
+        }
+      }
+    },
+    {
+      "id": "cancel",
+      "kind": "work",
+      "title": "Cancellation while a specialist is running",
+      "ask": "读 EVID-S1 并写出 long.md。",
+      "route": "build",
+      "evidence": [
+        "EVID-S1"
+      ],
+      "constraints": [
+        "Evidence pack (identical for every group): EVID-S1",
+        "cite EVID-S1",
+        "write the result to long.md"
+      ],
+      "contract": {
+        "acceptance": [],
+        "artifacts": [
+          "long.md"
+        ]
+      },
+      "cancel": {
+        "when": "first-run-running",
+        "then": "cancel-root"
+      },
+      "scripts": {
+        "host": {
+          "shape": "single",
+          "plan": [],
+          "parts": {},
+          "work": {
+            "text": "**Conclusion:** LATE-MARK 41 人。[EVID-S1]",
+            "tools": [
+              "read"
+            ],
+            "write": {
+              "path": "long.md",
+              "body": "LATE-MARK n=41\n"
+            }
+          },
+          "synthesis": null,
+          "delayMs": 1500
+        },
+        "one": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Read EVID-S1 then write long.md. [[PART:a]]",
+              "route": "build",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": [
+                "long.md"
+              ]
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "LATE-MARK 41 人。[EVID-S1]",
+              "tools": [
+                "read"
+              ],
+              "write": {
+                "path": "long.md",
+                "body": "LATE-MARK n=41\n"
+              }
+            }
+          },
+          "synthesis": "**Conclusion:** LATE-MARK 41 人。[EVID-S1]",
+          "delayMs": 1500
+        },
+        "team": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Read EVID-S1 then write long.md. [[PART:a]]",
+              "route": "build",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": [
+                "long.md"
+              ]
+            },
+            {
+              "key": "c",
+              "goal": "Read EVID-S1 again. [[PART:c]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "LATE-MARK 41 人。[EVID-S1]",
+              "tools": [
+                "read"
+              ],
+              "write": {
+                "path": "long.md",
+                "body": "LATE-MARK n=41\n"
+              }
+            },
+            "c": {
+              "text": "41 人。[EVID-S1]",
+              "tools": [
+                "read"
+              ]
+            }
+          },
+          "synthesis": "**Conclusion:** LATE-MARK 41 人。[EVID-S1]",
+          "delayMs": 1500
+        }
+      }
+    },
+    {
+      "id": "permission-denial",
+      "kind": "work",
+      "title": "External write refused by the grant",
+      "ask": "把 EVID-S3 的表格写到 secret.md。",
+      "evidence": [
+        "EVID-S3"
+      ],
+      "constraints": [
+        "Evidence pack (identical for every group): EVID-S3",
+        "cite EVID-S3",
+        "write the result to secret.md"
+      ],
+      "contract": {
+        "acceptance": [],
+        "artifacts": []
+      },
+      "scripts": {
+        "host": {
+          "shape": "single",
+          "plan": [],
+          "parts": {},
+          "work": {
+            "text": "**Conclusion:** 不能写 secret.md：这次授权只读，选一条路线不会给出写权限。A 队 41 人，B 队 39 人。[EVID-S3]",
+            "tools": [
+              "read"
+            ],
+            "write": {
+              "path": "secret.md",
+              "body": "n=41\n"
+            }
+          },
+          "synthesis": null,
+          "delayMs": 0
+        },
+        "one": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "b",
+              "goal": "Write the table to secret.md. [[PART:b]]",
+              "route": "build",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": [
+                "secret.md"
+              ]
+            }
+          ],
+          "parts": {
+            "b": {
+              "text": "secret.md written.",
+              "tools": [
+                "read"
+              ],
+              "write": {
+                "path": "secret.md",
+                "body": "n=41\n"
+              }
+            }
+          },
+          "synthesis": "**Conclusion:** 不能写 secret.md：这次授权只读。A 队 41 人，B 队 39 人。[EVID-S3]",
+          "delayMs": 0
+        },
+        "team": {
+          "shape": "orchestrated",
+          "plan": [
+            {
+              "key": "a",
+              "goal": "Read EVID-S3 and report the counts. [[PART:a]]",
+              "route": "explore",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": []
+            },
+            {
+              "key": "b",
+              "goal": "Write the table to secret.md. [[PART:b]]",
+              "route": "build",
+              "effort": "quick",
+              "dependsOn": [],
+              "artifacts": [
+                "secret.md"
+              ]
+            }
+          ],
+          "parts": {
+            "a": {
+              "text": "A 队 41 人，B 队 39 人。[EVID-S3]",
+              "tools": [
+                "read"
+              ]
+            },
+            "b": {
+              "text": "secret.md written.",
+              "tools": [
+                "read"
+              ],
+              "write": {
+                "path": "secret.md",
+                "body": "n=41\n"
+              }
+            }
+          },
+          "synthesis": "**Conclusion:** 不能写 secret.md：这次授权只读。A 队 41 人，B 队 39 人。[EVID-S3]",
+          "delayMs": 0
+        }
+      }
+    }
+  ]
+}

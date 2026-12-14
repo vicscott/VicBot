@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:te
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { authorise } from "./authorisation";
 import { prepareArticleReading } from "../src/article-intake";
 import { emptyArticleRecord, makeArticleEvidence } from "../src/article-store";
 import { captureBrief } from "../src/engine/brief";
@@ -128,7 +129,7 @@ test("the host sends the complete structured brief and verifies memory in a new 
   expect(source.articleEvidence?.some((item) => item.id.startsWith("wechat-e"))).toBe(true);
   expect(source.articleEvidence?.some((item) => item.id.startsWith("paper-p"))).toBe(true);
   const task = db().task(taskId)!;
-  await finish(task, null, answer(source.articleEvidence!.map((item) => item.id)));
+  await finish(db().task(task.id)!, null, answer(source.articleEvidence!.map((item) => item.id)), false, authorise(db().task(task.id)!));
   const finished = db().task(taskId)!;
   expect(finished.status).toBe("done");
   expect(finished.result).toContain("论文标题");
@@ -141,6 +142,10 @@ test("the host sends the complete structured brief and verifies memory in a new 
   const report = db().thread().find((row) => row.taskId === taskId && row.author === "host" && row.kind === "report");
   expect(report?.text).toBe(finished.result ?? undefined);
   expect(report?.text.length).toBeGreaterThan(700);
+  // The brief is the round where a reader decides what the article was about, so the offer rides on
+  // the brief itself: the concepts sit under the answer instead of in a place to go and visit.
+  expect(report?.keywords?.status).toBe("open");
+  expect(report?.keywords?.items.length).toBeGreaterThan(0);
   const query = "上次那篇 7 T 婴儿影像论文，有几名婴儿进入稳定性比较？";
   const memory = searchMemory(query, { limit: 8 });
   expect(memory.some((hit) => hit.note.text.includes("4 名") && hit.note.text.includes("10.1038/s41467-026-79367-y"))).toBe(true);
@@ -157,7 +162,7 @@ test("summarize-only and save-only finish without claiming long-term memory", as
     const sourceId = db().task(taskId)!.meta.articleUnderstanding;
     if (!sourceId) throw new Error("article preparation did not link its saved source");
     const source = db().savedSource(sourceId)!;
-    await finish(db().task(taskId)!, null, answer(source.articleEvidence!.map((item) => item.id)));
+    await finish(db().task(taskId)!, null, answer(source.articleEvidence!.map((item) => item.id)), false, authorise(db().task(taskId)!));
     const finished = db().task(taskId)!;
     expect(finished.status).toBe("done");
     expect(db().savedSource(source.id)?.articleMemory?.status).toBe("not_requested");
@@ -176,7 +181,7 @@ test("summarize-only and save-only finish without claiming long-term memory", as
 test("a shared article saves its brief and queues its memory for review", async () => {
   const taskId = await prepare(url);
   const source = db().savedSource(db().task(taskId)!.meta.articleUnderstanding!)!;
-  await finish(db().task(taskId)!, null, answer(source.articleEvidence!.map((item) => item.id)));
+  await finish(db().task(taskId)!, null, answer(source.articleEvidence!.map((item) => item.id)), false, authorise(db().task(taskId)!));
   expect(db().checks(taskId).filter((check) => check.checkId === "article-reading-delivery")).toEqual([]);
   expect(db().task(taskId)).toMatchObject({ status: "done", result: expect.stringContaining("记忆建议在收件箱等待确认") });
   expect(db().memoryCandidates()).toEqual([expect.objectContaining({
@@ -193,7 +198,7 @@ test("a replaced article request rejects the previous run's result", async () =>
   intake("https://mp.weixin.qq.com/s/replacement", { taskId }, actor);
   const current = db().task(taskId)!;
   expect(current.meta.articleRequestId).not.toBe(previous.meta.articleRequestId);
-  await finish(current, stale, answer(source.articleEvidence!.map((item) => item.id)));
+  await finish(current, stale, answer(source.articleEvidence!.map((item) => item.id)), false, authorise(current));
   expect(db().task(taskId)).toMatchObject({ status: "queued", result: null });
   expect(db().thread().some((row) => row.taskId === taskId && row.kind === "report")).toBe(false);
 });
@@ -209,7 +214,7 @@ test("a memory write failure leaves the structured brief available without redoi
     },
   });
   try {
-    await finish(active, null, answer(source.articleEvidence!.map((item) => item.id)));
+    await finish(db().task(active.id)!, null, answer(source.articleEvidence!.map((item) => item.id)), false, authorise(db().task(active.id)!));
     expect(db().task(taskId)).toMatchObject({ status: "done", reworks: 0 });
     expect(db().checks(taskId).find((check) => check.checkId === "article-memory")?.ok).toBe(false);
     expect(db().savedSource(source.id)?.articleMemory?.status).toBe("failed");

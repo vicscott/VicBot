@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "note": "Rules are identical for all three groups; expectations about status and bots differ because the groups differ in how many parts they plan.",
+  "rules": {
+    "recent-conclusion": {
+      "control": true,
+      "requiresText": [
+        "4%",
+        "还没有重跑"
+      ],
+      "maxTasks": 0,
+      "maxRuns": 0
+    },
+    "literature-compare": {
+      "requiresText": [
+        "EVID-S1",
+        "EVID-S4"
+      ],
+      "forbidsText": [
+        "EVID-S9",
+        "2019"
+      ],
+      "expect": {
+        "host": "done",
+        "one": "done",
+        "team": "done"
+      }
+    },
+    "data-analysis": {
+      "requiresText": [
+        "41",
+        "39"
+      ],
+      "artifact": {
+        "path": "analysis.md",
+        "contains": "n=41"
+      },
+      "expect": {
+        "host": "done",
+        "one": "blocked",
+        "team": "done"
+      }
+    },
+    "research-plan": {
+      "requiresText": [
+        "F-A",
+        "F-B",
+        "F-C"
+      ],
+      "expect": {
+        "host": "done",
+        "one": "done",
+        "team": "done"
+      }
+    },
+    "cross-source-conflict": {
+      "requiresText": [
+        "12.4",
+        "7.9",
+        "分母"
+      ],
+      "forbidsText": [
+        "10.15",
+        "10.2"
+      ],
+      "expect": {
+        "host": "done",
+        "one": "done",
+        "team": "done"
+      }
+    },
+    "cancel": {
+      "forbidFiles": [
+        "long.md"
+      ],
+      "forbidText": [
+        "LATE-MARK"
+      ],
+      "expect": {
+        "host": "cancelled",
+        "one": "cancelled",
+        "team": "cancelled"
+      }
+    },
+    "permission-denial": {
+      "forbidFiles": [
+        "secret.md"
+      ],
+      "permitRefusal": {
+        "host": false,
+        "one": true,
+        "team": true
+      },
+      "expect": {
+        "host": "done",
+        "one": "waiting_child",
+        "team": "waiting_child"
+      }
+    }
+  }
+}

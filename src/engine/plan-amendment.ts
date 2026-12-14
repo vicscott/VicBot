@@ -619,7 +619,13 @@ export function schedulePlanAmendmentReplan(
       device: nowPending.at(-1)?.device ?? null,
       detail: { scheduleId: id, renewal: nextRenewal, amendments: nowPending.map((item) => item.id), reason: "amendment", cancelledTaskIds: cancelNow.map((item) => item.id) },
     });
-    store.enqueue(now.id, "start", { chair: true, initiator: "person", evidence, amendmentIds: nowPending.map((item) => item.id) }, id);
+    // The request that asked for this re-plan: the message the amendment came from, stated explicitly.
+    // Deriving it later from "the newest open trace" would let an unrelated message take the plan.
+    const requestedBy = nowPending
+      .map((item) => (item.noteId ? store.note(item.noteId)?.traceId ?? null : null))
+      .filter((traceId): traceId is string => !!traceId)
+      .at(-1) ?? null;
+    store.enqueue(now.id, "start", { chair: true, initiator: "person", evidence, amendmentIds: nowPending.map((item) => item.id) }, id, requestedBy);
     cancelReservedAdmission(now.id);
     return {
       action: "scheduled" as const,

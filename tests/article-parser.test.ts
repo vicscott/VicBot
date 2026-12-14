@@ -199,3 +199,14 @@ test("long PDF evidence keeps subject-level comparison criteria and minute-level
   expect(all).toContain("Six infants");
   expect(all).toContain("fixed scan order");
 });
+
+test("a DOI stops where its token stops, not where the escaped markup begins", () => {
+  // WeChat serves links JS-escaped, so the bytes after a DOI are markup to the page and plain text to
+  // a regex. A DOI that swallows them resolves to nothing.
+  const html = `<html><head><title>一篇公众号文章</title></head><body><div id="js_content">
+    <p>原文链接：Nature Reviews Neuroscience，DOI 10.1038/s41583-026-01093-7\\x3c/span\\x3e\\x3c/p\\x3e\\x3cp
+    这篇综述重新审视了经典环路模型，并讨论了连接组学证据带来的修正。</p>
+    </div></body></html>`;
+  const parsed = parseArticleContent(html, url);
+  expect(parsed.record.paper?.doi).toBe("10.1038/s41583-026-01093-7");
+});

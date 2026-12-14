@@ -298,6 +298,12 @@ export interface ConversationState {
   told: string;
   sources: { id: string; title: string | null; url: string; doi: string | null }[];
   lastMessageId?: number;
+  /**
+   * The note ids behind this snapshot that were withdrawn before delivery, sorted. It is part of the
+   * freshness check: withdrawing a message changes no task row and no message id, so without this the
+   * cached state would keep quoting it.
+   */
+  withdrawn?: string;
 }
 
 /**
@@ -703,6 +709,8 @@ export interface Run {
   usageCostReported?: boolean;
   /** The model the harness said it used, from its usage reports; absent when it never said. */
   model?: string;
+  /** The execution attempt this run belongs to; absent on rows written before attempts existed. */
+  attemptId?: string;
   templateRole: Role;
   templateVersion: number;
   templateHash: string;
@@ -733,6 +741,16 @@ export interface Run {
 }
 
 export interface Session {
+  /**
+   * The grant this session was started under. A different role, scope set or revision cannot resume
+   * it: the cursor holds a context that was assembled under permissions that may no longer hold.
+   */
+  grantKey?: string | null;
+  /**
+   * The permissions half of the key, kept separately so a resume refusal can say whether the grant
+   * narrowed or the model changed. Two different causes, two different sentences for the person.
+   */
+  permissionKey?: string | null;
   id: string;
   taskId: string;
   harness: string;
@@ -747,10 +765,63 @@ export interface Session {
 export type VEvent =
   | { kind: "user"; text: string; via?: string }
   | { kind: "triage"; phase: "locating" }
-  | { kind: "memory"; action: "recall" | "commit" | "correct" | "recall-control" | "candidate"; id: string; key: string; origin: MemoryOrigin; area: MemoryArea; source: string; reason?: string; count?: number }
+  | {
+      kind: "memory";
+      action: "recall" | "commit" | "correct" | "recall-control" | "candidate";
+      id: string;
+      key: string;
+      origin: MemoryOrigin;
+      area: MemoryArea;
+      source: string;
+      reason?: string;
+      count?: number;
+      /** On a recall: the stage it happened in and the prompt that caused it, when known. */
+      stage?: "triage" | "worker";
+      trace?: string;
+      attempt?: string;
+    }
+  /**
+   * One long-term recall call: how many notes it took, and in which stage. A call that found
+   * nothing is a row with hits 0, and a call that was never made is the separate skip action, so
+   * "no notes" and "no search" can be told apart. The query is not stored.
+   */
+  | {
+      kind: "memory";
+      action: "search";
+      /** Only the long-term note store is measured here; short-term and library reads are not. */
+      scope: "long-term-notes";
+      /** What the auto-wake *would* have decided for this stage. Recorded, never acted on. */
+      wake?: WakeNote;
+      stage: "triage" | "worker";
+      hits: number;
+      notes: string[];
+      queryChars: number;
+      queryHash: string;
+      /** The request this prompt is serving, and the attempt that opened it. Absent when unknown. */
+      trace?: string;
+      attempt?: string;
+    }
+  | {
+      kind: "memory";
+      action: "search.skip";
+      scope: "long-term-notes";
+      wake?: WakeNote;
+      stage: "triage" | "worker";
+      reason: string;
+      queryChars: number;
+      trace?: string;
+      attempt?: string;
+    }
   | { kind: "route"; route: Route; effort: Effort; shape: Shape; harness: string; confidence: number; reason: string }
   | { kind: "run"; runId: string; phase: "start" | "end"; harness: string; purpose: RunPurpose; promptKind?: PromptKind; templateHash?: string; outcome?: string }
   | { kind: "session"; id: string; state: "live" | "lost"; note?: string }
+  /** A temporary bot's registration or ending, so the record says why a child was never tracked. */
+  | { kind: "bot"; action: "registered" | "not-registered" | "registration-failed" | "ended"; reason: string }
+  /**
+   * One execution try: opened, refused, revoked or ended. The attempt id is what lets a run, a tool
+   * call and a refusal later be attributed to the same permission instead of to a task in general.
+   */
+  | { kind: "permit"; action: "opened" | "refused" | "revoked" | "ended" | "delegated"; attemptId?: string; reason: string }
   | { kind: "text"; text: string }
   | { kind: "thinking"; text: string }
   | { kind: "tool"; id: string; name: string; input: string; phase: "start" | "end"; ok?: boolean; error?: string }
@@ -853,6 +924,52 @@ export interface HandoffSheet {
   markdown: string;
 }
 
+/**
+ * One stage's auto-wake observation, for the request it belongs to.
+ *
+ * This is a measurement of the gate and the experimental weight, not a policy: nothing reads it back
+ * to change what the turn does. The identity is the request trace and the attempt, so a later stage
+ * can tell whether an earlier one had already succeeded inside the same request.
+ */
+export interface WakeNote {
+  /**
+   * The judgement taken *before* this stage searched: gate, decayed score, and whether a targeted
+   * look would have been suggested. It takes no hits, so a search result cannot change it.
+   */
+  pre: {
+    gate: "open" | "closed";
+    gateReason: "prior-success" | "first-stage" | "no-early-success" | "no-request-identity" | "skipped" | "unprovable-window";
+    priorSuccesses: number;
+    weight: number | null;
+    /** The current request's own words, hashed. Never the title, never the whole prompt. */
+    signalHash: string;
+    signal: "new" | "repeat";
+    fresh: number;
+    covered: number;
+    base: number;
+    score: number;
+    suggest: boolean;
+    reason: "gate-closed" | "no-match" | "already-held" | "repeat-signal" | "below-threshold" | "suggest" | "metadata-unavailable";
+    threshold: number;
+    decay: boolean;
+    /** Where the candidate metadata came from: this turn's own catalogue, or nowhere. */
+    metadata: "turn-catalogue" | "not-read";
+  };
+  /** What the ordinary search then did. Verification, kept apart from the judgement. */
+  post: {
+    hits: number;
+    added: number;
+    repeated: number;
+    /** Notes this request wrote and read back, and notes whose provenance is not recorded. */
+    self: number;
+    unproven: number;
+    match: "none" | "alias" | "term";
+    verdict: "new-evidence" | "reuse" | "no-match" | "skipped" | "unknown";
+    /** id@version of the newly added notes, bounded. Opaque identifiers, never text. */
+    newIds: string[];
+  };
+}
+
 export interface StoredEvent {
   seq: number;
   taskId: string;
@@ -871,6 +988,9 @@ export interface InboxEvent {
   dedupe: string | null;
   status: "pending" | "claimed" | "done";
   createdAt: number;
+  /** The request that enqueued this event, when a request did. The turn it causes is charged to it.
+   *  Optional because an event written before this column existed has no request to name. */
+  traceId?: string | null;
 }
 
 export interface CardOption {
@@ -983,6 +1103,11 @@ export interface ThreadRow {
   frame?: Frame | null;
   /** What was attached when this message was sent. Display provenance, not a live file handle. */
   attachments?: AttachmentRef[] | null;
+  /** The keyword offer this answer carried, when it carried one. */
+  keywords?: KeywordProposal | null;
+  /** The request that produced this row, when a request did. It is how a client binds a rendered answer
+   *  to the send it belongs to without guessing. */
+  traceId?: string;
 }
 
 export interface Quote {
@@ -1117,6 +1242,14 @@ export interface Note {
   readAt: number | null;
   /** Files sent with this message; provenance only, never authorization or evidence. */
   attachments?: AttachmentRef[] | null;
+  /**
+   * The request this message was sent under, captured when it was written.
+   *
+   * A note can wait: it is queued behind a run that is already going. By the time a turn reads it the
+   * "current request" is a different message, so the origin has to travel with the note — otherwise the
+   * answer to this message is recorded under the request that happened to be in scope later.
+   */
+  traceId?: string | null;
 }
 
 export type AttachmentStatus = "pending" | "ready" | "empty" | "failed";
@@ -1124,6 +1257,11 @@ export type AttachmentStatus = "pending" | "ready" | "empty" | "failed";
 /** A snapshot kept on the message and note: what was attached when it was sent. */
 export interface AttachmentRef {
   id: string;
+  /**
+   * 1-based position in the conversation's file list, filled when a message is read for display so
+   * the chip shows the daemon's own number rather than an order the client made up.
+   */
+  index?: number;
   name: string;
   mime: string;
   bytes: number;
@@ -1139,6 +1277,11 @@ export interface Attachment extends AttachmentRef {
   rootId: string | null;
   error: string | null;
   updatedAt: number;
+  /**
+   * 1-based position in this conversation's file list, in arrival order. The client shows this number
+   * so "第 2 份" means the same file to the person, the executor and the record.
+   */
+  index?: number;
 }
 
 /** Full row, only inside the daemon: never sent to the browser or a model. */
@@ -1151,6 +1294,45 @@ export interface StoredAttachment extends Attachment {
 /** The bounded excerpt handed to a worker, clearly labelled person-provided and untrusted. */
 export interface AttachmentPrompt extends AttachmentRef {
   excerpt: string;
+}
+
+/**
+ * One page of one attached file, shown only because the person named that page.
+ * The page number is the file's own, so the person can check it against their copy.
+ */
+/** One page as the person reads it in the client: the extracted text, and what it is not. */
+export interface AttachmentPageView {
+  attachment: AttachmentRef & { index?: number };
+  page: number;
+  pageCount: number;
+  /** Characters on this page, and how many of them are in `text`. */
+  chars: number;
+  shown: number;
+  truncated: boolean;
+  text: string;
+  /** Set when the page could not be shown as asked; the client prints it and offers the download. */
+  note: string | null;
+}
+
+export interface AttachmentPageExcerpt extends AttachmentRef {
+  page: number;
+  /** Last physical page of a named section; absent for a single page. */
+  pageEnd?: number;
+  /** The section this excerpt came from ("方法"), absent for a single page. */
+  section?: string;
+  /** The PDF's own page count, not the length of the extracted map. */
+  pageCount: number;
+  /** Content digest of the file this page came from, so a page is tied to one version of one file. */
+  version: string;
+  /** 1-based position of this file in the conversation, the number the person can say. */
+  fileIndex: number;
+  /** Characters on the page itself, so "shown 1500 of 3200" is a fact rather than a guess. */
+  pageChars: number;
+  /** The ceiling this page was given for this turn (a fair share of the turn's page budget). */
+  limit: number;
+  /** True when the page has more text than was shown. */
+  truncated: boolean;
+  text: string;
 }
 
 export interface AttachmentSnippet {
@@ -1610,6 +1792,69 @@ export interface UsageView {
   cap: DailyCapView;
 }
 
+/** The windows the Requests view offers. `all` is the only one without a start. */
+export const USAGE_PERIODS = ["day", "week", "month", "all"] as const;
+export type UsagePeriod = (typeof USAGE_PERIODS)[number];
+
+/**
+ * One request-level row: a single harness run, described the way a bill would describe it.
+ *
+ * The Spend totals answer "how much"; a row answers "for what". Both are needed, because a total
+ * that cannot be opened is a number the reader has to take on faith.
+ */
+export interface UsageRequestRow {
+  /** The run id. Also the conversation the run belongs to, in `rootId`. */
+  id: string;
+  taskId: string;
+  rootId: string;
+  title: string;
+  startedAt: number;
+  /** Null while the run is still going. */
+  endedAt: number | null;
+  harness: string;
+  /** What the harness said it used; null when it never said. */
+  model: string | null;
+  purpose: RunPurpose;
+  effort: Effort;
+  outcome: string | null;
+  running: boolean;
+  usage: Usage;
+  reported: "reported" | "none" | "unknown";
+  costReported: "reported" | "none" | "unknown";
+  partial: boolean;
+  issues: string[];
+  /** Wall-clock length; null while the run is still going. */
+  ms: number | null;
+}
+
+/**
+ * The Requests view: what the period cost, and the rows that made it.
+ *
+ * `totals` covers every row in the period, before the filters, so a filtered table still shows the
+ * window's real spend. `matched` and `total` say how much of that the table is showing.
+ */
+export interface UsageRequestsView {
+  period: UsagePeriod;
+  /** Host-local start of the period; null for `all`. */
+  since: number | null;
+  until: number;
+  timeZone: string;
+  basis: string;
+  totals: UsageTotals;
+  /** Runs in flight inside the period. Listed, but in no total until they end. */
+  running: number;
+  /** The outcomes actually present, so the filter offers what exists rather than a guessed list. */
+  outcomes: { value: string; n: number }[];
+  harnesses: string[];
+  rows: UsageRequestRow[];
+  total: number;
+  matched: number;
+  limit: number;
+  offset: number;
+  /** The period holds more rows than were read. */
+  truncated: boolean;
+}
+
 /** A harness as the health console sees it: selectable now, and why it might not be. */
 export interface SystemHarness {
   id: string;
@@ -1998,6 +2243,76 @@ export interface LibraryTag {
   count: number;
 }
 
+/** A concept the knowledge graph knows about, with the counts a list row needs. */
+export interface KeywordNode {
+  id: string;
+  label: string;
+  kind: "topic" | "method" | "dataset" | "tool" | "person" | "venue" | "field";
+  /** Every surface form that resolves to this node. */
+  aliases: string[];
+  /** A person chose or typed it, so it is not a guess from automatic extraction. */
+  confirmed: boolean;
+  pinned: boolean;
+  hidden: boolean;
+  createdAt: number;
+  updatedAt: number;
+  notes: number;
+  tasks: number;
+  library: number;
+  mentions: number;
+  lastAt: number;
+}
+
+/** One keyword on offer after a round, and whether the person kept it. */
+export interface KeywordProposalItem {
+  label: string;
+  /** Pre-selected. Kept unless the person removes it. */
+  selected: boolean;
+  /** It already names a known concept, rather than being a new phrase. */
+  known: boolean;
+}
+
+export interface KeywordProposal {
+  id: string;
+  status: "open" | "saved" | "skipped";
+  items: KeywordProposalItem[];
+}
+
+/** Where a concept appeared: the record the detail page lists. */
+export interface KeywordSource {
+  source: "task" | "note" | "library";
+  ref: string;
+  title: string;
+  snippet: string;
+  weight: number;
+  origin: "person" | "auto";
+  ts: number;
+}
+
+export interface KeywordDetail {
+  node: KeywordNode;
+  notes: KeywordSource[];
+  tasks: KeywordSource[];
+  library: KeywordSource[];
+  /** Concepts that occur in the same records, most shared first. */
+  related: { id: string; label: string; together: number }[];
+  /** Mentions per month, oldest first, including empty months between the first and last. */
+  timeline: { month: string; count: number }[];
+  /** Conversations that mention it and are not finished: the work still owed to this concept. */
+  open: { id: string; title: string; status: string }[];
+  truncated: boolean;
+}
+
+export interface KeywordListView {
+  nodes: KeywordNode[];
+  total: number;
+  /** True when a query or filter cut the list. */
+  truncated: boolean;
+  /** Nodes seen only once, kept out of the main list but counted. */
+  single: number;
+  generated: number | null;
+}
+
 export interface LibraryView {
   items: SavedSource[];
   /** Every saved source, before the query and tag filters. */
@@ -2169,6 +2484,62 @@ export interface TemplateRow {
   generation?: number;
 }
 
+/**
+ * How this host can install a release.
+ *
+ * `binary` — the daemon runs as a compiled executable it owns, so it can replace the file and
+ * restart into it. `installer` — the daemon runs inside a desktop app bundle or on Windows, where the
+ * program belongs to an OS installer; VicBot downloads and opens that installer and stops there.
+ * `none` — nothing published matches this host.
+ */
+export type InstallKind = "binary" | "installer" | "none";
+
+export type InstallPhase =
+  | "checking"
+  | "downloading"
+  | "verifying"
+  | "self-test"
+  | "installing"
+  | "staged"
+  | "restarting"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+/** One install attempt. The phases are ordered; the page renders whatever phase is current. */
+export interface UpdateInstallState {
+  id: string;
+  phase: InstallPhase;
+  kind: InstallKind;
+  /** The published file being installed, by name. */
+  asset: string | null;
+  /** The version being installed, without a leading v. */
+  version: string | null;
+  bytes: number;
+  /** The size the server declared, when it did. */
+  total: number | null;
+  /** `sha256` when a published checksum matched; `none` when the person installed without one. */
+  verified: "sha256" | "none" | null;
+  /** A sentence for the page, in the daemon's language; the phases are translated client-side. */
+  message: string | null;
+  problem: string | null;
+  startedAt: number;
+  endedAt: number | null;
+}
+
+/** What this daemon could install, so the page offers only what would actually work here. */
+export interface UpdateHostView {
+  platform: string;
+  arch: string;
+  /** The asset a self-install would fetch, or null when none is published for this host. */
+  binaryAsset: string | null;
+  kind: InstallKind;
+  /** The program's name, never its path: a path would put a username in a shared page. */
+  target: string | null;
+  /** Why an install cannot happen here, when it cannot. */
+  problem: string | null;
+}
+
 export type BusMessage =
   | { type: "task"; task: Task }
   | { type: "event"; taskId: string; event: StoredEvent }
@@ -2196,4 +2567,5 @@ export type BusMessage =
         releaseNotes?: string | null;
         checkedAt: number | null;
       };
-    };
+    }
+  | { type: "update-install"; install: UpdateInstallState };

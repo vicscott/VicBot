@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "note": "One envelope per case, identical for all three groups. The engine's own root budget is derived from the effort; the eval's cap is a stricter spent ceiling enforced between drains.",
+  "effort": "standard",
+  "perCase": {
+    "evalCapToolCalls": 60,
+    "runsMax": 12,
+    "minutesMax": 45
+  },
+  "derivedRootBudget": {
+    "toolCalls": 240,
+    "minutes": 45,
+    "cost": 9
+  },
+  "seed": 1519
+}

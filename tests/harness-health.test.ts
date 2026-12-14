@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { authorise } from "./authorisation";
 import { execute } from "../src/engine/execute";
 import { interrupted } from "../src/engine/live";
 import { review } from "../src/engine/loop";
@@ -302,7 +303,8 @@ function run(taskId: string): Run {
 async function executeOn(t: Task, fake: Installed, cwd = "/tmp", minutes = 5) {
   const store = useStore(new Store(":memory:"));
   store.putTask(t);
-  const r = run(t.id);
+  // The executor runs as an attempt or not at all: an idle harness is not a permission to use it.
+  const r = { ...run(t.id), attemptId: authorise(t, NOW) };
   store.putRun(r);
   const policy = policyFor("standard", "read", { toolCalls: 30, minutes, cost: 1 });
   const session = store.putSession({ id: `s_${r.id}`, taskId: t.id, harness: fake.manifest.id, nativeId: null, cwd: "/tmp", state: "live", lostReason: null, createdAt: NOW, usedAt: NOW });

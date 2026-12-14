@@ -1,6 +1,7 @@
 import type { Effort, MemoryCandidate, MemoryIndexView, MemoryNoteView, MemoryRevision, MemorySearchView, MemoryView, Route, ShortMemoryView } from "../src/types";
 import { getLang, onUiPrefsChange, t } from "./i18n";
 import { onPluginsChange, pluginGatedPages, pluginOn } from "./plugins";
+import { scanPanel, type ScanOffer, type ScanPanel } from "./scan-panel";
 
 export interface EngineView {
   id: string;
@@ -19,6 +20,8 @@ interface MailView {
   accounts: { id: string; provider: string; email: string; label: string }[];
   providers: { provider: string; note: string }[];
   outlookReady: boolean;
+  /** Sign-ins the daemon already started, so a reloaded panel can resume the same QR. */
+  scans?: { id: string; provider: string; url: string; qr: string; code: string | null; expiresAt: number }[];
 }
 
 interface EngineSettings {
@@ -103,10 +106,8 @@ export function initSettings(options: SettingsOptions): SettingsUi {
   const mailLabel = element<HTMLInputElement>("mail-label");
   const mailImapHost = element<HTMLInputElement>("mail-imap-host");
   const mailSmtpHost = element<HTMLInputElement>("mail-smtp-host");
-  const mailQqWrap = element("mail-qq-wrap");
-  const mailQqStart = element<HTMLButtonElement>("mail-qq-start");
-  const mailQqImg = element<HTMLImageElement>("mail-qq-img");
-  const mailQqMsg = element("mail-qq-msg");
+  const mailScanMount = element("mail-scan-mount");
+  const mailScanPanels: ScanPanel[] = [];
   const mailNote = element("mail-note");
   const mailMessage = element("mail-message");
   let mailView: MailView | null = null;
@@ -650,11 +651,18 @@ export function initSettings(options: SettingsOptions): SettingsUi {
   function localize(): void {
     element("wechat-title").textContent = t("wechatPlugin");
     element("mail-title").textContent = t("mail");
+    element("mail-scan-title").textContent = t("mailScanTitle");
+    element("mail-scan-hint").textContent = t("mailScanHint");
     const mailTab = dialog.querySelector<HTMLButtonElement>('[data-settings="mail"]');
     if (mailTab) mailTab.textContent = t("mail");
     element("mail-accounts-title").textContent = t("mailAccounts");
     element("mail-provider-label").textContent = t("mailProvider");
-    mailQqStart.textContent = t("mailQqScan");
+    // The options live in the HTML so the select works before any script runs; naming them here
+    // keeps the provider list bilingual without a second source of truth for the values.
+    for (const value of ["qq", "gmail", "proton", "net163", "net126", "outlook", "custom"]) {
+      const option = mailProvider.querySelector<HTMLOptionElement>(`option[value="${value}"]`);
+      if (option) option.textContent = t(`mailProvider${value.charAt(0).toUpperCase()}${value.slice(1)}`);
+    }
     element("mail-email-label").textContent = t("mailEmail");
     element("mail-secret-label").textContent = t("mailSecret");
     element("mail-name-label").textContent = t("mailName");
@@ -761,20 +769,128 @@ export function initSettings(options: SettingsOptions): SettingsUi {
     });
     mailAccounts.replaceChildren(...(rows.length ? rows : [Object.assign(document.createElement("li"), { className: "hint", textContent: t("mailNoAccounts") })]));
     renderMailProvider();
+    renderMailScans();
   }
 
   function renderMailProvider(): void {
     const provider = mailProvider.value;
-    const scan = provider === "qq-oauth";
-    mailQqWrap.hidden = !scan;
-    mailEmailWrap.hidden = provider === "outlook" || scan;
-    mailPasswordWrap.hidden = provider === "outlook" || scan;
+    mailEmailWrap.hidden = provider === "outlook";
+    mailPasswordWrap.hidden = provider === "outlook";
     mailImapWrap.hidden = provider !== "custom";
     mailSmtpWrap.hidden = provider !== "custom";
-    element<HTMLButtonElement>("mail-add-btn").hidden = scan;
+    element<HTMLButtonElement>("mail-add-btn").hidden = false;
     mailNote.textContent = t(
-      provider === "qq" ? "mailSecretQQ" : provider === "gmail" ? "mailSecretGmail" : provider === "outlook" ? "mailOutlookNote" : provider === "net163" || provider === "net126" ? "mailSecretNet" : provider === "qq-oauth" ? "mailQqHint" : "mailCustomHosts",
+      provider === "qq"
+        ? "mailSecretQQ"
+        : provider === "gmail"
+          ? "mailSecretGmail"
+          : provider === "proton"
+            ? "mailSecretProton"
+            : provider === "outlook"
+              ? "mailOutlookNote"
+              : provider === "net163" || provider === "net126"
+                ? "mailSecretNet"
+                : "mailCustomHosts",
     );
+  }
+
+  /**
+   * The two sign-ins a phone can finish.
+   *
+   * Both go through the daemon's scan session, so the panel is the same widget used by the
+   * connection plugins: it draws the QR, shows the device code when the flow needs one typed, polls
+   * the session and refreshes the account list when it lands.
+   */
+  function renderMailScans(): void {
+    for (const panel of mailScanPanels.splice(0)) panel.dispose();
+    mailScanMount.replaceChildren();
+    if (!mailView?.installed) return;
+    // A local element helper keeps this module from importing app.ts, which imports it back.
+    const h = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] => {
+      const node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+    const scan = (provider: "qq-oauth" | "outlook", label: string, hint: string, disabledHint?: string): ScanPanel => {
+      const panel = scanPanel({
+        h,
+        label,
+        hint,
+        disabledHint,
+        begin: () => options.request("/v1/mail", "POST", { type: "scan-start", provider }) as Promise<ScanOffer>,
+        status: (id) =>
+          options.request("/v1/mail", "POST", { type: "scan-status", provider, id }) as Promise<{
+            state: "pending" | "done" | "error" | "expired";
+            detail?: string | null;
+          }>,
+        cancel: (id) => options.request("/v1/mail", "POST", { type: "scan-cancel", provider, id }),
+        onDone: () => loadMail(),
+      });
+      mailScanPanels.push(panel);
+      return panel;
+    };
+    const agent = scan("qq-oauth", t("mailScanAgent"), t("mailScanAgentHint"));
+    // The Outlook scan needs an Azure app, and the daemon used to read its id only from the
+    // environment — so the button looked ready and always failed. It stays visible, disabled with the
+    // reason, and the reason is followed by the one field that fixes it.
+    const outlook = scan("outlook", t("mailScanOutlook"), t("mailScanOutlookHint"), mailView.outlookReady ? undefined : t("mailScanOutlookNeedsApp"));
+    mailScanMount.append(agent.node);
+    if (!mailView.outlookReady) mailScanMount.append(outlookSetup(h));
+    mailScanMount.append(outlook.node);
+    for (const offer of mailView.scans ?? []) {
+      const target = offer.provider === "outlook" ? outlook : agent;
+      target.resume({ id: offer.id, url: offer.url, qr: offer.qr, code: offer.code, expiresAt: offer.expiresAt });
+    }
+  }
+
+  /**
+   * One field: the Azure application (client) id the device-code flow cannot start without.
+   *
+   * It is saved through the same action endpoint as everything else, so no environment variable and
+   * no restart is involved. A client id is not a secret — it appears in the authorization URL — so
+   * the field is a plain text input rather than a password one.
+   */
+  function outlookSetup(h: <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) => HTMLElementTagNameMap[K]): HTMLElement {
+    const section = h("section", "settings-section mail-outlook-setup");
+    section.append(h("h4", "", t("mailOutlookApp")));
+    section.append(h("p", "hint", t("mailOutlookClientHint")));
+    const form = h("form", "settings-form connector-form") as HTMLFormElement;
+    const wrap = h("label");
+    wrap.append(h("span", "", t("mailOutlookClientLabel")));
+    const input = h("input") as HTMLInputElement;
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.placeholder = "00000000-0000-0000-0000-000000000000";
+    wrap.append(input);
+    const save = h("button", "primary small", t("mailOutlookClientSave")) as HTMLButtonElement;
+    save.type = "submit";
+    form.append(wrap, save);
+    const msg = h("p", "hint", "");
+    msg.hidden = true;
+    const say = (text: string): void => {
+      msg.textContent = text;
+      msg.hidden = !text;
+    };
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      if (!input.value.trim()) return say(t("mailOutlookClientEmpty"));
+      save.disabled = true;
+      try {
+        await options.request("/v1/mail", "POST", { type: "outlook-client", clientId: input.value.trim() });
+        await loadMail();
+      } catch (error) {
+        say((error as Error).message);
+      } finally {
+        save.disabled = false;
+      }
+    };
+    const link = h("a", "hint connector-link", t("mailOutlookCreateApp")) as HTMLAnchorElement;
+    link.href = "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade";
+    link.target = "_blank";
+    link.rel = "noreferrer noopener";
+    section.append(form, link, msg);
+    return section;
   }
 
   async function loadMail(): Promise<void> {
@@ -805,32 +921,6 @@ export function initSettings(options: SettingsOptions): SettingsUi {
   }
 
   mailProvider.onchange = renderMailProvider;
-  mailQqStart.onclick = async () => {
-    mailQqStart.disabled = true;
-    mailQqMsg.textContent = t("mailQqWaiting");
-    try {
-      const login = await options.request<{ id: string; url: string; qr: string }>("/v1/mail", "POST", { type: "qq-login-start" });
-      mailQqImg.src = login.qr;
-      mailQqImg.hidden = false;
-      let done = false;
-      for (let i = 0; i < 300 && !done; i++) {
-        await new Promise((resolve) => setTimeout(resolve, 2000));
-        const status = await options.request<{ state: string; error?: string; account?: { email: string } }>("/v1/mail", "POST", { type: "qq-login-status", id: login.id });
-        if (status.state === "done") {
-          done = true;
-          mailQqMsg.textContent = status.account?.email ? t("mailQqDoneAs", { email: status.account.email }) : t("mailQqDone");
-          await loadMail();
-        } else if (status.state === "error") {
-          done = true;
-          mailQqMsg.textContent = t("mailFailed", { why: status.error ?? "" });
-        }
-      }
-    } catch (error) {
-      mailQqMsg.textContent = t("mailFailed", { why: (error as Error).message });
-    } finally {
-      mailQqStart.disabled = false;
-    }
-  };
   mailForm.onsubmit = (event) => {
     event.preventDefault();
     const provider = mailProvider.value;

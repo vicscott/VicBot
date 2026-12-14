@@ -29,6 +29,14 @@ function sourceRows(task: Task, requests: string[]) {
 /** The host-owned, rebuildable answer to "where had we got to?" for one conversation. */
 export function conversationState(task: Task, history?: ThreadRow[]): ConversationState {
   const rows = (history ?? db().threadFor([task.id], 80)).filter((row) => row.delivery !== "suppressed");
+  // The transcript keeps the message; this state is the answer to "where had we got to", and a
+  // message withdrawn before it reached a turn is not part of that. Keyed on its own note id.
+  const withdrawn = db().withdrawnBeforeDelivery(rows);
+  const lived = rows.filter((row) => !withdrawn.has(row.id));
+  // The cache is a function of these rows. Withdrawing one changes nothing else — not the task row,
+  // not the newest message id — so the exact set has to be part of the freshness check, or a warm
+  // snapshot keeps quoting a message that was taken back.
+  const withdrawnKey = [...withdrawn.values()].sort().join(",");
   const prior = readConversationState(task.id);
   const currentFacts = facts(task.id).trim();
   const currentProgress = progress(task.id).trim();
@@ -36,10 +44,11 @@ export function conversationState(task: Task, history?: ThreadRow[]): Conversati
   const pending = db().notes(task.id, "queued").map((note) => clean(note.text, 500)).filter(Boolean);
   if (
     prior && prior.taskUpdatedAt === task.updatedAt && prior.lastMessageId === (rows.at(-1)?.id ?? 0) &&
+    prior.withdrawn === withdrawnKey &&
     prior.facts === currentFacts && prior.progress === currentProgress && prior.told === currentTold &&
     JSON.stringify(prior.pending) === JSON.stringify(pending)
   ) return prior;
-  const recent = rows.filter((row) => row.author === "person" && row.kind !== "card").slice(-6).map((row) => clean(row.text, 500)).filter(Boolean);
+  const recent = lived.filter((row) => row.author === "person" && row.kind !== "card").slice(-6).map((row) => clean(row.text, 500)).filter(Boolean);
   const latest = recent.at(-1) ?? clean(task.goal, 500);
   const state: ConversationState = {
     version: 1,
@@ -58,6 +67,9 @@ export function conversationState(task: Task, history?: ThreadRow[]): Conversati
     progress: currentProgress,
     told: currentTold,
     sources: sourceRows(task, recent),
+    withdrawn: withdrawnKey,
+    // The row is still the newest message; it is only no longer *said*. Keeping the id means a
+    // message that arrives after it still invalidates this snapshot.
     lastMessageId: rows.at(-1)?.id ?? 0,
   };
   writeConversationState(state);
@@ -122,6 +134,7 @@ export function resetConversationState(task: Task): void {
     progress: "",
     told: "",
     sources: [],
+    withdrawn: "",
   });
 }
 

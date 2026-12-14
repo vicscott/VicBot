@@ -58,6 +58,11 @@ export interface FetchDeps {
   request?: (url: string, init: RequestInit) => Promise<Response>;
   timeoutMs?: number;
   maxBytes?: number;
+  /**
+   * Who to say we are. The default names this program honestly; a caller that knows the page is walled
+   * to anything but a browser (a WeChat article is) may ask for the browser the page is written for.
+   */
+  userAgent?: string;
 }
 
 const defaultLookup = async (host: string): Promise<{ address: string }[]> => dnsLookup(host, { all: true, verbatim: true });
@@ -328,7 +333,7 @@ export async function fetchPage(raw: string, deps: FetchDeps = {}): Promise<Fetc
         res = await request(u.toString(), {
           redirect: "manual",
           signal: controller.signal,
-          headers: { "user-agent": "VicBot/1.0 (local research check)", accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1" },
+          headers: { "user-agent": deps.userAgent ?? "VicBot/1.0 (local research check)", accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1" },
         });
       } catch (err) {
         const aborted = controller.signal.aborted;

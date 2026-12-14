@@ -326,13 +326,20 @@ export function parseArticleContent(html: string, url: string, forwarded = ""): 
   return { record, sections, text };
 }
 
+/**
+ * A DOI, stopping where the DOI stops.
+ *
+ * A backslash ends it because WeChat serves its markup JS-escaped: a link written `\x3c/span\x3e`
+ * inside the article is still markup to the page and plain text to a regex, and a DOI that swallows
+ * the escape ("10.1038/s41583-026-01093-7\x3c/span...") resolves to nothing.
+ */
 function headDoi(html: string): string | null {
   const explicit = metaFirst(html, ["citation_doi", "prism.doi", "dc.identifier.doi"]);
   if (explicit) {
-    const match = /(10\.\d{4,9}\/[^\s"'<>]+)/.exec(explicit);
+    const match = /(10\.\d{4,9}\/[^\s"'<>\\]+)/.exec(explicit);
     if (match) return match[1]!.replace(/[.,;:）)]+$/u, "").toLowerCase();
   }
-  for (const match of html.matchAll(/\b10\.\d{4,9}\/[^\s"'<>()\[\]{}。，；：！？、（）【】「」《〉〈“”‘’]+/g)) {
+  for (const match of html.matchAll(/\b10\.\d{4,9}\/[^\s"'<>\\()\[\]{}。，；：！？、（）【】「」《〉〈“”‘’]+/g)) {
     const doi = match[0].replace(/[.,;:]+$/u, "").toLowerCase();
     if (doi.length > 8) return doi;
   }

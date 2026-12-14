@@ -90,6 +90,35 @@ jobs:
             dist/release/VicBot-*-Windows-x64.zip
           if-no-files-found: error
 
+  binaries:
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - run: bun run package:mobile:web
+      # The daemon's own executable, so a compiled install can replace itself instead of asking the
+      # person to download a .dmg. The names are a contract with src/update-install.ts: rename one here
+      # and every install claims it cannot update.
+      - name: Cross-compile the daemon for each published platform
+        run: |
+          mkdir -p dist/release
+          for target in bun-darwin-arm64 bun-darwin-x64 bun-linux-x64 bun-linux-arm64; do
+            out="dist/release/vicbot-${target#bun-}"
+            echo "building $out"
+            bun build --compile --minify --external playwright-core --target "$target" src/cli.ts --outfile "$out"
+            test -s "$out"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: dist/release/vicbot-*
+          if-no-files-found: error
+
   android:
     needs: meta
     runs-on: ubuntu-latest
@@ -217,17 +246,84 @@ jobs:
 
   release:
     if: ${{ !inputs.build_only }}
-    needs: [meta, macos, windows, android, ios]
+    needs: [meta, macos, windows, binaries, android, ios]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
       - name: List release assets
         run: ls -lh artifacts/
+      # Every asset's digest, published beside it. The daemon verifies a download against this before it
+      # replaces its own executable, and deletes the file when a line does not match.
+      - name: Write checksums
+        shell: bash
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      # Changelog first, install guide second. The guide's heredoc is quoted so its backticks stay
+      # backticks; the tag and version are substituted afterwards.
+      - name: Compose release notes
+        shell: bash
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          # A workflow_dispatch run can name a tag that does not exist yet, so nothing here assumes
+          # the ref resolves. The worst case is a changelog with no lines, and then the heading is
+          # left out rather than printed over nothing.
+          if git rev-parse --verify --quiet "$TAG^{commit}" >/dev/null 2>&1; then
+            PREV=$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)
+            if [ -n "$PREV" ]; then
+              CHANGES=$(git log --no-merges --pretty='- %s' "$PREV..$TAG")
+            else
+              CHANGES=$(git log --no-merges -n 20 --pretty='- %s' "$TAG")
+            fi
+          else
+            CHANGES=$(git log --no-merges -n 20 --pretty='- %s' HEAD)
+          fi
+          {
+            echo "## VicBot $TAG — 全平台安装包"
+            echo
+            if [ -n "$CHANGES" ]; then
+              echo "### 本版变化"
+              echo
+              printf '%s\n' "$CHANGES"
+              echo
+            fi
+            sed -e "s/@TAG@/$TAG/g" -e "s/@VERSION@/$VERSION/g" <<'MD'
+          ### 下载与安装指南
+
+          - **macOS (Apple Silicon / Intel)**：`VicBot-@VERSION@-macOS-arm64.dmg` / `x64.dmg`
+            拖入「应用程序」后双击启动，自动拉起本地后台并打开 `http://127.0.0.1:7420`。
+          - **Windows (x64)**: `VicBot-@VERSION@-Windows-x64-Setup.exe` (installer), or the portable build `Windows-x64.zip` of the same version.
+            双击 `VicBot` 快捷方式静默启动本地服务并打开界面。
+          - **命令行 / 服务器（macOS、Linux）**：`vicbot-darwin-arm64`、`vicbot-darwin-x64`、`vicbot-linux-x64`、`vicbot-linux-arm64`
+            下载后 `chmod +x` 即可 `vic serve`；已用这个方式安装的，界面顶部的更新横幅可以直接「安装并重启」，它会校验 `SHA256SUMS` 后原地替换，并保留旧版本。
+          - **Android**：`VicBot-@VERSION@-Android.apk`
+            手机直接下载安装（允许「未知来源应用」），打开后在「主机连接」中填写电脑局域网/Tailscale 地址及 `vic pair` 配对码即可随时使用。
+          - **iOS**：`VicBot-@VERSION@-iOS-unsigned.ipa`
+            由于未配置 Apple Developer 付费企业签名，可通过 **AltStore / SideStore / Sideloadly** 自签安装到 iPhone；**免签名零安装方式**：直接用 iPhone Safari 访问你的 VicBot 主机地址 → 点击分享 →「添加到主屏幕」，同样获得全屏原生 PWA 体验。
+
+          ### 手机连接电脑主机配置（局域网 / Tailscale）
+          ```bash
+          # 1. 在电脑端允许局域网监听（或通过 Tailscale 访问）
+          VICBOT_HOST=0.0.0.0 VICBOT_ALLOW_PUBLIC=1 vic serve
+
+          # 2. 生成一次性配对码
+          vic pair
+          ```
+          然后在手机 App 的「主机连接」弹窗中输入电脑地址（如 `http://192.168.1.10:7420`）和配对码完成绑定。
+          MD
+          } > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -236,26 +332,4 @@ jobs:
           draft: false
           prerelease: false
           files: artifacts/*
-          body: |
-            ## VicBot ${{ needs.meta.outputs.tag }} — 全平台安装包
-
-            ### 下载与安装指南
-
-            - **macOS (Apple Silicon / Intel)**：`VicBot-${{ needs.meta.outputs.version }}-macOS-arm64.dmg` / `x64.dmg`
-              拖入「应用程序」后双击启动，自动拉起本地后台并打开 `http://127.0.0.1:7420`。
-            - **Windows (x64)**：`VicBot-${{ needs.meta.outputs.version }}-Windows-x64-Setup.exe`（安装版）或 `VicBot-${{ needs.meta.outputs.version }}-Windows-x64.zip`（免安装绿色版）
-              双击 `VicBot` 快捷方式静默启动本地服务并打开界面。
-            - **Android**：`VicBot-${{ needs.meta.outputs.version }}-Android.apk`
-              手机直接下载安装（允许「未知来源应用」），打开后在「主机连接」中填写电脑局域网/Tailscale 地址及 `vic pair` 配对码即可随时使用。
-            - **iOS**：`VicBot-${{ needs.meta.outputs.version }}-iOS-unsigned.ipa`
-              由于未配置 Apple Developer 付费企业签名，可通过 **AltStore / SideStore / Sideloadly** 自签安装到 iPhone；**免签名零安装方式**：直接用 iPhone Safari 访问你的 VicBot 主机地址 → 点击分享 →「添加到主屏幕」，同样获得全屏原生 PWA 体验。
-
-            ### 手机连接电脑主机配置（局域网 / Tailscale）
-            ```bash
-            # 1. 在电脑端允许局域网监听（或通过 Tailscale 访问）
-            VICBOT_HOST=0.0.0.0 VICBOT_ALLOW_PUBLIC=1 vic serve
-
-            # 2. 生成一次性配对码
-            vic pair
-            ```
-            然后在手机 App 的「主机连接」弹窗中输入电脑地址（如 `http://192.168.1.10:7420`）和配对码完成绑定。
+          body_path: ${{ runner.temp }}/notes.md

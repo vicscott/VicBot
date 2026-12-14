@@ -19,6 +19,7 @@ import { BROWSER, ROOT } from "../src/config";
 import { createTask } from "../src/engine/create";
 import { isQuotaError } from "../src/engine/execute";
 import { handoff } from "../src/engine/handoff";
+import { PERSON, delegate } from "../src/context/delegation";
 import { dispatchTriagePlan, wake } from "../src/engine/loop";
 import { coordinate, createChildren } from "../src/engine/plan";
 import { answerCard } from "../src/engine/tasks";
@@ -114,7 +115,16 @@ test("triage, handoff, and chair plans propagate browser and web capabilities", 
     },
   })!;
   expect(v.brief?.browser).toBe(true);
+  // An operate step needs external reach, which a research conversation does not hold. The engine asks
+  // the person rather than granting it because the route says "operate", and the handoff completes once
+  // they allow it — the same two-step a real conversation goes through.
   handoff(explorer, v);
+  const ask = db().cards({ open: true, taskId: explorer.id }).find((card) => card.kind === "approval")!;
+  expect(ask.title).toContain("reach outside");
+  expect(db().children(explorer.id)).toHaveLength(0);
+  const lent = delegate({ from: PERSON, to: db().task(explorer.id)!, caps: ["external"], workspace: db().task(explorer.id)!.cwd, by: "person" });
+  expect(lent.ok).toBe(true);
+  handoff(db().task(explorer.id)!, v);
   const handoffChild = db().children(explorer.id)[0]!;
   expect(handoffChild.route).toBe("operate");
   expect(browserEnabled(handoffChild)).toBe(true);

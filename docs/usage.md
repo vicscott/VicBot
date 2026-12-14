@@ -7,11 +7,18 @@ dollar amount; it is a budget stop, not a billing control (see [Daily cap](#dail
 
 ```text
 Board → Spend section for the conversation
-Spend button → every conversation and the newest runs
+Usage → Overview: today, all time, the daily guard, the costliest conversations
+Usage → Requests: one row per run over a window, filtered and exportable
 vic usage [--json]
 GET /v1/usage
+GET /v1/usage/requests?period=day|week|month|all
 GET /v1/tasks/:id/usage
+GET /v1/trace/:traceId
 ```
+
+Usage answers "what did the runs cost". A **trace** answers the other question — what happened to one
+request, from receipt to the client painting the answer, with the stages that were not observed left
+null rather than guessed. See [trace.md](trace.md).
 
 All views are read-only and open to a **notify** device.
 
@@ -70,8 +77,39 @@ Each run is counted exactly once, attributed to the root conversation of its tas
 - **Cost lower bound:** token totals include cost-unknown runs; the dollar total excludes their
   dollars and is labeled a lower bound. Legacy dollars are included with a completeness warning.
 
-The conversation view uses the same function with a root filter, so the Board and the global dialog
+The conversation view uses the same function with a root filter, so the Board and the Usage page
 cannot disagree about arithmetic.
+
+## Requests: the rows behind a total
+
+A total nobody can open has to be taken on faith, so the Usage page has a second view: one row per
+run, over a window the reader picks, filterable and exportable.
+
+- **Windows are host-local calendar windows**: `day` is today from local midnight, `week` covers
+  today and the six days before it, `month` today and the twenty-nine before, `all` has no start.
+  An unknown word is refused (`400`) rather than quietly read as a day.
+- **A run belongs to the window by its end time**, because ending is when it is charged. A run
+  that started nine days ago and ended yesterday is in yesterday's window, not last week's. The
+  daily guard reads the same window, so the guard and the table can never disagree about which
+  runs today's spend is made of.
+- **Totals cover the whole window, before the filters.** Filtering to one harness narrows the
+  table; the cards keep showing what the period actually cost, and `matched` against `total` says
+  how much of it is on screen.
+- **The filter lists are read from the window**, not from a vocabulary: the outcome menu offers
+  the outcomes that occurred, with their counts, and the harness menu the harnesses that ran. A
+  value that disappeared from the window is dropped from the selection rather than kept empty.
+- **A run in flight is listed and counts toward no total**, with no length yet. Queued and parked
+  runs are not requests and do not appear. A capture that failed before the harness started is
+  excluded; one that reported usage anyway is counted, because the record outranks the flag.
+- **Pages are 50 rows, at most 500.** `truncated` refers to the 20,000-row scan limit, not to the
+  page: seeing 50 of 450 rows is a page, not missing data.
+
+Each row carries the same honesty labels as the totals: `no dollars` when a harness reported
+tokens without a cost, `legacy` when the row predates the reporting flags, `partly rejected` when
+some reported values were refused. Where a window has runs with unknown cost and a recorded cost
+of zero, the card says `≥ $0` rather than `$0`, because "these runs were free" is the one thing
+the record cannot say. The CSV export is built from the rows on screen, so a file can never
+disagree with the table it came from.
 
 ## Daily cap
 

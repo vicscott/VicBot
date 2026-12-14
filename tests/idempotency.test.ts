@@ -171,9 +171,18 @@ test("a child that commits and exits before a response leaves one message, one n
   expect(readFileSync(notePath(memory, saved.task!.id), "utf8")).toContain(IDEA_TEXT);
   expect(readFileSync(toldPath(memory, saved.task!.id), "utf8")).toContain("Noted your idea");
 
-  // The retry body differs on purpose: the stored response wins and no second message appears.
-  const replay = applyEvent(say("a different retry body"), actor) as IntakeResult;
-  expect(replay).toEqual(saved);
+  // The retry body differs on purpose. One delivery id is one message: reusing it for different words
+  // is refused rather than answered with the first message's stored response, because a client that
+  // changed the text did not retry — it asked something else under a name that is already taken. What
+  // must not happen either way is a second message, a second task or a second note.
+  let refused: { status?: number } | null = null;
+  try {
+    applyEvent(say("a different retry body"), actor);
+  } catch (err) {
+    refused = err as { status?: number };
+  }
+  expect(refused?.status).toBe(409);
+  expect(store.idempotent(key)).toEqual(saved);
   expect(store.tasks()).toHaveLength(1);
   expect(people(store)).toBe(1);
   expect(store.thread(0, 100).filter((row) => row.author === "person").map((row) => row.text)).toEqual([IDEA]);

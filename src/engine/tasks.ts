@@ -1,4 +1,4 @@
-import { checkMove, claimForTask, moveForTask, resolveForMessage } from "../attachments";
+import { ATTACHMENTS, asksToReadPage, checkMove, claimForTask, moveForTask, resolveForMessage, sectionAsks } from "../attachments";
 import { BOUNDS, LIMITS, ROUTE_THRESHOLD } from "../config";
 import { route as decide } from "../router";
 import { db, newId } from "../store";
@@ -10,14 +10,19 @@ import { validateContract, propose } from "./contract";
 import { createTask, titleOf } from "./create";
 import { conversationOf } from "./frame";
 import { developGoal, ideaGoal } from "./intent";
-import { hostSay, openCard, personSaid, started, statusSummary, taskStatus, withQuote } from "./host";
+import { hostSay, isStatusQuestion, openCard, personSaid, started, statusSummary, taskStatus, withQuote } from "./host";
 import { clearInterrupted, killRun, live, scanActive, takeReservedNotes } from "./live";
+import { revokeAttempt } from "./attempt";
 import { attachTriageToTarget, dispatchTriagePlan, rememberAccepted, reworkBlock } from "./loop";
-import { defaultTrust, lowerTrust, selectHarness } from "./policy";
+import { chooseHarness, defaultTrust, lowerTrust, selectHarness } from "./policy";
 import { resumePausedTask } from "./pause";
 import { createProposalTask, parseProposal, proposalFromData, proposalText } from "./proposal";
 import { researchContract, researchSubquestions, researchTemplate } from "./research";
 import { settle } from "./settle";
+import { delegate, PERSON } from "../context/delegation";
+import { candidateOf, candidateToken, parseCandidateToken } from "./candidate";
+import { claimTrace, currentTrace, endTrace, linkTrace, markTrace, messageDigest, setTraceAnswerRow, setTracePath, withTrace } from "../trace";
+import { continuityRecords } from "../continuity/metrics";
 import { runLibraryIntent, runWechatLibraryIntent } from "./library-intent";
 import { isWechatUrl } from "./triage";
 import { captureContractAmendment, capturePlanAmendment, cancelPlanAmendmentForNote, cancelPlanAmendments, isProtectedPlanBoundary, pendingPlanAmendments, planAmendments, schedulePlanAmendmentReplan } from "./plan-amendment";
@@ -29,6 +34,12 @@ import type { CapabilityRequest } from "../capabilities/types";
 import { articleConversationLanguage } from "../article-brief";
 import { conversationName } from "../conversation-name";
 import { conversationResume, conversationState } from "../conversation-state";
+import { bindingKey, decideContinuity, recallForTopic, resolveClarification } from "../continuity/host";
+import { grantForContext } from "../context/scope";
+import { recentAnswer, rememberAnswer } from "../continuity/binding";
+import { classifyIntent } from "../continuity/intent";
+import { flag } from "../flags";
+import { refreshTopic, topicPointer } from "../recent-topic";
 
 export interface Actor {
   device: string;
@@ -57,6 +68,13 @@ export interface IntakeOptions {
   browserMode?: "headless" | "headful";
   /** Capture the target task's working folder before its next worker run. Omitted keeps the default. */
   snapshot?: boolean;
+  /**
+   * The id the client gave this message. It is the trace identity: a retried request with the same id
+   * finds the run it already has instead of starting a second one.
+   */
+  clientMsgId?: string;
+  /** Internal: the trace this request is being handled under, set by `intake` for its own callees. */
+  traceId?: string;
 }
 
 function need(id: string): Task {
@@ -140,11 +158,12 @@ export function submit(
   ledger(task, "task.create", actor, { route, effort, shape, confidence: d.confidence, research, chat });
   // The router now falls back to explore; a sent message never stops at a route card. assignRoute
   // remains for legacy needs_route tasks and an explicit person choice.
-  const h = selectHarness({ route, effort, role: shape === "orchestrated" && !research ? "chair" : "worker", designated: d.designated, web });
+  const choice = chooseHarness({ route, effort, role: shape === "orchestrated" && !research ? "chair" : "worker", designated: d.designated, web }, task);
+  const h = choice.h;
   const inherited = !opts.route && route !== d.route && quoted;
   // The person spoke before the router answered; keep that order in the record and the discussion.
   db().event(task.id, null, { kind: "user", text: task.goal, via: actor.device });
-  db().event(task.id, null, { kind: "route", route, effort, shape, harness: h?.manifest.id ?? "none", confidence: opts.route ? 1 : chat ? 0.7 : inherited ? 1 : d.confidence, reason: opts.route ? "chosen by you" : chat ? "light conversation: quick reply" : inherited ? `same route as quoted #${quoted.id}` : d.reason });
+  db().event(task.id, null, { kind: "route", route, effort, shape, harness: h?.manifest.id ?? "none", confidence: opts.route ? 1 : chat ? 0.7 : inherited ? 1 : d.confidence, reason: [opts.route ? "chosen by you" : chat ? "light conversation: quick reply" : inherited ? `same route as quoted #${quoted.id}` : d.reason, choice.bot ? `bot ${choice.bot}` : "", choice.fallbackFrom ? `${choice.fallbackFrom} could not serve` : "", ...choice.unmet].filter(Boolean).join("; ") });
   db().enqueue(task.id, "start", { initiator: "person", ...(extra.context?.length ? { context: extra.context } : {}) }, `start:${task.id}`);
   kick();
   return task;
@@ -230,9 +249,19 @@ export function resolveQuote(q: { rowId: number; text?: string }): Quote {
 }
 
 export interface IntakeResult {
+  /** The trace this request was given. The client echoes it back when it renders the answer. */
+  traceId?: string;
+  /** True when this delivery is a repeat of a message that was already accepted: nothing ran again. */
+  replayed?: boolean;
+  /** True when the first delivery is still being worked on and has no task yet. */
+  pending?: boolean;
+  /** Set when the id was reused for different content. The request is refused, not executed. */
+  conflict?: string;
   task?: Task;
   note?: Note;
   row?: ThreadRow;
+  /** The host's answer when this was answered from short-term memory (L0) or a clarification. */
+  answer?: ThreadRow;
 }
 
 const MENTION_ID = /#(t[0-9a-f]{10})\b/;
@@ -250,7 +279,228 @@ const SLASH_NEW = /^\s*\/new\s+([\s\S]+)$/i;
  * is interpreted locally. All natural-language intent, framing, light reply vs background dispatch,
  * web need, idea detection, and Library actions are decided by the front-desk `triage` harness.
  */
+/**
+ * The host answers from short-term memory before anything is queued.
+ *
+ * Three outcomes matter here. A recollection or a clarification is answered locally and returns
+ * rows, so the only visible cost is a message. A request for work that refers back ("then rerun C")
+ * returns no rows and hands the conversation id back through `onContinue`, so the ordinary dispatch
+ * path runs with that target: it is still work, still budgeted, still approved the usual way.
+ * Everything else returns null and the existing router decides, exactly as before.
+ */
+/**
+ * One of the two rows a memory answer writes.
+ *
+ * Not `personSaid`/`hostSay`: those refresh the short-term snapshot, and a question about yesterday is
+ * not work done today. The pointer marks the row as a memory answer, which is also how the snapshot
+ * filters it out of its own reading.
+ */
+function answerRow(text: string, taskId: string | null, topicId: string, author: "person" | "host"): ThreadRow {
+  return db().addThread({
+    author,
+    kind: "say",
+    text,
+    taskId,
+    cardId: null,
+    pointer: topicPointer(topicId),
+    delivery: "sent",
+    quote: null,
+    frame: author === "person" && taskId ? { decision: "continue", taskId, reason: "context", confidence: 1, alt: null, noteId: null } : null,
+    attachments: null,
+  });
+}
+
+/**
+ * True when the message asks to read something out of a PDF this conversation holds.
+ *
+ * Only a page bound to a file, a page whose content is asked for, or a named section counts. A memory
+ * question that merely mentions a page ("昨天第 4 页讨论后定了什么方案") is not one, and stays with the
+ * memory path — reading a file is work, remembering a decision is not.
+ */
+function asksForFileContent(text: string, rootId: string | null): boolean {
+  if (!rootId) return false;
+  if (!asksToReadPage(text) && !sectionAsks(text).length) return false;
+  return db()
+    .attachmentsForRoot(rootId, ATTACHMENTS.maxFilesPerTask)
+    .some((a) => a.mime === "application/pdf" && a.status === "ready" && (a.pages ?? 0) > 0);
+}
+
+function continuityReply(
+  clean: string,
+  opts: IntakeOptions,
+  actor: Actor,
+  onContinue: (rootId: string) => void,
+): IntakeResult | null {
+  if (!flag("continuity.recall")) return null;
+  const contextId = opts.context ? conversationOf(opts.context)?.rootId ?? null : null;
+  // Asked for a page that this conversation actually holds: the desk steps aside. Everything else in
+  // this path is unchanged, and a message carrying a new attachment was already dispatched anyway.
+  if (!opts.attachments?.length && asksForFileContent(clean, contextId)) return null;
+  const key = bindingKey(contextId, actor.device);
+  const digest = `${actor.device}:${clean}`;
+  const language: "zh" | "en" = /[\u3400-\u9fff]/.test(clean) ? "zh" : "en";
+  // A reply to a clarification is a choice, not a new subject: only the offered topics can be chosen.
+  const chosen = opts.taskId ? null : resolveClarification(clean, contextId, actor.scope);
+  if (chosen) {
+    // Written into the conversation so the person reads it where they asked, and pointed at the topic
+    // so the snapshot does not count its own answer as new work.
+    const row = answerRow(clean, chosen.topic.rootId, chosen.topic.topicId, "person");
+    const answer = answerRow(recallForTopic(chosen.topic, language), chosen.topic.rootId, chosen.topic.topicId, "host");
+    rememberAnswer(key, digest, row.id, answer.id, chosen.topic.topicId);
+    return { row, answer };
+  }
+  const decision = decideContinuity(
+    { text: clean, contextTaskId: contextId, language, onlyRoot: opts.taskId ?? undefined, grant: grantForContext(contextId ?? opts.taskId ?? null, actor.scope) },
+    actor.scope,
+  );
+  // The snapshot is in hand from here: this is the read a person waits through before any answer, so
+  // it is recorded even when the branch below decides to queue work instead.
+  decision.span.markRead();
+  if ((opts.taskId && decision.path !== "L0") || (decision.path === "L1" && !flag("continuity.graded"))) {
+    decision.span.finish("ok");
+    return null;
+  }
+  // Recheck the authorized, current answer before deduplicating retries. A matching
+  // question and topic alone say nothing about corrections made on another device.
+  if (decision.path === "L0") {
+    const cached = recentAnswer(key, digest);
+    if (cached?.topicId === decision.topic.topicId) {
+      const row = db().threadRow(cached.personRow);
+      const answer = db().threadRow(cached.hostRow);
+      if (row && answer?.text === decision.text && answer.delivery !== "suppressed") {
+        // A replayed recollection is still a recollection: leaving the path at its default recorded
+        // the second identical question as "none", which reads as "no continuity path applied".
+        decision.span.setPath("L0");
+        decision.span.markAnswer();
+        decision.span.finish("ok");
+        return { row, answer };
+      }
+    }
+  }
+  if (decision.path === "none") {
+    decision.span.finish("ok");
+    return null;
+  }
+  if (decision.path === "continue") {
+    // L3: the words are a request for work. No rows are written here; the dispatch path below does
+    // that, with this conversation as the target so the run is attached to what it refers to.
+    decision.span.setPath("L3");
+    decision.span.markAccept();
+    decision.span.finish("ok");
+    onContinue(decision.topic.rootId);
+    return null;
+  }
+  if (decision.path === "L2") {
+    // Answered from the record: the words are written into the conversation they were asked in, with a
+    // pointer so the round is not mistaken for new work, and with the hits' identifiers in the text.
+    const contextId = opts.context ? conversationOf(opts.context)?.rootId ?? null : null;
+    const rootId = contextId ?? opts.taskId ?? null;
+    // A question from Home has no conversation to frame, so it is written without one rather than
+    // with an invented destination.
+    const frame = rootId ? { decision: "new" as const, taskId: rootId, reason: "new" as const, confidence: 1, alt: null, noteId: null } : null;
+    const row = personSaid(clean, rootId, null, frame);
+    const answer = hostSay(decision.text, rootId, "report");
+    decision.span.setPath("L2");
+    decision.span.markAnswer();
+    decision.span.markAccept();
+    decision.span.finish("ok");
+    // The conversation already exists (this is a message inside one), so there is nothing to announce;
+    // a Home question has no task to start either.
+    void announce;
+    return { row, answer };
+  }
+  if (decision.path === "L1") {
+    let row: ThreadRow | undefined;
+    const task = submit(clean, opts, actor, {
+      meta: { continuityPath: "L1", continuityBrief: decision.brief, continuityTopicId: decision.topic.topicId },
+      onCreated: (created) => {
+        row = personSaid(clean, created.id, null, { decision: "new", taskId: created.id, reason: "new", confidence: 1, alt: null, noteId: null });
+      },
+    });
+    decision.span.setPath("L1");
+    // No model call is counted here. The L1 turn is a queued task; the count belongs to the boundary
+    // where a harness actually starts, and counting it here reported a run that had not happened.
+    decision.span.markAccept();
+    decision.span.finish("ok");
+    announce(task);
+    return { task, row };
+  }
+  const taskId = decision.path === "L0" ? decision.topic.rootId : contextId;
+  const pointer = topicPointer(decision.path === "L0" ? decision.topic.topicId : "clarify");
+  const row = answerRow(clean, taskId, pointer.slice(6), "person");
+  const answer = answerRow(decision.text, taskId, pointer.slice(6), "host");
+  // The clarification and the recollection are the same kind of thing to a client: an answer that
+  // cost nothing, with the conversation it belongs to.
+  decision.span.setPath("L0");
+  decision.span.markAnswer();
+  decision.span.finish("ok");
+  // Only a recollection is cacheable. A question is not an answer: asking it again should re-read the
+  // record (the topic may have been chosen, corrected or finished since), not replay the question.
+  if (decision.path === "L0") rememberAnswer(key, digest, row.id, answer.id, decision.topic.topicId);
+  return { row, answer };
+}
+/**
+ * The request as the trace sees it: one message in, whatever it becomes out.
+ *
+ * The wrapper exists so every branch of the intake — an answer from memory, a clarification, a status
+ * shortcut, a task — is measured without each branch remembering to measure itself. It records the
+ * request, links it to the task it became, marks the first answer a person can read and ends the trace
+ * when the message was answered on the spot. A trace of a message that queued work stays open: its work,
+ * its attempt, its run and its own answer come later, from other boundaries, and `settle` ends it.
+ */
 export function intake(text: string, opts: IntakeOptions, actor: Actor): IntakeResult {
+  // One logical message, one execution.
+  //
+  // The HTTP id already made a *retry with the same id* idempotent. It did not make the *message*
+  // idempotent: a client that retried under a fresh delivery id — or with none — created a second task
+  // and, worse, inherited the first request's trace and left its spans behind, because the trace was
+  // found by client message id and then re-linked to the new task. Identity is claimed here, before any
+  // write, and the claim says which of three things this delivery is.
+  const claim = claimTrace({ clientMsgId: opts.clientMsgId ?? null, digest: messageDigest(text, opts) });
+  if (claim.state === "conflict") {
+    return {
+      traceId: claim.traceId,
+      conflict: "this message id was already used for a different message; nothing was executed",
+    };
+  }
+  if (claim.state === "same") {
+    // A repeat: replay what the first delivery produced instead of doing the work twice.
+    if (claim.taskId) {
+      const task = db().task(claim.taskId);
+      if (task) return { traceId: claim.traceId, replayed: true, pending: false, task };
+    }
+    if (claim.answerRow) {
+      const row = db().threadRow(claim.answerRow);
+      if (row) return { traceId: claim.traceId, replayed: true, pending: false, row, answer: row };
+    }
+    // Nothing to show yet: the first delivery is still in flight. That is a different answer from
+    // "it finished and recorded nothing", and the caller must not start the work again for either.
+    return { traceId: claim.traceId, replayed: true, pending: claim.endedAt === null };
+  }
+  const trace = claim.traceId;
+  const recordsBefore = continuityRecords().length;
+  // Synchronous scope: every row and every event written while this request is handled records which
+  // request it belongs to. Nothing here survives an await, so two requests cannot share it.
+  const result = withTrace(trace, () => intakeCore(text, { ...opts, traceId: trace }, actor));
+  // A message that lands in a task is linked to it whether it created the task or was a note to an
+  // existing one: a note is a request too, and its trace used to be left with no task at all.
+  if (result.task) linkTrace(trace, result.task.id);
+  else if (result.note) linkTrace(trace, result.note.taskId);
+  if (result.answer?.id) setTraceAnswerRow(trace, result.answer.id);
+  // The continuation path names its own path (L0/L1/L2/none) on a record; the trace takes the same word so
+  // an isolation claim can be checked against the traces rather than asserted.
+  const records = continuityRecords();
+  if (records.length > recordsBefore) setTracePath(trace, records[records.length - 1]!.path);
+  if (result.task) {
+    markTrace(trace, "enqueue");
+  } else if (result.answer) {
+    markTrace(trace, "answer");
+    endTrace(trace, "answered");
+  }
+  return { ...result, traceId: trace };
+}
+
+function intakeCore(text: string, opts: IntakeOptions, actor: Actor): IntakeResult {
   const clean = text.trim();
   if (!clean) throw new Error("empty message");
   const quote = opts.quote ? resolveQuote(opts.quote) : null;
@@ -261,6 +511,12 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor): IntakeR
   const bind = (taskId: string) => (files.length ? claimForTask(files, taskId, actor) : []);
   if (opts.taskId) {
     const target = writable(opts.taskId);
+    if (target.rootId === target.id && !files.length && !quote && !opts.route && !opts.effort && !opts.interrupt &&
+        !opts.browser && !opts.fresh && opts.snapshot === undefined && !/^[@/#]|https?:\/\//i.test(clean) &&
+        classifyIntent(clean).kind === "recall") {
+      const reply = continuityReply(clean, { ...opts, context: target.id }, actor, () => {});
+      if (reply) return reply;
+    }
     const remembered = commitPersonMemory(target, clean, actor, target.id);
     if (remembered.length) hostSay(`已记住（${/论文|文献|科研|研究|实验|数据集/.test(clean) ? "科研" : /续租|租房|房东|旅行|机票|酒店|健身|食谱|家人|生活/.test(clean) ? "生活" : "通用"}范围）。`, target.id, "status");
     const capability = !files.length && !opts.route && !opts.effort ? recognizeCapability(clean, articleConversationLanguage(target)) : null;
@@ -312,8 +568,33 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor): IntakeR
   // Structural framing only: #task mention or active conversation view (unless fresh/configured).
   const usable = (t: Task | null): t is Task => !!t && t.status !== "cancelled" && !t.meta.mergedInto;
   const configured = !!(opts.route || opts.effort);
+  // Before anything is queued: can this be answered from what is already here? Files, quotes, an
+  // explicit route or effort, a browser request and a fresh conversation all keep their own meaning,
+  // and a link is a document rather than a recollection.
+  let continuityTarget: string | null = null;
+  const continuityEligible = !files.length && !quote && !opts.route && !opts.effort && !opts.interrupt && !opts.browser && !opts.fresh && !opts.taskId && !/^\s*\//.test(clean) && !/https?:\/\//i.test(clean);
+  if (continuityEligible) {
+    // "Is it done yet?" is read from the store, never from a recollection and never by starting a run.
+    if (isStatusQuestion(clean)) {
+      const here = opts.context ? conversationOf(opts.context) : null;
+      if (here) {
+        const row = personSaid(clean, here.id);
+        hostSay(taskStatus(here), here.id);
+        return { row };
+      }
+      const row = personSaid(clean, null);
+      hostSay(statusSummary(), null);
+      return { row };
+    }
+    const reply = continuityReply(clean, opts, actor, (rootId) => { continuityTarget = rootId; });
+    if (reply) return reply;
+  }
   let target: { task: Task; reason: Frame["reason"] } | null = null;
   if (!opts.fresh && !askedFresh) {
+    if (continuityTarget) {
+      const t = conversationOf(continuityTarget);
+      if (usable(t)) target = { task: t, reason: "context" };
+    }
     if (!target) {
       const mention = MENTION_ID.exec(textBody)?.[1];
       if (mention) {
@@ -587,7 +868,11 @@ export function reframe(rowId: number, to: string, actor: Actor): IntakeResult {
 
 function recordPersonNote(task: Task, text: string, mode: "push" | "interrupt" | "fold", actor: Actor, attachments: AttachmentRef[] = []): Note {
   const store = db();
-  const note = store.putNote({ id: newId("n_"), taskId: task.id, text: text.slice(0, 8000), mode, status: "queued", device: actor.device, createdAt: Date.now(), readAt: null, attachments });
+  // The request travels with the note. A message written while a run is in flight is queued, not
+  // delivered, and the turn that finally reads it is the one that answers *this* message — which it
+  // can only do if the message kept the trace it was sent under. Without this the note arrived at
+  // "settle" with no origin and its answer was recorded under no request at all.
+  const note = store.putNote({ id: newId("n_"), taskId: task.id, text: text.slice(0, 8000), mode, status: "queued", device: actor.device, createdAt: Date.now(), readAt: null, attachments, traceId: currentTrace() });
   store.event(task.id, null, { kind: "steer", noteId: note.id, text: note.text, phase: "queued" });
   ledger(task, `note.${mode}`, actor, { noteId: note.id });
   return note;
@@ -614,15 +899,20 @@ export function message(taskId: string, text: string, mode: "push" | "interrupt"
     return note;
   }
   const running = live.has(taskId) || scanActive(taskId);
+  const key = "note:" + note.id;
   if (mode === "fold") return note;
   if (running && mode === "interrupt") {
     killRun(taskId);
-    store.enqueue(taskId, "note", { noteId: note.id, initiator: "person" });
-  } else if (!running && task.status !== "waiting_child" && task.status !== "verifying") {
+    store.enqueue(taskId, "note", { noteId: note.id, initiator: "person" }, key, note.traceId ?? null);
+  } else if (task.status !== "waiting_child" && task.status !== "verifying") {
     // A new message also reopens a routing decision. Without this the conversation stayed in
     // needs_route forever and a later, independent request (a draft, a status question) was never
     // dispatched. The wake path turns it into a fresh front-desk triage turn.
-    store.enqueue(taskId, "note", { noteId: note.id, initiator: "person" });
+    //
+    // This includes a note written while a run is in flight. The scheduler will not start a second
+    // turn for a task it is already running, so the event simply waits — with the note's trace on it,
+    // which is what lets the next turn answer this message instead of the one that preceded it.
+    store.enqueue(taskId, "note", { noteId: note.id, initiator: "person" }, key, note.traceId ?? null);
   }
   kick();
   return note;
@@ -658,6 +948,14 @@ export function withdraw(noteId: string, actor: Actor): Note {
   releaseNoteFiles(note);
   store.event(note.taskId, null, { kind: "steer", noteId, text: note.text, phase: "withdrawn" });
   ledger(store.task(note.taskId), "note.withdraw", actor, { noteId });
+  // The decision snapshot is derived from the transcript, so the one thing that changed has to reach
+  // it now: otherwise the withdrawn words stay the conversation's recorded decision until something
+  // else happens to refresh it. A failure here must never fail the withdrawal.
+  try {
+    refreshTopic(note.taskId, { eventId: `withdraw:${noteId}` });
+  } catch (err) {
+    console.error("VicBot: the decision snapshot could not be refreshed after a withdrawal:", err instanceof Error ? err.message : err);
+  }
   return note;
 }
 
@@ -665,6 +963,9 @@ export function cancel(taskId: string, actor: Actor): Task {
   const store = db();
   const task = need(taskId);
   for (const kid of store.children(taskId)) if (!FINAL.includes(kid.status)) cancel(kid.id, actor);
+  // The permission ends with the person's decision, before the row does: a run that ignores the kill
+  // must still find no authorisation when it asks again.
+  revokeAttempt(taskId, `stopped by you (${actor.device})`);
   killRun(taskId);
   store.cancelTimers(taskId);
   store.expireCards(taskId);
@@ -683,6 +984,13 @@ export function cancel(taskId: string, actor: Actor): Task {
     releaseNoteFiles(note);
   }
   ledger(task, "task.cancel", actor);
+  // The same reason as `withdraw`: messages that never reached a turn must not stay in the decision
+  // snapshot. Queued notes were just withdrawn above.
+  try {
+    refreshTopic(taskId, { eventId: `cancel:${taskId}:${Date.now()}` });
+  } catch (err) {
+    console.error("VicBot: the decision snapshot could not be refreshed after a cancellation:", err instanceof Error ? err.message : err);
+  }
   return settle(taskId, "cancelled", `stopped by you (${actor.device})`) ?? need(taskId);
 }
 
@@ -696,6 +1004,7 @@ export function terminate(taskId: string, actor: Actor): Task {
   const store = db();
   const task = need(taskId);
   for (const kid of store.children(taskId)) if (!FINAL.includes(kid.status)) terminate(kid.id, actor);
+  revokeAttempt(taskId, `terminated by you (${actor.device})`);
   killRun(taskId);
   store.cancelTimers(taskId);
   store.expireCards(taskId);
@@ -791,6 +1100,33 @@ export function setSnapshot(taskId: string, enabled: boolean, actor: Actor): Tas
   ledger(task, "task.snapshot", actor, { enabled });
   db().event(taskId, null, { kind: "notice", text: `Workspace snapshots ${enabled ? "on" : "off"} from the next worker run.` });
   return db().patchTask(taskId, { snapshot: enabled })!;
+}
+
+/**
+ * Parked front-desk questions written by a release that did not finish its own triage.
+ *
+ * The confirm and locate gates ask the person something and then wait for the answer. Both marked
+ * themselves `waiting_input` without `triageDone`, and the client hides any conversation whose triage
+ * has not finished — so a question parked by an earlier release sits in the record with an open card
+ * and no screen to answer it on. The record cannot be asked again, but the flag it should have written
+ * can be written now.
+ *
+ * Narrow on purpose: only a still-waiting triage whose open card is one of those two gates. A triage
+ * that is running, answered or retired is left exactly as it is. Idempotent, so a restart repairs
+ * nothing twice.
+ */
+export function repairParkedTriage(): number {
+  const store = db();
+  let repaired = 0;
+  for (const card of store.cards({ open: true })) {
+    if (card.kind !== "approval" || !card.taskId) continue;
+    if (card.data?.triageConfirm !== "1" && card.data?.triageLocate !== "1") continue;
+    const task = store.task(card.taskId);
+    if (!task || task.role !== "triage" || task.status !== "waiting_input" || task.meta.triageDone === "1") continue;
+    store.putTask({ ...task, meta: { ...task.meta, triageDone: "1" } });
+    repaired += 1;
+  }
+  return repaired;
 }
 
 /**
@@ -899,6 +1235,25 @@ export function answerCard(cardId: string, option: string | null, text: string |
       break;
     case "approval":
       if (!taskId) break;
+      if (card.data?.writeGrant === "1") {
+        // The person lending a capability is the origin of it. The loan is recorded against them, for
+        // the folder and the time the card named, and the turn runs again under it — the engine never
+        // grants this to itself, and no role gains write for good.
+        const task = need(taskId);
+        if (opt?.id === "allow") {
+          const caps = (card.data.caps ?? "write").split(",").filter((cap): cap is "write" | "network" | "external" => cap === "write" || cap === "network" || cap === "external");
+          const lent = delegate({ from: PERSON, to: task, caps, workspace: task.cwd, minutes: 60, by: "person", reason: `you allowed ${caps.join(" and ")} for #${task.id}` });
+          if (!lent.ok) {
+            settle(taskId, "blocked", `the authorisation was refused: ${lent.reason}`);
+            break;
+          }
+          store.enqueue(taskId, "start", { initiator: "person" }, `write-grant:${taskId}`);
+          kick();
+        } else {
+          settle(taskId, "cancelled", "you did not allow it, so the work stopped");
+        }
+        break;
+      }
       if (card.data?.triageWorkspacePick === "1") {
         const task = need(taskId);
         let pending: {
@@ -1080,8 +1435,13 @@ export function answerCard(cardId: string, option: string | null, text: string |
         const reason = synthesis ? "retrying the final synthesis" : "retrying the plan review on the existing result";
         const retried = store.transition(taskId, ["blocked", "failed"], "queued", {}, reason);
         if (!retried) throw new Error(`#${taskId} changed while the retry was being prepared`);
-        if (synthesis) store.enqueue(taskId, "start", { synthesis: true, initiator: "person", cardId }, `plan-synthesis-retry:${cardId}`);
-        else store.enqueue(taskId, "verify", { initiator: "person", cardId }, `plan-review-retry:${cardId}`);
+        // The decision keeps the candidate the person was shown. The card pinned it when it was drawn;
+        // an older card that did not is pinned here, at the moment of the answer, from what the task holds
+        // right now — never later, when a newer attempt may have staged something else.
+        const pinned = parseCandidateToken(card.data?.retryCandidate) ?? candidateOf(current.meta);
+        const binding = pinned ? { candidate: candidateToken(pinned)! } : {};
+        if (synthesis) store.enqueue(taskId, "start", { synthesis: true, initiator: "person", cardId, ...binding }, `plan-synthesis-retry:${cardId}`);
+        else store.enqueue(taskId, "verify", { initiator: "person", cardId, ...binding }, `plan-review-retry:${cardId}`);
         kick();
       } else if (card.data?.retryChair === "1") {
         const current = need(taskId);

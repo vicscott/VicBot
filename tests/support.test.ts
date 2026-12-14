@@ -1,6 +1,7 @@
 import { beforeEach, expect, test } from "bun:test";
 import { createTask } from "../src/engine/create";
 import { validateContract } from "../src/engine/contract";
+import { authorise } from "./authorisation";
 import { finish } from "../src/engine/loop";
 import { editContract } from "../src/engine/tasks";
 import { verify } from "../src/engine/verify";
@@ -277,7 +278,7 @@ test("finish routes a support check to the support reviewer and never reports an
     effort: "standard",
     contract: { acceptance: [check()], constraints: [], artifacts: [] },
   });
-  await finish(t, null, "Thanks!");
+  await finish(t, null, "Thanks!", false, authorise(t));
   const after = db().task(t.id)!;
   expect(after.status).toBe("queued");
   const recorded = db().checks(t.id)[0]!;

@@ -1,6 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HOME } from "./config";
+import { connectorDir, ensureConnectorDir, readJson, writeJson } from "./connector-store";
 
 /**
  * Microsoft 365 / Outlook connector over Microsoft Graph.
@@ -160,6 +161,61 @@ export function outlookConfig(env: NodeJS.ProcessEnv = process.env): OutlookConf
 
 export function outlookConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
   return outlookConfig(env) !== null;
+}
+
+/* ── the Azure app, saved instead of only read from the environment ──────── */
+
+interface OutlookAppStore {
+  version: 1;
+  clientId: string | null;
+}
+
+const appDir = (): string => connectorDir("outlook", "VICBOT_OUTLOOK_DIR");
+const appFile = (): string => join(appDir(), "client.json");
+// A GUID is the common shape, but the permission is the same as the environment's check above, so a
+// tenant with a non-GUID identifier is not rejected for cosmetic reasons. The hyphen must be last in
+// the class, or it becomes a range.
+const CLIENT_ID_SHAPE = /^[A-Za-z0-9._~-]{1,200}$/;
+
+/** The app id saved from the plugin page, if any. */
+export function savedOutlookClientId(): string {
+  const value = readJson<Partial<OutlookAppStore>>(appFile(), {}).clientId;
+  return typeof value === "string" && CLIENT_ID_SHAPE.test(value) ? value : "";
+}
+
+/**
+ * Saves the Azure application (client) id, which the device-code flow cannot start without.
+ *
+ * A client id is not a secret — it is printed in every authorization URL — so it is stored in the
+ * clear rather than sealed. What mattered was where it lived: only the environment could set it, and
+ * a daemon started by a service manager or a shell without that variable could not scan at all, with
+ * the button failing on an English message about a variable the person never typed.
+ */
+export function saveOutlookClientId(clientId: string | null): string {
+  const clean = (clientId ?? "").trim();
+  if (clean && !CLIENT_ID_SHAPE.test(clean)) {
+    throw new OutlookError(400, "an Azure application (client) id looks like 00000000-0000-0000-0000-000000000000");
+  }
+  ensureConnectorDir(appDir());
+  writeJson(appFile(), { version: 1, clientId: clean || null });
+  return clean;
+}
+
+/**
+ * The configuration every Outlook call must use.
+ *
+ * The environment still wins, because an operator who set it meant it and a saved copy must not
+ * silently shadow a deployment's own value. Otherwise the id saved from the page is used, which is
+ * what makes the scan work on a host whose daemon was started without the variable.
+ */
+export function outlookConfigResolved(env: NodeJS.ProcessEnv = process.env): OutlookConfig | null {
+  if (env.VICBOT_OUTLOOK_CLIENT_ID?.trim()) return outlookConfig(env);
+  const saved = savedOutlookClientId();
+  return saved ? outlookConfig({ ...env, VICBOT_OUTLOOK_CLIENT_ID: saved }) : null;
+}
+
+export function outlookConfiguredResolved(): boolean {
+  return outlookConfigResolved() !== null;
 }
 
 function tokenPath(cfg: OutlookConfig, deps: OutlookDeps): string {
@@ -379,9 +435,14 @@ export async function startDeviceLogin(cfg: OutlookConfig, deps: OutlookDeps = {
   };
 }
 
-export async function loginOutlook(cfg: OutlookConfig, onCode: (code: DeviceCode) => void, deps: OutlookDeps = {}): Promise<OutlookTokens> {
-  const code = await startDeviceLogin(cfg, deps);
-  onCode(code);
+/**
+ * Waits for one device code to be approved and saves the tokens.
+ *
+ * Split from `loginOutlook` so a caller that already holds a device code — the scan sign-in in the
+ * mailbox, which shows the code as a QR — can wait on that same code instead of starting a second,
+ * invisible one.
+ */
+export async function pollDeviceLogin(cfg: OutlookConfig, code: DeviceCode, deps: OutlookDeps = {}): Promise<OutlookTokens> {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = deps.now ?? Date.now;
   const deadline = now() + Math.max(1, code.expiresIn) * 1000;
@@ -413,6 +474,12 @@ export async function loginOutlook(cfg: OutlookConfig, onCode: (code: DeviceCode
     }
   }
   throw new OutlookError(401, "the Microsoft sign-in code expired; run login again");
+}
+
+export async function loginOutlook(cfg: OutlookConfig, onCode: (code: DeviceCode) => void, deps: OutlookDeps = {}): Promise<OutlookTokens> {
+  const code = await startDeviceLogin(cfg, deps);
+  onCode(code);
+  return pollDeviceLogin(cfg, code, deps);
 }
 
 async function refreshOutlookTokens(cfg: OutlookConfig, tokens: OutlookTokens, deps: OutlookDeps = {}): Promise<OutlookTokens> {

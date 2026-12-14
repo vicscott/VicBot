@@ -338,6 +338,17 @@ export function setRestart(fn: Restart | null): void {
   restart = fn;
 }
 
+/**
+ * Asks the daemon to restart, but only when a server registered how to. The packaged-release
+ * installer swaps the executable on disk before calling this, and the replacement process is
+ * started from the same path, so the new bytes are what comes up.
+ */
+export function requestRestart(reason: string, delayMs = 300): boolean {
+  if (!restart) return false;
+  setTimeout(() => restart?.(reason), delayMs);
+  return true;
+}
+
 /** Fast-forwards to the upstream head, installs dependencies if the lockfile moved, then restarts. */
 export async function applyUpdate(): Promise<{ ok: boolean; message: string; from?: string; to?: string }> {
   if (busyUpdating) return { ok: false, message: "an update is already running" };

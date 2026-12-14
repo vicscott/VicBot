@@ -780,7 +780,7 @@ blockquote.q { border-left-color: var(--accent); background: var(--accent-soft);
 .seg button[data-route="explore"] { --c: var(--explore); }
 .seg button[data-route="build"] { --c: var(--build); }
 .seg button[data-route="operate"] { --c: var(--operate); }
-#composer.to-task #new-controls > :not(#send) { display: none; }
+#composer.to-task #new-controls > :is(#params-btn, #params) { display: none; }
 #composer.to-task #new-controls { justify-content: flex-end; }
 
 /* ── Detail: the second L1 panel ─────────────────────────────────────── */
@@ -927,6 +927,10 @@ dialog.hints-collapsed h3 + .hint { display: none; }
 .settings-group:not(:has(button:not([hidden]))) { display: none; }
 .settings-group h4 { color: var(--faint); font-size: 11px; font-weight: 650; letter-spacing: .04em; margin: 0 0 4px; text-transform: uppercase; }
 .settings-group .tool { min-height: 36px; }
+/* An inline answer to the button above it: quiet, indented with the heading, never a second button. */
+.tool-note { margin: 1px 0 4px; padding-left: 9px; font-size: 12px; line-height: 1.45; color: var(--dim); }
+.tool-note.pending { color: var(--faint); }
+.tool-note.bad { color: var(--bad); }
 .settings-section { display: grid; gap: 8px; min-width: 0; }
 .settings-section h4, .settings-section p, .settings-panel > p { margin: 0; }
 .settings-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -1498,6 +1502,66 @@ a.lib-title:hover { text-decoration: underline; }
 #market-sub-back { justify-self: start; margin: 0 0 2px; padding: 5px 10px 5px 7px; }
 #market-sub-title { margin: 0; font-size: 15px; letter-spacing: -.01em; }
 .market-plugin-page { display: grid; align-content: start; gap: 12px; min-width: 0; }
+
+/* ═══ Connection plugins: one scan widget, three pages ══════════════════ */
+.connector-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.connector-head h4 { margin: 0; font-size: 15px; }
+/* Half-width fields, equally wide: a two-column grid whose second column is `auto` made one
+   field 440px and the next 150px. */
+.connector-form { grid-template-columns: repeat(auto-fit, minmax(196px, 1fr)); align-items: end; }
+.connector-form label { min-width: 0; }
+.connector-form button { grid-column: 1 / -1; justify-self: start; }
+.connector-link { justify-self: start; color: var(--accent); text-decoration: none; }
+.connector-link:hover { text-decoration: underline; }
+/* One field and one submit: the input takes the row, and the button stays beside it instead of
+   dropping underneath, which is what the connector form's grid deliberately does. */
+.connector-address { gap: 10px; }
+.connector-address-form { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+.connector-address .hint { margin: 0; }
+.connector-copy { display: grid; gap: 2px; min-width: 0; }
+.connector-copy code { font-family: var(--mono); font-size: 11.5px; overflow-wrap: anywhere; color: var(--dim); }
+.connector-main { display: grid; gap: 1px; min-width: 0; }
+.connector-main b { font-size: 12.5px; overflow-wrap: anywhere; }
+.connector-main .hint { font-size: 11.5px; }
+
+.scan-stack { display: grid; gap: 14px; }
+.scan-panel { display: grid; gap: 8px; justify-items: start; }
+.scan-stage {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+.scan-figure { flex: none; display: grid; place-items: center; padding: 6px; border-radius: 10px; background: #fff; }
+.scan-qr { display: block; width: 168px; height: 168px; }
+.scan-aside { display: grid; gap: 6px; min-width: 0; max-width: 22rem; }
+.scan-aside .hint { margin: 0; }
+.scan-code-label { font-size: 11.5px; color: var(--dim); }
+.scan-code {
+  font-family: var(--mono);
+  font-size: 20px;
+  letter-spacing: .14em;
+  padding: 4px 10px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 8px;
+  background: var(--glass-card);
+  user-select: all;
+}
+.scan-status { margin: 0; }
+
+@media (max-width: 560px) {
+  .scan-stage { flex-direction: column; align-items: stretch; }
+  .scan-qr { width: 100%; max-width: 232px; height: auto; margin: 0 auto; }
+  .scan-aside { max-width: none; }
+  .connector-form { grid-template-columns: minmax(0, 1fr); }
+  .connector-form button { justify-self: stretch; }
+  .connector-address-form { grid-template-columns: minmax(0, 1fr); }
+  .connector-address-form button { justify-self: stretch; }
+}
 .market-tabs { display: flex; gap: 4px; margin: 0 0 14px; border-bottom: 1px solid var(--line); }
 .market-tabs button { background: transparent; border: 0; border-radius: 0; box-shadow: none; color: var(--dim); border-bottom: 2px solid transparent; }
 .market-tabs button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
@@ -1560,6 +1624,10 @@ a.lib-title:hover { text-decoration: underline; }
   align-items: center;
   padding: 4px 2px 2px;
 }
+/* The row exists for what is being attached, not for the button that starts it. With nothing staged
+   it was a blank line under the input carrying one paperclip — on a phone, a whole line of the
+   composer spent on nothing, and the button now sits in the control row where the space is free. */
+.attach-row:not(:has(#attach-pending > *)):not(:has(#attach-msg:not(:empty))) { display: none; }
 .attach-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .attach-chip {
   display: inline-flex;
@@ -1853,6 +1921,17 @@ a.lib-title:hover { text-decoration: underline; }
 .say-text { margin-top: 2px; }
 
 /* ── Feedback panel (sidebar entry opens it; no edge tab) ───────────── */
+.file-panel { width: min(720px, 94vw); max-height: 82vh; padding: 0; border: 1px solid var(--line); border-radius: 14px; background: var(--bg); color: var(--fg); }
+.file-panel::backdrop { background: rgba(0, 0, 0, .45); }
+.file-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 14px 16px 6px; }
+.file-panel-head h3 { margin: 0; font-size: 15px; }
+.file-panel-nav { display: flex; align-items: center; gap: 8px; padding: 4px 16px 0; flex-wrap: wrap; }
+.file-page-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.file-page-label input { width: 4.5em; padding: 4px 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
+.file-page-text { margin: 10px 16px; padding: 12px; max-height: 46vh; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.55; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.file-panel-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 16px 14px; }
+.file-panel .hint { padding: 0 16px; }
+.att-order { font-variant-numeric: tabular-nums; color: var(--muted); margin-right: 4px; }
 .fb { position: fixed; right: 24px; bottom: 24px; z-index: 40; display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }
 .fb-launch-wrap { display: none; }
 .fb-panel {
@@ -2260,8 +2339,12 @@ html[data-edition="work"] .edition-thumb { transform: translateX(calc(100% + 4px
   gap: 10px;
   flex-wrap: wrap;
 }
+/* The version and what changed are one statement; the buttons are the answer to it. */
+.update-banner-summary { display: grid; gap: 4px; flex: 1 1 220px; min-width: 0; }
 #update-banner-text { font-size: 13px; font-weight: 600; color: var(--text); }
 .update-banner-actions { display: flex; align-items: center; gap: 6px; }
+/* While an install runs the menu steps aside; an empty row would be a gap above the progress bar. */
+.update-banner-actions:not(:has(> :not([hidden]))) { display: none; }
 .update-dl {
   display: inline-flex;
   align-items: center;
@@ -2281,6 +2364,8 @@ html[data-edition="work"] .edition-thumb { transform: translateX(calc(100% + 4px
   overflow-y: auto;
   font-family: var(--mono);
 }
+/* Release notes are prose; commit subjects are code-shaped and keep the mono face. */
+.update-banner-notes.prose { font-family: inherit; line-height: 1.5; }
 
 #host-connect input { width: 100%; margin: 6px 0; padding: 8px 10px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 13.5px; }
 #mobile-connect { width: min(440px, calc(100vw - 24px)); max-height: calc(100dvh - 24px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); overflow: auto; }
@@ -2415,6 +2500,7 @@ body {
 /* ── Shell ─────────────────────────────────────────────────────────────── */
 
 .app-bar {
+  position: relative;
   height: var(--bar-h);
   padding: 0 14px;
   gap: 12px;
@@ -2914,6 +3000,11 @@ body {
   #decisions .dq-item.dq-mobile-open .dq-footer { margin-top: 14px; }
 }
 
+/* The pull-to-refresh pill: it exists only while a finger is pulling.
+   It used to be display:block on every phone with no text in it, so an empty 26x14 box with a border
+   and a shadow sat permanently across the header's edge, and `left: 50%` with no offset put it to the
+   right of centre instead of on it. Both came from the same missing rule: nothing to say, nothing to
+   draw. */
 .pull-indicator {
   display: none;
   position: fixed;
@@ -2928,10 +3019,12 @@ body {
   box-shadow: var(--shadow-sm);
   font-size: 12px;
   pointer-events: none;
+  /* The resting offset. A pull composes with it: translate(-50%, Npx). */
+  transform: translateX(-50%);
   transition: transform 160ms ease;
 }
 @media (max-width: 980px) {
-  .pull-indicator { display: block; }
+  .pull-indicator:not(:empty) { display: block; }
 }
 
 /* ═══ Alarms plugin ═══════════════════════════════════════════════════ */
@@ -3035,22 +3128,33 @@ dialog[open] > :nth-child(4) { animation: dialog-section-in 300ms var(--ease) 65
   .lib-bulk .row button { flex: 1; }
 }
 
-/* ═══ One meta line per message, never wrapped or overlapping ═══════════ */
-#thread .ts { white-space: nowrap; margin: 0; font-variant-numeric: tabular-nums; }
+/* ═══ One meta line per message: it has to read as a footnote ═══════════
+   The time and the message actions are the only things between one message and the next. They are
+   therefore the smallest type on the screen, they never take a line of their own, and only the
+   control that changes what the message shows is allowed to be always visible. */
+#thread .ts {
+  white-space: nowrap;
+  margin: 0;
+  font-size: 10.5px;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
 #thread .m-meta {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 8px;
-  margin-top: 6px;
-  min-height: 20px;
+  margin-top: 2px;
+  min-height: 16px;
+  line-height: 1.2;
 }
-#thread .person .m-meta { justify-content: space-between; margin-top: 4px; }
+#thread .person .m-meta { margin-top: 1px; }
 #thread .m-meta > .m-actions {
   position: static;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 0;
+  margin-left: auto;
   padding: 0;
   border: 0;
   background: transparent;
@@ -3060,17 +3164,33 @@ dialog[open] > :nth-child(4) { animation: dialog-section-in 300ms var(--ease) 65
   transition: opacity 140ms var(--ease);
 }
 #thread li:hover .m-meta > .m-actions,
-#thread li:focus-within .m-meta > .m-actions,
-#thread .person .m-meta > .m-actions { opacity: 1; }
-#thread .m-actions button { border: 1px solid transparent; border-radius: 6px; white-space: nowrap; }
-#thread .m-actions button:hover { background: var(--hover-solid); border-color: var(--line); }
+#thread li:focus-within .m-meta > .m-actions { opacity: 1; }
+/* Every control on this line is a footnote: same size as the time, no box, no weight. */
+#thread .m-actions button,
+#thread .m-meta > .r-more {
+  min-height: 16px;
+  height: auto;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--faint);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+#thread .m-actions button:hover,
+#thread .m-meta > .r-more:hover { background: var(--hover-solid); color: var(--dim); }
+/* This one is not a footnote: it changes what you are reading, so it is always there and it leads. */
+#thread .m-meta > .r-more { color: var(--accent); margin-right: auto; }
+#thread .m-actions + .m-actions { margin-left: 0; }
 #thread li.host.status .m-actions { display: none; }
 @media (hover: none) {
-  #thread .m-meta > .m-actions { opacity: 1; }
-}
-@media (max-width: 980px) {
-  #thread .m-meta { gap: 6px; margin-top: 4px; }
-  #thread .m-actions button { padding: 2px 8px; }
+  /* No hover to reveal them, so they stay — faded, and small enough not to compete with the text. */
+  #thread .m-meta > .m-actions { opacity: .6; }
+  #thread .m-actions button,
+  #thread .m-meta > .r-more { min-height: 22px; line-height: 22px; padding: 0 6px; }
 }
 
 /* Short labels are one line by contract; only long titles and prose may wrap. */
@@ -3125,4 +3245,798 @@ dialog[open] > :nth-child(4) { animation: dialog-section-in 300ms var(--ease) 65
   #mail-add { grid-template-columns: minmax(0, 1fr); }
   #mail-accounts li.mail-account { grid-template-columns: minmax(0, 1fr) auto; row-gap: 6px; }
   #mail-accounts li.mail-account .mail-account-main { grid-column: 1 / -1; }
+}
+
+/* A full-width submit under a full-width field is the one place a 30px target reads as broken, so
+   this pair is stated with enough specificity to beat the compact button.small rule. */
+@media (max-width: 560px) {
+  .connector-address-form button.small { min-height: 40px; }
+  .scan-panel button.small { min-height: 40px; }
+  .mail-outlook-setup button.small { min-height: 40px; }
+}
+
+/* ── concepts: the derived graph, and the offer on an answer ─────────────── */
+
+.lib-tabs { display: flex; gap: 6px; margin-bottom: 2px; }
+.lib-tabs button { min-height: 30px; }
+#settings-library[data-tab="concepts"] > #library-form-el { display: none; }
+#library-concepts-view { display: grid; gap: 14px; min-width: 0; }
+
+.kg-toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.kg-toolbar input, .kg-toolbar select { min-height: 34px; }
+.kg-toolrow { display: flex; flex-wrap: wrap; gap: 6px; }
+#kg-all[aria-pressed="true"] { color: var(--text); border-color: var(--line-strong); background: var(--glass-card); }
+
+.kg-list { display: grid; gap: 1px; }
+.kg-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+}
+.kg-row-main {
+  display: grid;
+  gap: 2px;
+  padding: 6px 8px;
+  min-height: 0;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  box-shadow: none;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  min-width: 0;
+  cursor: pointer;
+}
+.kg-row-main:hover { background: var(--glass-card); }
+.kg-confirm, .kg-hide { min-height: 28px; }
+.kg-row-head { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.kg-row-label { font-size: 13.5px; font-weight: 600; overflow-wrap: anywhere; }
+.kg-row-counts { font-size: 11.5px; color: var(--dim); white-space: nowrap; }
+.kg-row-tail { font-family: var(--mono); font-size: 10.5px; color: var(--dim); white-space: nowrap; }
+.kg-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  color: var(--dim);
+  white-space: nowrap;
+}
+.kg-badge.pin { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+.kg-badge.guess { border-style: dashed; }
+
+.kg-empty { display: grid; gap: 6px; padding: 18px 4px 8px; text-align: left; }
+.kg-empty-title { margin: 0; font-size: 13px; font-weight: 600; }
+.kg-empty .hint { margin: 0; max-width: 62ch; }
+
+.kg-section { display: grid; gap: 6px; padding-top: 10px; border-top: 1px dashed var(--line); }
+.kg-section-head { display: flex; align-items: baseline; gap: 8px; }
+.kg-section-head h4 { margin: 0; font-size: 12.5px; font-weight: 600; }
+.kg-sources { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.kg-source { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; padding: 6px 0; }
+.kg-source-main { display: grid; gap: 2px; min-width: 0; }
+.kg-source-title {
+  padding: 0;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  min-height: 0;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--text);
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.kg-source-title:hover:not(:disabled) { text-decoration: underline; }
+.kg-source-title:disabled { cursor: default; }
+.kg-snippet {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--dim);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.kg-snippet.from-person { color: var(--text); }
+.kg-source-meta { font-family: var(--mono); font-size: 10px; color: var(--dim); white-space: nowrap; }
+.kg-source-meta.person { color: var(--accent); }
+
+.kg-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.kg-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 5px 10px;
+  min-height: 30px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--glass-card);
+  color: var(--text);
+  font-size: 12px;
+  box-shadow: none;
+}
+.kg-chip:hover { border-color: var(--accent); }
+.kg-chip-count { font-family: var(--mono); font-size: 10px; color: var(--dim); }
+.kg-more { justify-self: start; }
+
+.kg-timeline { display: flex; align-items: end; gap: 3px; padding-top: 4px; overflow-x: auto; }
+.kg-bar-cell { display: grid; gap: 3px; justify-items: center; min-width: 14px; }
+.kg-bar { width: 9px; border-radius: 3px 3px 0 0; background: color-mix(in srgb, var(--accent) 55%, transparent); }
+.kg-bar-label { font-family: var(--mono); font-size: 9px; color: var(--dim); }
+
+.kg-back { justify-self: start; }
+.kg-detail-title { margin: 4px 0 0; font-size: 17px; }
+.kg-detail-body { display: grid; gap: 12px; }
+.kg-detail-meta { margin: 0; }
+
+#thread li.host > .kw-offer,
+#thread li.host > .kw-offer.settled {
+  flex: 1 0 100%;
+  grid-column: 1 / -1;
+  max-width: 640px;
+}
+/* The row must be allowed to wrap, or a 100% basis shrinks instead of moving down a line. */
+#thread li.host:has(> .kw-offer) { flex-wrap: wrap; }
+
+.kw-offer {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--glass-card) 70%, transparent);
+}
+.kw-offer.settled { border-style: solid; border-color: var(--line); background: transparent; }
+.kw-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.kw-title { font-size: 11.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--dim); }
+.kw-count { margin: 0; }
+.kw-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.kw-chip {
+  padding: 4px 10px;
+  min-height: 28px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 12px;
+  box-shadow: none;
+}
+.kw-chip.on { color: var(--text); border-color: var(--line-strong); background: var(--glass-card); }
+.kw-chip.known { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+.kw-chip.static { cursor: default; color: var(--dim); }
+.kw-custom { min-height: 30px; font-size: 12px; }
+.kw-actions { display: flex; gap: 6px; }
+.kw-msg { margin: 0; }
+.kw-note { margin: 0; font-size: 10.5px; }
+.kw-settled { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.kw-settled-text { font-size: 11.5px; color: var(--dim); }
+
+@media (max-width: 560px) {
+  .kg-toolbar { grid-template-columns: minmax(0, 1fr); }
+  .kg-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 2px; }
+  .kg-row-counts { grid-column: 1 / -1; }
+  .kg-row-tail { display: none; }
+  .kg-source { grid-template-columns: minmax(0, 1fr); }
+  .kg-source-meta { justify-self: start; }
+  .kw-actions button { min-height: 36px; flex: 1; }
+  .kg-chip { min-height: 34px; }
+}
+
+
+/* ── usage: what was spent, and the runs that spent it ───────────────────── */
+
+#usage { width: min(1060px, 96vw); }
+#usage > form { display: grid; gap: 12px; min-width: 0; }
+.usage-head { display: grid; gap: 2px; }
+.usage-head h3 { margin-bottom: 6px; }
+.usage-tabs { display: flex; gap: 4px; }
+.usage-tabs button {
+  font-size: 12px;
+  padding: 4px 11px;
+  min-height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--dim);
+  box-shadow: none;
+}
+.usage-tabs button:hover:not(.ghost) { border-color: var(--line-strong); }
+.usage-tabs button:not(.ghost) { color: var(--text); background: var(--glass-card); border-color: var(--line-strong); font-weight: 600; }
+.usage-pane { display: grid; gap: 12px; min-width: 0; }
+.usage-pane[hidden] { display: none; }
+
+/* The daily guard: a bar, a sentence, and the honesty note underneath. */
+.usage-guard { display: grid; gap: 6px; }
+.usage-guard:empty { display: none; }
+.usage-guard h4 { margin: 0; font-size: 11px; letter-spacing: .05em; text-transform: uppercase; color: var(--faint); font-weight: 600; }
+.usage-guard-line { margin: 0; font-size: 12.5px; color: var(--dim); }
+.usage-guard-line.reached { color: var(--warn); }
+.usage-guard-bar { height: 6px; border-radius: 999px; background: var(--sunken); overflow: hidden; border: 1px solid var(--line); }
+.usage-guard-fill { height: 100%; border-radius: 999px; background: color-mix(in srgb, var(--accent) 62%, transparent); transition: width .25s ease; }
+.usage-guard-fill.reached { background: var(--warn); }
+
+/* Cards: one number each, in the same order on every screen. */
+.usage-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); gap: 8px; }
+.usage-card {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--glass-card);
+  min-width: 0;
+}
+.usage-card.bad { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); }
+.usage-card-title { font-size: 11px; letter-spacing: .03em; text-transform: uppercase; color: var(--faint); }
+.usage-card-value { font-size: 19px; font-weight: 650; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+.usage-card-meta { font-size: 11.5px; color: var(--dim); overflow-wrap: anywhere; }
+
+.usage-sec-title { margin: 4px 0 0; font-size: 11px; letter-spacing: .05em; text-transform: uppercase; color: var(--faint); font-weight: 600; }
+
+/* Conversations by cost: a list, not a table, because it is read top-down. */
+.usage-roots { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.usage-root { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px; border-bottom: 1px solid var(--line); }
+.usage-root-main {
+  display: grid;
+  gap: 2px;
+  padding: 7px 6px;
+  min-height: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  min-width: 0;
+  cursor: pointer;
+}
+.usage-root-main:hover { background: var(--hover-solid); }
+.usage-root-head { display: flex; gap: 6px; min-width: 0; }
+.usage-root-title { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.usage-root-meta { font-size: 11.5px; color: var(--dim); }
+.usage-root-cost { font-family: var(--mono); font-size: 12px; color: var(--text); white-space: nowrap; padding-right: 6px; }
+
+/* Requests: filters, then a table that is a table only where there is room. */
+.usage-filters { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto; gap: 6px; align-items: center; }
+.usage-filters input, .usage-filters select { min-height: 30px; font-size: 12px; }
+.usage-period { display: flex; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 7px; background: var(--sunken); }
+.usage-period button { border: 0; background: transparent; box-shadow: none; min-height: 24px; padding: 1px 8px; font-size: 11.5px; color: var(--dim); }
+.usage-period button:not(.ghost) { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(20, 22, 30, .10), 0 0 0 .5px var(--line); }
+
+.usage-table { display: grid; gap: 0; min-width: 0; overflow-x: auto; }
+.usage-thead, .usage-tr {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr) 150px 118px 74px 66px 88px;
+  gap: 8px;
+  align-items: center;
+  padding: 5px 4px;
+  min-width: 640px;
+}
+.usage-thead { border-bottom: 1px solid var(--line-strong); position: sticky; top: 0; background: var(--panel); z-index: 2; }
+.usage-th { font-size: 10px; letter-spacing: .05em; text-transform: uppercase; color: var(--faint); }
+.usage-th.cost, .usage-th.len { text-align: right; }
+.usage-tbody { display: grid; }
+.usage-tr { border-bottom: 1px solid var(--line); cursor: pointer; }
+.usage-tr:hover { background: var(--glass-card); }
+.usage-td { font-size: 11.5px; color: var(--dim); min-width: 0; }
+.usage-td.time, .usage-td.tokens, .usage-td.cost, .usage-td.len { font-family: var(--mono); font-size: 10.5px; white-space: nowrap; }
+.usage-td.cost, .usage-td.len { text-align: right; }
+.usage-td.tokens { color: var(--text); }
+.usage-td.cost { color: var(--text); }
+.usage-td.engine { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-conv {
+  max-width: 100%;
+  padding: 0;
+  min-height: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.usage-conv:hover { color: var(--accent); text-decoration: underline; }
+.usage-state {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--faint);
+  white-space: nowrap;
+}
+.usage-state.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
+.usage-state.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--line)); }
+
+.usage-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.usage-foot .hint { margin: 0; }
+
+@media (max-width: 720px) {
+  #usage { width: min(540px, 96vw); padding: 16px; }
+  .usage-filters { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .usage-period { grid-column: 1 / -1; justify-content: space-between; }
+  .usage-period button { flex: 1; min-height: 30px; }
+  .usage-filters input { grid-column: 1 / -1; }
+  /* No room for seven columns: each row becomes its own two-line block. */
+  .usage-thead { display: none; }
+  .usage-tr {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-areas:
+      "time conv state"
+      "engine tokens cost";
+    row-gap: 3px;
+    padding: 7px 4px;
+    min-width: 0;
+  }
+  .usage-td.time { grid-area: time; }
+  .usage-td.conv { grid-area: conv; }
+  .usage-td.state { grid-area: state; justify-self: end; }
+  .usage-td.engine { grid-area: engine; }
+  .usage-td.tokens { grid-area: tokens; }
+  .usage-td.cost { grid-area: cost; }
+  /* The length is the least read number here, and it is still on the row for anyone who looks. */
+  .usage-td.len { display: none; }
+  .usage-cards { grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
+}
+
+/* ── update: one click from the banner to the new version ────────────────── */
+
+.update-progress { display: grid; gap: 5px; }
+.update-progress[hidden] { display: none; }
+.update-progress-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 22%, var(--sunken));
+  overflow: hidden;
+}
+.update-progress-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width .25s ease;
+}
+/* An unknown total shows motion rather than a number: a bar that jumps backwards lies. */
+.update-progress-fill.indeterminate {
+  width: 38%;
+  animation: update-slide 1.15s ease-in-out infinite;
+}
+@keyframes update-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(280%); }
+}
+.update-progress-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.update-progress-text { margin: 0; font-size: 12px; color: var(--dim); }
+.update-progress-text.bad { color: var(--bad); }
+.update-progress-text.ok { color: var(--ok); }
+
+@media (max-width: 560px) {
+  .update-banner { margin: 6px 10px 0; }
+  /* Three actions do not fit a phone. The one that changes this machine takes its own line so its
+     label stays a phrase; the two smaller ones share the line below. */
+  .update-banner-actions { width: 100%; flex-wrap: wrap; }
+  .update-banner-actions button,
+  .update-banner-actions .update-dl { justify-content: center; min-height: 36px; white-space: nowrap; }
+  .update-banner-actions > .primary { flex: 1 0 100%; }
+  .update-banner-actions > :not(.primary) { flex: 1 1 0; min-width: 0; }
+}
+
+/* Reading and composing share one column. Keep the composer in flow for keyboards and outbox notices. */
+#thread.home-view { display: flex; justify-content: flex-start; padding: 18px 16px; }
+#thread.home-view > li.home-dashboard { flex: none; width: min(100%, 720px); margin: auto auto 0; padding: 0; }
+.home-canvas.single { gap: 20px; grid-template-columns: minmax(0, 1fr); }
+.home-intro { justify-self: center; text-align: center; padding: 0; }
+.home-intro .welcome-title { font-size: clamp(23px, 2vw, 30px); font-weight: 560; }
+.home-main:empty { display: none; }
+.home-main .home-section { width: min(100%, 540px); margin: auto; gap: 4px; }
+.home-main .home-section-head h3 { font-size: 12px; color: var(--dim); text-transform: none; letter-spacing: 0; }
+.home-task-list .home-task-row { padding: 10px 12px; }
+.home-main .home-task-preview { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#thread li.host.say { display: block; min-width: 0; width: 100%; }
+#thread li.host.say > .h-text { width: 100%; overflow-wrap: anywhere; }
+.recall-sources { display: flex; flex-wrap: wrap; gap: 5px; margin-block: 8px; }
+.recall-sources button { color: var(--dim); background: var(--sunken); }
+.home-searching { display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--dim); }
+.home-reply { white-space: pre-wrap; overflow-wrap: anywhere; }
+#host.at-home:has(#composer.at-home):not(:has(.home-locating, .home-reply))::after { content: ''; flex: 0 1 35%; min-height: 0; }
+#host.at-home #thread { flex: 1 1 auto; }
+#host.at-home:has(.home-locating, .home-reply) .home-intro { display: none; }
+#composer {
+  display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto auto;
+  align-items: end; gap: 0 3px; padding: 5px 6px; border-radius: 27px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / .055); border-color: var(--line-strong);
+}
+#composer:focus-within { box-shadow: 0 0 0 2px var(--accent-soft); }
+#composer > :not(#input, #new-controls) { grid-column: 1 / -1; margin-inline: 8px; }
+#composer #new-controls { display: contents; }
+#composer:not(.explicit-target, .has-project) .target-row:has(#interrupt-wrap[hidden]) { display: none; }
+#composer.explicit-target .target-row, #composer.explicit-target .target { display: flex; }
+#composer.to-task:not(.explicit-target) :is(#target, #target-clear) { display: none; }
+#composer #input { grid-column: 3; min-height: 42px; max-height: min(162px, 30dvh); padding: 9px 3px; font-size: 16px; line-height: 24px; overflow-y: auto; }
+#input::placeholder { color: var(--dim); }
+#composer #attach-btn { grid-column: 1; order: 1; }
+#composer #params-btn { grid-column: 2; order: 2; }
+#composer #input { order: 3; }
+#composer #voice-btn { grid-column: 4; order: 4; }
+#composer #terminate { grid-column: 5; order: 5; }
+#composer #send { grid-column: 6; order: 6; width: 40px; height: 40px; border-radius: 50%; margin: 1px 0; }
+#composer :is(#attach-btn, #voice-btn, #terminate, #params-btn) { width: 40px; height: 42px; padding: 0 !important; justify-content: center; border-radius: 50%; }
+#composer :is(#attach-btn, #voice-btn, #terminate) svg { width: 19px; height: 19px; }
+#composer :is(#attach-btn, #voice-btn, #terminate, #params-btn) span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#composer #terminate:not([hidden]) { display: inline-flex; }
+#composer .interrupt { padding: 3px 4px; }
+#thread .person .m-meta .m-actions { opacity: .8; }
+@media (hover: hover) and (pointer: fine) {
+  #thread .person .m-meta { position: absolute; right: 4px; top: 100%; margin-top: 0; }
+  #thread .person:not(:hover, :focus-within) .m-actions { opacity: 0; }
+  #thread .person .m-meta button { font-size: 11px; padding: 0 5px; }
+  #thread .person .m-meta .ts { display: inline; }
+  #thread .person { margin-bottom: 6px; }
+}
+#thread li.activity.live { background: transparent; padding: 6px 0; border: 0; box-shadow: none; }
+#thread .activity.live .a-step .a-ic { display: none; }
+#thread .activity.live .a-step { display: block; }
+#thread .activity.live .a-now::after { content: none; }
+#composer #params { max-height: 45dvh; overflow-y: auto; }
+#thread:not(.home-view) { gap: 22px; }
+#thread .person, #thread .host:not(.status), #thread .host :is(.r-body, .h-text) { font-size: 16px; line-height: 1.7; }
+#thread .person { border-radius: 19px; border: 0; padding: 10px 16px; }
+#thread .m-meta .ts { opacity: 0; transition: opacity .1s; }
+#thread li:is(:hover, :focus-within) .m-meta .ts { opacity: 1; }
+#thread .m-meta > .m-actions { opacity: .8; }
+#thread .m-meta button { color: var(--dim); font-size: 12px; min-height: 28px; }
+#thread .host .kw-offer { display: block; margin-top: 3px; padding: 0; background: none; border: 0; }
+.kw-summary { width: fit-content; color: var(--dim); cursor: pointer; font-size: 13px; padding-block: 4px; }
+.kw-summary:hover { color: var(--text); }
+.kw-offer[open] > * + * { margin-top: 8px; }
+#thread .a-now::after { animation: none; }
+#task-list li:has(> .dot.done) :is(.sub:empty, .when) { display: none; }
+#task-list li .dot.done { visibility: hidden; }
+#task-list li .t { font-size: 14px; font-weight: 480; }
+.latest-anchor { position: relative; z-index: 3; flex: none; height: 0; }
+#jump-latest { position: absolute; bottom: 8px; left: 50%; transform: translateX(-50%); background: var(--panel); width: 38px; height: 38px; display: grid; place-items: center; border-radius: 50%; border: 1px solid var(--line); box-shadow: 0 2px 8px rgb(0 0 0 / .1); }
+#thread .new-message { animation: reply-in .16s ease-out; }
+@keyframes reply-in { from { opacity: .25; transform: translateY(4px); } }
+#mobile-title, #mobile-new { display: none; }
+@media (min-width: 981px) {
+  #host.has-thread-index #thread:not(.home-view) { padding-right: max(64px, calc((100% - 760px) / 2)); }
+}
+@media (max-width: 980px) {
+  body.in-chat, body.in-chat.with-detail { grid-template-rows: var(--nav-top) minmax(0, 1fr) 0; }
+  .in-chat :is(#tabbar, .host-head, #edition-seg, #brand-home, #conn) { display: none; }
+  .in-chat .app-bar .nav-btn, .in-chat #mobile-new { display: inline-flex; width: 40px; height: 44px; align-items: center; justify-content: center; }
+  .in-chat #mobile-title { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-size: 15px; font-weight: 600; }
+  .in-chat #mobile-title::after { content: ' ›'; color: var(--dim); }
+  .in-chat #composer { margin-bottom: calc(8px + env(safe-area-inset-bottom, 0px)); }
+  .in-chat .app-bar-actions { flex: none; }
+  #thread .m-meta button { min-height: 34px; }
+  #thread .host .kw-summary { padding-block: 8px; }
+  #host.has-thread-index #thread:not(.home-view) { padding-right: 14px; }
+  body.composing { height: var(--keyboard-height, 100dvh); }
+  .in-chat .thread-index-tools { position: absolute; top: auto; bottom: calc(var(--composer-height, 54px) + 18px + env(safe-area-inset-bottom, 0px)); transform: none; }
+  .in-chat .thread-index { bottom: calc(var(--composer-height, 54px) + 20px + env(safe-area-inset-bottom, 0px)); }
+  #thread:not(.home-view) { gap: 16px; }
+  #composer #send { width: 42px; height: 42px; margin: 0; }
+  #host.at-home:has(#composer.at-home):not(:has(.home-locating, .home-reply))::after { flex-basis: 34%; }
+}
+@media (max-height: 550px) {
+  #host.at-home::after { display: none; }
+}
+#thread li.host.report.done:not(.idea) { padding: 0; border: 0; background: transparent; }
+#thread li.host.report.done:not(.idea) .r-head:has(.r-state) { display: none; }
+#thread .host .h-text, #thread .host .h-text .md, #thread .host .h-text .md p { display: block; }
+#thread li.host.status .h-text { font-size: 13px; }
+#thread .host .h-text .md { white-space: normal; }
+#thread .host .h-text .md p { white-space: pre-line; }
+#thread .a-step.busy .a-ic::before { animation: none; }
+#host.at-home .home-intro { width: 100%; }
+#thread li.host.welcome { align-items: center; text-align: center; }
+#thread .home-main .home-task-preview { color: var(--dim); }
+#thread .home-main .home-task-row:hover { background: var(--hover-solid); }
+#thread .home-main .home-task-row .dot.done { display: none; }
+#thread.home-view > li.home-dashboard:has(.home-reply) { margin-top: 0; }
+#thread .home-reply { max-height: none; padding: 8px; }
+#host.at-home .home-canvas > * { animation: none; }
+#host #thread.view-enter { animation: reply-in .18s ease-out; }
+#thread .person .m-meta .ts { display: none; }
+#thread .person .m-meta { justify-content: flex-end; }
+#thread .person .m-meta .m-actions { margin-left: 0; }
+#thread .person .m-meta button { min-height: 24px; }
+#thread .host .m-meta .m-actions { margin-left: 0; }
+#thread .host .m-meta .ts { order: 2; }
+#thread .m-meta .m-actions button { display: grid; place-items: center; width: 32px; height: 30px; border-radius: 8px; color: var(--dim); }
+#thread .m-meta .m-actions .ui-icon { width: 16px; height: 16px; }
+#thread .m-meta .m-actions button:active { transform: scale(.97); }
+@media (pointer: coarse) {
+  #thread .m-meta .m-actions button { width: 44px; height: 44px; }
+}
+#sidebar li[role=button]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+#running-btn { display: inline-flex; gap: 6px; align-items: center; font-variant-numeric: tabular-nums; }
+#running-btn::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
+#running-list { position: absolute; z-index: 20; top: 100%; right: 12px; width: min(390px, calc(100vw - 24px)); max-height: 65dvh; overflow-y: auto; padding: 16px; border: 1px solid var(--line); background: var(--panel); border-radius: 16px; box-shadow: 0 8px 26px rgb(0 0 0 / .1); animation: reply-in .16s ease-out; }
+#drawer-decisions, #drawer-settings { display: none; }
+@media (min-width: 981px) {
+  .app-bar #nav-btn { display: inline-flex; }
+  body.sidebar-collapsed { grid-template-columns: 0 0 minmax(0, 1fr); }
+  body.sidebar-collapsed.with-detail { grid-template-columns: 0 0 minmax(0, 1fr) 8px var(--detail-w); }
+  body.sidebar-collapsed :is(#sidebar, #resizer-sidebar) { display: none; }
+}
+@media (max-width: 980px) {
+  .in-chat #sidebar { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  .in-chat #drawer-decisions, .in-chat #drawer-settings { display: flex; min-height: 44px; }
+  .in-chat .app-bar-lead { flex-shrink: 0; }
+  #thread .person .m-meta button { min-height: 32px; }
+}
+
+/* ── Long answers, the answer line, the composer and the task overlay ──────
+ *
+ * The reading surface, after designme.dev's live-answer / answer action bar / composer / parallel agents.
+ * Not a line of markup, CSS or JavaScript is copied from it: the borrowings are structural, and each is
+ * named where it is used, so nothing here carries that project's licence and nothing needs to.
+ *
+ *   live-answer        one conclusion, numbered parts, numbered sources, a quiet single row of actions
+ *   answer action bar  the actions share one line with the time; the control that changes what you read
+ *                      leads it, and the rest stay a footnote
+ *   composer           one quiet box that lifts on focus, chips for what the message carries
+ *   parallel agents    brief progress always, the step log on request
+ *
+ * Warm neutral surfaces throughout: the tokens above already carry the light and dark palettes, so every
+ * rule here is a token, never a colour.
+ */
+
+/* The abstract of a long answer: what it concluded, then what each part is about. */
+.glance { display: flex; flex-direction: column; gap: 9px; }
+.gl-conc { display: flex; align-items: baseline; gap: 8px; font-size: 14.5px; line-height: 1.65; color: var(--text); }
+.gl-label {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--sunken);
+  color: var(--dim);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.gl-parts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; counter-reset: gl; }
+.gl-part { display: flex; align-items: baseline; gap: 7px; font-size: 13px; line-height: 1.6; color: var(--dim); }
+.gl-part::before {
+  counter-increment: gl;
+  content: counter(gl);
+  flex: none;
+  width: 16px; height: 16px;
+  display: inline-grid; place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--sunken);
+  color: var(--faint);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  transform: translateY(1px);
+}
+.gl-part-text { min-width: 0; }
+.gl-part-title { color: var(--text); font-weight: 600; }
+.gl-part-title::after { content: " "; }
+.gl-more { font-size: 12px; color: var(--faint); }
+.gl-count { font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
+
+/* A message with no structure to summarise: its opening, and a label that says so. */
+.lw-preview { display: flex; flex-direction: column; gap: 7px; }
+.lw-note { display: flex; align-items: baseline; gap: 7px; margin: 0; font-size: 11px; line-height: 1.45; color: var(--faint); }
+.lw-note-tag {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--sunken);
+  color: var(--dim);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+}
+
+/* The control that changes what you are reading: a pill, always visible, never part of the hover group. */
+#thread .m-meta > .r-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1;
+}
+#thread .m-meta > .r-more:hover { background: var(--hover-solid); border-color: var(--line-strong); color: var(--text); }
+#thread .m-meta > .r-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.r-more-chev { width: 13px; height: 13px; color: var(--faint); transition: transform .18s var(--ease); }
+#thread .m-meta > .r-more[aria-expanded="true"] .r-more-chev { transform: rotate(180deg); }
+.bd-answer .r-more { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px 0 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--text); font-size: 12px; }
+.bd-answer .r-more:hover { background: var(--hover-solid); border-color: var(--line-strong); }
+.bd-answer .r-more[aria-expanded="true"] .r-more-chev { transform: rotate(180deg); }
+
+/* Where a recalled answer came from: numbered chips that jump to the message, on screen either way. */
+.lw-src { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 9px; }
+.lw-src-label { font-size: 10px; font-weight: 650; letter-spacing: .05em; text-transform: uppercase; color: var(--faint); }
+.lw-src-list { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.lw-src-chip {
+  display: inline-flex; align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--dim);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.lw-src-chip:hover { border-color: var(--line-strong); background: var(--hover-solid); color: var(--text); }
+.lw-src-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.lw-src-n { font-weight: 600; }
+#thread .recall-sources { display: none; }
+
+/* The progress card: one line now, every step on request. */
+.a-steps-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px 0 5px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.a-steps-toggle:hover { background: var(--hover); color: var(--text); }
+.a-steps-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.a-chev { width: 12px; height: 12px; transition: transform .18s var(--ease); }
+.a-steps-toggle[aria-expanded="true"] .a-chev { transform: rotate(180deg); }
+/* The deep steps stay hidden while the list is closed. The selector carries `#thread` and the card's own
+   classes because a live card sets `display: block` on every step with three classes and an id, which a
+   plain `.a-steps:not(.open)` rule loses to — that was why every step showed while the toggle said it did
+   not. */
+#thread .activity .a-steps:not(.open) .a-step.a-deep,
+#thread .activity .a-steps:not(.open) .a-step.a-deep .a-ic { display: none; }
+.a-steps.open { max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
+
+/* The overlay: the same phase and clock as the card, for a glance that does not leave the page. */
+#running-list .run-meta { display: flex; align-items: center; gap: 8px; margin-top: 3px; font-size: 11px; color: var(--faint); }
+#running-list .run-phase { color: var(--dim); font-weight: 600; }
+#running-list .run-clock { font-variant-numeric: tabular-nums; }
+#running-list .run-parts { padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; }
+#running-list .home-task-main { min-width: 0; }
+
+/* The composer: one quiet box that lifts when you are in it. */
+#composer {
+  padding: 10px 12px 8px 14px;
+  border-radius: 14px;
+  border-color: var(--line);
+  box-shadow: var(--raise);
+  transition: border-color .18s var(--ease), box-shadow .18s var(--ease);
+}
+#composer:focus-within { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); box-shadow: 0 0 0 3px var(--accent-soft), var(--raise); }
+#composer.params-open { border-color: color-mix(in srgb, var(--accent) 30%, var(--line)); }
+@media (max-width: 560px) {
+  /* One line of prompt on a phone: 40 px targets, a 24 px line and 14 px of padding, which is the 56 px
+     the compact composer had before this pass. The targets stay 40 px — the height came out of the box,
+     not out of the buttons. */
+  #composer { padding: 8px 12px 6px 14px; }
+  #composer #input { min-height: 40px; padding: 8px 3px; }
+  /* No child combinator: the buttons live inside #new-controls, which is display: contents. */
+  #composer :is(#attach-btn, #voice-btn, #terminate, #params-btn) { height: 40px; }
+  #composer #send { height: 40px; margin: 0; }
+}
+.target {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 1px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--dim);
+  font-size: 11.5px;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#composer.to-task .target { border-color: color-mix(in srgb, var(--accent) 30%, var(--line)); background: var(--accent-soft); }
+#composer.fresh .target { border-color: color-mix(in srgb, var(--ok) 26%, var(--line)); }
+.controls { gap: 7px; }
+.attach-btn, .params-btn {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px 0 8px !important;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--dim);
+  font-size: 12px !important;
+}
+.attach-btn:hover, .params-btn:hover { border-color: var(--line-strong); background: var(--hover-solid); color: var(--text); }
+.attach-btn svg, .params-btn svg { width: 13px; height: 13px; }
+#send {
+  width: 36px; height: 36px;
+  border-radius: 10px;
+  transition: background .18s var(--ease), transform .18s var(--ease);
+}
+#send:not(:disabled):active { transform: scale(.97); }
+#send:disabled { opacity: .4; cursor: default; }
+#send:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.params {
+  border-radius: 12px;
+  border-color: var(--line-strong);
+  box-shadow: var(--shadow-sm), 0 10px 28px rgb(20 22 30 / .1);
+}
+.params .seg { border-radius: 8px; }
+.attach-chip { border-radius: 999px; }
+
+/* The attachment menu: three kinds of file, each narrowing the picker it opens. It floats above the
+   composer the way the parameter capsule does, so the input never changes shape under the pointer. */
+.attach-menu {
+  position: absolute; left: 8px; bottom: calc(100% + 8px); z-index: 7;
+  width: 236px; padding: 5px;
+  display: flex; flex-direction: column; gap: 1px;
+  border: 1px solid var(--line-strong); border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow-sm), 0 10px 28px rgb(20 22 30 / .1);
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transform: translateY(4px) scale(.985); transform-origin: bottom left;
+  /* The panel becomes visible in the same instant it opens — a `visibility` transition holds the start
+     value at the first frame, and a hidden element cannot take the focus the menu needs. It only *waits*
+     before hiding, so the fade out still plays. */
+  transition: opacity .16s var(--ease), transform .16s var(--ease), visibility 0s .16s;
+}
+#composer.attach-open .attach-menu {
+  opacity: 1; visibility: visible; pointer-events: auto; transform: none;
+  transition: opacity .16s var(--ease), transform .16s var(--ease), visibility 0s;
+}
+.attach-menu [role="menuitem"] {
+  display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center; gap: 9px;
+  width: 100%; padding: 7px 9px;
+  border: 0; border-radius: 8px; background: transparent; box-shadow: none;
+  color: var(--text); text-align: left;
+}
+.attach-menu [role="menuitem"]:hover,
+.attach-menu [role="menuitem"]:focus-visible { background: var(--hover-solid); }
+.attach-menu [role="menuitem"]:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.attach-menu svg { width: 15px; height: 15px; color: var(--faint); }
+.attach-menu .am-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.attach-menu .am-text b { font-size: 12.5px; font-weight: 600; }
+.attach-menu .am-text i { font-size: 11px; font-style: normal; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+@media (max-width: 980px) {
+  #thread .m-meta > .r-more { height: 32px; min-height: 32px; padding: 0 12px 0 9px; }
+  .gl-conc { font-size: 14px; }
+  .gl-part { font-size: 12.5px; }
+  .lw-src-chip { height: 28px; padding: 0 10px; }
+  .a-steps-toggle { height: 26px; padding: 0 9px 0 6px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .r-more-chev, .a-chev, #send, #composer, .attach-menu, .params { transition: none !important; }
+  .a-steps-toggle[aria-expanded="true"] .a-chev, #thread .m-meta > .r-more[aria-expanded="true"] .r-more-chev { transform: rotate(180deg); }
 }

@@ -24,7 +24,8 @@
     "sandbox": [],
     "images": false,
     "system": "append",
-    "web": false
+    "web": false,
+    "usage": "per-request"
   },
   "routes": [
     "explore",

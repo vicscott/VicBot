@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dailyCapUsd } from "../src/config";
+import { authorise } from "./authorisation";
 import { execute } from "../src/engine/execute";
 import { policyFor } from "../src/engine/policy";
 import { admitRun, releaseAdmissionsFor, resetAdmissionState, withAdmission } from "../src/engine/spend";
@@ -455,7 +456,7 @@ test("an actual run stops at the daily clamp, not just at a static policy number
     version: "t",
     problem: null,
   };
-  const r = run(t.id, { harness: "cap-src", reservedCostUsd: 0.25 });
+  const r = { ...run(t.id, { harness: "cap-src", reservedCostUsd: 0.25 }), attemptId: authorise(t) };
   const session = s.putSession({ id: "s_cap_exec", taskId: t.id, harness: "cap-src", nativeId: null, cwd: "/tmp", state: "live", lostReason: null, createdAt: Date.now(), usedAt: Date.now() });
   const ex = await execute(t, fake, r, { runId: r.id, cwd: "/tmp", system: null, prompt: "go", policy, resume: null, sessionDir: "/tmp/vicbot-cap-exec" }, policy, session);
   expect(ex.usage.cost).toBe(0.75);

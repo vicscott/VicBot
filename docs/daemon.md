@@ -163,6 +163,37 @@ Because Task Scheduler XML has no environment block, the action runs through `cm
 generated environment and redirects output to `$VICBOT_HOME\logs\vicbot.log`.
 For a true service, wrap the same command with WinSW or NSSM.
 
+## Outbound proxy
+
+Everything the daemon fetches — Telegram, Graph, Feishu, X, paper metadata, the update feed — goes
+through Bun's `fetch`, and Bun honours `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. On a host where a
+local proxy (Clash, Surge, Proxyman, a corporate MITM) is doing the egress, Bun's own connections can
+fail while `curl` succeeds, with the unhelpful message
+
+```
+unknown certificate verification error
+```
+
+That is not a certificate problem: the same request through the proxy's HTTP listener works every
+time. Point the daemon at the proxy in one of two ways:
+
+- `~/.vicbot/proxy` containing one line, for example `http://127.0.0.1:7897`. This is read at startup,
+  so it also works for a daemon started by hand or by a service manager that never sees a shell
+  profile. `VICBOT_HOME/proxy` follows `VICBOT_HOME`.
+- `HTTPS_PROXY` in the environment, or in `$VICBOT_HOME/daemon.env` for `vic start`. The environment
+  wins over the file.
+
+`127.0.0.1`, `localhost` and `::1` are always added to `NO_PROXY`: the Proton Mail Bridge, the WeChat
+callback listener and the daemon's own API are all loopback, and a proxy in front of them is a failure
+mode with no upside. When a proxy is in use the daemon says so at startup:
+
+```
+Outbound HTTPS goes through http://127.0.0.1:7897.
+```
+
+A malformed value is refused with a message rather than applied silently, and a failure to read the
+file never stops the daemon.
+
 ## Structured event log
 
 After taking the data-directory lock, the daemon appends one JSON object per line to

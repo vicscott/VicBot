@@ -64,6 +64,7 @@ export function parseManifest(raw: unknown): Manifest {
       images: caps.images === true,
       system: caps.system === "append" ? "append" : "preamble",
       web: caps.web === true,
+      usage: caps.usage === "per-request" ? "per-request" : caps.usage === "per-run" ? "per-run" : "none",
     },
     routes: routes as Manifest["routes"],
     serves,

@@ -7,10 +7,14 @@ import { FINAL, type AttachmentRef, type Card, type Frame, type Quote, type Task
 import { stepOf } from "../progress";
 import { humanizeSourcePaths } from "../references";
 import { told } from "../wake/memory";
+import { proposeKeywordsFor } from "../kg";
+import { drainWikiQueue } from "../wiki";
+import { queueWikiFromReport } from "../wiki-triggers";
 import { conversationState, recordConversationState } from "../conversation-state";
 import { articleConversationLanguage, renderArticleBrief } from "../article-brief";
 import { parseProposal, proposalData, proposalText } from "./proposal";
 import { stripVerdict } from "./verdict";
+import { linkDeliveredAnswer } from "../delivery-check";
 
 /**
  * The host is the only writer of the thread. It renders templates, never calls a model for a report,
@@ -23,7 +27,21 @@ function write(row: Omit<ThreadRow, "id" | "ts">): ThreadRow {
 export function personSaid(text: string, taskId: string | null, quote: Quote | null = null, frame: Frame | null = null, attachments: AttachmentRef[] | null = null): ThreadRow {
   const row = write({ author: "person", kind: "say", text, taskId, cardId: null, pointer: taskId ? `task:${taskId}` : null, delivery: "sent", quote, frame, attachments });
   const task = taskId ? db().task(taskId) : null;
+  // Short-term memory follows the record: the message exists, so the snapshot of this conversation is
+  // one message out of date until it is rebuilt. The read is bounded (the newest window of this one
+  // conversation), and a failure here must never fail the message that was already written.
+  if (task) noteTopic(task.rootId || task.id, `msg:${row.id}`);
   return row;
+}
+
+/** Rebuilds one conversation's short-term snapshot. Never throws into a caller that writes messages. */
+export function noteTopic(rootId: string, eventId: string): void {
+  try {
+    const { refreshTopic } = require("../recent-topic") as typeof import("../recent-topic");
+    refreshTopic(rootId, { eventId });
+  } catch {
+    // A snapshot is derived data. Losing one is a slow answer, not a lost message.
+  }
 }
 
 /** The text a worker sees for a message that quotes another one. */
@@ -78,6 +96,18 @@ function short(text: string | null, n = 700): string {
   if (t.length <= n) return t;
   const cut = Math.max(t.lastIndexOf("\n\n", n), t.lastIndexOf("\n", n));
   return (cut > n * 0.5 ? t.slice(0, cut) : t.slice(0, n - 1)).trimEnd() + "…";
+}
+
+/**
+ * The keyword offer for a finished answer.
+ *
+ * It rides on the message, so it has to be created wherever an answer is written — including the
+ * capability reports (an article brief) that return before the generic branch. A round that is still
+ * working, or one with no text to take terms from, gets none.
+ */
+function offerKeywords(task: Task, row: ThreadRow): void {
+  if (task.status !== "done") return;
+  proposeKeywordsFor(task.id, row.id);
 }
 
 /** A watch report is queued for each allowlisted chat; the worker owns retries and delivery state. */
@@ -175,7 +205,49 @@ function improvementHandoff(task: Task): string {
 }
 
 /** Start quiet: only a root task's done, blocked or failed reaches the person; children stay in the record. */
+/**
+ * The host's report, with the short-term snapshot refreshed once it has been written.
+ *
+ * Every branch below writes a different kind of message and returns early, so the refresh belongs
+ * around all of them rather than beside each one: a finished round is exactly when "what did we
+ * conclude" has to become true.
+ */
 export function report(task: Task): void {
+  // The highest row before this ending writes its answer, so the binding is written against the row this
+  // call produced — not against "the newest report", which belongs to whichever answer came last.
+  const mark = Number((db().db.query("SELECT COALESCE(MAX(id), 0) AS id FROM thread").get() as { id: number }).id);
+  try {
+    reportInner(task);
+  } finally {
+    bindReportRow(task, mark);
+    if (FINAL.includes(task.status) && task.status !== "cancelled") noteTopic(task.id, `task:${task.id}:${task.updatedAt}`);
+  }
+}
+
+/**
+ * Ties the answer this ending wrote to the run that produced it.
+ *
+ * Written here, before the topic is refreshed, because that refresh is what decides whether a report
+ * contradicts the decision: the binding has to exist by the time the snapshot is built.
+ */
+function bindReportRow(task: Task, mark: number): void {
+  try {
+    const row = db()
+      .db.query("SELECT id FROM thread WHERE id > ? AND task_id = ? AND author = 'host' AND kind = 'report' ORDER BY id ASC LIMIT 1")
+      .get(mark, task.id) as { id: number } | null;
+    if (!row) return;
+    linkDeliveredAnswer({
+      threadId: Number(row.id),
+      taskId: task.id,
+      answer: task.result ?? "",
+      children: db().children(task.id).map((child) => child.id),
+    });
+  } catch {
+    // A binding failure must not change what was delivered.
+  }
+}
+
+function reportInner(task: Task): void {
   if (!FINAL.includes(task.status) || task.status === "cancelled") return;
   const line = `#${task.id} ${task.title}`;
   if (task.parentId) return void hostQuiet(`${line}: ${task.status}`, task.id);
@@ -183,6 +255,7 @@ export function report(task: Task): void {
   const capabilityReport = capabilityForTask(task)?.report?.(task);
   if (capabilityReport !== null && capabilityReport !== undefined) {
     const row = hostSay(capabilityReport, task.id, "report");
+    offerKeywords(task, row);
     return void queueWatchReport(task, row);
   }
   if (task.meta.articleReading === "1" || task.meta.articleUnderstanding) {
@@ -194,6 +267,9 @@ export function report(task: Task): void {
         ? (task.result || (language === "zh" ? "已收藏并结构化保存。" : "Saved with its structured reading."))
         : (source?.articleUnderstanding?.briefText ?? (source ? renderArticleBrief(source, language) : task.result) ?? "");
       const row = hostSay(brief, task.id, "report");
+      // A brief is the round where the keywords matter most — it is where a reader decides what the
+      // article was about — and the article branch returns here, before the branches below see the row.
+      offerKeywords(task, row);
       return void queueWatchReport(task, row);
     }
     const why = task.statusReason || (language === "zh" ? "阅读任务未完成；原始日志保留了具体原因。" : "The reading task did not finish; see the raw log for the reason.");
@@ -235,7 +311,8 @@ export function report(task: Task): void {
     return;
   }
   if (task.status === "done" && task.meta.kind === "idea") {
-    hostSay(`Idea: ${line}\n${short(task.result) || "(no reply)"}`, task.id, "report");
+    const row = hostSay(`Idea: ${line}\n${short(task.result) || "(no reply)"}`, task.id, "report");
+    offerKeywords(task, row);
     openCard({ taskId: task.id, kind: "idea", title: "Take this idea further?", body: "Nothing heavy runs unless you pick one. The idea is kept in memory either way.", options: [{ id: "explore", label: "Explore it" }, { id: "build", label: "Build it" }, { id: "keep", label: "Just keep it" }], allowText: false });
     return;
   }
@@ -244,11 +321,13 @@ export function report(task: Task): void {
     return;
   }
   if (task.status === "done" && (task.role === "chat" || task.role === "triage")) {
-    hostSay(short(task.result, 1600) || "(no reply)", task.id, "report");
+    const row = hostSay(short(task.result, 1600) || "(no reply)", task.id, "report");
+    offerKeywords(task, row);
     return;
   }
   if (task.status === "done" && task.meta.kind === "self-improvement") {
-    hostSay(`Done: ${line}\n${short(task.result) || "(no text answer; see the task for files and checks)"}\n\n${improvementHandoff(task)}`, task.id, "report");
+    const row = hostSay(`Done: ${line}\n${short(task.result) || "(no text answer; see the task for files and checks)"}\n\n${improvementHandoff(task)}`, task.id, "report");
+    offerKeywords(task, row);
     return;
   }
   const row = task.status === "done"
@@ -256,10 +335,13 @@ export function report(task: Task): void {
     : task.status === "blocked"
       ? hostSay(`Blocked: ${line}\n${task.statusReason ?? ""}`, task.id, "report")
       : hostSay(`Failed: ${line}\n${task.statusReason ?? ""}`, task.id, "report");
+  // A finished round is where a concept can be named: the offer rides on the answer itself, so the
+  // list grows from what the person agrees to rather than from what a scanner guessed later.
+  offerKeywords(task, row);
   queueWatchReport(task, row);
 }
 
-const STATUS_Q = /^\s*(?:status|progress|any updates?|what'?s (?:running|going on|happening)(?: now)?|(?:is )?anything (?:still )?running|what(?: is|'s)? still running|(?:现在|目前)?(?:的)?(?:进展|进度|状态)(?:怎么样|如何)?了?(?:吗|呢)?|怎么样了|(?:现在|目前)?还有(?:什么|哪些)(?:任务)?在(?:跑|运行|做)(?:吗|呢)?|(?:现在|目前)?(?:有)?(?:什么|哪些)(?:任务)?在(?:跑|运行)(?:吗|呢)?)[\s?？!！.。]*$/i;
+const STATUS_Q = /^\s*(?:status|progress|any updates?|what'?s (?:running|going on|happening)(?: now)?|(?:is )?anything (?:still )?running|what(?: is|'s)? still running|(?:现在|目前)?(?:的)?(?:进展|进度|状态)(?:怎么样|如何)?了?(?:吗|呢)?|怎么样了|(?:现在|目前)?还有(?:什么|哪些)(?:任务)?在(?:跑|运行|做)(?:吗|呢)?|(?:现在|目前)?(?:有)?(?:什么|哪些)(?:任务)?在(?:跑|运行)(?:吗|呢)?|(?:现在|已经|目前)?(?:跑|做|处理|完成)(?:完|好)了?(?:吗|呢|没有)|(?:现在)?还在(?:跑|运行|做)(?:吗|呢)?)[\s?？!！.。]*$/i;
 
 export function isStatusQuestion(text: string): boolean {
   return STATUS_Q.test(text);

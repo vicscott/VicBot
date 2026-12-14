@@ -233,6 +233,56 @@ export function displayMathBody(line: string): string | null {
   return match?.[1] ?? null;
 }
 
+// ── Linkifying plain text ────────────────────────────────────────────────
+
+/** A label longer than this is a paragraph, not a link. */
+const URL_LABEL_MAX = 58;
+
+/**
+ * How a long URL is shown.
+ *
+ * A share link carries its whole payload in the query string: one WeChat article is a single 280-
+ * character address that wraps over eight lines and pushes the message it belongs to out of sight.
+ * The destination and the tooltip keep every character; only what is printed is shortened, and only
+ * when printing it whole would cost more than reading it is worth.
+ */
+export function linkLabel(url: string): string {
+  if (url.length <= URL_LABEL_MAX) return url;
+  const bare = url.replace(/^https?:\/\//i, "").replace(/^www\./i, "");
+  const cut = bare.search(/[?#]/);
+  const base = cut < 0 ? bare : bare.slice(0, cut);
+  const head = base.length > URL_LABEL_MAX - 1 ? base.slice(0, URL_LABEL_MAX - 2).replace(/[/.&-]+$/, "") : base;
+  return `${head}…`;
+}
+
+const BARE_URL = /https?:\/\/[^\s)<>，。；、]+/g;
+
+/**
+ * Plain text with its bare URLs made clickable — and readable.
+ *
+ * A person's own message is not markdown: it is their words, and turning it into markdown would
+ * italicise anything between asterisks. Only the addresses are recognised, and everything else stays
+ * exactly as typed.
+ */
+export function linkifyText(text: string): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  let last = 0;
+  for (const m of text.matchAll(BARE_URL)) {
+    const idx = m.index ?? 0;
+    if (idx > last) frag.append(text.slice(last, idx));
+    const a = el("a");
+    a.href = m[0];
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = linkLabel(m[0]);
+    if (a.textContent !== m[0]) a.title = m[0];
+    frag.append(a);
+    last = idx + m[0].length;
+  }
+  if (last < text.length) frag.append(text.slice(last));
+  return frag;
+}
+
 // ── Inline parser ────────────────────────────────────────────────────────
 
 // Order matters: inline code → inline math → bold → strikethrough → italic (*) → italic (_) → md link → task id → bare url
@@ -300,7 +350,8 @@ export function inline(text: string, onTask?: TaskLink): DocumentFragment {
       a.href = m[10];
       a.target = "_blank";
       a.rel = "noopener noreferrer";
-      a.textContent = m[10];
+      a.textContent = linkLabel(m[10]);
+      if (a.textContent !== m[10]) a.title = m[10];
       frag.append(a);
     }
   }

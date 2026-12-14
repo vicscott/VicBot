@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { bus } from "./bus";
+import { currentTrace } from "./trace";
 import { DB_PATH } from "./config";
 import { humanizeSourcePaths, presentTask, presentThreadRow } from "./references";
 import { FINAL } from "./types";
@@ -49,7 +50,7 @@ CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, harness TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_task ON sessions(task_id, harness);
 CREATE TABLE IF NOT EXISTS jobs (task_id TEXT PRIMARY KEY, worker TEXT NOT NULL, lease_until INTEGER NOT NULL, cwd TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'exclusive', reader_parent_id TEXT);
-CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, dedupe TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, dedupe TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, trace_id TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS inbox_dedupe ON inbox(dedupe) WHERE dedupe IS NOT NULL;
 CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(status, task_id);
 CREATE TABLE IF NOT EXISTS timers (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT NOT NULL, due_at INTEGER NOT NULL, every_minutes INTEGER, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'armed');
@@ -62,7 +63,7 @@ CREATE TABLE IF NOT EXISTS alarms (id INTEGER PRIMARY KEY AUTOINCREMENT, title T
 CREATE INDEX IF NOT EXISTS alarms_due ON alarms(status, next_at);
 CREATE TABLE IF NOT EXISTS watch_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, watch_id INTEGER NOT NULL, task_id TEXT NOT NULL, chat_id TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, last_error TEXT, created_at INTEGER NOT NULL, sent_at INTEGER, UNIQUE(task_id, chat_id));
 CREATE INDEX IF NOT EXISTS watch_deliveries_due ON watch_deliveries(status, next_at);
-CREATE TABLE IF NOT EXISTS thread (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, author TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, task_id TEXT, card_id TEXT, pointer TEXT, delivery TEXT NOT NULL, quote TEXT, frame TEXT, attachments TEXT);
+CREATE TABLE IF NOT EXISTS thread (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, author TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, task_id TEXT, card_id TEXT, pointer TEXT, delivery TEXT NOT NULL, quote TEXT, frame TEXT, attachments TEXT, trace_id TEXT);
 CREATE INDEX IF NOT EXISTS thread_task ON thread(task_id, id);
 CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, task_id TEXT, status TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS decisions (key TEXT PRIMARY KEY, kind TEXT NOT NULL, ref TEXT, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, position REAL NOT NULL, data TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -76,13 +77,26 @@ CREATE TABLE IF NOT EXISTS checks (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id
 CREATE TABLE IF NOT EXISTS feedback (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pair_codes (code_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS idempotency (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, response TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS idempotency (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, response TEXT NOT NULL, digest TEXT);
 CREATE TABLE IF NOT EXISTS memory_effects (id TEXT PRIMARY KEY, kind TEXT NOT NULL, root TEXT NOT NULL, root_real TEXT, target TEXT NOT NULL, content TEXT NOT NULL, base_hash TEXT, source TEXT, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', error TEXT);
 CREATE INDEX IF NOT EXISTS memory_effects_pending ON memory_effects(status, created_at);
+CREATE TABLE IF NOT EXISTS kg_node (id TEXT PRIMARY KEY, label TEXT NOT NULL, norm TEXT NOT NULL UNIQUE, kind TEXT NOT NULL DEFAULT 'topic', aliases TEXT NOT NULL DEFAULT '[]', confirmed INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS kg_mention (node_id TEXT NOT NULL, source TEXT NOT NULL, ref TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '', weight REAL NOT NULL DEFAULT 1, origin TEXT NOT NULL DEFAULT 'auto', ts INTEGER NOT NULL, PRIMARY KEY (node_id, source, ref));
+CREATE INDEX IF NOT EXISTS kg_mention_ref ON kg_mention(source, ref);
+CREATE INDEX IF NOT EXISTS kg_mention_ts ON kg_mention(node_id, ts);
+CREATE TABLE IF NOT EXISTS kg_proposal (id TEXT PRIMARY KEY, thread_id INTEGER, task_id TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS kg_proposal_thread ON kg_proposal(thread_id);
+CREATE TABLE IF NOT EXISTS kg_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS memory_candidates (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, data TEXT, decision TEXT);
 CREATE INDEX IF NOT EXISTS memory_candidates_pending ON memory_candidates(created_at DESC) WHERE data IS NOT NULL;
+CREATE TABLE IF NOT EXISTS trace (trace_id TEXT PRIMARY KEY, client_msg_id TEXT, task_id TEXT, received_at INTEGER NOT NULL, enqueue_at INTEGER, answer_at INTEGER, visible_at INTEGER, painted_at INTEGER, ended_at INTEGER, status TEXT, path TEXT, digest TEXT, answer_row INTEGER, visible_client_ms REAL, painted_client_ms REAL, painted_estimate INTEGER NOT NULL DEFAULT 0, consumed_at INTEGER, consumed_attempt TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS trace_client ON trace (client_msg_id) WHERE client_msg_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS trace_task ON trace (task_id, received_at DESC);
+CREATE TABLE IF NOT EXISTS trace_span (span_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, parent_span TEXT, kind TEXT NOT NULL, task_id TEXT, attempt_id TEXT, run_id TEXT, started_at INTEGER NOT NULL, ended_at INTEGER, status TEXT, detail TEXT, real INTEGER NOT NULL DEFAULT 0, model_requests INTEGER, tokens INTEGER, cost REAL, started INTEGER NOT NULL DEFAULT 0, charged INTEGER NOT NULL DEFAULT 1, start_at INTEGER, request_start_at INTEGER);
+CREATE INDEX IF NOT EXISTS trace_span_trace ON trace_span (trace_id, started_at);
+CREATE INDEX IF NOT EXISTS trace_span_task ON trace_span (task_id, kind);
 CREATE TABLE IF NOT EXISTS templates (role TEXT NOT NULL, version INTEGER NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (role, version));
-CREATE TABLE IF NOT EXISTS attachments (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, device TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', pages INTEGER, text TEXT NOT NULL DEFAULT '', text_chars INTEGER NOT NULL DEFAULT 0, text_truncated INTEGER NOT NULL DEFAULT 0, error TEXT, task_id TEXT, root_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS attachments (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, sha256 TEXT NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, bytes INTEGER NOT NULL, device TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', pages INTEGER, text TEXT NOT NULL DEFAULT '', page_text TEXT NOT NULL DEFAULT '', text_chars INTEGER NOT NULL DEFAULT 0, text_truncated INTEGER NOT NULL DEFAULT 0, error TEXT, task_id TEXT, root_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS attachments_sha ON attachments(sha256);
 CREATE INDEX IF NOT EXISTS attachments_root ON attachments(root_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS attachments_task ON attachments(task_id, created_at DESC);
@@ -126,11 +140,32 @@ CREATE TRIGGER IF NOT EXISTS task_fts_ad AFTER DELETE ON tasks WHEN old.parent_i
 END;
 `;
 
+/**
+ * Indexes whose column is added by `migrate()`. They cannot live in `SCHEMA`: that text runs first, and
+ * an index over a column an older database does not have yet fails the whole open. The same rule as the
+ * trace tables — the schema is repaired, not remembered.
+ */
+const LATE_SCHEMA = `
+CREATE INDEX IF NOT EXISTS thread_trace ON thread(trace_id) WHERE trace_id IS NOT NULL;
+`;
+
 export function newId(prefix = ""): string {
   return prefix + crypto.randomUUID().replace(/-/g, "").slice(0, 10);
 }
 
 type Row = Record<string, unknown>;
+
+/**
+ * The three meanings of a delivery id, kept apart on purpose.
+ *
+ * `new` is a delivery nobody has stored; `replay` is this same message arriving again (or a row written
+ * before digests existed, which cannot be compared and is not refused); `conflict` is a different message
+ * wearing an id that is already taken — refused rather than answered with somebody else's response.
+ */
+export type DeliveryLookup =
+  | { state: "new" }
+  | { state: "replay"; response: unknown }
+  | { state: "conflict"; storedDigest: string | null };
 const parse = <T>(row: Row | null | undefined): T | null => (row ? (JSON.parse(row.data as string) as T) : null);
 const toTask = (row: Row | null | undefined): Task | null => {
   const task = parse<Task>(row);
@@ -196,6 +231,8 @@ function toThread(r: Row): ThreadRow {
     quote: r.quote ? (JSON.parse(r.quote as string) as ThreadRow["quote"]) : null,
     frame: r.frame ? (JSON.parse(r.frame as string) as ThreadRow["frame"]) : null,
     attachments: r.attachments ? (JSON.parse(r.attachments as string) as ThreadRow["attachments"]) : null,
+    ...(typeof r.trace_id === "string" && r.trace_id ? { traceId: r.trace_id } : {}),
+    ...(typeof r.keywords_raw === "string" ? { keywords: JSON.parse(r.keywords_raw) as ThreadRow["keywords"] } : {}),
   });
 }
 
@@ -255,6 +292,7 @@ export class Store {
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA);
     this.migrate();
+    this.db.exec(LATE_SCHEMA);
     this.backfillThreadIndex();
   }
 
@@ -282,6 +320,18 @@ export class Store {
     const watchCols = new Set((this.db.query("PRAGMA table_info(watches)").all() as Row[]).map((c) => c.name as string));
     if (!watchCols.has("delivery")) this.db.exec("ALTER TABLE watches ADD COLUMN delivery TEXT NOT NULL DEFAULT 'none'");
     if (!cols.has("attachments")) this.db.exec("ALTER TABLE thread ADD COLUMN attachments TEXT");
+    // Page text arrived later than the table: older uploads keep working and simply cannot be
+    // addressed by page number.
+    const fileCols = new Set((this.db.query("PRAGMA table_info(attachments)").all() as Row[]).map((c) => c.name as string));
+    if (!fileCols.has("page_text")) this.db.exec("ALTER TABLE attachments ADD COLUMN page_text TEXT NOT NULL DEFAULT ''");
+    // A request can be named from the conversation it produced, and from the work it enqueued.
+    if (!cols.has("trace_id")) this.db.exec("ALTER TABLE thread ADD COLUMN trace_id TEXT");
+    const inboxCols = new Set((this.db.query("PRAGMA table_info(inbox)").all() as Row[]).map((c) => c.name as string));
+    if (!inboxCols.has("trace_id")) this.db.exec("ALTER TABLE inbox ADD COLUMN trace_id TEXT");
+    // A delivery id is only a name. What the message was is kept beside it, so a reused id with
+    // different content is a conflict rather than a replay of somebody else's answer.
+    const deliveryCols = new Set((this.db.query("PRAGMA table_info(idempotency)").all() as Row[]).map((c) => c.name as string));
+    if (!deliveryCols.has("digest")) this.db.exec("ALTER TABLE idempotency ADD COLUMN digest TEXT");
     // Rows journaled before the memory root was recorded carry an empty root and are refused by
     // replay rather than guessed into some directory.
     const effectCols = new Set((this.db.query("PRAGMA table_info(memory_effects)").all() as Row[]).map((c) => c.name as string));
@@ -491,17 +541,25 @@ export class Store {
   }
 
   /**
-   * The rows a daily spending guard needs: every run in flight, plus runs that ended since a
-   * host-local day start. Unlike runsNewest, unrelated history cannot push today's rows out of the
-   * window. The caller labels the result truncated when it hits the row cap.
+   * Every run in flight, plus runs that ended at or after `since`. The row a window keeps is the one
+   * by its end time, which is when it was charged, so a window never claims a run that ended before
+   * it began. Unlike runsNewest, unrelated history cannot push a window's rows out of the limit. The
+   * caller labels the result truncated when it hits the cap.
    */
+  runsSince(since: number, limit: number, rootId: string | null = null): { run: Run; rootId: string }[] {
+    const select = "SELECT runs.data AS data, COALESCE(tasks.root_id, runs.task_id) AS root FROM runs LEFT JOIN tasks ON tasks.id = runs.task_id";
+    const where = "WHERE runs.status = 'running' OR COALESCE(json_extract(runs.data,'$.endedAt'), json_extract(runs.data,'$.startedAt')) >= ?";
+    const rows = (
+      rootId
+        ? this.db.query(`${select} ${where} AND tasks.root_id = ? ORDER BY runs.rowid DESC LIMIT ?`).all(since, rootId, limit)
+        : this.db.query(`${select} ${where} ORDER BY runs.rowid DESC LIMIT ?`).all(since, limit)
+    ) as { data: string; root: string }[];
+    return rows.map((r) => ({ run: JSON.parse(r.data) as Run, rootId: r.root }));
+  }
+
+  /** The daily spending guard's rows: the same window as `runsSince`, without the join. */
   runsForCap(daySince: number, limit: number): Run[] {
-    const rows = this.db
-      .query(
-        "SELECT data FROM runs WHERE status = 'running' OR (status = 'ended' AND COALESCE(json_extract(data,'$.endedAt'), json_extract(data,'$.startedAt')) >= ?) ORDER BY rowid DESC LIMIT ?",
-      )
-      .all(daySince, limit) as { data: string }[];
-    return rows.map((r) => JSON.parse(r.data) as Run);
+    return this.runsSince(daySince, limit).map((r) => r.run);
   }
 
   putSession(session: Session): Session {
@@ -563,10 +621,13 @@ export class Store {
   // ── inbox ──────────────────────────────────────────────────────────────
 
   /** Returns the new id, or null when the dedupe key was already seen. */
-  enqueue(taskId: string, kind: InboxKind, payload: Record<string, unknown> = {}, dedupe?: string): number | null {
+  enqueue(taskId: string, kind: InboxKind, payload: Record<string, unknown> = {}, dedupe?: string, traceId: string | null = currentTrace()): number | null {
+    // The request that asked for the work travels with the event. That is what lets a turn charge its
+    // attempt, run and model calls to the message that caused it, instead of to "the newest trace of
+    // this task" — a guess that merged two people's turns into one.
     const res = this.db
-      .query("INSERT OR IGNORE INTO inbox (task_id, kind, payload, dedupe, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run(taskId, kind, JSON.stringify(payload), dedupe ?? null, Date.now());
+      .query("INSERT OR IGNORE INTO inbox (task_id, kind, payload, dedupe, created_at, trace_id) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(taskId, kind, JSON.stringify(payload), dedupe ?? null, Date.now(), traceId ?? null);
     return res.changes ? Number(res.lastInsertRowid) : null;
   }
 
@@ -780,7 +841,15 @@ export class Store {
   }
 
   savedSources(limit = 2000): SavedSource[] {
-    return (this.db.query("SELECT data FROM library ORDER BY updated_at DESC, rowid DESC LIMIT ?").all(limit) as Row[]).map((r) => parse<SavedSource>(r)!);
+    const rows = (this.db.query("SELECT data FROM library ORDER BY updated_at DESC, rowid DESC LIMIT ?").all(limit) as Row[]).map((r) => parse<SavedSource>(r)!);
+    // One place, because every reader of a saved source assumes its lists exist: a row stored before
+    // tags did, or by an import that never had them, is completed here rather than guarded at each of
+    // the ten call sites that join, count and filter them — one of which builds every turn's bundle.
+    return rows.map((item) => ({
+      ...item,
+      tags: Array.isArray(item.tags) ? item.tags : [],
+      ...(Array.isArray(item.authors) ? {} : { authors: [] }),
+    }));
   }
 
   countSavedSources(): number {
@@ -827,19 +896,36 @@ export class Store {
 
   addThread(row: Omit<ThreadRow, "id" | "ts">): ThreadRow {
     const ts = Date.now();
+    // The row records the request that produced it. A client binds "this answer is visible" to this id,
+    // so it never has to guess which of a conversation's answers belongs to its own send.
+    const traceId = currentTrace();
     const res = this.db
-      .query("INSERT INTO thread (ts, author, kind, text, task_id, card_id, pointer, delivery, quote, frame, attachments) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-      .run(ts, row.author, row.kind, row.text, row.taskId, row.cardId, row.pointer, row.delivery, row.quote ? JSON.stringify(row.quote) : null, row.frame ? JSON.stringify(row.frame) : null, row.attachments ? JSON.stringify(row.attachments) : null);
-    const full: ThreadRow = { ...row, quote: row.quote ?? null, frame: row.frame ?? null, attachments: row.attachments ?? null, id: Number(res.lastInsertRowid), ts };
-    bus.emit({ type: "thread", row: full });
+      .query("INSERT INTO thread (ts, author, kind, text, task_id, card_id, pointer, delivery, quote, frame, attachments, trace_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(ts, row.author, row.kind, row.text, row.taskId, row.cardId, row.pointer, row.delivery, row.quote ? JSON.stringify(row.quote) : null, row.frame ? JSON.stringify(row.frame) : null, row.attachments ? JSON.stringify(row.attachments) : null, traceId);
+    const full: ThreadRow = { ...row, quote: row.quote ?? null, frame: row.frame ?? null, attachments: row.attachments ?? null, ...(traceId ? { traceId } : {}), id: Number(res.lastInsertRowid), ts };
+    bus.emit({ type: "thread", row: this.withFileNumbers(full) });
     return full;
   }
 
   /** Moves a person's message to another conversation (the person corrected the framing). */
+  /**
+   * The number a file has in its conversation, added as the row goes out. A live row and the same row
+   * after a reload must show the same number, so both paths resolve it the same way: arrival order.
+   */
+  withFileNumbers(row: ThreadRow): ThreadRow {
+    if (!row.attachments?.length || !row.taskId) return row;
+    const task = this.task(row.taskId);
+    if (!task) return row;
+    const rows = this.db.query("SELECT id, created_at FROM attachments WHERE root_id = ?").all(task.rootId) as { id: string; created_at: number }[];
+    const ordered = rows.sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id));
+    const number = new Map(ordered.map((entry, index) => [entry.id, index + 1]));
+    return { ...row, attachments: row.attachments.map((ref) => ({ ...ref, index: number.get(ref.id) })) };
+  }
+
   reframeRow(id: number, taskId: string, frame: ThreadRow["frame"], attachments?: AttachmentRef[] | null): ThreadRow | null {
     this.db.query("UPDATE thread SET task_id = ?, pointer = ?, frame = ?, attachments = COALESCE(?, attachments) WHERE id = ?").run(taskId, `task:${taskId}`, frame ? JSON.stringify(frame) : null, attachments ? JSON.stringify(attachments) : null, id);
     const row = this.threadRow(id);
-    if (row) bus.emit({ type: "thread", row });
+    if (row) bus.emit({ type: "thread", row: this.withFileNumbers(row) });
     return row;
   }
 
@@ -855,8 +941,48 @@ export class Store {
     return (this.db.query(`SELECT * FROM thread WHERE task_id IN (${marks}) ORDER BY id DESC LIMIT ?`).all(...taskIds, limit) as Row[]).reverse().map(toThread);
   }
 
+  /** Apply the limit after excluding recall echoes, even for the one-row watermark check. */
+  /**
+   * The rows whose message never reached a turn because it was withdrawn first.
+   *
+   * `withdraw` only moves a *queued* note to `withdrawn`, so the status alone means "never delivered".
+   * The link is the note id in the row's own frame, and the note has to belong to the same task: two
+   * messages with the same words are two notes, and a row handed to another conversation carries its
+   * own. Nothing here looks at the text, deletes a row or hides it from the transcript.
+   *
+   * Returns row id → note id, so a caller can also key a cache on the exact set.
+   */
+  withdrawnBeforeDelivery(rows: readonly ThreadRow[]): Map<number, string> {
+    const out = new Map<number, string>();
+    const seen = new Map<string, Note | null>();
+    for (const row of rows) {
+      if (row.author !== "person") continue;
+      const noteId = row.frame?.noteId ?? null;
+      if (!noteId) continue;
+      if (!seen.has(noteId)) seen.set(noteId, this.note(noteId));
+      const note = seen.get(noteId);
+      if (!note || note.taskId !== row.taskId) continue;
+      if (note.status !== "withdrawn") continue;
+      out.set(row.id, noteId);
+    }
+    return out;
+  }
+
+  substantiveThread(rootId: string, limit: number): ThreadRow[] {
+    const rows = this.db.query(
+      "SELECT * FROM thread WHERE task_id = ? AND (pointer IS NULL OR pointer NOT GLOB 'topic:*') ORDER BY id DESC LIMIT ?",
+    ).all(rootId, limit) as Row[];
+    return rows.reverse().map(toThread);
+  }
+
   thread(after = 0, limit = 200): ThreadRow[] {
-    const rows = this.db.query("SELECT * FROM thread WHERE id > ? ORDER BY id DESC LIMIT ?").all(after, limit) as Row[];
+    // An answer may carry the keyword offer that belongs to it. Reading it here, rather than per row
+    // from the client, is why the picker appears without a request per past round.
+    const rows = this.db
+      .query(
+        "SELECT th.*, (SELECT json_object('id', p.id, 'status', p.status, 'items', json(p.data)) FROM kg_proposal p WHERE p.thread_id = th.id ORDER BY p.created_at DESC LIMIT 1) AS keywords_raw FROM thread th WHERE th.id > ? ORDER BY th.id DESC LIMIT ?",
+      )
+      .all(after, limit) as Row[];
     return rows.reverse().map(toThread);
   }
 
@@ -1318,13 +1444,35 @@ export class Store {
 
   finishAttachment(
     id: string,
-    patch: { status: AttachmentStatus; pages: number | null; text: string; textChars: number; textTruncated: boolean; error: string | null },
+    patch: { status: AttachmentStatus; pages: number | null; text: string; textChars: number; textTruncated: boolean; error: string | null; pageText?: string[] },
   ): boolean {
     return (
       this.db
-        .query("UPDATE attachments SET status = ?, pages = ?, text = ?, text_chars = ?, text_truncated = ?, error = ?, updated_at = ? WHERE id = ?")
-        .run(patch.status, patch.pages, patch.text, patch.textChars, patch.textTruncated ? 1 : 0, patch.error, Date.now(), id).changes > 0
+        .query("UPDATE attachments SET status = ?, pages = ?, text = ?, page_text = ?, text_chars = ?, text_truncated = ?, error = ?, updated_at = ? WHERE id = ?")
+        .run(
+          patch.status,
+          patch.pages,
+          patch.text,
+          patch.pageText?.length ? JSON.stringify(patch.pageText) : "",
+          patch.textChars,
+          patch.textTruncated ? 1 : 0,
+          patch.error,
+          Date.now(),
+          id,
+        ).changes > 0
     );
+  }
+
+  /** One file's page text, as stored. Empty means the upload predates page text or had none. */
+  attachmentPageText(id: string): string[] {
+    const row = this.db.query("SELECT page_text FROM attachments WHERE id = ?").get(id) as Row | null;
+    if (!row || typeof row.page_text !== "string" || !row.page_text) return [];
+    try {
+      const parsed = JSON.parse(row.page_text) as unknown;
+      return Array.isArray(parsed) ? parsed.map((page) => String(page ?? "")) : [];
+    } catch {
+      return [];
+    }
   }
 
   deleteAttachment(id: string): boolean {
@@ -1370,6 +1518,25 @@ export class Store {
     const stored: StoredEvent = { seq: Number(res.lastInsertRowid), taskId, runId, ts, event };
     bus.emit({ type: "event", taskId, event: stored });
     return stored;
+  }
+
+  /**
+   * The newest rows of one event kind for a task, oldest first.
+   *
+   * A bounded read, not the transcript: the wake observer asks "what has this request already
+   * recorded" once per prompt and must not load a long history to answer it.
+   */
+  recentEvents(taskId: string, kind: string, limit = 200): StoredEvent[] {
+    const rows = this.db
+      .query("SELECT * FROM events WHERE task_id = ? AND json_extract(data, '$.kind') = ? ORDER BY seq DESC LIMIT ?")
+      .all(taskId, kind, limit) as Row[];
+    return rows.reverse().map((r) => ({
+      seq: r.seq as number,
+      taskId: r.task_id as string,
+      runId: (r.run_id as string | null) ?? null,
+      ts: r.ts as number,
+      event: JSON.parse(r.data as string) as VEvent,
+    }));
   }
 
   events(taskId: string, after = 0): StoredEvent[] {
@@ -1464,13 +1631,54 @@ export class Store {
     });
   }
 
-  idempotent(id: string): unknown | undefined {
-    const row = this.db.query("SELECT response FROM idempotency WHERE id = ?").get(id) as Row | null;
-    return row ? JSON.parse(row.response as string) : undefined;
+  /**
+   * The stored answer for a delivery id, or undefined when this delivery must be handled.
+   *
+   * A delivery id is the client's word for "this request"; the digest is what the request *was*. The
+   * lookup used to return the stored response without asking, so a client that reused an id for a
+   * different message — same id, different text, or the same text with snapshot turned on — was handed
+   * the old answer and nothing recorded that two different requests had worn one id. A stored row with
+   * no digest predates this check and still replays, which is what keeps an older client's retry a
+   * retry rather than a 409 about content nobody disagreed on.
+   */
+  idempotent(id: string, digest?: string | null): unknown | undefined {
+    const seen = this.delivery(id, digest);
+    return seen.state === "replay" ? seen.response : undefined;
   }
 
-  remember(id: string, response: unknown): void {
-    this.db.query("INSERT OR REPLACE INTO idempotency (id, ts, response) VALUES (?, ?, ?)").run(id, Date.now(), JSON.stringify(response ?? null));
+  /**
+   * What a delivery id means for this request: new, a replay of itself, or a different message.
+   *
+   * `idempotent` collapsed "not seen" and "seen, but for another message" into `undefined`, so a client
+   * that reused its delivery id with different text fell through to `intake`, created a second task under
+   * a new client message id, and then `remember` replaced the stored response — the first message lost its
+   * delivery record to the one that displaced it. The three answers are different and the caller must be
+   * able to tell them apart. A row written before digests existed has no digest and keeps replaying.
+   */
+  delivery(id: string, digest?: string | null): DeliveryLookup {
+    const row = this.db.query("SELECT response, digest FROM idempotency WHERE id = ?").get(id) as Row | null;
+    if (!row) return { state: "new" };
+    const stored = row.digest === null || row.digest === undefined ? null : String(row.digest);
+    if (stored === null || !digest || stored === digest) return { state: "replay", response: JSON.parse(row.response as string) };
+    return { state: "conflict", storedDigest: stored };
+  }
+
+  /**
+   * Stores the answer for a delivery id, and never lets one message overwrite another's.
+   *
+   * The write is guarded rather than trusted: a conflict is refused here too, so the replacement this
+   * method used to do cannot happen through a path that forgot to look first. A legacy row keeps its
+   * response and gains a digest, which is what makes the next retry comparable.
+   */
+  remember(id: string, response: unknown, digest?: string | null): void {
+    const row = this.db.query("SELECT digest FROM idempotency WHERE id = ?").get(id) as Row | null;
+    const stored = row && row.digest !== null && row.digest !== undefined ? String(row.digest) : null;
+    if (stored !== null && digest && stored !== digest) return;
+    this.db
+      .query(
+        "INSERT INTO idempotency (id, ts, response, digest) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET ts = excluded.ts, response = excluded.response, digest = COALESCE(idempotency.digest, excluded.digest)",
+      )
+      .run(id, Date.now(), JSON.stringify(response ?? null), digest ?? null);
   }
 
   // ── memory effects ─────────────────────────────────────────────────────
@@ -1654,6 +1862,7 @@ function toInbox(r: Row): InboxEvent {
     dedupe: (r.dedupe as string | null) ?? null,
     status: r.status as InboxEvent["status"],
     createdAt: r.created_at as number,
+    traceId: (r.trace_id as string | null) ?? null,
   };
 }
 

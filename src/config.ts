@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import type { Budget, Effort, Route, Trust } from "./types";
 
 /** Keep in sync with package.json; tests/units.test.ts asserts it. */
-export const VERSION = "1.4.1";
+export const VERSION = "1.5.0";
 
 export const ROOT = resolve(import.meta.dir, "..");
 /** True inside a `bun build --compile` executable, whose bundle paths are not real directories. */
@@ -114,11 +114,24 @@ export const LIMITS = {
   findings: 50,
   stableChars: 1500,
   envelopeChars: 4000,
-  contextChars: 24000,
+  // A context ceiling for one turn. The override exists for isolated budget tests, which need to
+  // make a real turn trim its memory block without touching anything else.
+  contextChars: Math.max(200, Number(process.env.VICBOT_CONTEXT_CHARS ?? 24000) || 24000),
   progressChars: 3000,
   /** The attachment manifest and each attached-file excerpt are whole-droppable context sections. */
   attachmentManifestChars: 1200,
   attachmentExcerptChars: 1500,
+  /** One page of an attached PDF, shown only when the person names that page. */
+  attachmentPageChars: 1800,
+  /** Everything page reading may add to one turn, however many pages are named. */
+  attachmentPageTotalChars: 3000,
+  /**
+   * How much of one page the person may read in the client. This is a display ceiling, not an input
+   * ceiling: what the model receives stays at attachmentPageChars. A section asked for by name can
+   * start anywhere on a page, so a reader that stops at the model's window would show the page's
+   * opening and nothing of the section the answer quotes.
+   */
+  attachmentPageViewChars: 12_000,
   /** Short facts kept per task; the newest lines win. */
   factsChars: 3000,
   concurrency: Number(process.env.VICBOT_CONCURRENCY ?? 3),

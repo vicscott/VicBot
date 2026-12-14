@@ -506,8 +506,44 @@ function parseNote(fileId: string, raw: string): LongNote {
   };
 }
 
-export function longNotes(): LongNote[] {
+/**
+ * Diagnostic counters, not behaviour.
+ *
+ * Reading the note store parses every note file, so a claim that an observer "adds no read" has to be
+ * measured rather than asserted. `files` counts parsed note files; `passes` counts calls to
+ * `longNotes()`; `observer` counts the subset a wake judgement asked for on its own.
+ */
+export const noteReads = { passes: 0, files: 0, observer: 0 };
+
+/**
+ * One raw snapshot of the note store for one synchronous assembly.
+ *
+ * The prompt shows a catalogue and then recalls from the same store; without this, both parse every
+ * note file. The snapshot is scoped to the callback, created lazily on the first read (so a turn with
+ * no memory access reads nothing), and dropped when the callback returns. It is not a cache: the next
+ * request reads the store again, and a note written in between is seen by the next request.
+ *
+ * Callers still filter for themselves — the catalogue uses an empty query and the recall uses the
+ * real one — so sharing the raw read does not share anyone's filtering.
+ */
+let snapshot: LongNote[] | null = null;
+let snapshotActive = false;
+
+export function withNoteSnapshot<T>(work: () => T): T {
+  if (snapshotActive) return work();
+  snapshotActive = true;
+  snapshot = null;
+  try {
+    return work();
+  } finally {
+    snapshot = null;
+    snapshotActive = false;
+  }
+}
+
+function scanNotes(): LongNote[] {
   if (!existsSync(notesDir())) return [];
+  noteReads.passes += 1;
   const notes: LongNote[] = [];
   for (const f of readdirSync(notesDir())) {
     if (!f.endsWith(".md")) continue;
@@ -520,11 +556,20 @@ export function longNotes(): LongNote[] {
         continue;
       }
       notes.push(parseNote(f.slice(0, -3), readFileSync(path, "utf8")));
+      noteReads.files += 1;
     } catch (err) {
       console.warn(`VicBot: memory note ${f} could not be read:`, err instanceof Error ? err.message : err);
     }
   }
   return notes;
+}
+
+export function longNotes(): LongNote[] {
+  if (!snapshotActive) return scanNotes();
+  if (!snapshot) snapshot = scanNotes();
+  // A copy: `memoryCatalog` sorts its input in place, and a shared array must not be reordered by
+  // one reader underneath another.
+  return [...snapshot];
 }
 
 /** Split at a paragraph, line or sentence boundary when one exists in the tail of the window. */
@@ -1123,13 +1168,31 @@ export function memorySearchView(query: string, limit = 5, project?: MemoryProje
 }
 
 /** A bounded catalog for the prompt. The full note text is injected only when recall selects it. */
-export function memoryCatalog(maxChars = 2400, project?: MemoryProject, areas?: MemoryArea[]): string {
-  const notes = visibleNotes(longNotes(), "", project, areas).sort((a, b) => b.updated.localeCompare(a.updated) || a.key.localeCompare(b.key));
+/**
+ * The catalogue, and the metadata of the notes it listed.
+ *
+ * The prompt already has to read the store to show the catalogue, so this returns what that read
+ * produced: a caller that needs a concept view — the wake judgement — reuses it instead of parsing
+ * every note file a second time.
+ */
+export function memoryCatalogWith(
+  maxChars = 2400,
+  project?: MemoryProject,
+  areas?: MemoryArea[],
+): { text: string; notes: { id: string; version: number; key: string; subject: string }[] } {
+  let listed: LongNote[] = [];
+  try {
+    listed = visibleNotes(longNotes(), "", project, areas);
+  } catch {
+    listed = [];
+  }
+  const notes = [...listed].sort((a, b) => b.updated.localeCompare(a.updated) || a.key.localeCompare(b.key));
+  const meta = notes.map((note) => ({ id: note.id, version: note.version, key: note.key, subject: note.subject }));
   const head = [
     "## Long-term memory",
     `${notes.length} note(s) in long/notes/. Recall is automatic: a note whose key or subject strongly names this task is included whole; otherwise the closest passages are included as labeled chunks.`,
   ].join("\n");
-  if (!notes.length) return `${head}\n- (none yet)`;
+  if (!notes.length) return { text: `${head}\n- (none yet)`, notes: meta };
   const lines: string[] = [];
   let used = head.length;
   for (const n of notes) {
@@ -1140,7 +1203,11 @@ export function memoryCatalog(maxChars = 2400, project?: MemoryProject, areas?: 
   }
   const more = notes.length - lines.length;
   if (more > 0) lines.push(`- (+${more} more; older notes are still searched by content)`);
-  return [head, ...lines].join("\n");
+  return { text: [head, ...lines].join("\n"), notes: meta };
+}
+
+export function memoryCatalog(maxChars = 2400, project?: MemoryProject, areas?: MemoryArea[]): string {
+  return memoryCatalogWith(maxChars, project, areas).text;
 }
 
 function shortEntry(taskId: string): ShortMemoryView | null {

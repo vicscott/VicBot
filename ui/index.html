@@ -28,12 +28,16 @@
         </button>
         <span id="conn" class="conn" title="Live connection"></span>
       </div>
+      <button id="mobile-title" class="ghost" type="button" hidden></button>
       <nav class="edition-switch" id="edition-seg" role="tablist" aria-label="Workspace edition">
         <span class="edition-thumb" aria-hidden="true"></span>
         <button type="button" role="tab" data-edition="daily" aria-selected="true" class="on">Daily</button>
         <button type="button" role="tab" data-edition="work" aria-selected="false">Work</button>
       </nav>
       <div class="app-bar-actions">
+        <button type="button" class="ghost small" id="running-btn" aria-controls="running-list" aria-expanded="false" hidden></button>
+        <section id="running-list" hidden></section>
+        <button id="mobile-new" type="button" class="ghost icon-btn"><svg class="ui-icon" viewBox="0 0 24 24" width="21" height="21" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
         <button id="search-btn" class="ghost small search-btn" type="button" hidden title="Search conversations and messages (⌘K / Ctrl-K)"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></svg><span>Search</span><kbd>⌘K</kbd></button>
         <button id="decisions-btn" class="ghost small" type="button" aria-haspopup="dialog" hidden>Decisions</button>
         <button id="settings-btn" class="ghost small icon-btn" type="button" title="Settings" aria-label="Settings" aria-haspopup="dialog">
@@ -60,6 +64,8 @@
         <ul id="work-project-list" class="work-project-list"></ul>
       </section>
       <nav id="tools" class="tools" aria-label="Library">
+        <button type="button" id="drawer-decisions" class="tool"></button>
+        <button type="button" id="drawer-settings" class="tool"></button>
         <button id="library-btn" class="tool" type="button" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5V5a1.5 1.5 0 0 1 1.5-1.5H8V19.5" /><path d="M8 3.5h4V19.5H8" /><path d="m14 4.6 3.4-.9 3.6 15-3.4.9Z" /><path d="M3 19.5h18" /></svg><span>Library</span></button>
       </nav>
     </aside>
@@ -92,14 +98,27 @@
       </div>
       <div id="update-banner" class="update-banner" role="status" hidden>
         <div class="update-banner-main">
-          <span id="update-banner-text"></span>
+          <!-- What changed sits under the version and above the buttons: read the news, then choose. -->
+          <div class="update-banner-summary">
+            <span id="update-banner-text"></span>
+            <div id="update-banner-notes" class="update-banner-notes" hidden></div>
+          </div>
           <div class="update-banner-actions">
+            <button type="button" id="update-install-btn" class="primary small" hidden>Install and restart</button>
             <button type="button" id="update-apply-btn" class="primary small" hidden>Update &amp; restart</button>
             <a id="update-download-link" class="small ghost update-dl" target="_blank" rel="noopener noreferrer" hidden>Download</a>
             <button type="button" id="update-later-btn" class="small ghost">Later</button>
           </div>
         </div>
-        <div id="update-banner-notes" class="update-banner-notes" hidden></div>
+        <div id="update-install-progress" class="update-progress" hidden>
+          <div id="update-install-bar" class="update-progress-bar" role="progressbar" aria-labelledby="update-install-text" aria-valuemin="0" aria-valuemax="100">
+            <div id="update-install-fill" class="update-progress-fill"></div>
+          </div>
+          <div class="update-progress-row">
+            <p id="update-install-text" class="update-progress-text" role="status"></p>
+            <button type="button" id="update-install-cancel" class="small ghost" hidden>Cancel</button>
+          </div>
+        </div>
       </div>
       <header class="host-head">
         <h1 id="head-title">Home</h1>
@@ -167,6 +186,7 @@
         <ul id="outbox-list"></ul>
         <p id="outbox-note" class="hint"></p>
       </section>
+      <div class="latest-anchor"><button id="jump-latest" type="button" hidden><svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16m-7-7 7 7 7-7"/></svg></button></div>
       <form id="composer" autocomplete="off">
         <div class="target-row">
           <span id="target" class="target">Home · VicBot decides where this goes</span>
@@ -186,18 +206,32 @@
           <button type="button" id="quote-clear" class="ghost icon-btn" title="Remove quote" aria-label="Remove quote"><svg class="ui-icon" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
         </div>
         <div id="attach-row" class="attach-row" hidden>
-          <button type="button" id="attach-btn" class="ghost small attach-btn" title="Attach PDF, Markdown, text, CSV or JSON files"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 11.5-7.8 7.8a5 5 0 0 1-7-7L13 4.5a3.3 3.3 0 0 1 4.7 4.7l-7.8 7.8a1.7 1.7 0 0 1-2.4-2.4l7.2-7.2" /></svg><span>Attach</span></button>
           <input id="attach-file" type="file" multiple hidden accept=".pdf,.md,.markdown,.txt,.csv,.json,application/pdf,text/plain,text/markdown,text/csv,application/json" />
           <div id="attach-pending" class="attach-chips"></div>
           <span id="attach-msg" class="hint" role="status"></span>
         </div>
-        <textarea id="input" rows="2" placeholder="Ask, delegate, or say “status”…  Enter sends · Shift+Enter for a new line"></textarea>
+        <div id="attach-menu" class="attach-menu" role="menu" aria-label="Attach a file">
+          <button type="button" role="menuitem" data-accept="application/pdf,.pdf">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z" /><path d="M14 3v5h5M9 13h6M9 17h4" /></svg>
+            <span class="am-text"><b id="am-pdf">PDF</b><i id="am-pdf-hint">A paper, a report, a scanned page</i></span>
+          </button>
+          <button type="button" role="menuitem" data-accept=".md,.markdown,.txt,text/markdown,text/plain">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h11M4 18h7" /></svg>
+            <span class="am-text"><b id="am-text">Markdown / text</b><i id="am-text-hint">Notes, drafts, a transcript</i></span>
+          </button>
+          <button type="button" role="menuitem" data-accept=".csv,.json,text/csv,application/json">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h18v14H3z" /><path d="M3 10h18M9 10v9" /></svg>
+            <span class="am-text"><b id="am-data">CSV / JSON</b><i id="am-data-hint">A table, a dataset, a config</i></span>
+          </button>
+        </div>
+        <textarea id="input" rows="1" placeholder="Ask, delegate, or say “status”…  Enter sends · Shift+Enter for a new line"></textarea>
         <div id="voice-row" class="voice-row" hidden>
           <span id="voice-dot" class="voice-dot" aria-hidden="true"></span>
           <span id="voice-msg" class="voice-msg" role="status">Listening… tap Stop when finished.</span>
           <button type="button" id="voice-cancel" class="ghost small voice-cancel">Cancel</button>
         </div>
         <div class="controls" id="new-controls">
+          <button type="button" id="attach-btn" class="ghost small attach-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="attach-menu" title="Attach PDF, Markdown, text, CSV or JSON files"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m20 11.5-7.8 7.8a5 5 0 0 1-7-7L13 4.5a3.3 3.3 0 0 1 4.7 4.7l-7.8 7.8a1.7 1.7 0 0 1-2.4-2.4l7.2-7.2" /></svg><span>Attach</span></button>
           <button type="button" id="params-btn" class="params-btn" aria-expanded="false" aria-controls="params">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2"/><circle cx="9" cy="16" r="2"/></svg>
             <span id="params-sum">Auto</span>
@@ -427,11 +461,38 @@
       </form>
     </dialog>
 
-    <dialog id="usage">
+    <dialog id="usage" aria-labelledby="usage-title">
       <form method="dialog">
-        <h3>Spend</h3>
-        <p class="hint">Recorded usage from completed runs on this host, including review runs. A harness that reports no usage is counted but its cost is unknown; nothing is estimated. Today is the host's local day.</p>
-        <div id="usage-body"></div>
+        <header class="usage-head">
+          <h3 id="usage-title">Usage</h3>
+          <nav class="usage-tabs" aria-label="Usage sections">
+            <button type="button" role="tab" data-usage-tab="overview" aria-pressed="true" aria-controls="usage-overview">Overview</button>
+            <button type="button" role="tab" data-usage-tab="requests" aria-pressed="false" aria-controls="usage-requests">Requests</button>
+          </nav>
+        </header>
+
+        <section id="usage-overview" class="usage-pane" aria-label="Overview">
+          <div id="usage-guard" class="usage-guard"></div>
+          <div id="usage-cards" class="usage-cards"></div>
+          <div id="usage-overview-body"></div>
+        </section>
+
+        <section id="usage-requests" class="usage-pane" aria-label="Requests" hidden>
+          <div class="usage-filters">
+            <div id="usage-period" class="usage-period" role="group" aria-label="Period"></div>
+            <input id="usage-q" type="search" placeholder="Search" aria-label="Search" autocomplete="off" />
+            <select id="usage-harness" aria-label="Engine"></select>
+            <select id="usage-outcome" aria-label="Outcome"></select>
+            <button type="button" id="usage-export" class="small ghost">CSV</button>
+          </div>
+          <div id="usage-request-cards" class="usage-cards"></div>
+          <div id="usage-table" class="usage-table"></div>
+          <div class="usage-foot">
+            <p id="usage-requests-note" class="hint"></p>
+            <button type="button" id="usage-more" class="small ghost" hidden>Show more</button>
+          </div>
+        </section>
+
         <p id="usage-msg" class="hint"></p>
         <div class="row">
           <button type="button" id="usage-close" class="small">Close</button>
@@ -514,6 +575,7 @@
           <button id="status-btn" class="tool" type="button" hidden>Status</button>
           <button id="devices-btn" class="tool" type="button" hidden>Devices</button>
           <button id="update-check-btn" class="tool" type="button" hidden>Check update</button>
+          <p id="update-check-note" class="tool-note" role="status" hidden></p>
           <button id="install-btn" class="tool" type="button" hidden>Install app</button>
           <button id="fb-side" class="tool" type="button">Feedback</button>
         </section>
@@ -591,19 +653,14 @@
             <label><span id="mail-provider-label">Provider</span>
               <select id="mail-provider">
                 <option value="qq">QQ Mail (authorization code)</option>
-                <option value="qq-oauth">Agent Mail (scan)</option>
                 <option value="gmail">Gmail</option>
+                <option value="proton">Proton Mail (Bridge)</option>
                 <option value="net163">163 Mail</option>
                 <option value="net126">126 Mail</option>
                 <option value="outlook">Outlook / Microsoft 365</option>
                 <option value="custom">Custom IMAP</option>
               </select>
             </label>
-            <div id="mail-qq-wrap" class="mail-qq" hidden>
-              <button type="button" id="mail-qq-start" class="small">Scan for Agent Mail</button>
-              <img id="mail-qq-img" alt="" hidden />
-              <p id="mail-qq-msg" class="hint"></p>
-            </div>
             <label id="mail-email-wrap"><span id="mail-email-label">Email address</span><input id="mail-email" type="email" autocomplete="username" /></label>
             <label id="mail-password-wrap"><span id="mail-secret-label">Authorization code / app password</span><input id="mail-password" type="password" autocomplete="current-password" /></label>
             <label><span id="mail-name-label">Label (optional)</span><input id="mail-label" /></label>
@@ -615,6 +672,11 @@
             </div>
           </form>
           <p id="mail-message" class="settings-message" role="status"></p>
+        </section>
+        <section id="mail-scan-section" class="settings-section">
+          <h4 id="mail-scan-title">Connect by scanning</h4>
+          <p id="mail-scan-hint" class="hint"></p>
+          <div id="mail-scan-mount" class="scan-stack"></div>
         </section>
       </div>
       <div id="settings-wechat" class="settings-panel" hidden>
@@ -635,6 +697,10 @@
         </section>
       </div>
       <div id="settings-library" class="settings-panel" hidden>
+        <div id="library-tabs" class="lib-tabs" role="group">
+          <button type="button" id="library-tab-sources" class="small" data-lib-tab="sources" aria-pressed="true">Sources</button>
+          <button type="button" id="library-tab-concepts" class="small ghost" data-lib-tab="concepts" aria-pressed="false">Concepts</button>
+        </div>
         <form id="library-form-el">
           <div class="lib-heading">
             <h3 id="library-title-label">Library</h3>
@@ -684,6 +750,29 @@
             <button type="button" id="library-export-ris" class="small">Export .ris</button>
           </div>
         </form>
+        <div id="library-concepts-view" hidden>
+          <div id="kg-list-view">
+            <div class="kg-toolbar">
+              <input id="kg-q" type="search" placeholder="Search concepts" maxlength="120" autocomplete="off" spellcheck="false" />
+              <select id="kg-sort">
+                <option value="recent">Recently active</option>
+                <option value="count">Most mentioned</option>
+                <option value="label">A to Z</option>
+              </select>
+            </div>
+            <div class="kg-toolrow">
+              <button type="button" id="kg-all" class="small ghost" aria-pressed="false">Show extracted candidates</button>
+              <button type="button" id="kg-rebuild" class="small ghost">Rebuild from my records</button>
+            </div>
+            <div id="kg-list" class="kg-list"></div>
+            <p id="kg-note" class="hint" role="status"></p>
+          </div>
+          <div id="kg-detail" hidden>
+            <button type="button" id="kg-back" class="small ghost kg-back">Back</button>
+            <h4 id="kg-detail-title" class="kg-detail-title"></h4>
+            <div id="kg-detail-body" class="kg-detail-body"></div>
+          </div>
+        </div>
       </div>
       <div id="settings-market" class="settings-panel" hidden>
         <div id="market-list-view">
@@ -741,6 +830,45 @@
                 </div>
               </article>
               <p id="libimport-plugin-msg" class="hint" role="status"></p>
+              <article id="telegram-plugin" class="market-item" hidden>
+                <div class="market-head">
+                  <h4 id="telegram-plugin-title">Telegram</h4>
+                  <span id="telegram-plugin-state" class="market-badge"></span>
+                </div>
+                <p id="telegram-plugin-desc" class="market-summary"></p>
+                <ul id="telegram-plugin-stats" class="settings-list"></ul>
+                <div class="market-actions">
+                  <button id="telegram-plugin-open" type="button" class="small" hidden></button>
+                  <button id="telegram-plugin-action" type="button" class="small ghost" hidden></button>
+                </div>
+              </article>
+              <p id="telegram-plugin-msg" class="hint" role="status"></p>
+              <article id="feishu-plugin" class="market-item" hidden>
+                <div class="market-head">
+                  <h4 id="feishu-plugin-title">Feishu</h4>
+                  <span id="feishu-plugin-state" class="market-badge"></span>
+                </div>
+                <p id="feishu-plugin-desc" class="market-summary"></p>
+                <ul id="feishu-plugin-stats" class="settings-list"></ul>
+                <div class="market-actions">
+                  <button id="feishu-plugin-open" type="button" class="small" hidden></button>
+                  <button id="feishu-plugin-action" type="button" class="small ghost" hidden></button>
+                </div>
+              </article>
+              <p id="feishu-plugin-msg" class="hint" role="status"></p>
+              <article id="x-plugin" class="market-item" hidden>
+                <div class="market-head">
+                  <h4 id="x-plugin-title">X</h4>
+                  <span id="x-plugin-state" class="market-badge"></span>
+                </div>
+                <p id="x-plugin-desc" class="market-summary"></p>
+                <ul id="x-plugin-stats" class="settings-list"></ul>
+                <div class="market-actions">
+                  <button id="x-plugin-open" type="button" class="small" hidden></button>
+                  <button id="x-plugin-action" type="button" class="small ghost" hidden></button>
+                </div>
+              </article>
+              <p id="x-plugin-msg" class="hint" role="status"></p>
               <p id="alarms-plugin-msg" class="hint" role="status"></p>
               <p id="market-plugins-msg" class="hint" role="status"></p>
             </section>
@@ -760,6 +888,9 @@
           <button id="market-sub-back" type="button" class="ghost small"></button>
           <h4 id="market-sub-title"></h4>
           <div id="market-sub-body">
+            <section id="market-page-telegram" class="market-plugin-page" hidden></section>
+            <section id="market-page-feishu" class="market-plugin-page" hidden></section>
+            <section id="market-page-x" class="market-plugin-page" hidden></section>
             <section id="market-page-alarms" class="market-plugin-page" hidden>
 
         <p id="alarm-intro" class="hint">Schedule a one-time or recurring task. Each firing starts a fresh conversation on the host's local clock.</p>
@@ -951,6 +1082,30 @@
         <button type="button" id="fb-hide" class="fb-hide" title="Hide this button (Feedback stays in the sidebar)" aria-label="Hide the feedback button"><svg class="ui-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button>
       </div>
     </div>
+
+    <dialog id="file-panel" class="file-panel" aria-labelledby="file-panel-title">
+      <header class="file-panel-head">
+        <div>
+          <h3 id="file-panel-title"></h3>
+          <p id="file-panel-meta" class="hint"></p>
+        </div>
+        <button type="button" id="file-panel-close" class="ghost icon-btn" aria-label="Close">✕</button>
+      </header>
+      <p id="file-panel-above" class="hint"></p>
+      <div class="file-panel-nav">
+        <button type="button" id="file-page-prev" class="small ghost"></button>
+        <label class="file-page-label"><span id="file-page-word"></span><input id="file-page-num" type="number" min="1" step="1" inputmode="numeric" /></label>
+        <button type="button" id="file-page-go" class="small ghost"></button>
+        <span id="file-page-count" class="hint"></span>
+        <button type="button" id="file-page-next" class="small ghost"></button>
+      </div>
+      <p id="file-page-notice" class="hint" role="status"></p>
+      <pre id="file-page-text" class="file-page-text" tabindex="0"></pre>
+      <footer class="file-panel-foot">
+        <button type="button" id="file-page-download" class="small ghost"></button>
+        <button type="button" id="file-panel-back" class="small primary"></button>
+      </footer>
+    </dialog>
 
     <script type="module" src="./app.ts"></script>
   </body>

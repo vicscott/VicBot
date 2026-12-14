@@ -168,6 +168,10 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `PUT /v1/harness/settings` | full | Set or clear one worker route/effort preference. |
 | `GET /v1/harness/roles` | paired | The same engine settings, including worker, chair, verify and tune role defaults. |
 | `PUT /v1/harness/roles` | full | Set or clear one role-level engine preference. |
+| `GET /v1/update` | standard | Channel, current and latest version, release notes and assets, plus `host` (what this machine could install, and why not) and `install` (the last attempt). |
+| `POST /v1/update/check` | full | Force a network check now; returns the status and any blocking reason. |
+| `POST /v1/update/apply` | full | Git checkouts only: fast-forward the upstream branch and restart. A packaged install is never replaced this way. |
+| `POST /v1/update/install` | full | `{"action":"start"}` or `{"action":"cancel"}`. Installs the published release for this host: a compiled daemon verifies `SHA256SUMS`, proves the download reports the new version, swaps its own executable and restarts; a desktop bundle or Windows downloads the installer, opens it, and stops at `staged`. `409` while an attempt runs, `400` for an unknown action. Progress arrives on `GET /v1/update` and as an `update-install` SSE frame. |
 | `GET /v1/stream` | paired | SSE; see above. |
 | `GET /v1/thread?after=` | paired | Up to 300 thread rows after a cursor. |
 | `GET /v1/thread/page?anchor=&before=&conversation=` | paired | One bounded page of older visible rows, oldest first; default 40, maximum 200. |
@@ -186,6 +190,10 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `POST /v1/browser/:action` | paired* | One browser action. *A harness uses its per-run `x-vicbot-browser` grant instead of a device token. |
 | `POST /v1/tasks/:id/browser` | standard | Enable/disable the browser for a task; trust decides act vs read. |
 | `GET /v1/usage` | paired | Recorded spend across all conversations, plus the host-wide daily guard (`cap`). |
+| `GET /v1/usage/requests?period=&q=&harness=&outcome=&limit=&offset=` | paired | The runs behind that spend, over a host-local `day` (default), `week`, `month` or `all` window: one row per run, the window's totals before the filters, and the outcome/harness lists that actually occur. A run in flight is listed and counts toward no total. `400` for an unknown `period`. |
+| `GET /v1/trace/:traceId` | paired | One request end to end: receipt, enqueue, attempt, run, the model requests the adapter actually reported, retrieval, tools, the first readable answer, when a client rendered it and painted it, and how it ended. A stage that was not observed is `null`, never zero; a real adapter that reported no usage leaves `modelRequests` unknown. No prompt, answer or file body is stored. |
+| `POST /v1/trace/:traceId/visible` | open | A client says the answer is on screen. Only the first report counts. Carries no content, which is why it is open. `404` for an unknown trace. |
+| `POST /v1/trace/:traceId/painted` | open | The same report, one frame later: the answer was painted. Kept apart from `visible` because "the bytes arrived" and "a person could read it" are different latencies. `404` for an unknown trace. |
 | `GET /v1/cards?open=1` | paired | Cards, newest first, cap 200. |
 | `GET /v1/decisions` | paired | Person-ordered decision queue. |
 | `GET /v1/library?q=&tag=` | paired | Saved sources with tag counts. |
@@ -198,6 +206,11 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `POST /v1/library/:id/update` | standard | Edit fields; blank clears, metadata becomes manual. |
 | `POST /v1/library/:id/delete` | standard | Delete the saved row only. |
 | `POST /v1/library/:id/check` | full | One guarded fetch; stores status, not the page. |
+| `GET /v1/kg?q=&sort=&kind=&all=` | paired | Confirmed concepts with mention counts, plus the number of unconfirmed candidates. `all=1` reveals the candidates. |
+| `POST /v1/kg/rebuild` | standard | Re-read tasks, person messages, final reports, library rows and long notes into the concept index. Idempotent, and it confirms nothing. |
+| `POST /v1/kg/proposal/:id` | standard | Answer one keyword offer: `selected`/`custom`/`explicit`, or `skipped:true`. An offer can be answered once. |
+| `GET /v1/kg/:id` | paired | One concept: its sources with snippets and authorship, its confirmed co-mentions, its monthly timeline and the conversations that mention it without finishing. |
+| `POST /v1/kg/:id` | standard | Rename (the old label becomes an alias), pin, hide, set `kind`, or confirm a candidate. |
 | `POST /v1/papers` | standard* | Forward a post: save one record, recall related rows and notes, optionally start a briefing. A WeChat article link is not fetched by default; set `read:true` or `VICBOT_WECHAT_READ_ARTICLES=1` to read it. A read extracts separate article/paper metadata and exact evidence, searches title/keywords/topics for a missing paper, keeps uncertain candidates visible, and starts an evidence-checked content-understanding task when excerpts exist. Only a strong title match without a competing equally strong candidate is auto-selected; an article byline is not a paper author. *An explicit DOI/arXiv lookup is part of standard paper intake; speculative article-recovery provider requests need full scope. |
 | `GET /v1/attachments` | paired | Unclaimed files. |
 | `POST /v1/attachments` | standard | Raw upload; name in `x-vicbot-name`. |
@@ -209,6 +222,12 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `POST /v1/market/:id/install` | standard | Install a snapshot. |
 | `POST /v1/market/:id/remove` | standard | Remove an install. |
 | `POST /v1/market/:id/enable` | standard | Enable/disable for future tasks. |
+| `GET /v1/market/telegram` · `PUT` · `POST` | paired / full | The Telegram plugin: view, install, and the `token`, `scan-*` and `chat-remove` actions. |
+| `GET /v1/market/feishu` · `PUT` · `POST` | paired / full | The Feishu plugin: view, install, and `save-app`, `public-url`, `scan-*`, `bind-code`, `unbind`. |
+| `GET /v1/market/x` · `PUT` · `POST` | paired / full | The X plugin: view, install, and `save-client`, `public-url`, `scan-*`, `disconnect`, `post`, `timeline`. |
+| `POST /v1/feishu/event` | open | Feishu's event subscription. Closed at the content level: the verification token or encrypt key must match, and only a bound open id may start a task. |
+| `GET /v1/feishu/oauth/callback` | open | Where Feishu lands after a scan; binds the open id and returns a one-line HTML page. |
+| `GET /v1/x/oauth/callback` | open | Where X lands after a scan; exchanges the PKCE code, stores the tokens and returns a one-line HTML page. |
 | `GET /v1/templates` | paired | Frozen template versions and pass counts. |
 | `GET /v1/profile` | paired | Standing instructions text. |
 | `GET /v1/memory` | paired | Browse up to 500 long notes with full text, provenance, scope and recall controls, plus every conversation's live or archived short facts, progress and queued-message notes and the derived FTS5 index status. Read-only. |
@@ -223,7 +242,7 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `POST /v1/watches/:id/resume` | full | Re-arm. |
 | `POST /v1/watches/:id/delivery` | full | Set Telegram delivery. |
 | `POST /v1/watches/:id/delete` | full | Delete the watch. |
-| `POST /v1/events` | paired* | The one write endpoint. *Notify may only answer reversible question/approval cards; preview is read-only; profile, keeper, full trust, system-level irreversible cards and host-command checks need full. A standard device may answer a task's operate approval. |
+| `POST /v1/events` | paired* | The one write endpoint. *Notify may only answer reversible question/approval cards; preview is read-only; profile, keeper, full trust, system-level irreversible cards and host-command checks need full. A standard device may answer a task's operate approval. A `say` accepts `clientMsgId`, the client's own identity for the message: it is the trace identity and the dedupe key across retries, and the `id` is used when it is absent. The response names the `traceId`. |
 | `GET /v1/devices` | full | Device records without hashes. |
 | `POST /v1/devices/code` | full | Create a one-time code plus reachable addresses, a `#pair=` link and a QR PNG data URL. | Create a single-use code. |
 | `POST /v1/devices/pair` | open | Redeem a code; returns the token once. |
@@ -301,8 +320,9 @@ by re-requesting with an offset; the API does not support it.
 - `EvidenceBundle.format` is `vicbot.evidence/1.2`; `MarketPack.format` is `vicbot.pack/1`. These
   payloads version themselves independently of the path.
 - `GET /v1/meta` `capabilities` is how a client discovers feature availability. Hide a control when a
-  capability is absent or false rather than assuming the newest daemon. `telegram` and `wechat` are
-  top-level booleans for the two chat bridges.
+  capability is absent or false rather than assuming the newest daemon. `plugins` carries the install
+  state of every optional plugin (`wechat`, `alarms`, `mail`, `libraryImport`, `telegram`, `feishu`,
+  `x`); `telegram` and `wechat` remain top-level booleans for the two chat bridges.
 - Optional fields may be absent on older rows. `undefined` is not serialized; read a missing optional
   field as unknown, not as false or zero.
 - The OpenAPI `info.version` matches the daemon version. The route shapes are the stable part; the

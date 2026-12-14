@@ -1,6 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import { articleReadingMeta, articleReadingRequest } from "../src/article-reading";
-import { paperUrlFromArticleText, prepareArticleReading } from "../src/article-intake";
+import { WECHAT_PAGE_UA, paperUrlFromArticleText, prepareArticleReading } from "../src/article-intake";
 import { emptyArticleRecord, makeArticleEvidence } from "../src/article-store";
 import { createTask } from "../src/engine/create";
 import { cancel, intake } from "../src/engine/tasks";
@@ -42,6 +42,11 @@ function readingTask(over: Partial<Task> = {}): Task {
 
 function page(url: string, html: string): FetchedPage {
   return { url, finalUrl: url, status: 200, contentType: "text/html", bytes: html.length, text: null, html, error: null, blocked: false };
+}
+
+/** A WeChat article page as the parser sees it: one js_content body and an og:title. */
+function wechatPage(title: string, body: string): string {
+  return `<html><head><meta property="og:title" content="${title}"></head><body><div id="js_content"><p>${body}</p></div></body></html>`;
 }
 
 function pdf(text: string, url = `${paperUrl}.pdf`): ArticleRecord {
@@ -161,8 +166,13 @@ test("WeChat and paper evidence remain separate when a PDF is merged", async () 
   article.paper = { doi: "10.1038/s41467-026-79367-y", pmid: null, arxiv: null, title: null, authors: [], year: null, venue: null, type: "url", url: paperUrl, volume: null, issue: null, pages: null, firstAuthor: null, correspondingAuthors: [], affiliations: [], firstAffiliation: null };
   article.evidence = makeArticleEvidence([{ section: "body", text: "公众号作者强调小样本和固定扫描顺序会限制结论推广。" }], wechat);
   await prepareArticleReading(task, {
-    browser: async () => article,
-    page: async (url) => page(url, paperHtml),
+    // The browser is the fallback, not the first read: a WeChat article is served to an ordinary GET.
+    browser: async () => { throw new Error("the browser should not run when the page is readable"); },
+    // The body names its source paper, so the linked-paper read has something to resolve and the
+    // article's own evidence stays separate from the paper's.
+    page: async (url) => page(url, url === wechat
+      ? wechatPage("婴儿脑功能图谱", "公众号作者强调小样本和固定扫描顺序会限制结论推广。论文来源 DOI: 10.1038/s41467-026-79367-y")
+      : paperHtml),
     pdf: async (url) => pdf(`Methods\nWe scanned six infants aged 5-12 weeks old.\n\nResults\nFour infants entered the stability comparison. About 3-8 min of 7 T data reached 10 min 3 T stability.`, url),
   });
   const source = db().savedSources()[0]!;
@@ -188,4 +198,118 @@ test("legacy WeChat evidence without paper metadata is linked by its bare DOI", 
   expect(updated.articlePaper).toMatchObject({ doi: "10.1038/s41467-026-79367-y", url: "https://doi.org/10.1038/s41467-026-79367-y" });
   expect(updated.articleEvidence?.some((item) => item.id.startsWith("wechat-e"))).toBe(true);
   expect(updated.articleEvidence?.some((item) => item.id.startsWith("paper-p"))).toBe(true);
+});
+
+test("a verification wall is not an article: the browser reads it and the log says why", async () => {
+  const source = saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" }).item;
+  const task = createTask({
+    goal: `阅读并记忆「${wechat}」及其延伸内容。`, route: "explore", effort: "standard", web: true,
+    meta: { ...articleReadingMeta({ url: wechat, language: "zh", delivery: "read-and-remember", text: wechat }), articleSourceId: source.id, actorDevice: actor.device, actorScope: actor.scope },
+  });
+  // WeChat answers an automated client with this page, status 200. It has text, and text is what the
+  // parser extracts, so it has to be refused rather than saved as the body.
+  const wall = `<html><head></head><body><div id="js_content"><p>环境异常 当前环境异常，完成验证后即可继续访问。 去验证</p></div></body></html>`;
+  const article = emptyArticleRecord();
+  article.metadata.title = "婴儿脑功能图谱";
+  article.evidence = makeArticleEvidence([{ section: "body", text: "公众号作者强调小样本和固定扫描顺序会限制结论推广。".repeat(3) }], wechat);
+  await prepareArticleReading(task, {
+    page: async (url) => page(url, wall),
+    browser: async () => article,
+    // The article names no paper, so recovery would otherwise search a catalog over the network.
+    lookup: { request: async () => Response.json({}, { status: 404 }) },
+  });
+  const saved = db().savedSource(source.id)!;
+  expect(saved.articleEvidence?.length).toBeGreaterThan(0);
+  expect(saved.articleEvidence?.some((item) => item.text.includes("环境异常"))).toBe(false);
+  const notices: string[] = [];
+  for (const entry of db().events(task.id)) if (entry.event.kind === "notice") notices.push(String(entry.event.text));
+  expect(notices.join(" ")).toContain("直接读取正文失败");
+  expect(notices.join(" ")).toContain("verification notice");
+});
+
+test("two failed reads are reported together, in the person's own language", async () => {
+  const source = saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" }).item;
+  const task = createTask({
+    goal: `阅读并记忆「${wechat}」及其延伸内容。`, route: "explore", effort: "standard", web: true,
+    meta: { ...articleReadingMeta({ url: wechat, language: "zh", delivery: "read-and-remember", text: wechat }), articleSourceId: source.id, actorDevice: actor.device, actorScope: actor.scope },
+  });
+  const attempt = prepareArticleReading(task, {
+    page: async () => { throw new Error("request failed: socket hang up"); },
+    browser: async () => { throw new Error("the browser fallback did not expose a readable article body"); },
+  });
+  await expect(attempt).rejects.toThrow(/没能读到这篇文章的正文/);
+  await expect(attempt).rejects.toThrow(/socket hang up/);
+  await expect(attempt).rejects.toThrow(/浏览器兜底也失败/);
+});
+
+test("the English report of a double failure says the same thing", async () => {
+  const source = saveSource({ url: wechat, articleUrl: wechat, title: "Infant brain map" }).item;
+  const task = createTask({
+    goal: `Read and remember「${wechat}」`, route: "explore", effort: "standard", web: true,
+    meta: { ...articleReadingMeta({ url: wechat, language: "en", delivery: "read-and-remember", text: wechat }), articleSourceId: source.id, actorDevice: actor.device, actorScope: actor.scope },
+  });
+  await expect(prepareArticleReading(task, {
+    page: async () => { throw new Error("timed out after 20s"); },
+    browser: async () => { throw new Error("the browser was not reachable"); },
+  })).rejects.toThrow(/The article body could not be read/);
+});
+
+test("a WeChat page is fetched as the browser it is served to, and any other page as VicBot", async () => {
+  // The whole failure being repaired: mp.weixin.qq.com answers any other identity with 环境异常, so the
+  // request has to introduce itself as the browser the page is written for. Every other host keeps
+  // the honest name.
+  const wechatSource = saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" }).item;
+  const wechatTask = createTask({
+    goal: `阅读并记忆「${wechat}」及其延伸内容。`, route: "explore", effort: "standard", web: true,
+    meta: { ...articleReadingMeta({ url: wechat, language: "zh", delivery: "read-and-remember", text: wechat }), articleSourceId: wechatSource.id, actorDevice: actor.device, actorScope: actor.scope },
+  });
+  const agents: (string | undefined)[] = [];
+  await prepareArticleReading(wechatTask, {
+    page: async (url, deps) => { agents.push(deps?.userAgent); return page(url, wechatPage("婴儿脑功能图谱", "公众号作者强调小样本和固定扫描顺序会限制结论推广。")); },
+    lookup: { request: async () => Response.json({}, { status: 404 }) },
+  });
+  expect(agents).toEqual([WECHAT_PAGE_UA]);
+
+  saveSource({ url: paperUrl, title: "Untitled paper — nature.com" });
+  const paperAgents: (string | undefined)[] = [];
+  await prepareArticleReading(readingTask(), {
+    page: async (url, deps) => { paperAgents.push(deps?.userAgent); return page(url, paperHtml); },
+    pdf: async (url) => pdf("Methods\nWe scanned six infants.\n\nResults\nFour infants entered the comparison.", url),
+  });
+  expect(paperAgents).toEqual([undefined]);
+});
+
+test("a signed share link is what gets read, and the canonical URL is what gets filed", async () => {
+  const signed = `${wechat}?chksm=fd377679b6ac&scene=1&srcid=1212`;
+  const source = saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" }).item;
+  const task = createTask({
+    goal: `阅读并记忆「${wechat}」及其延伸内容。`, route: "explore", effort: "standard", web: true,
+    // WeChat serves an article only to the link that carried it; the canonical form is answered with a captcha.
+    meta: { ...articleReadingMeta({ url: signed, language: "zh", delivery: "read-and-remember", text: signed }), articleSourceId: source.id, actorDevice: actor.device, actorScope: actor.scope },
+  });
+  const asked: string[] = [];
+  await prepareArticleReading(task, {
+    page: async (url) => { asked.push(url); return page(url, wechatPage("婴儿脑功能图谱", "公众号作者强调小样本和固定扫描顺序会限制结论推广。")); },
+    lookup: { request: async () => Response.json({}, { status: 404 }) },
+  });
+  expect(asked).toEqual([signed]);
+  // The record and its evidence keep the identity the library dedupes on, not the share URL.
+  const saved = db().savedSource(source.id)!;
+  expect(saved.url).toBe(wechat);
+  expect(saved.articleEvidence?.every((item) => item.sourceUrl === wechat)).toBe(true);
+});
+
+test("a steer to another article never reads it into the record on file", async () => {
+  const other = "https://mp.weixin.qq.com/s/another-article";
+  const source = saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" }).item;
+  const task = createTask({
+    goal: `阅读并记忆「${wechat}」及其延伸内容。`, route: "explore", effort: "standard", web: true,
+    meta: { ...articleReadingMeta({ url: other, language: "zh", delivery: "read-and-remember", text: other }), articleSourceId: source.id, actorDevice: actor.device, actorScope: actor.scope },
+  });
+  const asked: string[] = [];
+  await prepareArticleReading(task, {
+    page: async (url) => { asked.push(url); return page(url, wechatPage("婴儿脑功能图谱", "公众号作者强调小样本和固定扫描顺序会限制结论推广。")); },
+    lookup: { request: async () => Response.json({}, { status: 404 }) },
+  });
+  expect(asked).toEqual([wechat]);
 });

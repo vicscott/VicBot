@@ -1,6 +1,6 @@
 {
   "name": "vicbot",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "bin": {
@@ -20,7 +20,9 @@
     "eval:bioinfo:dev": "bun evals/bioinfo/run.ts fixture --split=dev",
     "eval:bioinfo:pi": "bun evals/bioinfo/run.ts pi --split=dev",
     "eval:bioinfo:codex": "bun evals/bioinfo/run.ts codex --split=dev",
-    "eval:bioinfo:omp": "bun evals/bioinfo/run.ts omp --split=dev"
+    "eval:bioinfo:omp": "bun evals/bioinfo/run.ts omp --split=dev",
+    "eval:continuity": "bun evals/continuity/run.ts",
+    "eval:knowledge": "bun evals/knowledge/run.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

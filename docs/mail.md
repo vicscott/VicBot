@@ -9,8 +9,11 @@ the account settings.
 
 - **Plugin market**: Settings → **Plugin marketplace** → **Plugins** → **Mailbox** → **Install Mailbox**.
   The card then offers **Manage mailbox**, which opens Settings → Mail.
-- **Web shell**: Settings → **Mail** → **Install mailbox plugin**. The panel then adds accounts.
 - **Terminal**: `vic mail install`. Add an account with `vic mail add …`, or install from the UI first.
+
+The market is the only install point. Settings → Mail has no install button of its own, because the
+page exists only while the plugin does: installing adds the tab, removing takes it away and keeps the
+accounts.
 
 Only a full-scope paired device can install, add/remove accounts or send. Reading and marking need a
 standard device. The plugin's state lives under `~/.vicbot/mail/` (`VICBOT_MAIL_DIR` moves it).
@@ -23,7 +26,8 @@ standard device. The plugin's state lives under `~/.vicbot/mail/` (`VICBOT_MAIL_
 | Agent Mail (Tencent) | **Scan** via Tencent Agently | Connects a separate agent mailbox that Tencent assigns (`Agent Mail (scan)`), **not** your QQ Mail inbox. The token stays in the system keychain; VicBot stores no password. Reading, searching and sending go through `agently-cli`. |
 | 163 / 126 Mail | IMAP/SMTP with a **client authorization password** | Enable IMAP/SMTP in the mailbox settings and generate the client password. NetEase requires the IMAP ID command; the adapter sends it. |
 | Gmail | IMAP/SMTP with an **app password** | Requires two-step verification, then Google Account → Security → App passwords. |
-| Outlook / Microsoft 365 | Microsoft Graph | Uses the existing connector: set `VICBOT_OUTLOOK_CLIENT_ID` and run `vic outlook login`. No password is stored. |
+| Outlook / Microsoft 365 | Microsoft Graph | Uses the existing connector. Either set `VICBOT_OUTLOOK_CLIENT_ID` and run `vic outlook login`, or fill in the Azure application (client) id on the Mail page once and press **Scan to sign in to Outlook**. No password is stored. |
+| Proton Mail | IMAP/SMTP through **Proton Mail Bridge** with the bridge password | Run Proton Mail Bridge on this host and use the bridge password it shows; VicBot talks to `127.0.0.1`. Bridge offers STARTTLS, not implicit TLS, so the account is saved with `secure: false, starttls: true` (IMAP 1143, SMTP 1025) — see the note below. |
 | Custom | IMAP + SMTP host and port | Any provider with app-password access. |
 
 For the scan, VicBot runs `agently-cli auth login`, renders the printed authorization URL as a QR code,
@@ -34,6 +38,52 @@ account list always shows the address Tencent assigned. Gmail's OAuth client flo
 an app password is the supported path. Microsoft retired basic IMAP authentication for Outlook, which
 is why that account goes through Graph.
 
+### Proton Mail goes through Bridge
+
+Proton has no IMAP server a client can reach directly: the mailbox is end-to-end encrypted and only
+**Proton Mail Bridge** exposes it, on loopback of the machine Bridge runs on. VicBot therefore stores a
+Proton account as `127.0.0.1:1143` (IMAP) and `127.0.0.1:1025` (SMTP) with `starttls: true`, and the
+password is the **bridge password** Bridge shows, not the Proton account password. Bridge offers
+STARTTLS rather than implicit TLS, which is why the adapters pass `doSTARTTLS` to the IMAP client and
+`requireTLS` to the SMTP client for this provider.
+
+If Bridge is not running, a test of that account fails on the connection rather than on the
+credentials, and sending from it does not queue anywhere. Keep Bridge running for any task that
+reaches a Proton account. The provider list the API accepts (`MAIL_PROVIDERS`) is the same one the
+panel offers, so `net163`, `net126` and `proton` are no longer rejected as unknown values.
+
+## Scan to connect
+
+Two providers connect without a typed secret. The panel draws a QR, and for the device-code flow also
+the code to type, then finishes on its own:
+
+| Provider | What is drawn | What finishes it |
+| --- | --- | --- |
+| Agent Mail (Tencent) | The `agently-cli` authorization URL as a QR | Approving in the browser; `agently-cli` stores the token in the system keychain, so VicBot keeps no password. |
+| Outlook / Microsoft 365 | `https://microsoft.com/devicelogin` as a QR plus the device code | Opening the page, typing the code, approving; the daemon polls Graph and adds the account itself. |
+
+Outlook needs one thing first, and the page asks for it instead of failing: an **Azure application
+(client) id**. Register an app in the Azure portal (Microsoft Entra ID → App registrations → New
+registration), set **Authentication → Allow public client flows** to Yes, add `User.Read`,
+`Mail.ReadWrite`, `Mail.Send` and `Calendars.ReadWrite` under API permissions, then paste the
+Application (client) id into the Mail page. It is saved in `~/.vicbot/outlook/client.json` — a client
+id is not a secret, it appears in every authorization URL — and `VICBOT_OUTLOOK_CLIENT_ID` still wins
+when an operator set it. Until an id exists the scan button is shown disabled with that reason, rather
+than looking ready and failing on an English message about a variable nobody typed.
+
+The device-code request is a real HTTPS call to `login.microsoftonline.com`, so a host behind a local
+proxy needs the proxy configured; see [daemon.md](daemon.md#outbound-proxy).
+
+Both are memory-only sessions with a deadline (the Outlook session follows the device code's lifetime,
+the Agent Mail session ten minutes, and nothing outlives fifteen). `mailboxView()` returns any session
+still waiting as `scans`, so reloading the page redraws the same QR instead of losing it, and a
+cancelled or expired session reports that instead of a stale success. QQ, Gmail, 163/126, Proton and
+custom accounts take a password or authorization code, because those providers have no scan flow that
+does not need a browser on the daemon's side.
+
+API, on `POST /v1/mail` with a full-scope device: `scan-start` with `provider: "outlook"|"qq-oauth"`,
+then `scan-status` with `provider` and `id`, or `scan-cancel` with the same two.
+
 ## Commands
 
 ```sh
@@ -41,6 +91,7 @@ vic mail status | install | uninstall
 vic mail accounts
 vic mail add --provider qq --email you@qq.com --password <authorization code>
 vic mail add --provider gmail --email you@gmail.com --password <app password>
+vic mail add --provider proton --email me@proton.me --password <bridge password>
 vic mail add --provider outlook
 vic mail add --provider custom --email you@example.com --password <secret> \
   --imap-host imap.example.com --smtp-host smtp.example.com

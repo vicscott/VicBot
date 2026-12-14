@@ -1,10 +1,15 @@
 import {
   addMailAccount,
+  cancelMailScan,
   listMail,
   mailboxView,
+  MAIL_PROVIDERS,
   mailFolders,
+  mailScans,
   qqLoginStatus,
   repairAgentIdentity,
+  startAgentScan,
+  startOutlookScan,
   startQqLogin,
   MailError,
   markMail,
@@ -16,6 +21,8 @@ import {
   testMailAccount,
   type MailProvider,
 } from "./mailbox";
+import { pollScanLink } from "./link-session";
+import { saveOutlookClientId } from "./outlook";
 
 /**
  * The mailbox HTTP surface: one read endpoint and one action endpoint, so a paired device can install
@@ -39,7 +46,9 @@ export async function mailGet(params: URLSearchParams, actor: Actor): Promise<un
   const account = params.get("account")?.trim();
   if (!account) {
     if (mailboxView().installed) await repairAgentIdentity();
-    return mailboxView();
+    // Open sign-ins travel with the view: a panel that reloads mid-scan can redraw the same QR
+    // instead of leaving the person with a spinner that never resolves.
+    return { ...mailboxView(), scans: await mailScans() };
   }
   if (params.get("uid") !== null) {
     const uid = params.get("uid") ?? "";
@@ -67,7 +76,9 @@ export async function mailPost(input: Record<string, unknown>, actor: Actor): Pr
     }
     case "account-add": {
       const provider = String(input.provider ?? "qq") as MailProvider;
-      if (!["qq", "gmail", "outlook", "custom"].includes(provider)) throw new MailError("unknown mail provider");
+      // Every provider the mailbox can hold is accepted here; a narrower list silently rejected
+      // 163, 126 and Proton even though the panel offered them.
+      if (!MAIL_PROVIDERS.includes(provider)) throw new MailError("unknown mail provider");
       const account = await addMailAccount({
         provider,
         email: String(input.email ?? ""),
@@ -85,6 +96,29 @@ export async function mailPost(input: Record<string, unknown>, actor: Actor): Pr
     case "test": {
       return testMailAccount(String(input.account ?? ""));
     }
+    case "scan-start": {
+      const provider = String(input.provider ?? "");
+      if (provider === "outlook") return startOutlookScan();
+      if (provider === "qq-oauth") return startAgentScan();
+      throw new MailError("only Outlook and Agent Mail can be connected by scanning");
+    }
+    case "scan-status": {
+      const provider = String(input.provider ?? "");
+      if (provider !== "outlook" && provider !== "qq-oauth") throw new MailError("unknown scan provider");
+      const result = await pollScanLink(provider, String(input.id ?? ""));
+      return { ...result, view: result.state === "done" ? { ...mailboxView(), scans: await mailScans() } : undefined };
+    }
+    case "scan-cancel": {
+      return { cancelled: cancelMailScan(String(input.provider ?? ""), String(input.id ?? "")) };
+    }
+    // The Azure app (client) id the device-code flow cannot start without. Saving it here is what
+    // makes the Outlook scan usable at all: the daemon used to read it only from the environment, so
+    // a host started without that variable showed a working-looking button that always failed.
+    case "outlook-client": {
+      saveOutlookClientId(typeof input.clientId === "string" ? input.clientId : null);
+      return mailboxView();
+    }
+    // The CLI starts these directly; the panel uses the scan actions above.
     case "qq-login-start": {
       return startQqLogin();
     }

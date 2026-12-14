@@ -54,9 +54,28 @@ export function validatePlan(plan: PlanItem[], parent?: Pick<Task, "contract">):
 }
 
 const round = (t: Task) => `${t.renewals}:`;
+
+/**
+ * The request a planned task is serving.
+ *
+ * Written when the plan was created; the fallback covers a task planned before this field existed, and
+ * is deliberately the same read `createChildren` now performs once. It is never the "newest trace of the
+ * task" at synthesis time, because that could be a note somebody sent while the plan was running.
+ */
+function requestTraceFor(parent: Task): string | null {
+  return typeof parent.meta.requestTrace === "string" && parent.meta.requestTrace ? parent.meta.requestTrace : null;
+}
 const partName = (t: Task) => t.planKey?.split(":").slice(1).join(":") || t.id;
 
-export function createChildren(parent: Task, plan: PlanItem[], cast?: DiscussionCast): string | null {
+/**
+ * `requestTrace` is the request that actually asked for this plan: the chair execution that produced it.
+ *
+ * It used to be looked up as "the newest open trace of the task", which is a guess. A request that was
+ * claimed and linked but never dispatched, or an ordinary message that arrived while the chair was still
+ * thinking, is newer — and the plan and its answer would be attributed to it. The caller knows which
+ * execution is planning, so it says so; the record stores it and nothing re-derives it later.
+ */
+export function createChildren(parent: Task, plan: PlanItem[], cast?: DiscussionCast, requestTrace?: string | null): string | null {
   const bad = validatePlan(plan, parent);
   if (bad) return bad;
   if (parent.meta[PLAN_REPLAN_META] && plan.some((part) => part.route === "operate" || part.browser)) {
@@ -66,7 +85,13 @@ export function createChildren(parent: Task, plan: PlanItem[], cast?: Discussion
   if (discussion.error) return discussion.error;
   const store = db();
   const prefix = round(parent);
+  const stored = store.task(parent.id)?.meta ?? parent.meta;
+  // An explicit request wins; without one the plan keeps the request it already had, and a plan created
+  // with neither has none. Never "the newest open trace": that is how a message nobody dispatched took
+  // over a plan it never asked for.
+  const request = requestTrace ?? (typeof stored.requestTrace === "string" && stored.requestTrace ? stored.requestTrace : null);
   store.tx(() => {
+    if (request) store.patchTask(parent.id, { meta: { ...(store.task(parent.id)?.meta ?? parent.meta), requestTrace: request } });
     if (discussion.state) startPlanDiscussion(parent, discussion.state);
     for (const item of plan) {
       const child = createTask({
@@ -191,7 +216,7 @@ export function coordinate(parent: Task): void {
     for (const k of current) if (!FINAL.includes(k.status)) settle(k.id, "cancelled", "the plan was renewed");
     store.patchTask(parent.id, { renewals: parent.renewals + 1 });
     store.transition(parent.id, "any", "queued", {}, `re-planning (renewal ${parent.renewals + 1})`);
-    store.enqueue(parent.id, "start", { chair: true, evidence: `Earlier plan results:\n${evidence}` }, `renew:${parent.id}:${parent.renewals + 1}`);
+    store.enqueue(parent.id, "start", { chair: true, evidence: `Earlier plan results:\n${evidence}` }, `renew:${parent.id}:${parent.renewals + 1}`, requestTraceFor(parent));
     kick();
     return;
   }
@@ -259,12 +284,12 @@ export function coordinate(parent: Task): void {
             : `All ${parts.length} planned parts are done; synthesizing one final deliverable.`,
       });
       store.transition(parent.id, "any", "queued", {}, "all parts done; synthesizing then verifying");
-      store.enqueue(parent.id, "start", { parts, synthesis: true }, `synthesize:${parent.id}:${parent.renewals}`);
+      store.enqueue(parent.id, "start", { parts, synthesis: true }, `synthesize:${parent.id}:${parent.renewals}`, requestTraceFor(parent));
       kick();
       return;
     }
     store.transition(parent.id, "any", "queued", {}, "all parts done; verifying");
-    store.enqueue(parent.id, "verify", {}, `verify:${parent.id}:${parent.renewals}`);
+    store.enqueue(parent.id, "verify", {}, `verify:${parent.id}:${parent.renewals}`, requestTraceFor(parent));
     kick();
   }
 }

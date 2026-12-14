@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "frozenAt": "2026-02-19",
+  "seed": 1519,
+  "files": {
+    "cases.json": "247bf76c83518431f0382f14d7d35de0a6997681dc0ae4b13829bc749956e37e",
+    "sources.json": "d67dfd21d610d4040d7e419bc40ebefd5a184be3c9472c230475f48fa688a0a7",
+    "scoring.json": "b9fe16252f0b2385968a0594692506323fa323189e4b0ec1af509f5ed4ca7c92",
+    "budget.json": "36940d717308fbc0df57025739cf68cb76f8d303b39ac04c89a306bbdbbbd8ff"
+  }
+}

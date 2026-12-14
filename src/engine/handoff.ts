@@ -3,7 +3,8 @@ import { LIMITS } from "../config";
 import { db } from "../store";
 import type { Brief, Task, Verdict } from "../types";
 import { kick } from "../wake/kick";
-import { createTask } from "./create";
+import { createTask, neededCapsFor } from "./create";
+import { effectiveGrant } from "./attempt";
 import { openCard } from "./host";
 import { defaultTrust, lowerTrust } from "./policy";
 import { settle } from "./settle";
@@ -43,6 +44,32 @@ export function handoff(task: Task, v: Verdict): void {
   }
   const route = v.route!;
   const brief = v.brief!;
+  // A handoff moves the work onto a route that may need a capability this conversation never had. The
+  // route is a statement of what the work needs, not a permission: a research task handing itself off to
+  // a build step cannot give itself write. Ask the person, who is the origin of that permission, and
+  // record the loan against them when they say yes.
+  const missing = neededCapsFor({ route } as Task).filter((cap) => !effectiveGrant(task).grant.caps[cap]);
+  if (missing.length) {
+    store.event(task.id, null, { kind: "handoff", phase: "asked", route, reason: `${missing.join(" and ")} is not authorised in this conversation` });
+    store.transition(task.id, "any", "waiting_input", {}, `waiting for you to allow ${missing.join(" and ")}`);
+    openCard({
+      taskId: task.id,
+      kind: "approval",
+      title: `#${task.id} needs to ${missing.includes("write") ? "write files" : "reach outside"}`,
+      body: [
+        `The work handed itself off to a **${route}** step, which needs ${missing.join(" and ")}.`,
+        `This conversation was started as research, so it does not hold ${missing.join(" and ")}. Allowing it lends ${missing.join(" and ")} for \`${task.cwd}\` for 60 minutes, to this task only, and the loan is recorded.`,
+        briefText(brief),
+      ].join("\n\n"),
+      options: [
+        { id: "allow", label: "Allow for this folder" },
+        { id: "close", label: "Do not allow" },
+      ],
+      allowText: false,
+      data: { writeGrant: "1", route, caps: missing.join(",") },
+    });
+    return;
+  }
   store.event(task.id, null, { kind: "handoff", phase: "asked", route, reason: v.reason });
   const child = createTask({
     goal: briefText(brief),

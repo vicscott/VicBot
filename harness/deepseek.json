@@ -28,7 +28,8 @@
     ],
     "images": false,
     "system": "preamble",
-    "web": true
+    "web": true,
+    "usage": "per-request"
   },
   "routes": [
     "explore",

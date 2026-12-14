@@ -2,6 +2,7 @@ import type { MarketEntry, MarketPack, MarketView, WechatPluginView } from "../s
 import { getLang, t } from "./i18n";
 import type { PanelDialog } from "./panel";
 import { onPluginsChange, pluginOn, setPluginInstalled, type PluginId } from "./plugins";
+import { initConnectors } from "./connectors";
 
 type MakeElement = <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) => HTMLElementTagNameMap[K];
 type MarketApi = <T>(path: string, body?: unknown) => Promise<T>;
@@ -79,7 +80,16 @@ export function initMarket(deps: MarketDeps): MarketUi {
    * can live. The "plugin" field names the plugin the page belongs to, and the page exists only
    * while that plugin is installed, exactly like a plugin's own Settings tab.
    */
+  const connectors = initConnectors({
+    h,
+    api,
+    put,
+    onInstalled: (id, installed) => setPluginInstalled(id, installed),
+  });
   const pages: Record<string, { title: () => string; plugin: PluginId; node: () => HTMLElement; show: () => void }> = {
+    telegram: { title: () => t("telegramPluginTitle"), plugin: "telegram", node: () => element("market-page-telegram"), show: () => void connectors.renderTelegram() },
+    feishu: { title: () => t("feishuPluginTitle"), plugin: "feishu", node: () => element("market-page-feishu"), show: () => void connectors.renderFeishu() },
+    x: { title: () => t("xPluginTitle"), plugin: "x", node: () => element("market-page-x"), show: () => void connectors.renderX() },
     alarms: { title: () => t("alarms"), plugin: "alarms", node: () => element("market-page-alarms"), show: () => onAlarmsPage?.() },
   };
   let activeTab = 0;
@@ -273,6 +283,117 @@ export function initMarket(deps: MarketDeps): MarketUi {
   };
   libOpen.onclick = () => openLibrary?.();
 
+  /* ── connection plugins ───────────────────────────────────────────────── */
+
+  type ConnectorKey = "telegram" | "feishu" | "x";
+
+  interface ConnectorCard {
+    key: ConnectorKey;
+    path: string;
+    title: () => string;
+    state: HTMLElement;
+    stats: HTMLElement;
+    open: HTMLButtonElement;
+    action: HTMLButtonElement;
+    message: HTMLElement;
+    installed: boolean;
+    /** Two short lines per connector; the shapes differ, which is the only per-card difference. */
+    lines: (view: Record<string, any>) => [string, string][];
+  }
+
+  const cards: ConnectorCard[] = (["telegram", "feishu", "x"] as const).map((key) => {
+    const id = `${key}-plugin`;
+    const lines: Record<ConnectorKey, (view: Record<string, any>) => [string, string][]> = {
+      telegram: (view) => [
+        [t("telegramStatBot"), view.bot?.username ? `@${view.bot.username}` : t("connectorNone")],
+        [t("telegramStatChats"), String(view.chats?.length ?? 0)],
+      ],
+      feishu: (view) => [
+        [t("feishuStatBot"), view.bot?.name ?? t("connectorNone")],
+        [t("feishuStatUsers"), String(view.users?.length ?? 0)],
+      ],
+      x: (view) => [
+        [t("xStatAccount"), view.user ? `@${view.user.username}` : t("connectorNone")],
+        [t("xStatPosting"), t(view.connected ? "connectorConnected" : "connectorNotConnected")],
+      ],
+    };
+    return {
+      key,
+      path: `/v1/market/${key}`,
+      title: () => t(`${key}PluginTitle`),
+      state: element(`${id}-state`),
+      stats: element(`${id}-stats`),
+      open: element<HTMLButtonElement>(`${id}-open`),
+      action: element<HTMLButtonElement>(`${id}-action`),
+      message: element(`${id}-msg`),
+      installed: false,
+      lines: lines[key],
+    };
+  });
+
+  function renderConnectorCard(card: ConnectorCard, view: Record<string, any>): void {
+    card.installed = view.installed === true;
+    setPluginInstalled(card.key, card.installed);
+    const host = element(`${card.key}-plugin`);
+    host.hidden = false;
+    card.state.textContent = t(card.installed ? "connectorInstalled" : "connectorRemoved");
+    card.state.className = `market-badge ${card.installed ? "ok" : "quiet"}`;
+    const summary = element(`${card.key}-plugin-desc`);
+    summary.textContent = t(`${card.key}PluginDesc`);
+    card.stats.replaceChildren(
+      ...card.lines(view).map(([label, value]) => {
+        const li = h("li");
+        li.append(h("span", "", label), h("span", "hint", value));
+        return li;
+      }),
+    );
+    const full = state.meta?.you.scope === "full";
+    card.open.hidden = !card.installed || !full;
+    card.open.textContent = t(`${card.key}PluginOpen`);
+    card.action.hidden = !full;
+    card.action.textContent = t(card.installed ? "connectorUninstall" : "connectorInstall");
+    card.action.className = card.installed ? "small ghost danger" : "small primary";
+  }
+
+  async function refreshConnectorCards(): Promise<void> {
+    if (!state.meta?.capabilities?.integrations) {
+      for (const card of cards) element(`${card.key}-plugin`).hidden = true;
+      return;
+    }
+    await Promise.allSettled(cards.map(async (card) => {
+      try {
+        const view = await api<Record<string, any>>(card.path);
+        if (listVisible()) renderConnectorCard(card, view);
+      } catch (error) {
+        if (listVisible()) setPanelError(card.message, error);
+      }
+    }));
+  }
+
+  for (const card of cards) {
+    card.open.onclick = () => {
+      if (!openPage(card.key)) setPanelError(card.message, new Error(t(`${card.key}PluginTitle`)));
+    };
+    card.action.onclick = async () => {
+      if (state.meta?.you.scope !== "full") return;
+      const installed = !card.installed;
+      if (!installed && !window.confirm(t("connectorUninstallConfirm", { name: card.title() }))) return;
+      card.action.disabled = true;
+      card.message.textContent = "";
+      try {
+        const view = await put<Record<string, any>>(card.path, { installed });
+        renderConnectorCard(card, view);
+        card.message.textContent = t(installed ? "connectorInstalledMsg" : "connectorRemovedMsg", { name: card.title() });
+        // The open page belongs to this plugin: installing it is what makes the page exist.
+        if (!installed) showList();
+      } catch (error) {
+        setPanelError(card.message, error);
+      } finally {
+        card.action.disabled = false;
+      }
+    };
+  }
+
   const pluginPath = "/v1/market/wechat-connection";
   const pairPath = "/v1/wecom-kf/pair";
   let plugin: WechatPluginView | null = null;
@@ -409,6 +530,7 @@ export function initMarket(deps: MarketDeps): MarketUi {
       void refreshAlarmPlugin();
       void refreshMailPlugin();
       void refreshLibPlugin();
+      void refreshConnectorCards();
     }
   }
 

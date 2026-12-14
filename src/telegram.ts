@@ -2,7 +2,6 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 import { ATTACHMENTS, removeAttachment, safeName, uploadAttachment } from "./attachments";
 import { bus } from "./bus";
-import { HOME } from "./config";
 import { statusSummary } from "./engine/host";
 import { wechatInbox } from "./wechat-intake";
 import { articleReportLines } from "./article-report";
@@ -10,7 +9,9 @@ import { oneLine } from "./urls";
 import { answerCard, intake, type Actor } from "./engine/tasks";
 import { db } from "./store";
 import { startWatchDelivery } from "./telegram-delivery";
-import { safeTelegramError, telegramConfig, type Sender, type TelegramConfig } from "./telegram-config";
+import { safeTelegramError, telegramChatIds, telegramConfig, type Sender, type TelegramConfig } from "./telegram-config";
+import { connectorDir } from "./connector-store";
+import { telegramBindSeen, telegramInstalled } from "./telegram-plugin";
 import { transcribeAudio, transcriptionConfig, type TranscriptionConfig } from "./transcribe";
 import type { Card, ThreadRow } from "./types";
 
@@ -475,6 +476,18 @@ export async function handleTelegramUpdate(
   const msg = update.message;
   if (!msg) return;
   const chatId = String(msg.chat.id);
+  // A bind is attempted before the allowlist: a chat that is not allowed yet is what it is for.
+  if (msg.chat.type === "private" && msg.text) {
+    const bind = telegramBindSeen(chatId, msg.text);
+    if (bind === "bound") {
+      await send(chatId, "Connected. Send a message to start working with VicBot.");
+      return;
+    }
+    if (bind === "expired") {
+      await send(chatId, "That connection code has expired. Open Settings → Plugin marketplace → Telegram, press Connect a chat, and scan the fresh code.");
+      return;
+    }
+  }
   const allowed = cfg.chats.has(chatId);
 
   if (msg.chat.type !== "private") {
@@ -482,7 +495,7 @@ export async function handleTelegramUpdate(
     return;
   }
   if (!allowed) {
-    await send(chatId, `This VicBot is private. This chat's id is ${chatId}; ask the owner to add it to VICBOT_TELEGRAM_CHATS.`);
+    await send(chatId, `This VicBot is private. Ask the owner to connect this chat from Settings → Plugin marketplace → Telegram (its id is ${chatId}).`);
     return;
   }
 
@@ -560,11 +573,12 @@ export function attachTelegramForwarding(cfg: TelegramConfig, state: TelegramSta
   });
 }
 
-const OFFSET_PATH = join(HOME, "telegram-offset.json");
+/** The poll position lives with the rest of the plugin's state, so one directory is one bot. */
+const offsetPath = (): string => join(connectorDir("telegram", "VICBOT_TELEGRAM_DIR"), "offset.json");
 
 function loadOffset(): number {
   try {
-    const raw = JSON.parse(readFileSync(OFFSET_PATH, "utf8")) as { offset?: unknown };
+    const raw = JSON.parse(readFileSync(offsetPath(), "utf8")) as { offset?: unknown };
     return typeof raw.offset === "number" && Number.isInteger(raw.offset) && raw.offset >= 0 ? raw.offset : 0;
   } catch {
     return 0;
@@ -574,30 +588,59 @@ function loadOffset(): number {
 /** Persist the offset so a restart neither replays old messages nor drops new ones. */
 function saveOffset(offset: number): void {
   try {
-    mkdirSync(HOME, { recursive: true });
-    const tmp = `${OFFSET_PATH}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ offset }));
-    renameSync(tmp, OFFSET_PATH);
+    const dir = connectorDir("telegram", "VICBOT_TELEGRAM_DIR");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${offsetPath()}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ offset }), { mode: 0o600 });
+    renameSync(tmp, offsetPath());
   } catch (err) {
     console.warn(`Telegram: cannot save the update offset: ${(err as Error).message}`);
   }
 }
 
+/**
+ * The chat↔conversation memory outlives the loop that uses it.
+ *
+ * Binding a chat or removing one rebuilds the poll, and rebuilding it used to forget which chat owns
+ * which conversation — so removing one chat silently stopped reports reaching every other chat until
+ * each person spoke again. These maps describe the chats, not the loop.
+ */
+const sharedState = newTelegramState();
+
 let started: { stop(): void } | null = null;
 
+/** Stops the bridge if it is running; a plugin removal must take effect without a restart. */
+export function stopTelegram(): void {
+  started?.stop();
+  started = null;
+}
+
 /**
- * Start long polling when VICBOT_TELEGRAM_TOKEN is set. A token without an allowlist is a
- * configuration error, not an open bot: it does not start.
+ * Rebuilds the bridge with the current settings.
+ *
+ * A scan adds a chat to the allowlist, and the running loop captured that set when it started — so a
+ * freshly connected chat would otherwise be answered with "this VicBot is private".
+ */
+export function restartTelegram(): void {
+  stopTelegram();
+  startTelegram();
+}
+
+/**
+ * Start long polling when a bot token exists and the plugin is installed.
+ *
+ * A token with no allowlisted chat still polls, because that is the state a bind starts from: the
+ * QR is answered by this very loop, and refusing to poll made the scan wait for a message nobody was
+ * listening for. Serving is still gated per message by the allowlist, so an empty list is a bot that
+ * answers "connect this chat first" — not an open bot.
  */
 export function startTelegram(deps: TelegramDeps = {}): { stop(): void } | null {
   if (started) return started;
+  // The market is the only entry until the person installs the plugin; a token alone is not consent.
+  if (!telegramInstalled()) return null;
   const cfg = telegramConfig();
   if (!cfg) return null;
-  if (!cfg.chats.size) {
-    console.warn("Telegram: VICBOT_TELEGRAM_TOKEN is set but VICBOT_TELEGRAM_CHATS is empty; the bridge will not start.");
-    return null;
-  }
-  const state = newTelegramState();
+  const state = sharedState;
   const send = telegramSender(cfg);
   const off = attachTelegramForwarding(cfg, state, send);
   const stopDelivery = startWatchDelivery(cfg, send);
@@ -606,7 +649,11 @@ export function startTelegram(deps: TelegramDeps = {}): { stop(): void } | null 
   let offset = loadOffset();
 
   const loop = async (): Promise<void> => {
-    console.log(`Telegram: polling for ${cfg.chats.size} allowed chat(s).`);
+    console.log(
+      cfg.chats.size
+        ? `Telegram: polling for ${cfg.chats.size} allowed chat(s).`
+        : "Telegram: polling with no chat connected yet; waiting for a scan to bind one.",
+    );
     // First run with no saved offset: fetch only the newest update so old messages are not replayed.
     // If that cannot be checked, do not fall through to an offset that would replay history.
     let bootstrapped = offset > 0;
@@ -629,6 +676,10 @@ export function startTelegram(deps: TelegramDeps = {}): { stop(): void } | null 
       try {
         const updates = (await telegramCall(cfg, "getUpdates", { offset, timeout: cfg.pollSec, allowed_updates: ["message"] }, ctl.signal)) as TelegramUpdate[] | null;
         for (const update of updates ?? []) {
+          // A bind earlier in this same batch wrote the chat to disk but not to `cfg.chats`, which is
+          // the snapshot the loop started with — so the person's first message right after pressing
+          // Start would be answered "this VicBot is private", the one answer that is never right.
+          cfg.chats = new Set(telegramChatIds());
           offset = Math.max(offset, update.update_id + 1);
           saveOffset(offset);
           await handleTelegramUpdate(cfg, state, update, send, deps).catch((err: unknown) => console.warn(`Telegram: ${safeTelegramError(cfg, err)}`));

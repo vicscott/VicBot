@@ -1,3 +1,4 @@
+import { indexRefs } from "./attachments";
 import { db, type TaskHitRow, type ThreadHitRow } from "./store";
 import { conversationName } from "./conversation-name";
 import { librarySourceLabel, librarySourceText, librarySourcesMatchingTerms } from "./engine/library-intent";
@@ -261,7 +262,8 @@ export function threadPage(params: URLSearchParams): ThreadPageView {
   for (const row of older.rows) if (row.taskId) ids.add(row.taskId);
   for (const task of db().tasksByIds([...ids])) if (task.rootId) ids.add(task.rootId);
   const tasks = db().tasksByIds([...ids]);
-  return { rows: older.rows, tasks, before, hasOlder: older.hasOlder, olderId: older.hasOlder ? older.rows[0]?.id ?? null : null, conversationId };
+  // Message chips show the file's number in its conversation; the window carries it like the live feed.
+  return { rows: indexRefs(older.rows), tasks, before, hasOlder: older.hasOlder, olderId: older.hasOlder ? older.rows[0]?.id ?? null : null, conversationId };
 }
 
 /** Rows around one message, with the tasks a client needs to resolve its conversation. */
@@ -286,7 +288,7 @@ export function threadContext(q: string | undefined, beforeRaw?: string | null, 
     anchorId: id,
     conversationId,
     conversationTitle: found.conversationTitle,
-    rows: window.rows,
+    rows: indexRefs(window.rows),
     tasks,
     hasOlder: window.hasOlder,
     hasNewer: window.hasNewer,

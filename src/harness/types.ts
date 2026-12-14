@@ -25,6 +25,15 @@ export interface Manifest {
     system: "append" | "preamble";
     /** Has a web search tool the adapter can turn on. */
     web: boolean;
+    /**
+     * Whether one usage event is one model request.
+     *
+     * A count of usage messages is not a count of requests: a CLI that aggregates a whole turn into one
+     * usage message, or that emits usage per assistant message while a turn makes several requests,
+     * would produce a number that looks measured and is not. `per-request` is a promise the adapter
+     * makes; anything else leaves the count unknown, which is the honest answer.
+     */
+    usage?: "per-request" | "per-run" | "none";
   };
   routes: Route[];
   /** Ordered rules; the first harness (by rank) with a matching rule serves the request. */

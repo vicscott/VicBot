@@ -12,6 +12,8 @@ export interface PdfExtraction {
   ok: boolean;
   pages?: number;
   text?: string;
+  /** Page text, index 0 = page 1, so a named page can be shown as the page it is. */
+  pageText?: string[];
   truncated?: boolean;
   error?: string;
 }
@@ -38,7 +40,19 @@ export async function extractPdf(path: string, maxPagesRaw?: string, maxCharsRaw
     if (pages > maxPages) throw new Error(`the PDF has ${pages} pages; the limit is ${maxPages}`);
     const { text } = await extractText(pdf, { mergePages: true });
     const clean = text.replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, " ").trim();
-    return { ok: true, pages, text: clean.slice(0, maxChars), truncated: clean.length > maxChars };
+    // The same document, page by page, so a person who names a page gets that page and only it.
+    // Best effort: a failure here never fails the upload, it only means pages cannot be named.
+    let pageText: string[] = [];
+    try {
+      const split = await extractText(pdf, { mergePages: false });
+      const one = (page: string) => page.replace(/\r\n/g, "\n").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, " ").trim().slice(0, 20_000);
+      // Every page keeps its place, blank ones included: dropping a trailing blank page would make
+      // the last physical page look like it does not exist.
+      pageText = (split.text as string[]).map(one);
+    } catch {
+      pageText = [];
+    }
+    return { ok: true, pages, text: clean.slice(0, maxChars), pageText, truncated: clean.length > maxChars };
   } catch (err) {
     return { ok: false, error: String((err as Error)?.message ?? err).slice(0, 300) };
   }

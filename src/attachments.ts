@@ -8,12 +8,15 @@ import { db, newId } from "./store";
 import type {
   Attachment,
   AttachmentListView,
+  AttachmentPageExcerpt,
+  AttachmentPageView,
   AttachmentPrompt,
   AttachmentRef,
   AttachmentSearchView,
   AttachmentsView,
   StoredAttachment,
   Task,
+  ThreadRow,
 } from "./types";
 
 /**
@@ -34,6 +37,13 @@ export const ATTACHMENTS = {
   maxTextChars: 400_000,
   maxExcerptFiles: 6,
   maxExcerptChars: LIMITS.attachmentExcerptChars,
+  /** Pages one turn may read, and how much of a page is shown. Bounded so a question cannot grow. */
+  maxPagesPerTurn: 2,
+  maxPageChars: LIMITS.attachmentPageChars,
+  maxPageViewChars: LIMITS.attachmentPageViewChars,
+  /** Sections one turn may read by name, and how much of a section is shown. */
+  maxSectionsPerTurn: 2,
+  maxSectionChars: 900,
   maxManifestChars: LIMITS.attachmentManifestChars,
   maxPdfMs: 30_000,
   maxSearchResults: 20,
@@ -227,7 +237,9 @@ function releaseUpload(): void {
 }
 
 /** Extract in a separate Bun process: a corrupt or hostile PDF can be killed without the daemon. */
-export async function extractPdf(path: string): Promise<{ pages: number | null; text: string; truncated: boolean }> {
+export async function extractPdf(
+  path: string,
+): Promise<{ pages: number | null; text: string; pageText: string[]; truncated: boolean }> {
   const command = COMPILED
     ? [process.execPath, "__extract-pdf", path, String(ATTACHMENTS.maxPdfPages), String(ATTACHMENTS.maxTextChars)]
     : [process.execPath, join(ROOT, "src", "attachments-pdf.ts"), path, String(ATTACHMENTS.maxPdfPages), String(ATTACHMENTS.maxTextChars)];
@@ -268,14 +280,20 @@ export async function extractPdf(path: string): Promise<{ pages: number | null; 
   if (timedOut) throw new Error(`PDF text extraction timed out after ${Math.round(ATTACHMENTS.maxPdfMs / 1000)}s`);
   if (truncated) throw new Error("PDF text extraction returned too much output");
   if (code !== 0) throw new Error(`PDF text extraction failed (exit ${code})`);
-  let parsed: { ok?: boolean; pages?: number; text?: string; truncated?: boolean; error?: string };
+  let parsed: { ok?: boolean; pages?: number; text?: string; pageText?: string[]; truncated?: boolean; error?: string };
   try {
     parsed = JSON.parse(out) as typeof parsed;
   } catch {
     throw new Error("PDF text extraction returned an unreadable result");
   }
   if (!parsed.ok) throw new Error(parsed.error || "the PDF could not be read");
-  return { pages: typeof parsed.pages === "number" ? parsed.pages : null, text: parsed.text ?? "", truncated: parsed.truncated === true };
+  const pageText = Array.isArray(parsed.pageText) ? parsed.pageText.map((page) => String(page ?? "")) : [];
+  return {
+    pages: typeof parsed.pages === "number" ? parsed.pages : null,
+    text: parsed.text ?? "",
+    pageText,
+    truncated: parsed.truncated === true,
+  };
 }
 
 export interface UploadActor {
@@ -331,6 +349,7 @@ export async function uploadAttachment(req: Request, actor: UploadActor): Promis
     let status: Attachment["status"] = "ready";
     let pages: number | null = null;
     let text = "";
+    let pageText: string[] = [];
     let truncated = false;
     let error: string | null = null;
     try {
@@ -344,6 +363,7 @@ export async function uploadAttachment(req: Request, actor: UploadActor): Promis
         const pdf = await extractPdf(blobPath(hash));
         text = pdf.text;
         pages = pdf.pages;
+        pageText = pdf.pageText ?? [];
         truncated = pdf.truncated;
       }
       if (!text.trim()) status = "empty";
@@ -351,7 +371,7 @@ export async function uploadAttachment(req: Request, actor: UploadActor): Promis
       status = "failed";
       error = (err as Error).message.slice(0, 300);
     }
-    store.finishAttachment(id, { status, pages, text, textChars: text.length, textTruncated: truncated, error });
+    store.finishAttachment(id, { status, pages, text, pageText, textChars: text.length, textTruncated: truncated, error });
     store.attachmentChanged("uploaded", [id], null);
     return store.attachment(id)!;
   } finally {
@@ -470,13 +490,85 @@ function taskOf(id: string): Task {
 export function taskAttachments(taskId: string): AttachmentsView {
   const task = taskOf(taskId);
   const all = db().attachmentsForRoot(task.rootId, ATTACHMENTS.maxFilesPerTask + 1);
+  // The list is in arrival order and every row carries its number, so the client cannot invent an
+  // order of its own: the person's "第 2 份" and the executor's [2] are the same row here.
+  const shown = orderedFiles(all).slice(0, ATTACHMENTS.maxFilesPerTask).map((a, index) => ({ ...a, index: index + 1 }));
   return {
     taskId: task.id,
     rootId: task.rootId,
-    attachments: all.slice(0, ATTACHMENTS.maxFilesPerTask),
+    attachments: shown,
     truncated: all.length > ATTACHMENTS.maxFilesPerTask,
     cap: ATTACHMENTS.maxFilesPerTask,
   };
+}
+
+/**
+ * One physical page of one attached file, for the person to read in the client.
+ *
+ * This is extracted text, not a rendering of the page: it says so, and it reports how much of the
+ * page was shown. A file that is gone, is not a PDF, or has no text for that page answers with the
+ * reason and never with another file's page.
+ */
+export function attachmentPage(id: string, pageRaw: string): AttachmentPageView {
+  const a = db().attachment(id);
+  if (!a) throw new AttachmentError(404, "no such file");
+  const page = Number(pageRaw);
+  if (!Number.isInteger(page) || page < 1) throw new AttachmentError(400, "page must be a whole number from 1");
+  const ref = { ...refOf(a) };
+  const pageCount = a.pages ?? 0;
+  if (a.mime !== "application/pdf") {
+    throw new AttachmentError(409, `${a.name} is not a PDF, so it has no pages to read`);
+  }
+  if (a.status === "pending") throw new AttachmentError(409, "that file is still uploading");
+  if (a.status === "failed") throw new AttachmentError(409, `the text of ${a.name} could not be extracted`);
+  const map = db().attachmentPageText(a.id);
+  if (pageCount && page > pageCount) throw new AttachmentError(404, `${a.name} has ${pageCount} pages; there is no page ${page}`);
+  const raw = (map[page - 1] ?? "").trim();
+  if (!raw) {
+    return {
+      attachment: { ...ref, index: a.index },
+      page,
+      pageCount: pageCount || map.length,
+      chars: 0,
+      shown: 0,
+      truncated: false,
+      text: "",
+      note: "这一页没有可提取的文字（可能是空白页或扫描页）；原件仍可下载核对。",
+    };
+  }
+  const text = raw.slice(0, ATTACHMENTS.maxPageViewChars);
+  return {
+    attachment: { ...ref, index: a.index },
+    page,
+    pageCount: pageCount || map.length,
+    chars: raw.length,
+    shown: text.length,
+    truncated: raw.length > text.length,
+    text,
+    note: raw.length > text.length ? `本页共 ${raw.length} 字符，这里显示前 ${text.length} 个；完整内容请下载原件。` : null,
+  };
+}
+
+/**
+ * Message snapshots carry the number the file has in its conversation, resolved at read time. A
+ * snapshot says what was attached; the number says which row the person would pick today.
+ */
+export function indexRefs(rows: ThreadRow[]): ThreadRow[] {
+  const cache = new Map<string, Map<string, number>>();
+  const numberOf = (taskId: string | null, id: string): number | undefined => {
+    if (!taskId) return undefined;
+    const task = db().task(taskId);
+    if (!task) return undefined;
+    let map = cache.get(task.rootId);
+    if (!map) {
+      map = new Map(orderedFiles(db().attachmentsForRoot(task.rootId, ATTACHMENTS.maxFilesPerTask)).map((a, i) => [a.id, i + 1]));
+      cache.set(task.rootId, map);
+    }
+    return map.get(id);
+  };
+  return rows.map((row) =>
+    row.attachments?.length ? { ...row, attachments: row.attachments.map((ref) => ({ ...ref, index: numberOf(row.taskId, ref.id) })) } : row,
+  );
 }
 
 export function unclaimedView(): AttachmentListView {
@@ -543,8 +635,10 @@ const size = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)}
 
 /** Whole lines only, bounded, with a total and an omitted count. */
 export function attachmentManifest(all: Attachment[]): string {
-  const lines = all.map((a) => {
-    const parts = [a.name.slice(0, 60), size(a.bytes)];
+  const lines = all.map((a, index) => {
+    // The number is how a person names one file among several, so it has to be in the list the
+    // executor reads: "第 2 份" must mean the same file to both of them.
+    const parts = [`[${index + 1}] ${a.name.slice(0, 60)}`, size(a.bytes)];
     if (a.pages !== null) parts.push(`${a.pages} page${a.pages === 1 ? "" : "s"}`);
     if (a.status === "empty") parts.push("no extractable text");
     else if (a.status === "failed") parts.push(`text extraction failed: ${(a.error ?? "unknown error").slice(0, 80)}`);
@@ -567,9 +661,218 @@ export function attachmentManifest(all: Attachment[]): string {
   return `${head}\n${keep.join("\n")}`;
 }
 
-/** What one worker turn may see: a manifest of every live file, excerpts from the first few. */
-export function promptsForTurn(rootId: string): { manifest: Attachment[]; excerpts: AttachmentPrompt[] } {
-  const all = db().attachmentsForRoot(rootId, ATTACHMENTS.maxFilesPerTask);
+/**
+ * Page numbers the person actually typed. Nothing is inferred from the question's meaning: a
+ * number is read only when it sits next to a page word, and a range is capped like everything else.
+ */
+export function pagesRequested(text: string, cap = ATTACHMENTS.maxPagesPerTurn): number[] {
+  const out: number[] = [];
+  const add = (n: number): void => {
+    if (!Number.isInteger(n) || n < 1 || n > ATTACHMENTS.maxPdfPages) return;
+    if (out.includes(n) || out.length >= cap) return;
+    out.push(n);
+  };
+  const span = (from: number, to: number): void => {
+    const last = Math.min(to, from + cap - 1);
+    for (let page = from; page <= last; page++) add(page);
+  };
+  for (const m of text.matchAll(/第\s*(\d{1,4})\s*(?:[–\-~〜至到]\s*(\d{1,4})\s*)?页/g)) {
+    span(Number(m[1]), m[2] ? Number(m[2]) : Number(m[1]));
+  }
+  for (const m of text.matchAll(/\b(?:pages?|pp?\.)\s*(\d{1,4})(?:\s*[–\-]\s*(\d{1,4}))?/gi)) {
+    span(Number(m[1]), m[2] ? Number(m[2]) : Number(m[1]));
+  }
+  for (const m of text.matchAll(/\bp\.\s*(\d{1,4})\b/gi)) add(Number(m[1]));
+  return out.sort((a, b) => a - b);
+}
+
+/**
+ * What one worker turn may see: a manifest of every live file, excerpts from the first few, and —
+ * only when the person names a page and only for files already attached to this conversation — that
+ * page's text. The page map is the file's own, so the numbers shown are the numbers printable from
+ * the original. Nothing here reads another conversation's files.
+ */
+/** The conversation's files in the order they arrived: file 1 is the first one the person attached. */
+export function orderedFiles(all: Attachment[]): Attachment[] {
+  return [...all].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+}
+
+export interface PageAsk {
+  page: number;
+  /** "第 2 份 … 第 4 页" → 2. Null when no file number stands next to this page. */
+  ordinal: number | null;
+  /** The clause the page was written in, so a file named there can bind it. */
+  clause: string;
+}
+
+const CLAUSE = /[^，,；;。！？!?\n]+/g;
+const PAIR_ORDINAL = /第\s*(\d{1,2})\s*(?:份|个|篇)[^，,；;。！？!?]{0,14}?第\s*(\d{1,4})\s*页/g;
+const PAIR_EN = /\b(?:file|paper|document|attachment)\s*#?\s*(\d{1,2})\b[^,;.?！？]{0,16}?\b(?:page|p\.)\s*(\d{1,4})\b/gi;
+/** "各自""分别""两篇" — one page asked of each file, which is the only spread this reader infers. */
+const SPREAD = /各自|分别|两篇|both files|each paper/i;
+
+/**
+ * Every page the person asked for, with the file number written next to it when there is one.
+ *
+ * A page is read only where a page word stands next to a number, and a file number counts only inside
+ * the same clause: "第 2 份文件第 4 页" is one pair, and "两篇各自第 4 页" is one page asked of each.
+ */
+export function pageAsks(text: string, cap = ATTACHMENTS.maxPagesPerTurn): PageAsk[] {
+  const asks: PageAsk[] = [];
+  const push = (page: number, ordinal: number | null, clause: string): void => {
+    if (!Number.isInteger(page) || page < 1 || page > ATTACHMENTS.maxPdfPages) return;
+    if (asks.length >= cap) return;
+    asks.push({ page, ordinal, clause });
+  };
+  for (const m of text.matchAll(CLAUSE)) {
+    const clause = m[0];
+    let rest = clause;
+    for (const p of clause.matchAll(PAIR_ORDINAL)) {
+      push(Number(p[2]), Number(p[1]), clause);
+      rest = rest.replace(p[0], " ");
+    }
+    for (const p of clause.matchAll(PAIR_EN)) {
+      push(Number(p[2]), Number(p[1]), clause);
+      rest = rest.replace(p[0], " ");
+    }
+    for (const page of pagesRequested(rest, cap)) push(page, null, clause);
+  }
+  return asks;
+}
+
+/**
+ * The pages one turn may show, and the specific gaps where it cannot.
+ *
+ * Every page keeps its own file: id, content digest, physical number, the file's page count, how much
+ * of the page was shown and whether more of it exists. One side failing is a gap about that side; it
+ * never borrows the other file's page and never invents the missing half of a comparison.
+ */
+export function pageExcerptsFor(all: Attachment[], asks: PageAsk[]): { pages: AttachmentPageExcerpt[]; notes: string[] } {
+  const notes: string[] = [];
+  const numbered = all.map((a, index) => ({ a, index })).filter(({ a }) => a.status === "ready" && (a.pages ?? 0) > 0);
+  if (!numbered.length) return { pages: [], notes: ["这份对话里没有可按页读取的 PDF"] };
+  const readable = numbered.filter(({ a }) => db().attachmentPageText(a.id).length > 0);
+  const label = (index: number, a: Attachment): string => `[${index + 1}] ${a.name}`;
+  // Nothing here has page text (a scan, or an upload from before pages were kept): no page can be
+  // served for any file, and saying "0 files" would misdescribe a conversation that has files.
+  if (!readable.length) {
+    return {
+      pages: [],
+      notes: [`${numbered.map(({ a, index }) => label(index, a)).join("、")}：没有可提取的页文本（扫描版或旧附件），无法按页读取。`],
+    };
+  }
+  const claims: { target: { a: Attachment; index: number }; page: number; side: string }[] = [];
+  const loose: { page: number; clause: string }[] = [];
+
+  for (const ask of asks) {
+    if (ask.ordinal !== null) {
+      const picked = numbered[ask.ordinal - 1];
+      if (!picked) {
+        notes.push(`这个会话有 ${numbered.length} 份可按页读取的文件，没有第 ${ask.ordinal} 份；第 ${ask.page} 页没有取。`);
+        continue;
+      }
+      claims.push({ target: picked, page: ask.page, side: label(picked.index, picked.a) });
+      continue;
+    }
+    const clause = ask.clause.toLowerCase();
+    const named = numbered.filter(({ a }) => {
+      const name = a.name.toLowerCase();
+      const stem = name.replace(/\.[a-z0-9]+$/, "");
+      return clause.includes(name) || (stem.length >= 6 && clause.includes(stem));
+    });
+    if (named.length === 1) {
+      claims.push({ target: named[0]!, page: ask.page, side: label(named[0]!.index, named[0]!.a) });
+      continue;
+    }
+    if (named.length > 1) {
+      notes.push(`有 ${named.length} 份文件都符合这个名字：${named.map(({ a, index }) => label(index, a)).join("、")}；第 ${ask.page} 页没有取，请指明第几份。`);
+      continue;
+    }
+    loose.push({ page: ask.page, clause: ask.clause });
+  }
+
+  // A page with no file beside it: one file in the conversation answers it; "各自/分别" means the
+  // same page of each; anything else is a question for the person, not a guess.
+  if (loose.length) {
+    if (readable.length === 1) {
+      for (const entry of loose) claims.push({ target: readable[0]!, page: entry.page, side: label(readable[0]!.index, readable[0]!.a) });
+    } else if (loose.length === 1 && SPREAD.test(loose[0]!.clause)) {
+      const take = Math.min(readable.length, ATTACHMENTS.maxPagesPerTurn);
+      for (const entry of readable.slice(0, take)) claims.push({ target: entry, page: loose[0]!.page, side: label(entry.index, entry.a) });
+      if (readable.length > take) notes.push(`这个会话有 ${readable.length} 份文件，本轮只取前 ${take} 份的同一页；其余请逐份指定。`);
+    } else if (loose.length === 1) {
+      notes.push(`这个会话有 ${readable.length} 份文件，问题里没有指明哪一份（${readable.map(({ a, index }) => label(index, a)).join("、")}）。请写明是第几份文件，本轮没有取任何页。`);
+    } else {
+      notes.push(
+        `问题里写了第 ${loose.map((entry) => entry.page).join("、")} 页，但没有指明各是哪一份文件（${readable.map(({ a, index }) => label(index, a)).join("、")}）。请写成“第 N 份第 M 页”，本轮没有取任何页。`,
+      );
+    }
+  }
+
+  const seen = new Set<string>();
+  const unique = claims.filter((claim) => {
+    const key = `${claim.target.a.id}:${claim.page}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  // File order, then page: the two sides of a comparison stay in the order the person reads them.
+  unique.sort((x, y) => x.target.index - y.target.index || x.page - y.page);
+  const plan = unique.slice(0, ATTACHMENTS.maxPagesPerTurn);
+  for (const extra of unique.slice(ATTACHMENTS.maxPagesPerTurn)) {
+    notes.push(`${extra.side}：第 ${extra.page} 页没有取，一次请求最多取 ${ATTACHMENTS.maxPagesPerTurn} 页。`);
+  }
+  let budget = LIMITS.attachmentPageTotalChars;
+  const pages: AttachmentPageExcerpt[] = [];
+  for (const [i, item] of plan.entries()) {
+    const map = db().attachmentPageText(item.target.a.id);
+    if (!map.length) {
+      notes.push(`${item.side}：这份文件没有可提取的页文本（扫描版或旧附件），第 ${item.page} 页无法按页读取。`);
+      continue;
+    }
+    const pageCount = item.target.a.pages ?? map.length;
+    if (item.page > pageCount) {
+      notes.push(`${item.side}：这份文件只有 ${pageCount} 页，没有第 ${item.page} 页。`);
+      continue;
+    }
+    const raw = (map[item.page - 1] ?? "").trim();
+    if (!raw) {
+      notes.push(`${item.side}：第 ${item.page} 页没有可提取的文字。`);
+      continue;
+    }
+    // Fair share of what is left: pages still to come keep their room, so a long first page cannot
+    // eat the budget the second one needs.
+    const remaining = plan.length - i;
+    const share = Math.max(200, Math.floor(budget / Math.max(1, remaining)));
+    const limit = Math.max(0, Math.min(ATTACHMENTS.maxPageChars, share, budget));
+    const text = raw.slice(0, limit);
+    if (!text) {
+      notes.push(`${item.side}：第 ${item.page} 页没有取，本轮页文本额度已用完。`);
+      continue;
+    }
+    budget -= text.length;
+    const version = db().storedAttachment(item.target.a.id)?.sha256.slice(0, 12) ?? "";
+    pages.push({
+      ...refOf(item.target.a),
+      page: item.page,
+      pageCount,
+      version,
+      fileIndex: item.target.index + 1,
+      pageChars: raw.length,
+      limit,
+      truncated: raw.length > text.length,
+      text,
+    });
+  }
+  return { pages, notes };
+}
+
+
+export function promptsForTurn(
+  rootId: string,
+  ask = "",
+): { manifest: Attachment[]; excerpts: AttachmentPrompt[]; pages: AttachmentPageExcerpt[]; pageNotes: string[]; listedOnly: boolean } {
+  const all = orderedFiles(db().attachmentsForRoot(rootId, ATTACHMENTS.maxFilesPerTask));
   const excerpts: AttachmentPrompt[] = [];
   for (const a of all) {
     if (excerpts.length >= ATTACHMENTS.maxExcerptFiles) break;
@@ -578,7 +881,21 @@ export function promptsForTurn(rootId: string): { manifest: Attachment[]; excerp
     if (!text) continue;
     excerpts.push({ ...refOf(a), excerpt: text.slice(0, ATTACHMENTS.maxExcerptChars) });
   }
-  return { manifest: all, excerpts };
+  // A recollection that happens to name a page ("昨天第 4 页讨论后定了什么方案？") is not a read:
+  // taking that page, or even asking "which file did you mean?", answers a question nobody asked.
+  // The page path opens only for a question about file content.
+  const wantsContent = asksToReadPage(ask);
+  // An explicit page wins; a named section is the fallback for a question that does not know one.
+  const asks = wantsContent ? pageAsks(ask) : [];
+  // A read question that names no page falls through to nothing; a section is only asked for
+  // when the message is not already about one specific page.
+  const sections = wantsContent ? [] : sectionAsks(ask);
+  const resolved = asks.length
+    ? pageExcerptsFor(all, asks)
+    : sections.length
+      ? sectionExcerptsFor(all, sections, ask)
+      : { pages: [] as AttachmentPageExcerpt[], notes: [] as string[] };
+  return { manifest: all, excerpts, pages: resolved.pages, pageNotes: resolved.notes, listedOnly: !resolved.pages.length };
 }
 
 /** Blobs on disk, validated against the content-addressed layout so a stray name is never followed. */
@@ -628,4 +945,215 @@ export function startupAttachments(): { failed: number; removed: number; temp: n
     if (store.deleteAttachment(row.id)) removed++;
   }
   return { failed: store.failInterruptedUploads(), removed, temp: cleanupTempBlobs(), orphans: sweepOrphanBlobs() };
+}
+
+// ── a named section, found by its own heading ────────────────────────────
+
+export type SectionKey = "abstract" | "methods" | "results";
+
+export interface SectionAsk {
+  key: SectionKey;
+  /** What the person called it, used in the gap message. */
+  label: string;
+}
+
+/** Whole-line heading patterns: a mention inside a sentence is not a heading. */
+const SECTION_HEADINGS: { key: SectionKey; label: string; heading: RegExp; word: RegExp }[] = [
+  { key: "abstract", label: "摘要", heading: /^(?:\d+(?:\.\d+)*\.?\s*)?(?:abstract|summary|摘要)\s*[:：]?$/i, word: /abstract|summary|摘要/i },
+  {
+    key: "methods",
+    label: "方法",
+    heading: /^(?:\d+(?:\.\d+)*\.?\s*)?(?:materials? and methods?|methods?|methodology|experimental procedures?|方法|材料与方法|研究方法|实验方法)\s*[:：]?$/i,
+    word: /materials? and methods?|methods?\b|methodology|方法|材料与方法/i,
+  },
+  { key: "results", label: "结果", heading: /^(?:\d+(?:\.\d+)*\.?\s*)?(?:results?|findings|结果|研究结果)\s*[:：]?$/i, word: /results?\b|findings|结果/i },
+];
+
+/**
+ * A request to read a named section of a paper in this conversation.
+ *
+ * Both halves are required: a document is being talked about, and a section is named. "昨天的方案和
+ * 我们用的方法有什么区别" is a memory question and stays one; "这两篇论文的方法…" is a request to read.
+ */
+export function sectionAsks(text: string): SectionAsk[] {
+  if (!/论文|文章|文献|这两篇|两篇|这篇|那篇|原文|\bpdf\b|\bpaper\b|\barticle\b/i.test(text)) return [];
+  const out: SectionAsk[] = [];
+  for (const entry of SECTION_HEADINGS) {
+    if (out.length >= ATTACHMENTS.maxSectionsPerTurn) break;
+    if (entry.word.test(text)) out.push({ key: entry.key, label: entry.label });
+  }
+  return out;
+}
+
+/** A heading line, as opposed to a sentence that happens to begin with the word. */
+function looksLikeHeading(line: string): boolean {
+  if (!line || line.length > 80) return false;
+  if (SECTION_HEADINGS.some((entry) => entry.heading.test(line))) return true;
+  if (/^\d+(?:\.\d+)*\.?\s+\S{2,60}$/.test(line)) return true;
+  return /^[A-Z][A-Za-z0-9 ,&/-]{2,60}$/.test(line) && !/\.$/.test(line);
+}
+
+/** Table-of-contents entries and page-numbered lines are not sections. */
+function looksLikeToc(line: string): boolean {
+  return /\.{3,}/.test(line) || /\.\s*\d{1,4}\s*$/.test(line) || (/\d\s*$/.test(line) && /\s{3,}/.test(line));
+}
+
+export interface FoundSection {
+  page: number;
+  pageEnd: number;
+  heading: string;
+  text: string;
+}
+
+/**
+ * One section of one file, found by its own heading and read up to the next heading.
+ *
+ * The map is the file's own page text, so the page reported is the page the person can open. Nothing
+ * is invented when the heading is absent; the caller turns that into a gap.
+ */
+export function findSection(map: string[], ask: SectionAsk): { found: FoundSection | null; tocOnly: boolean } {
+  const entry = SECTION_HEADINGS.find((item) => item.key === ask.key);
+  if (!entry || !map.length) return { found: null, tocOnly: false };
+  let tocOnly = false;
+  for (let p = 0; p < map.length; p++) {
+    const lines = map[p]!.split(/\r?\n/).map((line) => line.trim());
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (!line) continue;
+      // A contents entry names the section but ends in a page number; it is evidence that the
+      // section exists, and evidence that this file does not contain it as a section.
+      if (looksLikeToc(line)) {
+        if (entry.word.test(line)) tocOnly = true;
+        continue;
+      }
+      if (!entry.heading.test(line)) continue;
+      const parts: string[] = [];
+      let pageEnd = p + 1;
+      let stop = false;
+      for (let q = p; q < map.length && !stop; q++) {
+        const pageLines = map[q]!.split(/\r?\n/).map((one) => one.trim());
+        const from = q === p ? i + 1 : 0;
+        for (let j = from; j < pageLines.length; j++) {
+          const inner = pageLines[j]!;
+          if (!inner || looksLikeToc(inner)) continue;
+          // The first line after a heading is content even when it looks like a heading: papers open a
+          // section with a run-in subheading ("Study design …"). Only once text exists does the next
+          // heading end the section.
+          if (parts.length && (SECTION_HEADINGS.some((other) => other.heading.test(inner)) || looksLikeHeading(inner))) {
+            stop = true;
+            break;
+          }
+          parts.push(inner);
+          pageEnd = q + 1;
+          if (parts.length > 400) {
+            stop = true;
+            break;
+          }
+        }
+      }
+      // Found but empty is a different answer from not found, and the caller says which.
+      return { found: { page: p + 1, pageEnd: Math.max(p + 1, pageEnd), heading: line, text: parts.join("\n").trim() }, tocOnly };
+    }
+  }
+  return { found: null, tocOnly };
+}
+
+/**
+ * The sections one turn may show, and the gaps where it cannot.
+ *
+ * Only files of this conversation are read; an explicit file number narrows the read to that file;
+ * each side keeps its own id, version and physical page, and a side that has no such section says so
+ * instead of being filled from the opening or from the other paper.
+ */
+export function sectionExcerptsFor(
+  all: Attachment[],
+  asks: SectionAsk[],
+  text = "",
+): { pages: AttachmentPageExcerpt[]; notes: string[] } {
+  const notes: string[] = [];
+  const numbered = all.map((a, index) => ({ a, index })).filter(({ a }) => a.status === "ready" && (a.pages ?? 0) > 0);
+  if (!numbered.length) return { pages: [], notes: ["这份对话里没有可按页读取的 PDF"] };
+  const readable = numbered.filter(({ a }) => db().attachmentPageText(a.id).length > 0);
+  if (!readable.length) {
+    return { pages: [], notes: [`${numbered.map(({ a, index }) => `[${index + 1}] ${a.name}`).join("、")}：没有可提取的页文本（扫描版或旧附件），无法按节读取。`] };
+  }
+  const label = (index: number, a: Attachment): string => `[${index + 1}] ${a.name}`;
+  const ordinal = /第\s*(\d{1,2})\s*(?:份|个|篇)/.exec(text)?.[1];
+  let targets = readable;
+  if (ordinal) {
+    const picked = readable.find(({ index }) => index + 1 === Number(ordinal));
+    if (!picked) {
+      notes.push(`这个会话有 ${numbered.length} 份可按页读取的文件，没有第 ${ordinal} 份；本轮没有按节读取。`);
+      return { pages: [], notes };
+    }
+    targets = [picked];
+  } else if (targets.length > ATTACHMENTS.maxSectionsPerTurn) {
+    notes.push(`这个会话有 ${targets.length} 份文件，本轮只读前 ${ATTACHMENTS.maxSectionsPerTurn} 份的同一节；其余请指明第几份。`);
+    targets = targets.slice(0, ATTACHMENTS.maxSectionsPerTurn);
+  }
+  const plan: { target: { a: Attachment; index: number }; ask: SectionAsk }[] = [];
+  for (const target of targets) for (const ask of asks) plan.push({ target, ask });
+  const cap = Math.min(ATTACHMENTS.maxPagesPerTurn, plan.length);
+  for (const extra of plan.slice(cap)) {
+    notes.push(`${label(extra.target.index, extra.target.a)}：「${extra.ask.label}」没有取，一次请求最多取 ${cap} 段。`);
+  }
+  let budget = LIMITS.attachmentPageTotalChars;
+  const pages: AttachmentPageExcerpt[] = [];
+  for (const [i, item] of plan.slice(0, cap).entries()) {
+    const map = db().attachmentPageText(item.target.a.id);
+    const pageCount = item.target.a.pages ?? map.length;
+    const { found, tocOnly } = findSection(map, item.ask);
+    if (!found) {
+      const abstract = item.ask.key === "abstract" ? { found: null } : findSection(map, { key: "abstract", label: "摘要" });
+      const onlyAbstract = !!abstract.found && abstract.found.pageEnd >= map.length;
+      notes.push(
+        tocOnly
+          ? `${label(item.target.index, item.target.a)}：只找到目录里的「${item.ask.label}」条目，正文没有对应小节，本轮没有取。`
+          : onlyAbstract
+            ? `${label(item.target.index, item.target.a)}：这份文件只有摘要，没有「${item.ask.label}」一节，本轮没有取（没有用开头或别的文件代替）。`
+            : `${label(item.target.index, item.target.a)}：没有找到「${item.ask.label}」这一节，本轮没有取（没有用开头或别的文件代替）。`,
+      );
+      continue;
+    }
+    const remaining = Math.max(1, cap - i);
+    const share = Math.max(200, Math.floor(budget / remaining));
+    const limit = Math.max(0, Math.min(ATTACHMENTS.maxSectionChars, share, budget));
+    const body = found.text.slice(0, limit);
+    if (!body) {
+      notes.push(`${label(item.target.index, item.target.a)}：「${item.ask.label}」这一节没有取到文字。`);
+      continue;
+    }
+    budget -= body.length;
+    const version = db().storedAttachment(item.target.a.id)?.sha256.slice(0, 12) ?? "";
+    pages.push({
+      ...refOf(item.target.a),
+      page: found.page,
+      pageEnd: found.pageEnd,
+      section: item.ask.label,
+      pageCount,
+      version,
+      fileIndex: item.target.index + 1,
+      pageChars: found.text.length,
+      limit,
+      truncated: found.text.length > body.length,
+      text: body,
+    });
+  }
+  return { pages, notes };
+}
+
+/**
+ * Is this a request to read a page, rather than to remember what was decided?
+ *
+ * A page tied to a file ("第 2 份第 4 页") or a question about the page's own content ("第 4 页写了
+ * 什么") is a read. "昨天第 4 页讨论后定了什么方案" is a memory question about a discussion: the page
+ * is where the discussion happened, not something to open.
+ */
+export function asksToReadPage(text: string): boolean {
+  const asks = pageAsks(text);
+  if (!asks.length) return false;
+  if (asks.some((ask) => ask.ordinal !== null)) return true;
+  if (/写了什么|讲的?什么|说了什么|什么内容|内容是什么|原文|出处|says? (?:about|that)|what does (?:it|page)/i.test(text)) return true;
+  if (/(?:定了|决定|结论|记得|讨论后|当时)/.test(text) && /(?:什么方案|定了什么|决定了|什么结论)/.test(text)) return false;
+  return true;
 }

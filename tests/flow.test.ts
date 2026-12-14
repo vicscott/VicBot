@@ -493,6 +493,13 @@ test("the board marks a 60-task scan cap without dropping a whole batch", () => 
 test("a handoff creates a child on the new route and the parent follows it", async () => {
   const t = say("explain #null:handoff quickly", { route: "explore", effort: "quick" });
   await idle();
+  // A build handoff out of a research conversation needs write, and a route does not grant it. The
+  // engine asks the person, who is the origin of that permission; the loan is recorded against them.
+  expect(get(t.id).status).toBe("waiting_input");
+  const card = db().cards({ open: true, taskId: t.id }).find((c) => c.kind === "approval")!;
+  expect(card.body).toContain("write");
+  answerCard(card.id, "allow", null, me);
+  await idle();
   const parent = get(t.id);
   const [child] = db().children(t.id);
   expect(child!.route).toBe("build");
@@ -501,7 +508,9 @@ test("a handoff creates a child on the new route and the parent follows it", asy
   expect(child!.status).toBe("done");
   expect(parent.status).toBe("done");
   expect(parent.result).toBe(child!.result);
-  expect(db().events(t.id).filter((e) => e.event.kind === "handoff").map((e) => (e.event as { phase: string }).phase)).toEqual(["asked", "accepted"]);
+  // Two asks and one acceptance: the first handoff had no authorisation to write, so it asked the
+  // person; once they allowed it, the same handoff was accepted. The record keeps both.
+  expect(db().events(t.id).filter((e) => e.event.kind === "handoff").map((e) => (e.event as { phase: string }).phase)).toEqual(["asked", "asked", "accepted"]);
 });
 
 test("a pass with no changed artifact is sent back; writing it passes", async () => {

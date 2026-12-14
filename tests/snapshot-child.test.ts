@@ -50,9 +50,16 @@ test("the child transport aborts after the child exits, then accepts a new job",
 test("a held child job times out and is replaced by a fresh child", async () => {
   const { base, project, store } = workspace();
   const barrier = join(base, "timeout");
+  // 250 ms was below the child-start latency *of a full suite*: with 137 test files running in
+  // parallel the scan child took 266–284 ms to boot, land in the work and touch the barrier, so the
+  // parent killed a job that had not started yet and this test failed two of three full-suite runs
+  // here. Run on its own six times at 250 ms it passed every time, which is exactly why the number
+  // looked fine: it was measuring the suite, not the timeout. The deadline is the caller's —
+  // production passes its own — and a job killed *after* it started is the same question. It stays
+  // under the 5 s of the successful job below, so a timeout is still what this test observes.
   const pending = runSnapshotChildJobForTest<FolderScan>(
     { kind: "scan", cwd: project, opts: { dir: store, testBarrier: barrier } },
-    250,
+    3_000,
   );
   await waitForFile(`${barrier}.started`);
   await expect(pending).rejects.toThrow(/did not finish/i);

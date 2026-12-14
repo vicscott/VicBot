@@ -8,6 +8,7 @@ import { base, daemonIsLocal } from "./cli-url";
 import { dailyCapLines } from "./usage-format";
 import { HOME, VERSION } from "./config";
 import { loginWeixinBot } from "./weixin-bot";
+import { applyOutboundProxy } from "./outbound";
 import {
   addWeixinBotUser,
   clearWeixinBotSession,
@@ -157,7 +158,10 @@ const HELP = `vicbot — VicBot（也可用 vic）
                                      conformance-check a stdio plugin; runs its code
   vic harness reload                 re-scan manifests and re-probe; full scope; runs plugin code
   vic harness disable|enable <id>    stop or resume loading a harness (built-ins too); full scope
-  vic update [check|apply] [--json]  check GitHub for new commits; apply fast-forwards and restarts
+  vic update [check|apply|install] [--json] [--allow-unverified]
+                                     check GitHub; apply fast-forwards a checkout and restarts;
+                                     install downloads the published release, verifies it and
+                                     replaces this program (or opens the OS installer)
   vic feedback <text>                send feedback to the maintainer
   vic telemetry [status|on|off|preview] [--json]
                                      anonymous daily usage statistics; off until you agree
@@ -715,6 +719,7 @@ async function main(argv: string[]): Promise<void> {
       yes: { type: "boolean" },
       force: { type: "boolean" },
       "force-platform": { type: "boolean" },
+      "allow-unverified": { type: "boolean" },
       timeout: { type: "string" },
       json: { type: "boolean" },
       browser: { type: "boolean" },
@@ -736,6 +741,12 @@ async function main(argv: string[]): Promise<void> {
     throw new Error("--id, --name and --lang are only valid with `vic harness init`");
   }
   const text = rest.join(" ");
+  // Network commands (outlook, mail, update, paper) need the same egress the daemon uses.
+  try {
+    applyOutboundProxy();
+  } catch (error) {
+    console.warn(`Ignoring the outbound proxy: ${(error as Error).message}`);
+  }
   switch (cmd) {
     case "start":
     case "stop": {
@@ -1676,8 +1687,56 @@ async function main(argv: string[]): Promise<void> {
     }
     case "update": {
       const sub = rest[0] ?? "check";
-      if (rest.length > 1 || (sub !== "check" && sub !== "apply")) throw new Error("usage: vic update [check|apply]");
-      type Status = { supported: boolean; problem: string | null; upstream: string | null; current: string | null; latest: string | null; behind: number; ahead: number; dirty: boolean; commits: string[] };
+      if (rest.length > 1 || (sub !== "check" && sub !== "apply" && sub !== "install")) throw new Error("usage: vic update [check|apply|install]");
+      type Status = { supported: boolean; channel?: "git" | "release"; problem: string | null; upstream: string | null; current: string | null; latest: string | null; behind: number; ahead: number; dirty: boolean; commits: string[]; releaseUrl?: string | null };
+      type Install = { phase: string; kind: string; asset: string | null; version: string | null; bytes: number; total: number | null; verified: string | null; message: string | null; problem: string | null };
+      if (sub === "install") {
+        // Downloading a published release: the phases are printed as they change, then the daemon
+        // restarts on its own, so the last line is what a person reads.
+        const started = await call<{ install: Install | null }>("/v1/update/install", { action: "start", allowUnverified: values["allow-unverified"] === true });
+        let seen = "";
+        const show = (i: Install | null): string => {
+          if (!i) return "";
+          const line =
+            i.phase === "failed"
+              ? `Not installed: ${i.problem ?? "unknown reason"}`
+              : i.phase === "downloading"
+                ? `Downloading ${i.asset ?? ""} ${(i.bytes / 1048576).toFixed(1)}${i.total ? ` / ${(i.total / 1048576).toFixed(1)}` : ""} MB`
+                : i.phase === "verifying"
+                  ? "Verifying the published SHA-256"
+                  : i.phase === "self-test"
+                    ? "Checking that the download runs"
+                    : i.phase === "installing"
+                      ? `Installing ${i.version ?? ""}`
+                      : i.phase === "restarting"
+                        ? `Installed ${i.version ?? ""}; the daemon is restarting`
+                        : i.phase === "staged"
+                          ? `${i.asset ?? "The installer"} is open; the system installer takes over`
+                          : i.phase === "done"
+                            ? `Installed ${i.version ?? ""}; restart the daemon to run it`
+                            : i.phase === "cancelled"
+                              ? "Cancelled; nothing changed"
+                              : "Checking the release";
+          if (line !== seen) {
+            seen = line;
+            console.log(line);
+          }
+          return i.phase;
+        };
+        show(started.install);
+        for (let i = 0; i < 900; i += 1) {
+          await Bun.sleep(700);
+          const view = await call<{ install: Install | null }>("/v1/update").catch(() => null);
+          if (!view) break;
+          const phase = show(view.install);
+          if (phase === "failed" || phase === "done" || phase === "staged" || phase === "cancelled") {
+            if (phase === "failed") process.exitCode = 1;
+            return;
+          }
+          if (phase === "restarting") return;
+        }
+        return;
+      }
       if (sub === "apply") {
         const r = await call<{ ok: boolean; message: string }>("/v1/update/apply", {});
         console.log(r.ok ? `${r.message} The daemon is restarting.` : `Not updated: ${r.message}`);
@@ -1691,7 +1750,26 @@ async function main(argv: string[]): Promise<void> {
         return;
       }
       if (!s.behind) {
-        console.log(`Up to date with ${s.upstream} (${s.current}).`);
+        console.log(s.channel === "release" ? `Up to date (${s.current}).` : `Up to date with ${s.upstream} (${s.current}).`);
+        return;
+      }
+      if (s.channel === "release") {
+        // A release is not fast-forwarded: it is downloaded and installed, or handed to the OS. Which
+        // one depends on this host, so ask rather than guess.
+        console.log(`New release ${s.latest} (current ${s.current}).`);
+        if (s.releaseUrl) console.log(`  ${s.releaseUrl}`);
+        for (const c of s.commits.slice(0, 4)) console.log(`  ${c}`);
+        type Host = { kind: string; problem: string | null; binaryAsset: string | null };
+        const host = await call<{ host: Host }>("/v1/update").then((view) => view.host).catch(() => null);
+        if (!host || host.kind === "none" || host.problem) {
+          console.log(`\nThis host cannot install it automatically${host?.problem ? `: ${host.problem}` : ""}. Download it from the release page.`);
+          return;
+        }
+        console.log(
+          host.kind === "binary"
+            ? "\nRun `vic update install` to download it, check it, replace this program and restart."
+            : "\nRun `vic update install` to download and open the installer.",
+        );
         return;
       }
       console.log(`${s.behind} new commit(s) on ${s.upstream}: ${s.current} → ${s.latest}`);

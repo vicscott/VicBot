@@ -11,7 +11,7 @@ import {
   loginOutlook,
   moveOutlookMail,
   outlookAccount,
-  outlookConfig,
+  outlookConfigResolved,
   readOutlookMail,
   removeOutlookTokens,
   safeOutlookError,
@@ -54,7 +54,7 @@ Tokens stay on this host with owner-only permissions. Mail bodies are text-only 
 Message changes are explicit, limited to 25 ids per command, and archive is a reversible move.`;
 
 function configured(): OutlookConfig {
-  const cfg = outlookConfig();
+  const cfg = outlookConfigResolved();
   if (!cfg) {
     throw new Error(
       "Outlook is not configured. Register an Azure app with public-client device-code flow and set VICBOT_OUTLOOK_CLIENT_ID. See docs/outlook.md.",
@@ -335,7 +335,7 @@ export async function outlookCommand(argv: string[]): Promise<void> {
       console.log(HELP);
       return;
     case "status": {
-      const cfg = outlookConfig();
+      const cfg = outlookConfigResolved();
       if (!cfg) {
         console.log("Outlook is not configured.");
         console.log("Set VICBOT_OUTLOOK_CLIENT_ID after registering a public-client Azure app; see docs/outlook.md.");

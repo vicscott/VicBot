@@ -1,5 +1,7 @@
 # Domain packs
 
+Packs add specialist guidance only: every core research workflow stays available when all optional packs and connectors are disabled.
+
 A domain pack is VicBot's installable expertise for a research field. It is **declarative**: a
 specialist persona, task-matched skills, curated reading and tool links. Installing a pack never runs
 code, makes a network request or changes a task's trust, budget, checks or verdict rules.
@@ -39,6 +41,9 @@ The Plugins tab also hosts optional capabilities that are installed independentl
 - **Alarms & reminders** — one-time, daily and weekly scheduled tasks; see [alarms.md](alarms.md).
 - **Mailbox** — QQ, Gmail, 163/126, Outlook and custom IMAP accounts; see [mail.md](mail.md).
 - **Library import** — bulk import from Zotero or EndNote into the saved library.
+- **Telegram** — a bot bridge so the person can talk to VicBot from Telegram; see [connectors.md](connectors.md).
+- **Feishu** — an event subscription plus scan-bind, for talking to VicBot from Feishu; see [connectors.md](connectors.md).
+- **X** — OAuth 2.0 PKCE so a task can post to X and read the account's recent posts; see [connectors.md](connectors.md).
 
 The market is the only entry point before installation: an uninstalled plugin has no button, tab or
 panel anywhere else. Installing one reveals its own entry, and removing it hides that entry again
@@ -55,6 +60,9 @@ page per **default** plugin, meaning a plugin whose capability ships with VicBot
 | Mailbox | Settings, Mail page | The plugin; the page exists while it is installed. |
 | Library import | Settings, Library page (the import section) | The library; the page exists without the plugin, which adds one section to it. |
 | Alarms and reminders | Market, Alarms page | The market; not a default plugin, so it has no Settings tab. |
+| Telegram | Market, Telegram page | The market; not a default plugin. |
+| Feishu | Market, Feishu page | The market; not a default plugin. |
+| X | Market, X page | The market; not a default plugin. |
 
 Every page follows the plugin: install it and the page appears at once; remove it and the page
 disappears. A device that never opened the market follows too, because `GET /v1/meta` carries the

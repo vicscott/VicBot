@@ -2,21 +2,45 @@
   "id": "null",
   "name": "null (test)",
   "protocol": "1.0",
-  "entry": { "kind": "in-process", "module": "null", "cmd": ["null"] },
+  "entry": {
+    "kind": "in-process",
+    "module": "null",
+    "cmd": [
+      "null"
+    ]
+  },
   "probe": [],
   "capabilities": {
     "approvals": false,
     "steering": false,
     "resume": "none",
-    "effort": [],
-    "sandbox": [],
+    "effort": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "sandbox": [
+      "workspace"
+    ],
     "images": false,
     "system": "preamble",
-    "web": true
+    "web": true,
+    "usage": "per-run"
   },
-  "routes": ["explore", "build", "operate"],
-  "serves": [{}],
-  "roles": ["worker", "verify", "chair", "tune"],
+  "routes": [
+    "explore",
+    "build",
+    "operate"
+  ],
+  "serves": [
+    {}
+  ],
+  "roles": [
+    "worker",
+    "verify",
+    "chair",
+    "tune"
+  ],
   "rank": 50,
   "cost": "free",
   "test": true

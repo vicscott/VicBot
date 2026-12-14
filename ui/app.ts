@@ -1,9 +1,12 @@
 import { stepOf, type Step } from "../src/progress";
-import { digest, firstSentence } from "../src/digest";
+import { firstSentence, type Digest } from "../src/digest";
+import { ExpandedRows, longView, type LongView } from "./longview";
 import { capSummary } from "../src/usage-format";
-import { copyToClipboard, inline, markdown } from "./markdown";
+import { copyToClipboard, inline, linkifyText, markdown } from "./markdown";
 import { conversationName } from "../src/conversation-name";
 import { applyStaticI18n, getLang, isDevMode, onUiPrefsChange, routeLabel, statusLabel, t, timeBucketKey } from "./i18n";
+import { initKg, keywordOffer } from "./kg";
+import { initUsage, usageWarnings } from "./usage";
 import {
   applyEditionAttr,
   collectProjects,
@@ -42,7 +45,7 @@ import { initDecisions } from "./decisions";
 import { initFeedback } from "./feedback";
 import { initShell } from "./shell";
 import { initGestures } from "./gestures";
-import { clientReleaseAsset, type UpdateAsset } from "./update-asset";
+import { clientReleaseAsset, hostInstallAsset, releaseNoteLines, type UpdateAsset } from "./update-asset";
 import { initLibrary, openLibrarySource } from "./library";
 import { initMarket } from "./market";
 import { initMobileShare, type SharedItem } from "./mobile-share";
@@ -59,7 +62,7 @@ import { initWatches } from "./watches";
 import { initAlarms } from "./alarms";
 import { workState } from "./work-state";
 import type { Board, Team } from "../src/engine/team";
-import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, LedgerRow, PairingOffer, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, HandoffSheet, Task, TaskPause, ThreadContextView, ThreadPageView, ThreadRow, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
+import type { Attachment, AttachmentListView, AttachmentRef, AttachmentSearchView, AttachmentsView, BusMessage, Card, Check, CheckResult, CitationView, LedgerRow, PairingOffer, ClaimRef, DecisionItem, DecisionView, Device, Effort, FrameReason, LibraryView, MarketEntry, MarketPack, MarketView, Note, PaperCandidate, PaperLookupParsed, PaperLookupResult, Quote, RelatedConversationView, Route, Run, SavedSource, SearchSnippetPart, SearchView, Session, SourceRef, SourcesView, StoredEvent, SystemLogView, SystemView, HandoffSheet, Task, TaskPause, ThreadContextView, ThreadPageView, ThreadRow, UpdateHostView, UpdateInstallState, UsageView, VEvent, Watch, WatchSourceMemory, WatchView } from "../src/types";
 
 interface Detail {
   task: Task;
@@ -206,6 +209,7 @@ const els = {
   updateDownloadLink: $<HTMLAnchorElement>("update-download-link"),
   updateLaterBtn: $<HTMLButtonElement>("update-later-btn"),
   updateCheckBtn: $<HTMLButtonElement>("update-check-btn"),
+  updateCheckNote: $("update-check-note"),
   devices: $<HTMLDialogElement>("devices"),
   deviceList: $<HTMLUListElement>("device-list"),
   codeScope: $<HTMLSelectElement>("code-scope"),
@@ -314,10 +318,12 @@ const els = {
   systemRefresh: $<HTMLButtonElement>("system-refresh"),
   systemClose: $<HTMLButtonElement>("system-close"),
   usageBtn: $<HTMLButtonElement>("usage-btn"),
-  usage: $<HTMLDialogElement>("usage"),
-  usageBody: $("usage-body"),
-  usageMsg: $("usage-msg"),
-  usageClose: $<HTMLButtonElement>("usage-close"),
+  updateInstallBtn: $<HTMLButtonElement>("update-install-btn"),
+  updateInstallProgress: $("update-install-progress"),
+  updateInstallText: $("update-install-text"),
+  updateInstallFill: $("update-install-fill"),
+  updateInstallBar: $("update-install-bar"),
+  updateInstallCancel: $<HTMLButtonElement>("update-install-cancel"),
   decisionsBtn: $<HTMLButtonElement>("decisions-btn"),
   decisions: $<HTMLDialogElement>("decisions"),
   decisionsBody: $("decisions-body"),
@@ -600,11 +606,17 @@ function setPanelError(el: HTMLElement, err: unknown): void {
   el.replaceChildren(document.createTextNode(`${text} `), retry);
 }
 
-const send = <T>(payload: Record<string, unknown>) => api<T>("/v1/events", { id: crypto.randomUUID(), ...payload });
+const send = <T>(payload: Record<string, unknown>) => {
+  const id = crypto.randomUUID();
+  // One logical message, two names for it: `id` makes the HTTP retry idempotent, `clientMsgId` makes the
+  // message itself idempotent — a retry under a fresh delivery id is still the same request, and the
+  // daemon refuses to execute it twice.
+  return api<T>("/v1/events", { ...payload, id, clientMsgId: payload.clientMsgId ?? id });
+};
 
 /** A queued message keeps its original id across every retry. */
 const sendWithId = <T>(payload: Record<string, unknown>, id: string, signal?: AbortSignal, usedToken?: string | null) =>
-  api<T>("/v1/events", { ...payload, id }, signal, usedToken);
+  api<T>("/v1/events", { ...payload, id, clientMsgId: payload.clientMsgId ?? id }, signal, usedToken);
 
 /** A hung request must become "delivery unknown", not an unbounded in-flight row. */
 function outboxTimeout(ms = 30_000): AbortSignal | undefined {
@@ -623,13 +635,17 @@ function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text?: strin
   return el;
 }
 
-function uiIcon(name: "brand" | "home" | "plus" | "folder" | "close", className = ""): SVGSVGElement {
+function uiIcon(name: "brand" | "home" | "plus" | "folder" | "close" | "quote" | "copy" | "check" | "chevron", className = ""): SVGSVGElement {
   const paths = {
     brand: "m5 6 7 12 7-12",
+    copy: "M9 10a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2zM15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1",
+    quote: "M10 5H4v7h5c0 3-2 5-5 6m16-13h-6v7h5c0 3-2 5-5 6",
+    check: "m5 12 4 4L19 6",
     home: "M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6h-4v6H5a1 1 0 0 1-1-1Z",
     plus: "M12 5v14M5 12h14",
     folder: "M3.5 7.5V6a1.5 1.5 0 0 1 1.5-1.5h5l2 2h7A1.5 1.5 0 0 1 20.5 8v9a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 17Z",
     close: "m6 6 12 12M18 6 6 18",
+    chevron: "m6 9 6 6 6-6",
   };
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -794,6 +810,8 @@ function updateSendState(): void {
 
 function beginSend(): void {
   if (state.sending) return;
+  pendingLanding = null;
+  homeAnswer = null;
   state.sending = true;
   updateSendState();
   renderThread(true);
@@ -822,8 +840,10 @@ function attachStatus(a: Pick<Attachment, "status" | "pages" | "textChars" | "te
 }
 
 function renderAttachRow(): void {
+  // The button is no longer inside the row — it sits in the control row — so it has to check the
+  // feature itself instead of being hidden along with the space it used to occupy.
   els.attachRow.hidden = !state.attachEnabled;
-  els.attachBtn.hidden = !canWriteFiles();
+  els.attachBtn.hidden = !state.attachEnabled || !canWriteFiles();
   const chips: HTMLElement[] = [];
   for (const item of state.pendingFiles) {
     const chip = h("span", `attach-chip ${item.state}`);
@@ -927,16 +947,47 @@ async function addFiles(list: FileList | null): Promise<void> {
   els.attachFile.value = "";
 }
 
-function msgFiles(refs: AttachmentRef[] | null | undefined): HTMLElement | null {
+/** The number the backend gave this file in this conversation, or null when it is not listed. */
+function fileOrder(id: string): number | null {
+  return state.taskFiles?.attachments.find((a) => a.id === id)?.index ?? null;
+}
+
+const fileNumberRequests = new Set<string>();
+
+/**
+ * Ask once per conversation for the file list when a chip is missing its number — a live message can
+ * arrive before this client has read the list. When it lands, the thread is redrawn, so the chip and
+ * the backend agree on the number.
+ */
+function queueFileNumbers(taskId: string | null | undefined): void {
+  if (!taskId || fileNumberRequests.has(taskId)) return;
+  fileNumberRequests.add(taskId);
+  void api<AttachmentsView>(`/v1/tasks/${encodeURIComponent(taskId)}/attachments`)
+    .then((view) => {
+      state.taskFiles = view;
+      renderThread();
+    })
+    .catch(() => undefined)
+    .finally(() => fileNumberRequests.delete(taskId));
+}
+
+function msgFiles(refs: AttachmentRef[] | null | undefined, taskId?: string | null): HTMLElement | null {
   if (!refs?.length) return null;
   const box = h("div", "msg-files");
+  const missing = refs.some((a) => a.index === undefined && fileOrder(a.id) === null);
   for (const a of refs) {
-    const b = h("button", `msg-file ${a.status}`, `${a.name} · ${fmtBytes(a.bytes)}`);
+    const order = a.index ?? fileOrder(a.id);
+    // The number comes from the daemon's own list, so "第 2 份" here is the file the executor was
+    // given as [2]. Without a listing (an old message, a deleted file) the chip simply shows none.
+    const badge = order ? `[${order}] ` : "";
+    const size = a.pages ? t("filePanelPages", { n: a.pages }) : fmtBytes(a.bytes);
+    const b = h("button", `msg-file ${a.status}`, `${badge}${a.name} · ${size}`);
     b.type = "button";
-    b.title = "Download this file";
-    b.onclick = () => void downloadAttachment(a.id, a.name);
+    b.title = t("filePanelOpenPage");
+    b.onclick = () => void openFilePanel({ id: a.id, name: a.name, pages: a.pages ?? null, mime: a.mime, order }, 1, b);
     box.append(b);
   }
+  if (missing) queueFileNumbers(taskId ?? state.selected);
   return box;
 }
 
@@ -959,6 +1010,118 @@ async function downloadAttachment(id: string, name: string): Promise<void> {
     toast((err as Error).message);
   }
 }
+
+// ── one file, one page, read without leaving the conversation ─────────────
+type PanelFile = { id: string; name: string; pages: number | null; mime?: string; order?: number | null };
+interface PanelState {
+  file: PanelFile;
+  /** Bumped per request: a slower earlier response must not overwrite a newer page. */
+  seq: number;
+  page: number;
+  pageCount: number;
+  trigger: HTMLElement | null;
+  scrollY: number;
+}
+let panelState: PanelState | null = null;
+
+const panelEl = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
+
+/** Opens (or retargets) the page reader. It never guesses a file: the chip carries the id. */
+async function openFilePanel(file: PanelFile, page = 1, trigger: HTMLElement | null = null): Promise<void> {
+  const dialog = panelEl<HTMLDialogElement>("file-panel");
+  panelState = { file, seq: 0, page, pageCount: file.pages ?? 0, trigger, scrollY: window.scrollY };
+  const order = file.order ?? fileOrder(file.id);
+  panelEl("file-panel-title").textContent = order ? `[${order}] ${file.name}` : file.name;
+  panelEl("file-panel-meta").textContent = file.pages ? t("filePanelPages", { n: file.pages }) : "";
+  // Said on every open: this is extracted text, not the original layout. With more than one file the
+  // line also says how to name one, because that is where a person is most likely to need it.
+  const manyFiles = (state.taskFiles?.attachments.length ?? 0) > 1;
+  panelEl("file-panel-above").textContent = manyFiles ? `${t("filePanelExtracted")} ${t("filePanelSameFile")}` : t("filePanelExtracted");
+  panelEl("file-page-go").textContent = t("filePanelGo");
+  panelEl("file-page-prev").textContent = t("filePanelPrev");
+  panelEl("file-page-next").textContent = t("filePanelNext");
+  panelEl("file-page-word").textContent = t("filePanelPageWord");
+  panelEl("file-page-download").textContent = t("filePanelDownload");
+  panelEl("file-panel-back").textContent = t("filePanelBack");
+  const num = panelEl<HTMLInputElement>("file-page-num");
+  num.min = "1";
+  num.max = String(file.pages ?? 1);
+  num.value = String(page);
+  // Say at once what cannot be shown, instead of leaving an empty panel while the request flies.
+  const notice = panelEl("file-page-notice");
+  if (file.mime && file.mime !== "application/pdf") notice.textContent = t("filePanelNotPdf");
+  else notice.textContent = "";
+  panelEl("file-page-text").textContent = "";
+  if (!dialog.open) dialog.showModal();
+  await loadFilePage(page);
+}
+
+async function loadFilePage(page: number): Promise<void> {
+  const state0 = panelState;
+  if (!state0) return;
+  const max = state0.pageCount || state0.file.pages || 1;
+  const wanted = Math.min(Math.max(1, Math.round(page)), max);
+  const text = panelEl("file-page-text");
+  const notice = panelEl("file-page-notice");
+  const seq = ++state0.seq;
+  try {
+    const view = await api<{ page: number; pageCount: number; chars: number; shown: number; truncated: boolean; text: string; note: string | null }>(
+      `/v1/attachments/${encodeURIComponent(state0.file.id)}/pages/${wanted}`,
+    );
+    // A page the person already moved past does not get to paint over the newer one.
+    if (seq !== state0.seq) return;
+    state0.page = view.page;
+    state0.pageCount = view.pageCount;
+    panelEl("file-panel-meta").textContent = t("filePanelPages", { n: view.pageCount });
+    panelEl<HTMLInputElement>("file-page-num").max = String(view.pageCount);
+    panelEl<HTMLInputElement>("file-page-num").value = String(view.page);
+    panelEl("file-page-count").textContent = `/ ${view.pageCount}`;
+    text.textContent = view.text || t("filePanelNoText");
+    notice.textContent = view.note ?? (view.chars ? `${view.chars} 字符` : "");
+    if (/not a PDF/i.test(view.note ?? "")) notice.textContent = t("filePanelNotPdf");
+    panelEl<HTMLButtonElement>("file-page-prev").disabled = view.page <= 1;
+    panelEl<HTMLButtonElement>("file-page-next").disabled = view.page >= view.pageCount;
+  } catch (err) {
+    const message = (err as Error).message;
+    panelEl("file-page-count").textContent = "";
+    text.textContent = "";
+    // A missing file or a page that does not exist is stated, never replaced by a neighbouring page.
+    notice.textContent = /no such file|removed/i.test(message) ? t("filePanelGone") : message;
+    panelEl<HTMLButtonElement>("file-page-prev").disabled = true;
+    panelEl<HTMLButtonElement>("file-page-next").disabled = true;
+  }
+}
+
+function closeFilePanel(): void {
+  const dialog = panelEl<HTMLDialogElement>("file-panel");
+  const saved = panelState;
+  if (dialog.open) dialog.close();
+  if (saved) {
+    window.scrollTo({ top: saved.scrollY });
+    saved.trigger?.focus?.();
+  }
+}
+
+panelEl<HTMLButtonElement>("file-panel-close").onclick = () => closeFilePanel();
+panelEl<HTMLButtonElement>("file-panel-back").onclick = () => closeFilePanel();
+panelEl<HTMLButtonElement>("file-page-go").onclick = () => void loadFilePage(Number(panelEl<HTMLInputElement>("file-page-num").value));
+panelEl<HTMLButtonElement>("file-page-prev").onclick = () => void loadFilePage((panelState?.page ?? 1) - 1);
+panelEl<HTMLButtonElement>("file-page-next").onclick = () => void loadFilePage((panelState?.page ?? 1) + 1);
+panelEl<HTMLInputElement>("file-page-num").onchange = (event) => void loadFilePage(Number((event.target as HTMLInputElement).value));
+// Enter in the page box means "go to this page", not "submit nothing".
+panelEl<HTMLInputElement>("file-page-num").onkeydown = (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  void loadFilePage(Number((event.target as HTMLInputElement).value));
+};
+panelEl<HTMLButtonElement>("file-page-download").onclick = () => {
+  if (panelState) void downloadAttachment(panelState.file.id, panelState.file.name);
+};
+panelEl<HTMLDialogElement>("file-panel").addEventListener("close", () => {
+  if (!panelState) return;
+  window.scrollTo({ top: panelState.scrollY });
+  panelState.trigger?.focus?.();
+});
 
 async function removeAttachmentFromStore(id: string, name: string, confirmFirst = true): Promise<void> {
   if (!canWriteFiles()) return toast("A notify device cannot delete files.");
@@ -986,7 +1149,13 @@ async function refreshTaskFiles(taskId: string | null): Promise<void> {
     return;
   }
   const view = await api<AttachmentsView>(`/v1/tasks/${encodeURIComponent(taskId)}/attachments`).catch(() => null);
-  if (state.selected === taskId) state.taskFiles = view;
+  if (state.selected !== taskId) return;
+  const key = (v: AttachmentsView | null) => v?.attachments.map((a) => a.id + ":" + (a.index ?? "")).join(",") ?? "";
+  const before = key(state.taskFiles);
+  state.taskFiles = view;
+  // The numbers on the message chips come from this list, so a chip rendered before it arrived is
+  // redrawn once it does — otherwise the same file would look numbered on one pass and not the next.
+  if (before !== key(view) && state.tab !== "board") renderThread();
 }
 
 /** Only the newest list/search response may win; SSE refreshes and typing can overlap. */
@@ -1062,7 +1231,7 @@ function renderFiles(): void {
   els.filesList.replaceChildren(...rows);
 }
 
-els.attachBtn.onclick = () => els.attachFile.click();
+// The paperclip opens the attachment menu (ui/shell.ts), and a row of that menu opens the picker.
 els.attachFile.onchange = () => void addFiles(els.attachFile.files);
 
 // ── voice input ──────────────────────────────────────────────────────────
@@ -1288,18 +1457,7 @@ els.filesQ.onkeydown = (e) => {
   }
 };
 els.filesClose.onclick = () => els.files.close();
-els.usageBtn.onclick = async () => {
-  if (!els.usage.open) els.usage.showModal();
-  els.usageBody.replaceChildren(h("p", "hint", "Loading…"));
-  els.usageMsg.textContent = "";
-  try {
-    renderUsageDialog(await api<UsageView>("/v1/usage"));
-  } catch (err) {
-    els.usageBody.replaceChildren();
-    els.usageMsg.textContent = (err as Error).message;
-  }
-};
-els.usageClose.onclick = () => els.usage.close();
+els.usageBtn.onclick = () => void usageUi.open();
 function toast(text: string): void {
   const li = h("li", "host status");
   li.append(h("span", "error", displayReferences(text)));
@@ -1567,7 +1725,7 @@ function renderOutbox(): void {
       return li;
     }),
   );
-  if (state.sending && els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 400) {
+  if (state.sending && nearLatest()) {
     els.thread.scrollTop = els.thread.scrollHeight;
   }
 }
@@ -1749,7 +1907,10 @@ async function retryOutboxItem(id: string, canNavigate: () => boolean = () => tr
       });
 
       try {
-        const result = await sendWithId<{ task?: Task; note?: Note; row?: unknown }>(active.payload, active.id, outboxTimeout(), credential);
+        // The clock starts when this delivery starts, not when the message was composed: a retry that
+        // waited in the outbox did not make the person wait twice.
+        const sentAt = performance.now();
+        const result = await sendWithId<{ task?: Task; note?: Note; row?: unknown; answer?: ThreadRow; traceId?: string }>(active.payload, active.id, outboxTimeout(), credential);
         if (!validThreadRow(result?.row)) {
           // A 2xx with a body we cannot read does not prove what the daemon did. Keep the saved
           // request and its id so a later Retry resolves the same idempotency id.
@@ -1785,7 +1946,8 @@ async function retryOutboxItem(id: string, canNavigate: () => boolean = () => tr
             updatedAt: Date.now(),
           });
         }
-        rememberAccepted({ task: result?.task, note: result?.note, row: result?.row });
+        rememberAccepted({ task: result?.task, note: result?.note, row: result?.row, answer: result.answer });
+        noteSentTrace(result, sentAt);
         if (canNavigate()) landed(convOf(result.row));
         return true;
       } catch (err) {
@@ -1926,6 +2088,8 @@ function renderRelated(): void {
 }
 
 function openConversation(id: string | null, opts: { flash?: boolean; keepDetail?: boolean; fresh?: boolean; carryDraft?: boolean; historyLoaded?: boolean } = {}): void {
+  homeAnswer = null;
+  pendingLanding = null;
   const priorDraftKey = activeDraftKey;
   if (draftOpened) saveDraftNow();
   // The window note belongs to the conversation that was opened from a search hit.
@@ -1980,7 +2144,7 @@ function openConversation(id: string | null, opts: { flash?: boolean; keepDetail
   if (id && !opts.historyLoaded) void loadLatestConversation(id);
   updateComposer();
   if (draftReady) restoreDraft(activeDraftKey);
-  els.input.focus();
+  if (!id || !matchMedia("(pointer: coarse)").matches) els.input.focus();
   draftOpened = draftReady;
 }
 
@@ -1995,9 +2159,17 @@ function flashEntry(id: string): void {
 }
 
 /** Where a message landed: Home stays put and points at the entry; elsewhere the conversation opens. */
+// Follow only the send that originated here. A late triage event must never steal a new draft.
+let pendingLanding: string | null = null;
 function landed(conv: string | null): void {
   if (atHome()) {
-    if (conv) flashEntry(conv);
+    const original = conv ? state.tasks.get(conv) : null;
+    const task = original?.meta.mergedInto ? state.tasks.get(original.meta.mergedInto) : original;
+    if (task && visible(task) && !els.input.value.trim() && !state.pendingFiles.length && !state.quote) openConversation(task.id);
+    else if (conv) {
+      pendingLanding = !task || !visible(task) ? conv : null;
+      flashEntry(conv);
+    }
   } else if (conv !== state.view) openConversation(conv, { flash: true });
 }
 
@@ -2060,6 +2232,52 @@ function renderEditionUi(): void {
 
 // ── sidebar ──────────────────────────────────────────────────────────────
 
+function updateRunning(tasks: Task[]): void {
+  const button = $("running-btn");
+  const panel = $("running-list");
+  const running = tasks.filter((task) => !task.parentId && ["working", "verifying", "queued", "waiting_child"].includes(task.status));
+  button.hidden = !running.length;
+  button.textContent = String(running.length);
+  button.title = t("homeActive");
+  button.setAttribute("aria-label", button.title + " · " + running.length);
+  if (!running.length) setRunning(false);
+  if (panel.hidden) return;
+  const focus = panel.querySelector<HTMLElement>(":focus")?.dataset.task;
+  panel.replaceChildren(homeSection(t("homeActive"), running.length, running.map((task) => {
+    const row = homeTaskRow(task, "active");
+    // The overlay is where a person checks "what is it doing now" without leaving the message they are
+    // reading, so each row carries the same phase and clock as the progress card, not only a title.
+    const main = row.querySelector(".home-task-main");
+    if (main) {
+      const meta = h("span", "run-meta");
+      meta.append(h("span", "run-phase", PHASE[task.status] ? t(PHASE[task.status]!) : statusLabel(task.status)));
+      meta.append(h("span", "run-clock", dur(Date.now() - task.createdAt)));
+      const parts = [...state.tasks.values()].filter((child) => child.parentId === task.id && !FINAL.includes(child.status));
+      if (parts.length) meta.append(h("span", "run-parts", t("progressParts", { n: parts.length })));
+      main.append(meta);
+    }
+    row.onclick = () => { setRunning(false); openConversation(task.id); };
+    return row;
+  }), ""));
+  if (focus) Array.from(panel.querySelectorAll("button")).find((item) => item.dataset.task === focus)?.focus({ preventScroll: true });
+}
+function setRunning(open: boolean): void {
+  $("running-list").hidden = !open;
+  $("running-btn").setAttribute("aria-expanded", String(open));
+  if (open) updateRunning([...state.tasks.values()].filter(visible));
+  else $("running-list").replaceChildren();
+}
+$("running-btn").onclick = () => setRunning(!!$("running-list").hidden);
+document.addEventListener("pointerdown", (event) => {
+  if (!$("running-list").hidden && !(event.target as Element).closest("#running-list, #running-btn")) setRunning(false);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !$("running-list").hidden) {
+    setRunning(false);
+    $("running-btn").focus();
+  }
+});
+
 function renderList(): void {
   renderEditionUi();
   syncTabs();
@@ -2079,6 +2297,9 @@ function renderList(): void {
   els.navList.replaceChildren(home, fresh);
 
   const all = [...state.tasks.values()].filter(visible);
+  updateRunning(all);
+  $("drawer-settings").textContent = t("settings");
+  $("drawer-decisions").textContent = t("decisions");
   const relatedOrder = new Map(state.related.map((item, index) => [item.id, index]));
   const shown = all.filter(
     (t) =>
@@ -2115,7 +2336,7 @@ function renderList(): void {
     if (conv && edition === "work" && !activeDir && isWorkTask(task)) {
       sub.append(h("span", "badge proj-dir", projectLabel(task.cwd)));
     }
-    if (task.route && (dev || task.role !== "triage")) sub.append(h("span", `badge r-${task.route}`, routeLabel(task.route)));
+    if (task.route && (dev || (task.status !== "done" && task.role !== "triage"))) sub.append(h("span", `badge r-${task.route}`, routeLabel(task.route)));
     if (dev || task.status !== "done") sub.append(h("span", "", statusLabel(task.status)));
     if (dev && task.harness) sub.append(h("span", "", task.harness));
     if (dev && task.shape !== "single") sub.append(h("span", "", task.shape));
@@ -2129,14 +2350,22 @@ function renderList(): void {
   };
   let lastBucket: string | null = null;
   for (const task of roots) {
-    const bucket = relatedOrder.has(task.id) ? "related" : "recent";
+    const bucket = relatedOrder.has(task.id) ? "related" : timeBucketKey(lastTouched(task.id));
     if (bucket !== "related" && bucket !== lastBucket) {
-      items.push(h("li", "list-group", t("recentConversations")));
+      items.push(h("li", "list-group", t(bucket)));
       lastBucket = bucket;
     }
     add(task, 0);
   }
   if (!items.length) items.push(h("li", "sub empty", state.filter === "active" ? t("nothingRunning") : edition === "work" ? t("workNoConvs") : t("noConvs")));
+  for (const item of [home, fresh, ...items]) {
+    if (!item.onclick) continue;
+    item.tabIndex = 0;
+    item.setAttribute("role", "button");
+    item.onkeydown = (event) => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); item.click(); }
+    };
+  }
   els.list.replaceChildren(...items);
 }
 
@@ -2199,6 +2428,14 @@ function renderHead(): void {
     els.headSub.textContent = state.fresh ? t("freshPlaceholder").split("  ")[0]! : t("homeTarget");
   }
   els.headDetails.hidden = !task;
+  document.body.classList.toggle("in-chat", !!task);
+  const mobileTitle = $("mobile-title");
+  mobileTitle.hidden = !task;
+  mobileTitle.textContent = els.headTitle.textContent;
+  mobileTitle.title = t("details");
+  mobileTitle.setAttribute("aria-label", els.headTitle.textContent + " · " + t("details"));
+  $("mobile-new").setAttribute("aria-label", t("newConv"));
+  $("jump-latest").setAttribute("aria-label", t("jumpLatest"));
 }
 
 // ── thread ───────────────────────────────────────────────────────────────
@@ -2304,21 +2541,27 @@ function selectionIn(node: HTMLElement): string {
 
 function quoteAction(row: ThreadRow, li: HTMLElement, copySource?: string): HTMLElement {
   const bar = h("div", "m-actions");
-  const cp = h("button", "small ghost", t("copy")) as HTMLButtonElement;
+  const cp = h("button", "small ghost") as HTMLButtonElement;
   cp.type = "button";
+  const markCopy = (done: boolean) => {
+    cp.title = done ? t("copied") : t("copy");
+    cp.setAttribute("aria-label", cp.title);
+    cp.replaceChildren(uiIcon(done ? "check" : "copy"));
+  };
+  markCopy(false);
   cp.onmousedown = (e) => e.preventDefault();
   cp.onclick = async (e) => {
     e.stopPropagation();
     const ok = await copyToClipboard(copySource ?? plain(row));
     if (!ok) return;
-    cp.textContent = t("copied");
-    setTimeout(() => {
-      cp.textContent = t("copy");
-    }, 1500);
+    markCopy(true);
+    setTimeout(() => markCopy(false), 1500);
   };
   const b = h("button", "small ghost", t("quote")) as HTMLButtonElement;
   b.type = "button";
-  b.title = "Quote this message. Select part of it first to quote only that part.";
+  b.title = getLang() === "zh" ? "引用消息，选中文字可只引用选中部分" : "Quote this message or the selected text";
+  b.setAttribute("aria-label", t("quote"));
+  b.replaceChildren(uiIcon("quote"));
   b.onmousedown = (e) => e.preventDefault();
   b.onclick = (e) => {
     e.stopPropagation();
@@ -2330,11 +2573,160 @@ function quoteAction(row: ThreadRow, li: HTMLElement, copySource?: string): HTML
   return bar;
 }
 
-/** The line under a message: its time and, on hover, copy and quote. */
-function messageMeta(row: ThreadRow, bar: HTMLElement): HTMLElement {
+/**
+ * The line under a message: its time, the button that changes what the message shows, and the two that
+ * copy and quote it.
+ *
+ * The expand control sits outside the hover-revealed group on purpose: it changes what the person is
+ * reading, so it cannot be something they have to go looking for. Copy and quote stay quiet until
+ * hover — a permanent row of buttons reads louder than the message above it — and stay visible but
+ * faded on a touch screen, which has no hover to reveal them.
+ */
+function messageMeta(row: ThreadRow, bar: HTMLElement, more: HTMLElement | null = null): HTMLElement {
   const meta = h("div", "m-meta");
-  meta.append(h("span", "ts", clock(row.ts)), bar);
+  meta.append(h("span", "ts", clock(row.ts)));
+  if (more) meta.append(more);
+  meta.append(bar);
   return meta;
+}
+
+// A task can have several reports. Only expand the matching truncated one.
+function reportText(shown: string, full: string | null): string {
+  return full && shown.endsWith("…") && full.startsWith(shown.slice(0, -1)) ? full : shown;
+}
+
+/**
+ * Which long answers the person has opened, by row or task.
+ *
+ * Kept outside the DOM because a row is rebuilt whenever its text changes: with the state in the row, a
+ * message expanded while an answer streamed in collapsed itself again on the next event — the "it jumps
+ * and loses my place" complaint this replaces. The board's answer uses the same object, keyed by task.
+ */
+const longOpen = new ExpandedRows();
+
+/**
+ * The abstract of an answer: the conclusion it claims, then each part's leading sentence.
+ *
+ * Everything here is a slice of the answer itself. Nothing summarises it in its own words, and the count
+ * is printed so a reader knows how much the abstract is standing in for.
+ */
+function glanceNode(d: Digest): HTMLElement {
+  const box = h("div", "glance");
+  if (d.conclusion) {
+    const c = h("div", "gl-conc");
+    c.append(h("span", "gl-label", t("conclusion")), inline(d.conclusion, onTask));
+    box.append(c);
+  }
+  if (d.parts.length) {
+    // A glimpse, not a table of contents. A phone holds about half of what a desktop window does, so the
+    // same twelve-part answer lists four parts here and six there; "the rest" is the honest answer for
+    // the remainder, and the button below opens every one of them.
+    const shown = window.innerWidth < 700 ? 4 : 6;
+    const ol = h("ol", "gl-parts");
+    for (const p of d.parts.slice(0, shown)) {
+      const li = h("li", "gl-part");
+      const text = h("span", "gl-part-text");
+      if (p.title) text.append(h("b", "gl-part-title", p.title));
+      if (p.lead) text.append(inline(p.lead, onTask));
+      li.append(text);
+      ol.append(li);
+    }
+    if (d.parts.length > shown) ol.append(h("li", "gl-more", t("moreParts", { n: d.parts.length - shown })));
+    box.append(ol);
+  }
+  box.append(h("div", "gl-count", d.parts.length === 1 ? t("partSingle") : t("partsCount", { n: d.parts.length })));
+  return box;
+}
+
+/**
+ * The opening of a message with no structure to summarise.
+ *
+ * The label is not decoration: an opening paragraph shown without one reads as the whole answer, and the
+ * difference between "this is a preview" and "this is the point" is the difference between a reader
+ * trusting the screen and being misled by it.
+ */
+function previewNode(view: LongView): HTMLElement {
+  const box = h("div", "lw-preview");
+  const note = h("p", "lw-note");
+  note.append(h("span", "lw-note-tag", t("previewTag")));
+  note.append(document.createTextNode(" · " + t("previewNote", { n: view.chars.toLocaleString(getLang() === "zh" ? "zh-CN" : "en-US") })));
+  // The ellipsis is rendered, never part of the text: the preview has to stay a prefix of the message, or
+  // "expand" would be showing something the answer never said.
+  box.append(note, markdown(view.preview + "\n\n…", onTask));
+  return box;
+}
+
+/**
+ * Renders an answer into [mount], collapsed when it is long, and returns the button that opens it.
+ *
+ * Only the mount is replaced. The time, the copy and quote controls and — for a recalled answer — the
+ * sources that locate the original message live outside it, so opening the full text cannot take them
+ * away, and the control the person pressed stays where they left it.
+ *
+ * The message's own top is the reading anchor. Expanding reveals the full text from its first line;
+ * collapsing leaves the reader looking at the same sentence. Both are measured and corrected, because the
+ * browser's scroll anchoring otherwise keeps whichever node it picked, which is how expanding a message
+ * could scroll the conversation instead of growing it.
+ */
+function longAnswer(mount: HTMLElement, whole: string, options: { key: string; scroller: HTMLElement }): HTMLButtonElement | null {
+  const view = longView(whole, window.innerWidth, getLang());
+  if (view.kind === "full") {
+    mount.replaceChildren(markdown(whole, onTask));
+    return null;
+  }
+  const bodyId = "long-" + options.key.replace(/[^a-zA-Z0-9_-]+/g, "-");
+  mount.id = bodyId;
+  const closed = view.kind === "glance" ? glanceNode(view.digest!) : previewNode(view);
+  const open = longOpen.has(options.key);
+  mount.replaceChildren(open ? markdown(whole, onTask) : closed);
+  const toggle = h("button", "small ghost r-more") as HTMLButtonElement;
+  toggle.type = "button";
+  toggle.setAttribute("aria-controls", bodyId);
+  const label = (expanded: boolean) => (expanded ? (view.kind === "glance" ? t("showSummary") : t("showLess")) : t("showFull"));
+  const paint = (expanded: boolean) => {
+    toggle.setAttribute("aria-expanded", String(expanded));
+    toggle.replaceChildren(uiIcon("chevron", "r-more-chev"), document.createTextNode(label(expanded)));
+  };
+  paint(open);
+  toggle.onclick = () => {
+    const expanded = !longOpen.has(options.key);
+    longOpen.set(options.key, expanded);
+    const anchor = mount.getBoundingClientRect().top;
+    mount.replaceChildren(expanded ? markdown(whole, onTask) : closed);
+    const moved = mount.getBoundingClientRect().top - anchor;
+    if (moved) options.scroller.scrollTop += moved;
+    paint(expanded);
+  };
+  return toggle;
+}
+
+/**
+ * Where a recalled answer's sources are, as buttons that jump to the message they name.
+ *
+ * Outside the mount on purpose: the abstract is allowed to be short, but an answer that cannot be
+ * checked is not an answer, so the way back to the original stays on screen whether the message is
+ * collapsed or open.
+ */
+function sourcesRow(sourceLine: string, row: ThreadRow): HTMLElement | null {
+  const box = h("div", "lw-src");
+  const links = h("div", "lw-src-list");
+  for (const match of sourceLine.matchAll(/(?:消息|message) #(\d+)/gi)) {
+    const id = Number(match[1]);
+    const link = h("button", "lw-src-chip") as HTMLButtonElement;
+    link.type = "button";
+    link.title = (getLang() === "zh" ? "查看消息" : "View message") + " #" + id;
+    link.setAttribute("aria-label", link.title);
+    link.append(h("span", "lw-src-n", "#" + id));
+    link.onclick = () => {
+      const source = state.rows.get(id);
+      if (source && convOf(source) === convOf(row)) jumpTo(id, row.taskId);
+      else if (!source) void loadContextAt(id, convOf(row)).catch(() => toast(t("settingsRequestFailed")));
+    };
+    links.append(link);
+  }
+  if (!links.childElementCount) return null;
+  box.append(h("span", "lw-src-label", t("sourcesLabel")), links);
+  return box;
 }
 
 const REPORT_HEADER = /^(?:Done|Idea|Blocked|Failed|Self-review): #t[0-9a-f]{10}\b/;
@@ -2342,6 +2734,18 @@ const REPORT_HEADER = /^(?:Done|Idea|Blocked|Failed|Self-review): #t[0-9a-f]{10}
 /** A row's text as the person reads it: a report without its "Done: #id title" line. */
 function plain(row: ThreadRow): string {
   return row.kind === "report" && REPORT_HEADER.test(row.text) ? row.text.slice(row.text.indexOf("\n") + 1) : row.text;
+}
+
+/**
+ * A person's own message.
+ *
+ * Not markdown: their asterisks and brackets are theirs. Only a URL is recognised, because a share
+ * link printed whole is eight lines of query string that bury the sentence above it.
+ */
+function pText(text: string): HTMLElement {
+  const div = h("div", "p-text");
+  div.append(linkifyText(text));
+  return div;
 }
 
 function quoteBlock(q: Quote): HTMLElement {
@@ -2361,7 +2765,7 @@ function jumpTo(rowId: number, taskId: string | null): void {
   if (row ? !shows(row) : conv !== state.view) openConversation(conv);
   const node = els.thread.querySelector<HTMLElement>(`[data-row="${rowId}"]`);
   if (!node) return;
-  node.scrollIntoView({ block: "center", behavior: "smooth" });
+  node.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
   node.classList.add("hl");
   setTimeout(() => node.classList.remove("hl"), 1500);
 }
@@ -2595,7 +2999,7 @@ function frameText(row: ThreadRow): string | null {
 
 function frameChip(row: ThreadRow): HTMLElement | null {
   const f = row.frame;
-  if (!f || f.reason === "chosen") return null;
+  if (!f || f.reason === "chosen" || row.pointer?.startsWith("topic:")) return null;
   const alt = f.alt && state.tasks.get(f.alt);
   const text = frameText(row);
   if (!text) return null;
@@ -2719,8 +3123,8 @@ function threadNode(row: ThreadRow): HTMLElement | null {
     // must measure the selection against that bubble, not the detached original <li>.
     const holder = chip ? h("div", "person") : li;
     if (row.quote) holder.append(quoteBlock(row.quote));
-    holder.append(h("div", "p-text", row.text));
-    const files = msgFiles(row.attachments);
+    holder.append(pText(row.text));
+    const files = msgFiles(row.attachments, row.taskId);
     if (files) holder.append(files);
     holder.append(messageMeta(row, quoteAction(row, holder)));
     if (!chip) return li;
@@ -2737,22 +3141,22 @@ function threadNode(row: ThreadRow): HTMLElement | null {
   if (!headedReport) {
     const body = h("div", "h-text");
     const shown = hostRowText(row);
-    body.append(markdown(shown, onTask));
     const full = row.kind === "report" && row.taskId ? state.tasks.get(row.taskId)?.result : null;
     const fullText = full ? full.replace(/<verdict>[\s\S]*?<\/verdict>/g, "").trim() : "";
-    const bar = quoteAction(row, li, fullText || hostRowText(row));
-    if (fullText && fullText.length > row.text.replace(/…$/, "").length + 20) {
-      const toggle = h("button", "small ghost r-more", t("showFull"));
-      let open = false;
-      toggle.onclick = () => {
-        open = !open;
-        body.replaceChildren(markdown(open ? fullText : row.text, onTask));
-        toggle.textContent = open ? t("showLess") : t("showFull");
-        if (!open) li.scrollIntoView({ block: "nearest" });
-      };
-      bar.prepend(toggle);
-    }
-    li.append(body, messageMeta(row, bar));
+    const bar = quoteAction(row, li, reportText(shown, fullText));
+    const recalled = row.pointer?.startsWith("topic:") && row.taskId && row.pointer !== "topic:clarify";
+    const sourceLine = recalled ? shown.match(/^(?:依据：|Sources: )((?:(?:消息|message) #\d+(?:、|, )?)+)$/mi) : null;
+    const reading = sourceLine ? shown.replace(sourceLine[0], "").trim() : shown;
+    // The text lives in its own element because expanding replaces it; the sources below sit outside it and
+    // are therefore still there when the full answer is open.
+    const mount = h("div", "h-body");
+    body.append(mount);
+    const more = longAnswer(mount, reportText(reading, fullText || null), { key: "row:" + row.id, scroller: els.thread });
+    const sources = sourceLine ? sourcesRow(sourceLine[0], row) : null;
+    if (sources) body.append(sources);
+    li.append(body, messageMeta(row, bar, more));
+    const offer = keywordOffer(row, { h, api });
+    if (offer) li.append(offer);
     return li;
   }
   const nl = row.text.indexOf("\n");
@@ -2762,51 +3166,16 @@ function threadNode(row: ThreadRow): HTMLElement | null {
   head.append(inside ? h("span", "r-state", first.split(":")[0]!) : linked(first));
   const body = h("div", "r-body");
   const summary = nl < 0 ? "" : row.text.slice(nl + 1);
-  body.append(markdown(summary, onTask));
-  li.append(head, body);
   const full = row.taskId ? state.tasks.get(row.taskId)?.result : null;
   const fullText = full ? full.replace(/<verdict>[\s\S]*?<\/verdict>/g, "").trim() : "";
-  const bar = quoteAction(row, li, fullText || summary);
-  const glance = fullText ? digestNode(fullText) : null;
-  if (glance) body.replaceChildren(glance);
-  if (fullText && (glance || fullText.length > summary.replace(/…$/, "").length + 20)) {
-    const toggle = h("button", "small ghost r-more", t("showFull"));
-    let open = false;
-    toggle.onclick = () => {
-      open = !open;
-      body.replaceChildren(open ? markdown(fullText, onTask) : (glance ?? markdown(summary, onTask)));
-      toggle.textContent = open ? (glance ? t("showSummary") : t("showLess")) : t("showFull");
-      if (!open) li.scrollIntoView({ block: "nearest" });
-    };
-    bar.prepend(toggle);
-  }
-  li.append(messageMeta(row, bar));
+  const bar = quoteAction(row, li, reportText(summary, fullText));
+  const mount = h("div", "r-body-text");
+  body.append(mount);
+  const more = longAnswer(mount, reportText(summary, fullText || null), { key: "row:" + row.id, scroller: els.thread });
+  li.append(head, body, messageMeta(row, bar, more));
+  const offer = keywordOffer(row, { h, api });
+  if (offer) li.append(offer);
   return li;
-}
-
-/** A long answer at a glance: the conclusion, how many parts, and each part's leading sentence. Null for short answers. */
-function digestNode(full: string): HTMLElement | null {
-  const d = digest(full);
-  if (d.short || (!d.conclusion && d.parts.length < 2)) return null;
-  const box = h("div", "digest");
-  if (d.conclusion) {
-    const c = h("div", "dg-conc");
-    c.append(h("span", "dg-label", t("conclusion")), inline(d.conclusion, onTask));
-    box.append(c);
-  }
-  if (d.parts.length) {
-    box.append(h("div", "dg-count", d.parts.length === 1 ? t("partSingle") : t("partsCount", { n: d.parts.length })));
-    const ol = h("ol", "dg-parts");
-    for (const p of d.parts.slice(0, 6)) {
-      const li = h("li");
-      if (p.title) li.append(h("b", "", p.title), document.createTextNode(p.lead ? " — " : ""));
-      if (p.lead) li.append(inline(p.lead, onTask));
-      ol.append(li);
-    }
-    if (d.parts.length > 6) ol.append(h("li", "dg-more", t("moreParts", { n: d.parts.length - 6 })));
-    box.append(ol);
-  }
-  return box;
 }
 
 /** Where the progress card goes: after the newest message that started a turn. */
@@ -2869,7 +3238,7 @@ function renderedThreadEntries(rows: ThreadRow[], taskView: Task | null, pending
   let lastTagEntry: string | null = null;
   if (taskView && !rows.some((row) => row.author === "person")) {
     const li = h("li", "person");
-    li.append(h("div", "p-text", taskView.goal));
+    li.append(pText(taskView.goal));
     entries.push({ node: li, row: { id: -1 } as ThreadRow });
   }
   for (const row of rows) {
@@ -2910,8 +3279,15 @@ function threadEntryNode(entry: ThreadRenderEntry): HTMLElement {
   return entry.node;
 }
 
+/**
+ * Whether two versions of a row would render the same.
+ *
+ * The keyword offer counts: it is created a moment after the answer it rides on, and answered later
+ * still, and both are published as the same row id. Leaving it out here makes the picker invisible to
+ * a page that is already open — the diff says "nothing changed", so the node is never rebuilt.
+ */
 function sameRow(a: ThreadRow, b: ThreadRow): boolean {
-  return a.text === b.text && a.ts === b.ts && a.author === b.author && a.kind === b.kind && a.delivery === b.delivery && a.taskId === b.taskId && a.cardId === b.cardId && a.pointer === b.pointer && JSON.stringify(a.quote) === JSON.stringify(b.quote) && JSON.stringify(a.frame) === JSON.stringify(b.frame) && JSON.stringify(a.attachments) === JSON.stringify(b.attachments);
+  return a.text === b.text && a.ts === b.ts && a.author === b.author && a.kind === b.kind && a.delivery === b.delivery && a.taskId === b.taskId && a.cardId === b.cardId && a.pointer === b.pointer && JSON.stringify(a.quote) === JSON.stringify(b.quote) && JSON.stringify(a.frame) === JSON.stringify(b.frame) && JSON.stringify(a.attachments) === JSON.stringify(b.attachments) && JSON.stringify(a.keywords ?? null) === JSON.stringify(b.keywords ?? null);
 }
 
 function sameEntry(a: ThreadRenderEntry, b: ThreadRenderEntry): boolean {
@@ -3246,62 +3622,75 @@ function homeSection(title: string, count: number | null, rows: HTMLElement[], e
   return section;
 }
 
+let homeAnswer: ThreadRow | null = null;
 function homeDashboardNode(): HTMLElement {
   const page = h("li", "host home-dashboard");
   const inner = h("div", "home-canvas");
   const intro = h("header", "home-intro");
-  intro.append(
-    h("div", "home-kicker", t("homeKicker")),
-    h("h2", "welcome-title", t("welcomeTitle")),
-    h("p", "welcome-sub", isWorkEdition() ? t("workWelcomeSub") : t("welcomeSubSimple")),
-  );
+  intro.append(h("h2", "welcome-title", isWorkEdition() ? t("workWelcomeTitle") : t("welcomeTitle")));
   const tasks = [...state.tasks.values()]
     .filter((task) => visible(task) && (!task.parentId || !state.tasks.has(task.parentId)) && taskMatchesEdition(task, getEdition(), getActiveProject()))
     .sort((a, b) => lastTouched(b.id) - lastTouched(a.id));
-  const active = tasks.filter((task) => !FINAL.includes(task.status));
-  const attention = active.filter((task) => ["waiting_input", "waiting_approval", "needs_route", "blocked"].includes(task.status));
-  const recent = tasks.filter((task) => FINAL.includes(task.status)).slice(0, 5);
+  const attention = tasks.filter((task) => ["waiting_input", "waiting_approval", "needs_route", "blocked"].includes(task.status));
+  const active = tasks.filter((task) => !FINAL.includes(task.status) && !["waiting_input", "waiting_approval", "needs_route"].includes(task.status));
+  const recent = tasks.find((task) => task.status === "done");
   inner.append(intro);
-  // Two columns on a wide screen: what needs the person and what is running stay in view beside
-  // the recent conversations, instead of stacking in a narrow strip above a mostly empty canvas.
   const main = h("div", "home-main");
-  const side = h("div", "home-side");
   const locating = [...state.cards.values()].filter((card) => card.status === "open" && card.data?.triageLocate === "1");
-  const pendingLocate = [...state.tasks.values()].some((task) => task.role === "triage" && task.meta.triageLocating === "1");
+  const pendingLocate = [...state.tasks.values()].some((task) => task.role === "triage" && task.meta.triageDone !== "1" && task.meta.triageAllowFrame === "1" && ["queued", "working"].includes(task.status));
+  if (homeAnswer) main.append(h("p", "home-reply", homeAnswer.text));
   if (locating.length) {
     const panel = h("section", "home-locating");
     panel.append(h("h3", "", getLang() === "zh" ? "正在定位会话" : "Locating the conversation"), h("p", "hint", getLang() === "zh" ? "消息还没有归入新会话。请选择续接原会话，或另开会话并引用旧资料。" : "Your message has not started a new conversation yet. Choose an earlier conversation or start a new one that cites the old material."));
     panel.append(...locating.map(cardNode));
     main.append(panel);
-  } else if (pendingLocate || [...state.tasks.values()].some((task) => task.role === "triage" && task.meta.triageDone !== "1" && task.meta.triageAllowFrame === "1" && !FINAL.includes(task.status))) {
-    const panel = h("section", "home-locating");
-    panel.append(h("h3", "", getLang() === "zh" ? "正在定位会话…" : "Locating the conversation…"), h("p", "hint", getLang() === "zh" ? "VicBot 正在核对旧会话的目标、讨论对象和待续步骤；确认前不会另建会话。" : "VicBot is checking earlier goals, current topics and pending steps. It will not create a new conversation before deciding."));
-    main.append(panel);
+  } else if (pendingLocate) {
+    const status = h("div", "home-searching", getLang() === "zh" ? "正在查找相关对话" : "Finding the conversation");
+    status.setAttribute("role", "status");
+    status.append(workDots());
+    main.append(status);
   }
-  // What needs the person is the side column; the work in flight is the main column, so a busy
-  // day reads left to right instead of leaving half the canvas empty.
-  if (attention.length) side.append(homeSection(t("homeNeedsYou"), attention.length, attention.map((task) => homeTaskRow(task, "attention")), t("homeNoAttention")));
-  if (active.length) main.append(homeSection(t("homeActive"), Math.min(active.length, 4), active.slice(0, 4).map((task) => homeTaskRow(task, "active")), t("homeNoActive")));
-  if (recent.length || !active.length) main.append(homeSection(t("recentConversations"), null, recent.map((task) => homeTaskRow(task, "recent")), t("noConvs")));
+  if (!homeAnswer && !locating.length && !pendingLocate) {
+    const resume = attention[0] ?? active[0] ?? recent;
+    if (resume) {
+      const kind = attention.length ? "attention" : active.length ? "active" : "recent";
+      const heading = kind === "attention" ? t("homeNeedsYou") : kind === "active" ? t("homeActive") : t("homeContinue");
+      main.append(homeSection(heading, null, [homeTaskRow(resume, kind)], ""));
+    }
+  }
+  inner.classList.add("single");
   inner.append(main);
-  if (side.childElementCount) inner.append(side);
-  else inner.classList.add("single");
   page.append(inner);
   return page;
 }
 
-/** Hide redundant `Started #t...` status chatter once that task has finished and delivered its report. */
+/** The live activity already shows the status of an accepted task. */
 function isRedundantStartedRow(row: ThreadRow): boolean {
   if (row.author !== "host" || row.kind !== "status" || !/^Started #t[0-9a-f]{10}\b/.test(row.text)) return false;
-  if (isDevMode()) return false;
-  const task = row.taskId ? state.tasks.get(row.taskId) : null;
-  return Boolean(task && FINAL.includes(task.status));
+  return !isDevMode() && !!row.taskId && state.tasks.has(row.taskId);
 }
+
+function nearLatest(): boolean {
+  return els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight <= 64;
+}
+
+const latestButton = $("jump-latest");
+function syncLatestButton(): void {
+  latestButton.hidden = !state.view || nearLatest();
+}
+latestButton.onclick = () => {
+  els.thread.scrollTo({ top: els.thread.scrollHeight, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
+};
+els.thread.addEventListener("scroll", syncLatestButton, { passive: true });
+new ResizeObserver(syncLatestButton).observe(els.thread);
+new ResizeObserver(() => {
+  host.style.setProperty("--composer-height", els.form.offsetHeight + "px");
+}).observe(els.form);
+new MutationObserver(syncLatestButton).observe(els.thread, { childList: true, subtree: true });
 
 function renderThread(toBottom = false): void {
   if (atHome()) {
     const wasDashboard = els.thread.classList.contains("home-view");
-    const stick = toBottom || (wasDashboard && els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 200);
     const key = currentThreadKey();
     const switching = currentViewKey() !== renderedViewKey;
     // The previous render's trailing nodes are still in the DOM; without this copy the list has
@@ -3327,7 +3716,7 @@ function renderThread(toBottom = false): void {
     } else els.thread.replaceChildren(dashboard, ...trailing);
     for (const node of trailing) if (!node.isConnected) els.thread.append(node);
     threadIndexUi.refresh();
-    if (stick) els.thread.scrollTop = els.thread.scrollHeight;
+    if (!wasDashboard) els.thread.scrollTop = 0;
     state.threadKey = key;
     renderedViewKey = currentViewKey();
     if (switching) animateView(els.thread);
@@ -3335,7 +3724,7 @@ function renderThread(toBottom = false): void {
   }
   els.thread.classList.remove("home-view");
   host.classList.remove("at-home");
-  const stick = toBottom || els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 200;
+  const stick = toBottom || nearLatest();
   const key = currentThreadKey();
   const rebuild = key !== state.threadKey;
   const switching = currentViewKey() !== renderedViewKey;
@@ -3366,7 +3755,7 @@ function renderThread(toBottom = false): void {
   const trailing: HTMLElement[] = [];
   if (state.sending) trailing.push(sendingNode());
   if (draftNotices.length) trailing.push(...draftNotices.splice(0).map((notice) => h("li", "host status draft-notice", notice)));
-  if (state.fresh) trailing.push(welcomeNode());
+  if (state.fresh && !state.sending) trailing.push(welcomeNode());
   if (!rebuild) for (const node of threadTrailing) if (!trailing.includes(node)) node.remove();
   threadTrailing = trailing;
   state.threadKey = key;
@@ -3405,7 +3794,7 @@ function validThreadRow(value: unknown): value is ThreadRow {
   );
 }
 
-type SendResult = { task?: Task; note?: Note; row?: ThreadRow };
+type SendResult = { task?: Task; note?: Note; row?: ThreadRow; answer?: ThreadRow; traceId?: string };
 
 /** Show accepted work immediately; the next stream event only has to correct this placeholder. */
 function rememberAccepted(result: SendResult): void {
@@ -3423,6 +3812,10 @@ function rememberAccepted(result: SendResult): void {
     }
   }
   addThread(result.row, true);
+  if (validThreadRow(result.answer)) {
+    if (!result.answer.taskId && atHome()) homeAnswer = result.answer;
+    addThread(result.answer, true);
+  }
 }
 
 function settlePending(a: Activity): void {
@@ -3432,11 +3825,15 @@ function settlePending(a: Activity): void {
 }
 
 function addThread(row: ThreadRow, toBottom = false): void {
+  // The answer to a queued request arrives here. This is the moment to say it was rendered, and the
+  // only moment: the request it belongs to was remembered when the response named its trace.
+  if (row.author === "host" && (row.kind === "report" || row.kind === "say")) noteAnsweredRow(row);
   const known = state.rows.has(row.id);
   state.rows.set(row.id, row);
   state.lastThread = Math.max(state.lastThread, row.id);
   const conv = convOf(row);
   if (atHome()) {
+    if (!conv && row.author === "host" && row.delivery !== "suppressed" && row.kind === "say") homeAnswer = row;
     if (conv) state.touched.set(conv, Math.max(state.touched.get(conv) ?? 0, row.ts));
     renderThread();
     renderListSoon();
@@ -3458,16 +3855,23 @@ function addThread(row: ThreadRow, toBottom = false): void {
     renderListSoon();
     return;
   }
-  const stick = els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 120;
-  if (row.author === "person" && row.frame?.decision !== "ack") return renderThread();
+  const stick = toBottom || nearLatest();
+  if (row.author === "person" && row.frame?.decision !== "ack") return renderThread(toBottom);
   if (row.author === "host" && row.kind === "status" && /^Started #/.test(row.text)) return renderThread();
   const node = threadNode(row);
   if (!node) return;
+  node.classList.add("new-message");
   threadNodes.set(row.id, node);
+  // The node exists now: a watch that was waiting for this row can measure it.
+  checkTraceWatches();
   if (atHome() && conv && conv !== lastTag) els.thread.append(convTag(conv));
   if (atHome()) lastTag = conv;
   els.thread.append(node);
-  if (stick) els.thread.scrollTop = els.thread.scrollHeight;
+  if (stick) {
+    // Start a long new answer at its opening rather than skipping straight to its last line.
+    const overflow = node.offsetHeight - els.thread.clientHeight;
+    els.thread.scrollTop = els.thread.scrollHeight - Math.max(0, overflow + 32);
+  }
   threadIndexUi.refresh();
   renderListSoon();
 }
@@ -3507,6 +3911,14 @@ interface Activity {
 
 const activity = new Map<string, Activity>();
 const SHOWN_STEPS = 4;
+/**
+ * The progress cards whose step list the person opened, by task.
+ *
+ * A live card is rebuilt about once a second, so the open state cannot live on the node: it would close
+ * itself on the next event. The list is built with every step and a class decides what is shown, which
+ * also means opening it does not rebuild the card and cannot move the keyboard focus it is holding.
+ */
+const stepsOpen = new Set<string>();
 /** A phone shows the last two steps; the card is a status, not a log. */
 const shownSteps = (): number => (window.matchMedia("(max-width: 980px)").matches ? 2 : SHOWN_STEPS);
 /** The paused header already says this; repeating it as the last progress line adds nothing. */
@@ -3606,7 +4018,7 @@ function renderActivity(a: Activity): void {
     .map((s) => ({ ...s, text: getLang() === "zh" ? s.chinese ?? "" : s.text }))
     .filter((s) => s.text)
     .filter((s, i, all) => i === 0 || s.text !== all[i - 1]!.text || s.tone !== all[i - 1]!.tone);
-  if (!busy && ((final && task.status !== "blocked" && !steps.length && a.loaded) || task.status === "needs_route" || (task.status === "waiting_input" && !steps.length))) {
+  if (!busy && ((task.status === "done" && !isDevMode()) || (final && task.status !== "blocked" && !steps.length && a.loaded) || task.status === "needs_route" || (task.status === "waiting_input" && !steps.length))) {
     a.el.className = "activity none";
     a.el.replaceChildren();
     a.rendered = false;
@@ -3622,7 +4034,7 @@ function renderActivity(a: Activity): void {
   const progress = previousSteps > 0 && steps.length > previousSteps;
   const head = h("div", "a-head");
   head.append(h("span", `dot ${busy ? "working" : task.status}`));
-  if (busy) head.append(workDots());
+  if (busy) head.replaceChildren(a.el.querySelector(".work-dots") ?? workDots());
   const activePart = activeParts[0];
   const displayTask = activePart ?? task;
   const who = isDevMode() ? [displayTask.harness, displayTask.route && routeLabel(displayTask.route)].filter(Boolean).join(" · ") : "";
@@ -3648,18 +4060,35 @@ function renderActivity(a: Activity): void {
   // hard terminate, because a task that blocks in a loop may be woken again by what it left behind.
   const blocked = task.status === "blocked";
   if (!pending && (!final || activeParts.length || blocked)) {
-    const list = h("ol", "a-steps");
-    const shown = shownSteps();
-    const hidden = steps.length - shown;
+    // The card answers two questions at two depths: what is happening now (one line, always) and what has
+    // happened (every step, on request). A log printed in full is a status nobody reads.
+    const shown = isDevMode() ? shownSteps() : 1;
+    const hidden = Math.max(0, steps.length - shown);
+    const expanded = stepsOpen.has(task.id);
+    const list = h("ol", `a-steps${expanded ? " open" : ""}`);
     if (hidden > 0) {
-      const more = h("li", "a-more", t("progressEarlier", { n: hidden }));
-      more.onclick = () => select(task.id);
-      list.append(more);
+      const toggle = h("button", "a-steps-toggle") as HTMLButtonElement;
+      toggle.type = "button";
+      const paint = (open: boolean) => {
+        toggle.setAttribute("aria-expanded", String(open));
+        toggle.replaceChildren(uiIcon("chevron", "a-chev"), document.createTextNode(open ? t("stepsHide") : t("stepsAll", { n: steps.length })));
+      };
+      paint(expanded);
+      toggle.onclick = (e) => {
+        e.stopPropagation();
+        const open = !stepsOpen.has(task.id);
+        if (open) stepsOpen.add(task.id);
+        else stepsOpen.delete(task.id);
+        list.classList.toggle("open", open);
+        paint(open);
+      };
+      head.append(toggle);
     }
     const firstAnimated = Math.max(0, steps.length - shown, previousSteps);
-    for (const [index, s] of steps.slice(-shown).entries()) {
+    for (const [index, s] of steps.entries()) {
       const li = h("li", `a-step ${s.tone}`);
-      if (firstAnimated + index >= previousSteps && (firstEntry || progress)) li.classList.add("step-enter");
+      if (index < hidden) li.classList.add("a-deep");
+      if (index >= firstAnimated && (firstEntry || progress)) li.classList.add("step-enter");
       li.append(h("span", "a-ic"), document.createTextNode(`${s.child ? "↳ " : ""}${s.text}`));
       list.append(li);
     }
@@ -3901,6 +4330,8 @@ function updateComposer(): void {
   const work = isWorkEdition();
   const activeDir = getActiveProject();
   els.form.classList.toggle("to-task", !!task);
+  els.form.classList.toggle("explicit-target", !!chosen);
+  els.form.classList.toggle("has-project", work && !task);
   els.form.classList.toggle("fresh", state.fresh || (work && !task));
   els.form.classList.toggle("at-home", !task && atHome() && !state.fresh && !work);
   els.target.textContent = chosen
@@ -3925,7 +4356,8 @@ function updateComposer(): void {
   els.interruptWrap.hidden = !task || !["working", "verifying"].includes(task.status);
   if (!task) els.interrupt.checked = false;
   const stoppable = task && canStop(task) && state.meta?.you.scope !== "notify";
-  els.terminate.hidden = !stoppable;
+  // Active tasks already have a Stop action. Keep permanent termination away from Send.
+  els.terminate.hidden = !stoppable || !isDevMode();
   els.terminate.title = t("terminateHint");
   els.terminateLabel.textContent = t("terminateTask");
   const placeholder = task
@@ -3937,8 +4369,8 @@ function updateComposer(): void {
       : state.fresh
         ? t("freshPlaceholder")
         : t("homePlaceholder");
-  // The keyboard hint is desktop advice; on a phone it only pushes the textarea taller.
-  els.input.placeholder = window.matchMedia("(max-width: 980px)").matches ? placeholder.split("  ")[0]! : placeholder;
+  els.input.placeholder = placeholder;
+  els.input.setAttribute("aria-label", placeholder);
   preview();
 }
 
@@ -4227,6 +4659,7 @@ async function submit(): Promise<void> {
     preview();
   }
   try {
+    const sendStartedAt = performance.now();
     const r = await send<SendResult>(payload);
     if (sameComposer()) {
       // The composer stays editable during a send; do not clear a state the person changed since.
@@ -4246,6 +4679,11 @@ async function submit(): Promise<void> {
       rememberAccepted(r);
       if (sameComposer()) landed(convOf(r.row));
     }
+    // Tell the trace what actually happened on this end. "Visible" is now: the response is in hand and
+    // the row is being drawn. "Painted" waits for the next frame, because a row that exists in the DOM
+    // and a row a person can read are not the same moment — and the difference is the number the
+    // measurement is for. A failure here is silence: the measurement must never break a send.
+    noteSentTrace(r, sendStartedAt);
   } catch (err) {
     // Never inject a failed send's text into a different destination's composer.
     if (clearDraft) {
@@ -4260,6 +4698,183 @@ async function submit(): Promise<void> {
   } finally {
     finishSend();
   }
+}
+
+/**
+ * Traces whose request queued work, by task id: the answer is still to come, and its row is what makes
+ * "visible" true. In memory on purpose — a report that outlived the page would describe a screen that
+ * no longer exists.
+ */
+/**
+ * A request this page is waiting to see answered, and the row that answers it.
+ *
+ * `seenAt` is a monotonic reading from the moment the message was sent. It is the only clock a client
+ * can honestly measure "how long did the person wait" with: `Date.now()` can jump, and the server's
+ * receipt time answers a different question (when we heard about it, not when it was readable).
+ */
+interface TraceWatch {
+  traceId: string;
+  startedAt: number;
+  /** The row that answers this request, once the stream has told us which one it is. */
+  rowId: number | null;
+  taskId: string | null;
+  visible: boolean;
+  painted: boolean;
+  observer: IntersectionObserver | null;
+}
+
+const traceWatches = new Map<string, TraceWatch>();
+/**
+ * Answer rows by request, for the answer that arrives before its send response does.
+ *
+ * Only a host row that *names* the request goes in here. The person's own row carries the same trace —
+ * it was written while the request was in scope — and binding to it was the bug: the watch attached to a
+ * row that is not an answer, and never re-bound.
+ */
+const answeredRows = new Map<string, number>();
+let traceWatchListening = false;
+
+/**
+ * Whether a person can actually read this row right now.
+ *
+ * Four separate facts, because each one alone was a false positive: the page is in the foreground, the
+ * element has layout (a `display: none` ancestor, or a collapsed box, has none), it has a non-zero box,
+ * and that box intersects the viewport. The version this replaces asked only "is the response in hand",
+ * which reported a fully hidden conversation as visible.
+ */
+function readableNow(node: HTMLElement | null): boolean {
+  if (!node || !node.isConnected) return false;
+  if (typeof document.visibilityState === "string" && document.visibilityState !== "visible") return false;
+  if (typeof node.getClientRects === "function" && node.getClientRects().length === 0) return false;
+  const rect = node.getBoundingClientRect();
+  if (!(rect.width > 0) || !(rect.height > 0)) return false;
+  const style = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+  if (style && (style.visibility === "hidden" || style.visibility === "collapse")) return false;
+  let { left, top, right, bottom } = rect;
+  // A row can be inside the window and still be unreadable, because a scrolling ancestor clips it: the
+  // rect of an element below the fold of its own scroll container is a real rect that nobody can see.
+  // Intersecting every clipping ancestor is what makes "scrolled up while the answer arrives" measurable.
+  for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+    const box = typeof getComputedStyle === "function" ? getComputedStyle(parent) : null;
+    if (!box) break;
+    if (box.overflowX === "visible" && box.overflowY === "visible") continue;
+    const clip = parent.getBoundingClientRect();
+    left = Math.max(left, clip.left);
+    top = Math.max(top, clip.top);
+    right = Math.min(right, clip.right);
+    bottom = Math.min(bottom, clip.bottom);
+  }
+  const vw = window.innerWidth || document.documentElement.clientWidth;
+  const vh = window.innerHeight || document.documentElement.clientHeight;
+  const width = Math.min(right, vw) - Math.max(left, 0);
+  const height = Math.min(bottom, vh) - Math.max(top, 0);
+  // One line of text, not a pixel: a row clipped to a sliver is not something a person is reading.
+  return width >= 24 && height >= 8;
+}
+
+function reportReading(traceId: string, stage: "visible" | "painted", clientMs: number): void {
+  const body = stage === "painted" ? { clientMs, estimate: true } : { clientMs };
+  void api(`/v1/trace/${encodeURIComponent(traceId)}/${stage}`, body).catch(() => {});
+}
+
+/**
+ * One check for every watch, run whenever anything that could change readability changes.
+ *
+ * A watch reports `visible` at most once and `painted` at most once. Anything that makes the row
+ * unreadable first — a hidden tab, a closed conversation, a row scrolled out of view — simply leaves the
+ * watch open, and the next event re-checks it. Nothing is reported on a guess.
+ */
+function checkTraceWatches(): void {
+  if (!traceWatches.size) return;
+  const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+  for (const watch of traceWatches.values()) {
+    if (watch.visible) continue;
+    const node = watch.rowId === null ? null : threadNodes.get(watch.rowId) ?? null;
+    if (!readableNow(node)) continue;
+    watch.visible = true;
+    watch.observer?.disconnect();
+    watch.observer = null;
+    reportReading(watch.traceId, "visible", Math.round((now - watch.startedAt) * 100) / 100);
+    // Painted is the next frame after the row was readable, which is why it is stored as an estimate:
+    // the browser has no event for "the compositor has finished", only for "it is about to".
+    const paint = () => {
+      if (watch.painted) return;
+      watch.painted = true;
+      const at = typeof performance !== "undefined" ? performance.now() : Date.now();
+      reportReading(watch.traceId, "painted", Math.round((at - watch.startedAt) * 100) / 100);
+      traceWatches.delete(watch.traceId);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(paint);
+    else paint();
+  }
+}
+
+/** The listeners are attached once, on the first watch, and stay for the life of the page. */
+function listenForReadability(): void {
+  if (traceWatchListening) return;
+  traceWatchListening = true;
+  const check = () => checkTraceWatches();
+  window.addEventListener("scroll", check, { passive: true, capture: true });
+  window.addEventListener("resize", check, { passive: true });
+  document.addEventListener("visibilitychange", check);
+  // A conversation that is hidden and later shown has no scroll or resize to announce it. An observer on
+  // the row covers that, and covers "the row moved into view" without a polling loop.
+}
+
+/** Binds a watch to the row that answers it, and starts observing that row. */
+function watchRow(watch: TraceWatch, rowId: number): void {
+  if (watch.rowId !== null) return;
+  watch.rowId = rowId;
+  // The row may be delivered before it is rendered. Waiting for its node is bounded: an answer that is
+  // never drawn is a report that never happens, which is the correct outcome rather than an error.
+  const attach = (attempt: number): void => {
+    const node = threadNodes.get(rowId) ?? null;
+    if (!node) {
+      if (attempt < 30 && typeof requestAnimationFrame === "function") requestAnimationFrame(() => attach(attempt + 1));
+      return;
+    }
+    if (typeof IntersectionObserver === "function") {
+      watch.observer = new IntersectionObserver(() => checkTraceWatches(), { threshold: [0, 0.25, 0.5, 1] });
+      watch.observer.observe(node);
+    }
+    checkTraceWatches();
+  };
+  attach(0);
+}
+
+/**
+ * Notes that a send named its trace.
+ *
+ * A direct reply is on screen when the response is handled; work that was queued answers later, over the
+ * stream. Both become a watch, and both are only reported once the row is genuinely readable — the
+ * measurement is about a person reading an answer, not about a response arriving.
+ */
+function noteSentTrace(result: { traceId?: string; task?: Task; row?: unknown; answer?: ThreadRow } | null | undefined, startedAt = performance.now()): void {
+  if (!result?.traceId) return;
+  listenForReadability();
+  const traceId = result.traceId;
+  const watch: TraceWatch = { traceId, startedAt, rowId: null, taskId: result.task?.id ?? null, visible: false, painted: false, observer: null };
+  traceWatches.set(traceId, watch);
+  const row = result.answer ?? (validThreadRow(result.row) && result.row.author === "host" ? result.row : null);
+  if (row && typeof row.id === "number") watchRow(watch, row.id);
+  // The row can arrive before this response does — a fast harness is the normal case, not an edge — so
+  // bind what the stream already delivered instead of waiting for a second row that never comes.
+  const answered = answeredRows.get(traceId);
+  if (answered !== undefined) watchRow(watch, answered);
+  checkTraceWatches();
+}
+
+/** Called from `addThread`: a row that names a request this page sent is that request's answer. */
+function noteAnsweredRow(row: ThreadRow): void {
+  const traceId = row.traceId;
+  if (!traceId) return;
+  if (answeredRows.size > 200) answeredRows.delete(answeredRows.keys().next().value as string);
+  answeredRows.set(traceId, row.id);
+  // Strictly by the request the row names. Falling back to "a row on the same task" is the guess this
+  // review rejected: two requests can share a task and only one of them produced this answer.
+  const watch = traceWatches.get(traceId);
+  if (!watch) return;
+  watchRow(watch, row.id);
 }
 
 // ── detail ───────────────────────────────────────────────────────────────
@@ -4637,19 +5252,6 @@ function linkGoalNode(reading: NonNullable<ReturnType<typeof linkReadingGoal>>):
 const usd = (n: number) => (n === 0 ? "$0" : n >= 1 ? `$${n.toFixed(2)}` : `$${n.toFixed(4)}`);
 const tokenLine = (u: { input: number; output: number; cacheRead: number }) => `${k(u.input)} in · ${k(u.output)} out · ${k(u.cacheRead)} cached`;
 
-function usageWarnings(v: UsageView): HTMLElement[] {
-  const out: HTMLElement[] = [];
-  const a = v.allTime;
-  if (v.running) out.push(h("p", "hint", `${v.running} run(s) are in flight and are not included until they end.`));
-  if (a.unreportedRuns) out.push(h("p", "hint", `${a.unreportedRuns} run(s) reported no usage. Their cost and tokens are unknown, not zero, and are not in these totals.`));
-  if (a.unknownRuns) out.push(h("p", "hint", `${a.unknownRuns} legacy run(s) predate usage reporting status. Their recorded values are included, but their completeness is unknown.`));
-  if (a.partialRuns) out.push(h("p", "hint", `${a.partialRuns} run(s) had some reported usage rejected as malformed or implausible. Totals include only accepted values.`));
-  if (a.costUnknownRuns) out.push(h("p", "hint", `${a.costUnknownRuns} run(s) reported tokens but no dollar cost (for example a subscription harness). Their tokens are included; the dollar total is a lower bound, not a free run.`));
-  if (v.truncated) out.push(h("p", "hint", `Only the newest ${v.runLimit.toLocaleString()} run rows for this view were scanned; older spend is not included.`));
-  if (v.rootsTruncated) out.push(h("p", "hint", `Showing the top ${v.byRoot.length} of ${v.roots} conversations by recorded cost.`));
-  return out;
-}
-
 /** The host-wide guard is not a provider bill; holds are ceilings, not estimates. */
 function capLine(v: UsageView): HTMLElement | null {
   // A newer shell can talk to a daemon from before the guard existed; it simply has no cap field.
@@ -4680,41 +5282,12 @@ function renderSpend(v: UsageView): HTMLElement {
   box.append(h("p", "hint", `This conversation, all recorded: ${usd(v.allTime.cost)} · ${tokenLine(v.allTime)} · ${v.allTime.runs} run(s), including reviews. Nothing is estimated.`));
   const cap = capLine(v);
   if (cap) box.append(cap);
-  for (const warning of usageWarnings(v)) box.append(warning);
+  for (const warning of usageWarnings(v, h)) box.append(warning);
   if (v.recent.length) {
     box.append(list(v.recent.slice(0, 5).map(usageRunNode), "lib-list"));
     if (v.recent.length > 5) box.append(h("p", "hint", "The Spend dialog lists the newest 20 runs."));
   }
   return section("Spend", box);
-}
-
-function renderUsageDialog(v: UsageView): void {
-  const parts: HTMLElement[] = [];
-  parts.push(h("p", "", `Today since ${new Date(v.daySince).toLocaleString()} (${v.timeZone}): ${usd(v.today.cost)} · ${tokenLine(v.today)} · ${v.today.runs} completed run(s).`));
-  parts.push(h("p", "", `All recorded: ${usd(v.allTime.cost)} · ${tokenLine(v.allTime)} · ${v.allTime.runs} completed run(s).`));
-  parts.push(h("p", "hint", `${v.allTime.reportedRuns} reported · ${v.allTime.unreportedRuns} unreported · ${v.allTime.unknownRuns} legacy unknown · ${v.allTime.costUnknownRuns} cost unknown · ${v.allTime.partialRuns} partly rejected`));
-  const cap = capLine(v);
-  if (cap) parts.push(cap);
-  for (const warning of usageWarnings(v)) parts.push(warning);
-  parts.push(h("h4", "", "By conversation"));
-  if (v.byRoot.length) {
-    const ul = h("ul", "lib-list");
-    for (const r of v.byRoot) {
-      const li = h("li", "lib-item");
-      const head = h("div", "lib-head");
-      head.append(h("span", "lib-title", `#${r.rootId} ${r.title}`), h("span", "lib-meta", usd(r.cost)));
-      li.append(head);
-      const flags = [r.unreportedRuns ? `${r.unreportedRuns} unreported` : null, r.unknownRuns ? `${r.unknownRuns} legacy unknown` : null, r.costUnknownRuns ? `${r.costUnknownRuns} cost unknown` : null, r.partialRuns ? `${r.partialRuns} partly rejected` : null].filter(Boolean);
-      li.append(h("div", "lib-meta", `${r.runs} completed run(s) · ${k(r.input + r.output)} tokens${flags.length ? ` · ${flags.join(" · ")}` : ""}`));
-      ul.append(li);
-    }
-    parts.push(ul);
-  } else parts.push(h("p", "hint", "No completed runs yet."));
-  parts.push(h("h4", "", "Recent runs"));
-  if (v.recent.length) parts.push(list(v.recent.map(usageRunNode), "lib-list"));
-  else parts.push(h("p", "hint", "No completed runs yet."));
-  els.usageBody.replaceChildren(...parts);
-  els.usageMsg.textContent = v.basis;
 }
 
 initSystem({ els, state, api, h, panelErrorText, section, list, usd });
@@ -4796,19 +5369,19 @@ function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | n
   const result = root?.result?.replace(/<verdict>[\s\S]*?<\/verdict>/g, "").trim();
   if (result && b.status === "done") {
     const body = h("div", "bd-answer");
-    const glance = digestNode(result);
-    body.append(capability ? markdown(result, onTask) : glance ?? markdown(result, onTask));
-    const more = !capability && glance ? h("button", "small ghost r-more", "Show full answer") : null;
-    if (more) {
-      let open = false;
-      more.onclick = () => {
-        open = !open;
-        body.replaceChildren(open ? markdown(result, onTask) : glance!);
-        more.textContent = open ? "Show summary" : "Show full answer";
-      };
+    let more: HTMLButtonElement | null = null;
+    if (capability) body.append(markdown(result, onTask));
+    else {
+      // The same abstract, the same control and the same remembered state as the conversation: the answer
+      // must not read differently depending on which panel the person opened it in.
+      const mount = h("div", "bd-answer-body");
+      body.append(mount);
+      more = longAnswer(mount, result, { key: "task:" + tm.rootId, scroller: els.pane });
     }
     out.push(section(zh ? "结果" : "Answer", body, more));
-    const recalled = state.detail?.events.filter((row) => row.event.kind === "memory" && row.event.action === "recall").map((row) => row.event as Extract<VEvent, { kind: "memory" }>).filter((event) => event.action === "recall") ?? [];
+    const recalled = (state.detail?.events ?? [])
+      .filter((row) => row.event.kind === "memory" && row.event.action === "recall")
+      .map((row) => row.event as { kind: "memory"; action: "recall"; id: string; key: string; origin: string; area: string; source: string; reason?: string; count?: number });
     if (recalled.length) {
       const origin = (value: string) => value === "person" ? (zh ? "用户原话" : "your words") : value === "plugin" ? (zh ? "插件提取" : "plugin") : value === "model" ? (zh ? "模型推断" : "model inference") : value === "external" ? (zh ? "外部资料" : "external") : (zh ? "旧记录" : "legacy");
       out.push(section(zh ? "本次用到了什么" : "What this answer used", list(recalled.map((event) => `**${event.key}** · ${origin(event.origin)} · ${event.area}${event.source ? ` · ${zh ? "来源" : "source"} #${event.source}` : ""}${event.reason ? ` · ${event.reason}` : ""}`))));
@@ -4876,9 +5449,17 @@ function renderBoard(tm: Team, view: SourcesView | null, cites: CitationView | n
           files.map((a) => {
             const li = h("li", "att-item");
             const head = h("div", "att-head");
-            head.append(h("span", "att-name", a.name), h("span", `att-status ${a.status}`, attachStatus(a)));
+            head.append(
+              h("span", "att-order", a.index ? `[${a.index}]` : ""),
+              h("span", "att-name", a.name),
+              h("span", `att-status ${a.status}`, attachStatus(a)),
+            );
             li.append(head, h("div", "att-meta", `${fmtBytes(a.bytes)} · ${new Date(a.createdAt).toLocaleDateString()}${a.error ? ` · ${a.error}` : ""}`));
             const actions = h("div", "att-actions");
+            const read = h("button", "small ghost", zh ? "按页查看" : "Read a page");
+            read.type = "button";
+            read.onclick = () => void openFilePanel({ id: a.id, name: a.name, pages: a.pages ?? null }, 1, read);
+            actions.append(read);
             const dl = h("button", "small ghost", zh ? "下载" : "Download");
             dl.type = "button";
             dl.onclick = () => void downloadAttachment(a.id, a.name);
@@ -5070,12 +5651,23 @@ function eventNode(se: StoredEvent): HTMLElement | null {
       return h("li", "ev-meta", `Context: ${ev.promptKind}, ${k(ev.chars)} chars (stable prefix ${k(ev.stableChars)})${ev.cut.length ? `, cut: ${ev.cut.join(", ")}` : ""}`);
     case "session":
       return ev.state === "lost" ? h("li", "ev-notice", `Session lost: ${ev.note ?? ""}`) : null;
+    case "bot":
+      // A child bot that was not tracked is worth a line; a normal registration is not.
+      return ev.action === "not-registered" || ev.action === "registration-failed" ? h("li", "ev-notice", zh ? `临时 Bot 未登记：${ev.reason}` : `Temporary bot not registered: ${ev.reason}`) : null;
+    case "permit":
+      // A refusal or a revocation is the one line a person needs: the work stopped because the
+      // permission ended, and which permission it was.
+      return ev.action === "refused" || ev.action === "revoked"
+        ? h("li", "ev-notice", zh ? `执行许可已失效：${ev.reason}` : `Execution permission ended: ${ev.reason}`)
+        : null;
     case "usage":
     case "exit":
       return null;
     case "triage":
       return ev.phase === "locating" ? h("li", "ev-notice", zh ? "正在定位会话…" : "Locating the conversation…") : null;
     case "memory": {
+      // The per-call rows are a denominator for measurement, not a line the person needs per prompt.
+      if (ev.action === "search" || ev.action === "search.skip") return null;
       const source = ev.source ? ` · ${zh ? "来源" : "source"} ${ev.source}` : "";
       if (ev.action === "recall") return h("li", "ev-meta", `${zh ? "本次用到记忆" : "Memory used"}：${ev.key} · ${ev.origin} · ${ev.area}${source}${ev.reason ? ` · ${ev.reason}` : ""}${ev.count ? ` ×${ev.count}` : ""}`);
       const action = ev.action === "correct" ? zh ? "已更正记忆" : "Memory corrected" : ev.action === "commit" ? zh ? "已保存记忆" : "Memory saved" : zh ? "已更新召回设置" : "Memory recall updated";
@@ -5432,6 +6024,10 @@ function onMessage(m: BusMessage): void {
   switch (m.type) {
     case "task":
       state.tasks.set(m.task.id, m.task);
+      if (pendingLanding === m.task.id && atHome() && (visible(m.task) || m.task.meta.mergedInto)) {
+        pendingLanding = null;
+        if (!els.input.value.trim() && !state.pendingFiles.length && !state.quote) landed(m.task.meta.mergedInto || m.task.id);
+      }
       {
         const a = activity.get(m.task.rootId);
         if (a && a.pendingAt > 0) settlePending(a);
@@ -5451,7 +6047,7 @@ function onMessage(m: BusMessage): void {
         updateComposer();
       }
       for (const dot of els.thread.querySelectorAll(`li.conv-tag[data-conv="${m.task.id}"] .dot`)) dot.className = `dot ${m.task.status}`;
-      if (atHome() && m.task.rootId === m.task.id && !FINAL.includes(m.task.status) && !activity.has(m.task.id)) renderThread();
+      if (atHome() && m.task.rootId === m.task.id) renderThread();
       // A status or child-lifecycle change can alter the roster, the needs queue and the parts.
       if (state.detail && rootId(m.task.id) === rootId(state.detail.task.id)) refreshTeam();
       // A task entering or leaving a waiting state changes the conversation-wide queue.
@@ -5498,6 +6094,11 @@ function onMessage(m: BusMessage): void {
       return;
     case "update":
       renderUpdateBanner(m.status);
+      return;
+    case "update-install":
+      // The stream is the fast path; the poll keeps the bar honest if a frame is missed.
+      lastInstall = m.install;
+      renderInstallProgress(m.install);
       return;
     case "note":
       if (state.detail?.task.id === m.note.taskId) {
@@ -5559,7 +6160,7 @@ function renderActivitySoon(id: string): void {
   if (activityTimer) return;
   activityTimer = setTimeout(() => {
     activityTimer = undefined;
-    const stick = els.thread.scrollHeight - els.thread.scrollTop - els.thread.clientHeight < 80;
+    const stick = nearLatest();
     for (const x of dirty) {
       const a = activity.get(x);
       if (a) renderActivity(a);
@@ -5806,7 +6407,12 @@ function connect(): void {
   const opened = () => {
     if (source !== stream) return;
     setReachable(true);
-    if (missedWhileDown) catchUp();
+    if (missedWhileDown) {
+      catchUp();
+      // A restart is how an install ends, so a reconnect is also when this page's update status may
+      // have become false.
+      void refreshUpdate({ afterReconnect: true });
+    }
   };
   const message = (data: string) => {
     if (source !== stream) return;
@@ -5940,6 +6546,35 @@ const alarmsUi = initAlarms({
 });
 
 const libraryUi = initLibrary({ els, panel: libraryPanel, state, h, api, authFetch, setPanelError, safeHttpUrl, k, openConversation, rootId, markdown });
+
+/**
+ * The concept page lives beside the library, as a second view of the same screen.
+ *
+ * It is fetched when the tab is opened rather than on every Settings visit: the graph is a derived
+ * index over the whole record, and loading it for someone who came to edit a saved source would be
+ * work nobody asked for.
+ */
+/**
+ * Usage is capability-gated (the button stays hidden without `caps.usage`), so the page owns its own
+ * behaviour and app.ts only keeps the button's visibility.
+ */
+const usageUi = initUsage({
+  h,
+  api,
+  onOpenConversation: (id) => {
+    $<HTMLDialogElement>("usage").close();
+    openConversation(id);
+  },
+});
+
+const kgUi = initKg({
+  h,
+  api,
+  onOpenConversation: (id) => {
+    $<HTMLDialogElement>("settings").close();
+    openConversation(id);
+  },
+});
 
 // ── remote host connection (mobile / standalone desktop) ─────────────────
 
@@ -6080,10 +6715,51 @@ interface UpdateStatusView {
   assetUrl?: string | null;
   releaseNotes?: string | null;
   assets?: UpdateAsset[];
+  /** Absent on a daemon from before packaged installs; the page then only offers a download. */
+  host?: UpdateHostView;
+  install?: UpdateInstallState | null;
 }
 
 const UPDATE_DISMISS_KEY = "vicbot.update.dismissed";
 let currentUpdateStatus: UpdateStatusView | null = null;
+/** What this host can install, and how far the last attempt got: both outlive one check result. */
+let updateHost: UpdateHostView | null = null;
+let lastInstall: UpdateInstallState | null = null;
+/** The download this banner links to, kept so the action row can be repainted without the status. */
+let updateDownloadUrl: string | null = null;
+
+/** The phases where an attempt is under way: a second start would be refused, and a restart cannot be stopped. */
+const INSTALL_ACTIVE: readonly string[] = ["checking", "downloading", "verifying", "self-test", "installing", "restarting"];
+
+/**
+ * Re-read what the daemon knows about the release, and withdraw a banner it has outdated.
+ *
+ * A reconnect is the moment the page may be holding a status that a restart made false: the banner
+ * announces "1.4.2 is available" to a daemon that has just become 1.4.2. The daemon's own check tells
+ * it apart, but it runs on a timer, so the offer is also compared against the version the host is
+ * actually running — an offer for the running version is spent, whatever the timer has done yet.
+ */
+async function refreshUpdate(opts: { afterReconnect?: boolean } = {}): Promise<void> {
+  // A notify device may write messages and nothing else; the status it cannot read is not asked for.
+  if (!state.meta || state.meta.you.scope === "notify") return;
+  const offered = currentUpdateStatus?.latest?.replace(/^v/i, "") ?? null;
+  const [view, health] = await Promise.all([
+    api<{ status: UpdateStatusView | null; host?: UpdateHostView; install?: UpdateInstallState | null }>("/v1/update").catch(() => null),
+    opts.afterReconnect && offered ? api<{ version?: string }>("/healthz").catch(() => null) : null,
+  ]);
+  if (view) {
+    updateHost = view.host ?? updateHost;
+    if (view.install !== undefined) lastInstall = view.install;
+    if (view.install) watchInstall(view.install);
+  }
+  if (offered && health?.version === offered) {
+    renderUpdateBanner(null);
+    // Installed and running: the bar that was measuring the install has nothing left to measure.
+    watchInstall(null);
+    return;
+  }
+  if (view) renderUpdateBanner(view.status);
+}
 
 function dismissedUpdateVersion(): string {
   try {
@@ -6091,6 +6767,183 @@ function dismissedUpdateVersion(): string {
   } catch {
     return "";
   }
+}
+
+/** True while a download, a check of it, or the swap itself is in flight. */
+function installInFlight(install: UpdateInstallState | null | undefined): boolean {
+  return !!install && INSTALL_ACTIVE.includes(install.phase);
+}
+
+/** True when an attempt already ended with this version installed or handed to the OS installer. */
+function installSpent(install: UpdateInstallState | null | undefined, latest: string | null | undefined): boolean {
+  const strip = (value: string | null | undefined): string => (value ?? "").trim().replace(/^v/i, "");
+  if (!install || !["done", "staged"].includes(install.phase)) return false;
+  const version = strip(latest);
+  return !!version && strip(install.version) === version;
+}
+
+/**
+ * The buttons under the version line, in step with the attempt under way.
+ *
+ * Once an install starts the banner stops being a menu. The download would fetch the same file a
+ * second time, and "Later" would hide the only place the install reports itself, so both step aside
+ * until it ends; a second start is refused by the daemon, so the button that started it goes with
+ * them rather than inviting a press that can only fail.
+ */
+function paintUpdateActions(): void {
+  const status = currentUpdateStatus;
+  if (!status) return;
+  const offer = installOffer(status);
+  const busy = installInFlight(lastInstall);
+  els.updateInstallBtn.hidden = !offer.show || busy;
+  els.updateInstallBtn.disabled = false;
+  els.updateInstallBtn.textContent = offer.label;
+  // A host that cannot install says why on the button it does not show: the reason lives in the
+  // download link's title rather than in a sentence nobody reads.
+  els.updateInstallBtn.title = offer.reason ?? "";
+  if (updateDownloadUrl) {
+    els.updateDownloadLink.href = updateDownloadUrl;
+    els.updateDownloadLink.hidden = busy;
+    els.updateDownloadLink.title = offer.show ? "" : offer.reason ?? "";
+  } else {
+    els.updateDownloadLink.hidden = true;
+  }
+  els.updateLaterBtn.hidden = busy;
+}
+
+/**
+ * What the Install button would do here, in the words that match it.
+ *
+ * A binary install replaces the daemon and comes back on its own; an installer is downloaded and
+ * opened, and the OS takes over. The label has to say which, or the button promises a restart that
+ * will not happen.
+ */
+function installOffer(status: UpdateStatusView): { show: boolean; label: string; reason: string | null } {
+  // A check result describes the release; what this host can do with it comes from GET /v1/update. The
+  // cached copy covers the stream and the check button, which carry no host of their own.
+  const host = status.host ?? updateHost;
+  if (status.channel !== "release" || status.behind <= 0) return { show: false, label: "", reason: null };
+  if (state.meta?.you.scope !== "full") return { show: false, label: "", reason: t("updateInstallNeedsFull") };
+  // This version is already on the machine, so there is nothing left to press. The daemon's own check
+  // catches up on its own schedule; until then the finished attempt is the better account of it.
+  if (installSpent(status.install !== undefined ? status.install : lastInstall, status.latest)) return { show: false, label: "", reason: null };
+  if (!host) return { show: false, label: "", reason: t("updateInstallNeedsNewer") };
+  if (host.problem) return { show: false, label: "", reason: host.problem };
+  if (host.kind === "none") return { show: false, label: "", reason: t("updateInstallNoAsset") };
+  // A newer version is not the same thing as a file for this machine. Saying so here keeps the button
+  // from being pressed only to learn the release has nothing to install.
+  if (!hostInstallAsset(status.assets ?? [], host)) return { show: false, label: "", reason: t("updateInstallNoAsset") };
+  return {
+    show: true,
+    label: host.kind === "binary" ? t("updateInstall") : t("updateInstallInstaller"),
+    reason: null,
+  };
+}
+
+/** One line of progress, in the reader's language, with the daemon's own sentence on hover. */
+function renderInstallProgress(install: UpdateInstallState | null | undefined): void {
+  const box = els.updateInstallProgress;
+  if (!box) return;
+  // A cancel changed nothing, so it says so once and then stops taking up the banner: a page opened
+  // an hour later has no reason to announce an attempt it never saw.
+  if (install?.phase === "cancelled" && (!install.endedAt || Date.now() - install.endedAt > 8000)) install = null;
+  if (!install) {
+    box.hidden = true;
+    els.updateInstallCancel.hidden = true;
+    paintUpdateActions();
+    return;
+  }
+  const active = ["checking", "downloading", "verifying", "self-test", "installing"].includes(install.phase);
+  box.hidden = false;
+  els.updateInstallCancel.hidden = !active;
+  els.updateInstallCancel.disabled = false;
+  const text = els.updateInstallText;
+  text.classList.remove("bad", "ok");
+  text.title = install.message ?? "";
+  const fill = els.updateInstallFill;
+  const share = install.total && install.total > 0 ? Math.min(1, install.bytes / install.total) : null;
+  // Three states, three pictures: a measured bar, a moving bar when the size is unknown, and no bar
+  // once the download is over.
+  const measuring = install.phase === "downloading" || install.phase === "verifying";
+  const finished = install.phase === "done" || install.phase === "staged";
+  // A measured bar, a moving bar when the server declared no size, and a full bar once the bytes are
+  // in. An inline width would beat the class that animates the unmeasured case, so it is cleared there.
+  fill.classList.toggle("indeterminate", measuring && share === null);
+  fill.style.width = measuring && share !== null ? `${Math.round(share * 100)}%` : finished ? "100%" : "";
+  els.updateInstallBar.hidden = !measuring && !finished;
+  switch (install.phase) {
+    case "checking":
+      text.textContent = t("updateInstallChecking");
+      break;
+    case "downloading":
+      text.textContent = share !== null
+        ? t("updateInstallDownloadPct", { pct: String(Math.round(share * 100)), mb: (install.bytes / 1048576).toFixed(1), total: ((install.total ?? 0) / 1048576).toFixed(1) })
+        : t("updateInstallDownloadBytes", { mb: (install.bytes / 1048576).toFixed(1) });
+      break;
+    case "verifying":
+      text.textContent = install.verified === "none" ? t("updateInstallNoChecksum") : t("updateInstallVerifying");
+      break;
+    case "self-test":
+      text.textContent = t("updateInstallSelfTest");
+      break;
+    case "installing":
+      text.textContent = install.kind === "installer" ? t("updateInstallOpening") : t("updateInstallSwapping");
+      break;
+    case "staged":
+      text.classList.add("ok");
+      text.textContent = t("updateInstallStaged", { asset: install.asset ?? install.version ?? "" });
+      break;
+    case "restarting":
+      text.classList.add("ok");
+      text.textContent = t("updateInstallRestarting", { version: install.version ?? "" });
+      break;
+    case "done":
+      text.classList.add("ok");
+      text.textContent = t("updateInstallDone", { version: install.version ?? "" });
+      break;
+    case "cancelled":
+      text.textContent = t("updateInstallCancelled");
+      break;
+    case "failed":
+      text.classList.add("bad");
+      text.textContent = t("updateInstallFailed", { problem: install.problem ?? "" });
+      break;
+  }
+  // The phase decides which actions exist, and progress arrives on its own: repaint here so the menu
+  // and the bar can never describe two different moments.
+  paintUpdateActions();
+}
+
+let installPoll: ReturnType<typeof setInterval> | null = null;
+
+/** Polls while an install is in flight; the stream may be the one to deliver the last phase. */
+function watchInstall(install: UpdateInstallState | null | undefined): void {
+  renderInstallProgress(install);
+  if (!installInFlight(install)) {
+    if (installPoll) {
+      clearInterval(installPoll);
+      installPoll = null;
+    }
+    return;
+  }
+  if (installPoll) return;
+  let ticks = 0;
+  installPoll = setInterval(() => {
+    ticks += 1;
+    // A restart takes the daemon away; stop asking rather than filling the console with failures.
+    if (ticks > 600) {
+      if (installPoll) clearInterval(installPoll);
+      installPoll = null;
+      return;
+    }
+    void api<{ install: UpdateInstallState | null; host?: UpdateHostView }>("/v1/update")
+      .then((view) => {
+        if (view.host) updateHost = view.host;
+        lastInstall = view.install;
+        renderInstallProgress(view.install);
+      })
+      .catch(() => undefined);
+  }, 800);
 }
 
 function renderUpdateBanner(status: UpdateStatusView | null, forceShow = false): void {
@@ -6110,18 +6963,21 @@ function renderUpdateBanner(status: UpdateStatusView | null, forceShow = false):
   els.updateBannerText.textContent = isRelease
     ? t("updateAvailableRelease", { latest: status.latest, current: status.current ?? "" })
     : t("updateAvailableGit", { n: status.behind, current: status.current ?? "", latest: status.latest });
-  const notes = status.releaseNotes || (status.commits.length ? status.commits.slice(0, 5).map((c) => `• ${c}`).join("\n") : "");
-  els.updateBannerNotes.textContent = notes;
-  els.updateBannerNotes.hidden = !notes;
+  // A release body is Markdown written for its own page; the banner takes the few lines that fit. A
+  // git checkout has commit subjects, which are already one line each.
+  const noteLines = isRelease
+    ? releaseNoteLines(status.releaseNotes, { version: status.latest, limit: 4 })
+    : status.commits.slice(0, 5).map((c) => `• ${c}`);
+  els.updateBannerNotes.textContent = noteLines.join("\n");
+  els.updateBannerNotes.hidden = !noteLines.length;
+  // Commit subjects are code-shaped; a release summary is prose and reads badly in a mono font.
+  els.updateBannerNotes.classList.toggle("prose", isRelease);
   els.updateApplyBtn.hidden = !canApply;
   els.updateApplyBtn.disabled = false;
   els.updateApplyBtn.textContent = t("updateApplyBtn");
-  if (dlUrl) {
-    els.updateDownloadLink.href = dlUrl;
-    els.updateDownloadLink.hidden = false;
-  } else {
-    els.updateDownloadLink.hidden = true;
-  }
+  updateDownloadUrl = dlUrl;
+  watchInstall(status.install !== undefined ? status.install : lastInstall);
+  paintUpdateActions();
   els.updateBanner.hidden = false;
 }
 
@@ -6152,19 +7008,62 @@ els.updateApplyBtn.onclick = async () => {
   }
 };
 
+els.updateInstallBtn.onclick = async () => {
+  els.updateInstallBtn.disabled = true;
+  try {
+    const started = await api<{ install: UpdateInstallState | null }>("/v1/update/install", { action: "start" });
+    watchInstall(started.install);
+  } catch (err) {
+    els.updateInstallBtn.disabled = false;
+    toast((err as Error).message);
+  }
+};
+
+els.updateInstallCancel.onclick = async () => {
+  els.updateInstallCancel.disabled = true;
+  try {
+    const stopped = await api<{ install: UpdateInstallState | null }>("/v1/update/install", { action: "cancel" });
+    watchInstall(stopped.install);
+  } catch (err) {
+    els.updateInstallCancel.disabled = false;
+    toast((err as Error).message);
+  }
+};
+
+/**
+ * The update check answers under the button that asked. "Already up to date" is an answer, not a
+ * failure, and toast() paints everything it shows as one — in the conversation, where the search for
+ * an update has nothing to do.
+ */
+function updateCheckNote(text: string, tone: "pending" | "ok" | "bad" = "ok"): void {
+  els.updateCheckNote.textContent = text;
+  els.updateCheckNote.className = tone === "ok" ? "tool-note" : `tool-note ${tone}`;
+  els.updateCheckNote.hidden = !text;
+}
+
 els.updateCheckBtn.onclick = async () => {
-  toast(t("updateChecking"));
+  els.updateCheckBtn.disabled = true;
+  updateCheckNote(t("updateChecking"), "pending");
   try {
     const res = await api<{ status: UpdateStatusView; blocked: string | null }>("/v1/update/check", { method: "POST", body: "{}" });
+    // A check result has no host of its own; ask the daemon once so the button matches this machine.
+    const view = await api<{ host?: UpdateHostView; install?: UpdateInstallState | null }>("/v1/update").catch(() => null);
+    if (view?.host) updateHost = view.host;
+    if (view?.install !== undefined) lastInstall = view.install;
     if (res.status.behind > 0) {
+      updateCheckNote("");
+      // The banner is under this dialog: leaving it open would show a button nobody can press.
+      settingsUiReady?.close();
       renderUpdateBanner(res.status, true);
     } else if (res.status.problem) {
-      toast(res.status.problem);
+      updateCheckNote(res.status.problem, "bad");
     } else {
-      toast(t("updateUpToDate"));
+      updateCheckNote(t("updateUpToDate"));
     }
   } catch (err) {
-    toast((err as Error).message);
+    updateCheckNote((err as Error).message, "bad");
+  } finally {
+    els.updateCheckBtn.disabled = false;
   }
 };
 applyStaticI18n();
@@ -6313,7 +7212,30 @@ const settingsUi = initSettings({
   openLibrary: (id) => openLibrarySource(id),
 });
 settingsUiReady = settingsUi;
-settingsUi.onPanel("library", () => libraryUi.show());
+// The check's answer is about one press of one button; reopening Settings starts from no answer.
+settingsUi.onClose(() => updateCheckNote(""));
+function setLibraryTab(tab: "sources" | "concepts"): void {
+  document.getElementById("settings-library")?.setAttribute("data-tab", tab);
+  const concepts = document.getElementById("library-concepts-view");
+  if (concepts) concepts.hidden = tab !== "concepts";
+  for (const button of document.querySelectorAll<HTMLButtonElement>("#library-tabs [data-lib-tab]")) {
+    const active = button.dataset.libTab === tab;
+    button.setAttribute("aria-pressed", String(active));
+    button.classList.toggle("ghost", !active);
+  }
+  if (tab === "concepts") kgUi.show();
+}
+
+document.getElementById("library-tabs")?.addEventListener("click", (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-lib-tab]");
+  if (button?.dataset.libTab === "concepts") setLibraryTab("concepts");
+  else if (button?.dataset.libTab === "sources") setLibraryTab("sources");
+});
+
+settingsUi.onPanel("library", () => {
+  setLibraryTab("sources");
+  libraryUi.show();
+});
 
 // ── wiring ───────────────────────────────────────────────────────────────
 
@@ -6345,6 +7267,8 @@ els.relatedDismiss.onclick = () => {
 };
 els.quoteClear.onclick = () => setQuote(null);
 els.headDetails.onclick = () => state.view && select(state.view);
+$("mobile-title").onclick = () => els.headDetails.click();
+$("mobile-new").onclick = () => startFresh();
 seg(els.routeSeg, "route", (v) => ((state.route = v as Route | ""), preview(), scheduleDraftSave()));
 seg(els.effortSeg, "effort", (v) => ((state.effort = v as Effort | ""), preview(), scheduleDraftSave()));
 els.filters.onclick = (e) => {
@@ -6525,13 +7449,9 @@ async function boot(): Promise<void> {
     state.homeLimit = 40;
     renderHostControls();
     if (meta.capabilities?.decisions) void decisionsUi.load();
-    if (meta.you.scope === "full") {
-      void api<{ status: UpdateStatusView | null }>("/v1/update")
-        .then((u) => {
-          if (u.status?.behind) renderUpdateBanner(u.status);
-        })
-        .catch(() => undefined);
-    }
+    // The banner is rendered even when the daemon thinks it is current: a page that missed the install
+    // it started must not keep showing a progress bar that can never finish.
+    void refreshUpdate();
     loadDrafts(meta.you.device);
     const params = new URLSearchParams(location.search);
     const linkedTask = /^#(t[0-9a-f]{10})$/.exec(location.hash)?.[1] ?? params.get("task");
@@ -6562,6 +7482,7 @@ const marketUi = initMarket({
 });
 settingsUi.onPanel("market", () => marketUi.showList());
 settingsUi.onPanel("wechat", () => marketUi.refreshWechat());
+// Anchor mobile navigation to the composer so multiline drafts never cover the index.
 const threadIndexUi = initThreadIndex({
   thread: els.thread,
   row: (id) => state.rows.get(id),
@@ -6630,7 +7551,12 @@ async function registerShell(): Promise<void> {
 // the composer; focus alone is not a keyboard, and a programmatic focus must not hide navigation.
 const visual = window.visualViewport;
 if (visual) {
-  const syncKeyboard = () => document.body.classList.toggle("composing", window.innerHeight - visual.height > 140);
+  const syncKeyboard = () => {
+    const open = visual.scale === 1 && window.innerHeight - visual.height > 140;
+    document.body.classList.toggle("composing", open);
+    if (open) document.body.style.setProperty("--keyboard-height", visual.height + "px");
+    else document.body.style.removeProperty("--keyboard-height");
+  };
   visual.addEventListener("resize", syncKeyboard);
   visual.addEventListener("scroll", syncKeyboard);
 }
@@ -6649,6 +7575,7 @@ const sidebar = $("sidebar");
 const host = $("host");
 function syncNarrowPanels(): void {
   const nav = document.body.classList.contains("nav-open");
+  navBtn.setAttribute("aria-expanded", String(narrow.matches ? nav : !document.body.classList.contains("sidebar-collapsed")));
   sidebar.inert = narrow.matches && !nav;
   host.inert = narrow.matches && (nav || !els.detail.hidden);
   els.detail.inert = narrow.matches && nav;
@@ -6662,7 +7589,14 @@ function setNav(open: boolean): void {
   syncTabs();
   if (open) sidebar.querySelector<HTMLElement>("button:not([hidden])")?.focus({ preventScroll: true });
 }
-navBtn.onclick = () => setNav(!document.body.classList.contains("nav-open"));
+navBtn.onclick = () => {
+  if (narrow.matches) return setNav(!document.body.classList.contains("nav-open"));
+  const collapsed = document.body.classList.toggle("sidebar-collapsed");
+  navBtn.setAttribute("aria-expanded", String(!collapsed));
+};
+$("drawer-settings").onclick = () => $("settings-btn").click();
+$("drawer-decisions").onclick = () => els.decisionsBtn.click();
+els.navList.addEventListener("click", () => { if (narrow.matches) setNav(false); });
 $("scrim").onclick = () => setNav(false);
 els.list.addEventListener("click", (e) => {
   if (narrow.matches && (e.target as HTMLElement).closest("li:not(.empty)")) setNav(false);

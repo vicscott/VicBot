@@ -26,7 +26,7 @@ import {
 
 const HELP = `vic mail status | install | uninstall
 vic mail accounts
-vic mail add --provider qq|gmail|outlook|custom --email <address> [--password <secret>] [--label <name>]
+vic mail add --provider qq|qq-oauth|gmail|net163|net126|outlook|proton|custom --email <address> [--password <secret>] [--label <name>]
              [--imap-host <host>] [--imap-port <port>] [--smtp-host <host>] [--smtp-port <port>]
 vic mail remove <account>
 vic mail test <account>

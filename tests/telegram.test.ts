@@ -738,19 +738,37 @@ test("the poll loop bootstraps the offset and delivers a command through the HTT
   }
 });
 
-test("a token without an allowlist does not start an open bot", () => {
-  const previousToken = process.env.VICBOT_TELEGRAM_TOKEN;
-  const previousChats = process.env.VICBOT_TELEGRAM_CHATS;
-  try {
-    process.env.VICBOT_TELEGRAM_TOKEN = "TEST";
-    delete process.env.VICBOT_TELEGRAM_CHATS;
-    expect(startTelegram()).toBeNull();
-  } finally {
-    if (previousToken === undefined) delete process.env.VICBOT_TELEGRAM_TOKEN;
-    else process.env.VICBOT_TELEGRAM_TOKEN = previousToken;
-    if (previousChats === undefined) delete process.env.VICBOT_TELEGRAM_CHATS;
-    else process.env.VICBOT_TELEGRAM_CHATS = previousChats;
-  }
+test("a token with an empty allowlist is a bot that serves nobody, not an open bot", async () => {
+  // The bridge itself no longer refuses to start on an empty allowlist — that is the state a bind
+  // starts from. What has to hold is the serving rule: an unlisted chat gets a refusal and no task.
+  const said: string[] = [];
+  const before = db().tasks().length;
+  await handleTelegramUpdate(
+    { token: "TEST", chats: new Set<string>(), api: "http://telegram.test", pollSec: 0 },
+    newTelegramState(),
+    { update_id: 1, message: { message_id: 1, date: 1, chat: { id: 999, type: "private" }, text: "hello" } },
+    async (_id, text) => {
+      said.push(text);
+      return null;
+    },
+  );
+  expect(db().tasks().length).toBe(before);
+  expect(said[0]).toContain("999");
+  expect(said[0]).toContain("private");
+
+  // A group is ignored even more quietly: any member could otherwise act as the owner, so there is
+  // nothing to answer and no task to start.
+  await handleTelegramUpdate(
+    { token: "TEST", chats: new Set(["42"]), api: "http://telegram.test", pollSec: 0 },
+    newTelegramState(),
+    { update_id: 2, message: { message_id: 2, date: 1, chat: { id: -100, type: "group" }, text: "hello" } },
+    async (_id, text) => {
+      said.push(text);
+      return null;
+    },
+  );
+  expect(db().tasks().length).toBe(before);
+  expect(said).toHaveLength(1);
 });
 
 test("reports and new cards reach the chat that owns the conversation", async () => {

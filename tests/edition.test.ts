@@ -68,11 +68,11 @@ test("default edition is daily and index.html exposes Daily/Work switcher and pr
 test("path normalization, labels, and Daily vs Work filtering separate everyday chat from project folders", () => {
   expect(normalizeDirPath("  ~/Desktop/BrainDev///  ")).toBe("~/Desktop/BrainDev");
   expect(normalizeDirPath("/")).toBe("/");
-  expect(projectLabel("/Users/vic/Desktop/BrainDev/")).toBe("BrainDev");
+  expect(projectLabel("/Users/me/Desktop/BrainDev/")).toBe("BrainDev");
 
-  const dailyTask = mockTask("t0000000001", "/Users/vic/.vicbot/work/t0000000001", false, 3000);
-  const projA = mockTask("t0000000002", "/Users/vic/Desktop/BrainDev", true, 5000, "working");
-  const projB = mockTask("t0000000003", "/Users/vic/Desktop/Genomics", true, 2000, "done");
+  const dailyTask = mockTask("t0000000001", "/Users/me/.vicbot/work/t0000000001", false, 3000);
+  const projA = mockTask("t0000000002", "/Users/me/Desktop/BrainDev", true, 5000, "working");
+  const projB = mockTask("t0000000003", "/Users/me/Desktop/Genomics", true, 2000, "done");
 
   expect(isWorkTask(dailyTask)).toBe(false);
   expect(isWorkTask(projA)).toBe(true);
@@ -81,10 +81,10 @@ test("path normalization, labels, and Daily vs Work filtering separate everyday 
   expect(taskMatchesEdition(projA, "daily", "")).toBe(false);
   expect(taskMatchesEdition(dailyTask, "work", "")).toBe(false);
   expect(taskMatchesEdition(projA, "work", "")).toBe(true);
-  expect(taskMatchesEdition(projA, "work", "/Users/vic/Desktop/BrainDev/")).toBe(true);
-  expect(taskMatchesEdition(projB, "work", "/Users/vic/Desktop/BrainDev")).toBe(false);
+  expect(taskMatchesEdition(projA, "work", "/Users/me/Desktop/BrainDev/")).toBe(true);
+  expect(taskMatchesEdition(projB, "work", "/Users/me/Desktop/BrainDev")).toBe(false);
 
-  const projects = collectProjects([dailyTask, projA, projB], ["/Users/vic/Desktop/NewProj/"]);
+  const projects = collectProjects([dailyTask, projA, projB], ["/Users/me/Desktop/NewProj/"]);
   expect(projects.map((p) => p.label)).toEqual(["BrainDev", "Genomics", "NewProj"]);
   expect(projects[0]!.activeCount).toBe(1);
   expect(projects[0]!.taskCount).toBe(1);

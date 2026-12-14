@@ -7,6 +7,7 @@ const ui = (file: string) => readFileSync(join(import.meta.dir, "..", "ui", file
 const html = ui("index.html");
 const market = ui("market.ts");
 const settings = ui("settings.ts");
+const connectors = ui("connectors.ts");
 
 describe("a plugin's page follows its installation", () => {
   test("a default plugin owns a Settings page; any other plugin lives in the market", () => {
@@ -49,6 +50,11 @@ describe("a plugin's page follows its installation", () => {
     for (const id of ["wechat", "alarms", "mail", "libraryImport"]) {
       expect(market).toContain('setPluginInstalled("' + id + '"');
     }
+    // The connection pages render from their own module, so they report through the market's callback.
+    expect(market).toContain("onInstalled: (id, installed) => setPluginInstalled(id, installed)");
+    for (const id of ["telegram", "feishu", "x"]) {
+      expect(connectors).toContain(`onInstalled("${id}", view.installed)`);
+    }
   });
 
   test("a plugin page asks the snapshot before it opens", () => {
@@ -62,6 +68,17 @@ describe("a plugin's page follows its installation", () => {
     // A page that only exists while installed cannot offer to install itself.
     expect(html).not.toContain('id="mail-install"');
     expect(settings).not.toContain("mail-install");
-    expect(html.match(/-plugin-action/g)).toHaveLength(4);
+    // One market card each: WeChat, alarms, mail, library import, Telegram, Feishu, X.
+    expect(html.match(/-plugin-action/g)).toHaveLength(7);
+  });
+
+  test("the connection plugins are pages inside the market, not Settings tabs", () => {
+    for (const id of ["telegram", "feishu", "x"]) {
+      expect(SETTINGS_PAGES[id as keyof typeof SETTINGS_PAGES]).toEqual({ page: null, gate: "plugin" });
+      expect(html).toContain(`id="${id}-plugin"`);
+      expect(html).toContain(`id="market-page-${id}"`);
+    }
+    // Only default plugins earn a first-level Settings page.
+    expect(pluginGatedPages()).toEqual([["wechat", "wechat"], ["mail", "mail"]]);
   });
 });

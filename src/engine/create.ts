@@ -8,6 +8,9 @@ import type { Contract, Effort, Mode, Role, Route, Shape, Task, Trust } from "..
 import { propose } from "./contract";
 import { defaultTrust } from "./policy";
 import { CUSTOM_CWD_META, scanWorkspaceFiles, WORKSPACE_FILES_META } from "./workspace-index";
+import { registerChild } from "../bots/child";
+import { delegate, type DelegatableCapability } from "../context/delegation";
+import { flag } from "../flags";
 
 export interface NewTask {
   goal: string;
@@ -31,6 +34,13 @@ export interface NewTask {
   role?: Role;
   mode?: Mode;
   meta?: Record<string, string>;
+}
+
+/** The capabilities a route needs, as something another task can lend. */
+export function neededCapsFor(task: Task): DelegatableCapability[] {
+  if (task.route === "build") return ["write"];
+  if (task.route === "operate") return ["external"];
+  return [];
 }
 
 export function resolveCwd(cwd: string | undefined, id: string): string {
@@ -124,5 +134,50 @@ export function createTask(input: NewTask): Task {
     createdAt: Date.now(),
     updatedAt: Date.now(),
   };
-  return db().putTask(task);
+  const saved = db().putTask(task);
+  // A route says what the work needs; it never says what the work may do. A child that needs a
+  // capability asks the task that already holds it for an explicit loan — named source, named target,
+  // named capability, a workspace inside the source's own folder and a deadline. The loan may be
+  // refused, and a refusal is the answer, not a reason to widen the child's role.
+  if (parent) {
+    const needs = neededCapsFor(saved);
+    if (needs.length) {
+      const lent = delegate({ from: parent, to: saved, caps: needs, reason: `the work from #${parent.id} needs ${needs.join(" and ")}` });
+      if (!lent.ok) db().event(saved.id, null, { kind: "permit", action: "refused", reason: `no delegation: ${lent.reason}` });
+    }
+  }
+  // A child is a temporary bot in the record, not only in the tests. Registration may refuse — four
+  // siblings already running, a scope the parent does not hold, a budget with nothing left — and a
+  // refusal must stop the child here: queueing it anyway produces exactly the run the refusal was
+  // meant to prevent.
+  if (parent && !flag("bots.ephemeral")) {
+    // The feature is off, so there is no instance to register and nothing to refuse. A child created
+    // while the machinery is disabled is an ordinary sub-task: blocking it would make turning an
+    // experiment off into a way to stop work, and the review found exactly that.
+    //
+    // The mark is written down, not inferred later. When the feature is turned back on, a child with
+    // no instance has three possible meanings — created while the feature was off, refused at
+    // registration, or an instance that was revoked — and only the first may run. Reconstructing
+    // which one it was from the current flag cannot tell them apart, so the creation writes it.
+    db().patchTask(saved.id, { meta: { ...saved.meta, ephemeralLegacy: "1" } });
+    db().event(saved.id, null, { kind: "bot", action: "ended", reason: "bots.ephemeral is off; this child runs as an ordinary sub-task" });
+  } else if (parent) {
+    try {
+      const registered = registerChild(saved, parent);
+      if (registered.bot) {
+        db().event(saved.id, null, { kind: "bot", action: "registered", reason: `${registered.bot.instanceId} under ${parent.id}` });
+      } else if (registered.problems.length) {
+        const reason = `this helper was not authorised: ${registered.problems.join("; ")}`;
+        db().event(saved.id, null, { kind: "bot", action: "not-registered", reason });
+        const blocked = db().transition(saved.id, ["queued", "needs_route", "working"], "blocked", { statusReason: reason }, reason);
+        return blocked ?? saved;
+      }
+    } catch (err) {
+      const reason = `this helper could not be authorised: ${err instanceof Error ? err.message : String(err)}`;
+      db().event(saved.id, null, { kind: "bot", action: "registration-failed", reason });
+      const blocked = db().transition(saved.id, ["queued", "needs_route", "working"], "blocked", { statusReason: reason }, reason);
+      return blocked ?? saved;
+    }
+  }
+  return saved;
 }

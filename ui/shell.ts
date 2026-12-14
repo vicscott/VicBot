@@ -138,8 +138,76 @@ function initSpotlightKeys(): void {
   dialog.addEventListener("close", () => input.blur());
 }
 
+/**
+ * The composer's attachment menu.
+ *
+ * The paperclip used to open the operating system's picker directly, which asked a person to know what
+ * VicBot can read before the dialog told them — and a phone's picker offered every file, then failed
+ * the upload. Three kinds, each narrowing the picker to what it can actually ingest.
+ *
+ * It is a disclosure, like the parameter capsule: Escape, an outside press and Tab close it, and the
+ * arrow keys move between rows. Escape is handled in the capture phase for the same reason the
+ * capsule's is: the page's own Escape would otherwise leave the conversation behind the menu.
+ */
+function initAttachMenu(): void {
+  const composer = id<HTMLFormElement>("composer");
+  const button = id<HTMLButtonElement>("attach-btn");
+  const menu = id("attach-menu");
+  const file = id<HTMLInputElement>("attach-file");
+  if (!composer || !button || !menu || !file) return;
+  const rows = [...menu.querySelectorAll<HTMLButtonElement>("[role=menuitem]")];
+  /** What the daemon accepts at all; a row's filter applies to the picker it opens, not to the input. */
+  const everyKind = file.accept;
+  const open = (state: boolean): void => {
+    if (state && button.hidden) return;
+    composer.classList.toggle("attach-open", state);
+    button.setAttribute("aria-expanded", String(state));
+    if (!state) return;
+    file.accept = everyKind;
+    // A menu is a place, so opening one moves the focus into it — otherwise the arrow keys would go to
+    // the composer behind it and the first row could only be reached by pointer or by Tab.
+    rows[0]?.focus();
+  };
+  button.onclick = () => open(!composer.classList.contains("attach-open"));
+  for (const row of rows) {
+    row.onclick = () => {
+      file.accept = row.dataset.accept ?? everyKind;
+      open(false);
+      file.click();
+    };
+  }
+  menu.addEventListener("keydown", (event) => {
+    if (event.key === "Tab") {
+      // Focus leaves through the menu in reading order; the menu itself is gone by the time it lands.
+      open(false);
+      return;
+    }
+    const at = rows.indexOf(document.activeElement as HTMLButtonElement);
+    const move = (to: number): void => {
+      event.preventDefault();
+      rows[(to + rows.length) % rows.length]?.focus();
+    };
+    if (event.key === "ArrowDown") move(at + 1);
+    else if (event.key === "ArrowUp") move(at - 1);
+    else if (event.key === "Home") move(0);
+    else if (event.key === "End") move(rows.length - 1);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !composer.classList.contains("attach-open")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    open(false);
+    button.focus();
+  }, true);
+  document.addEventListener("pointerdown", (event) => {
+    if (!composer.classList.contains("attach-open")) return;
+    if (event.target instanceof Node && !composer.contains(event.target)) open(false);
+  });
+}
+
 export function initShell(): void {
   initParams();
+  initAttachMenu();
   initHintFold();
   initDialogClose();
   initSpotlightKeys();

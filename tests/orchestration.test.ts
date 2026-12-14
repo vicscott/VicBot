@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { authorise } from "./authorisation";
 import { createTask } from "../src/engine/create";
 import { loadDiscussion } from "../src/engine/discussion";
 import { review, wake } from "../src/engine/loop";
@@ -201,10 +202,12 @@ test("a structured plan's reviewer must be outside the entire cast", async () =>
   const current = db().patchTask(parent.id, { harness: "synthesis", status: "verifying", meta: { ...parent.meta, strictPlanReview: "1" } })!;
   const check = { id: "review", kind: "judge" as const, rubric: "Review the integrated result." };
   setHarnesses([synthesis.installed, participant.installed]);
-  expect(await review(current, check, "Integrated result.")).toMatchObject({ ok: false, blocked: true });
+  // A review runs under an authorisation, as it does in the turn that asked for it.
+  const attempt = authorise(current);
+  expect(await review(current, check, "Integrated result.", attempt)).toMatchObject({ ok: false, blocked: true });
   expect(db().runs(parent.id)).toHaveLength(0);
   setHarnesses([synthesis.installed, participant.installed, reviewer.installed]);
-  expect(await review(current, check, "Integrated result.")).toMatchObject({ ok: true });
+  expect(await review(current, check, "Integrated result.", attempt)).toMatchObject({ ok: true });
   expect(db().runs(parent.id).at(-1)?.harness).toBe("independent");
 });
 

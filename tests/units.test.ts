@@ -733,6 +733,38 @@ test("digest: conclusion, parts and leading sentences", () => {
   const plain = digest(`Use ABCD first. It is the easiest to get.\n\nABCD needs an NDA account. It takes six weeks.\n\nGeneration R needs a proposal.\n\n总之，先申请 ABCD。${" x".repeat(300)}`);
   expect(plain.conclusion).toStartWith("总之，先申请 ABCD。");
   expect(plain.parts.map((p) => p.lead)).toEqual(["Use ABCD first.", "ABCD needs an NDA account.", "Generation R needs a proposal."]);
+  // A brief is a list where every item opens with its own label. As one block it gave the digest one
+  // leading sentence, so a 3,000-character brief was printed whole for want of a summary.
+  const brief = [
+    "- **论文标题**　The cortico-basal ganglia–thalamic network: a connectomic framework",
+    "- **结论**　经典研究把 CBGT 确立为拓扑组织的环路，同时允许信息流汇聚。",
+    "- **研究问题**　一条回路如何既保持通道独立，又让它们相互交流。",
+    "- **方法**　综述整合示踪、连接组与转录组证据。",
+    "- **局限**　不提供新的定量结果。",
+  ].join("\n") + "\n\n" + "补充段落。".repeat(200);
+  const labelled = digest(brief);
+  expect(labelled.short).toBe(false);
+  expect(labelled.conclusion).toStartWith("经典研究把 CBGT");
+  expect(labelled.parts.slice(0, 4).map((p) => p.title)).toEqual(["论文标题", "研究问题", "方法", "局限"]);
+  expect(labelled.parts[1]!.lead).toBe("一条回路如何既保持通道独立，又让它们相互交流。");
+  // Shown above as the conclusion, and not again as a part.
+  expect(labelled.parts.map((p) => p.lead).join(" ")).not.toContain("经典研究把");
+  // A list of two labelled items is a pair of facts, not a structure worth re-telling.
+  expect(digest("- **A**　one thing\n- **B**　another").parts).toEqual([]);
+  // A conclusion is a glance, and a glance has a budget. Two long sentences — the shape a brief
+  // writes its conclusion in — kept the summary at the length of the thing it was summarising.
+  const long = digest(`**Conclusion:** ${"经典研究把 CBGT 确立为拓扑组织的环路".repeat(12)}。\n\n${"补充段落。".repeat(200)}`);
+  expect(long.conclusion!.length).toBeLessThanOrEqual(121);
+  expect(long.conclusion!.endsWith("…")).toBe(true);
+  // Two sentences that only fit together by ignoring the budget are one sentence and a promise.
+  const pair = digest(`**Conclusion:** ${"甲".repeat(70)}。${"乙".repeat(70)}。\n\n${"补充段落。".repeat(200)}`);
+  expect(pair.conclusion).toBe(`${"甲".repeat(70)}。`);
+  const twoSentences = digest(`**Conclusion:** ABCD and Generation R fit best. Both take outside work.\n\n${"More detail. ".repeat(60)}`);
+  expect(twoSentences.conclusion).toBe("ABCD and Generation R fit best. Both take outside work.");
+  // A semicolon after the full stop is the seam where a sentence was cut, not part of the next one.
+  const seam = digest(`**Conclusion:** 甲方案可行。；乙方案也能成立但成本更高。\n\n${"补充段落。".repeat(200)}`);
+  expect(seam.conclusion).not.toContain("；");
+  expect(seam.conclusion).toBe("甲方案可行。 乙方案也能成立但成本更高。");
   expect(digest("Short answer.").short).toBe(true);
   expect(digest("A *verdict* <verdict>{}</verdict>").short).toBe(true);
 });

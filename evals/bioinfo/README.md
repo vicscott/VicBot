@@ -1,7 +1,6 @@
 # Bioinformatics acceptance eval
 
-This turns the [2026-12-05 acceptance](../../docs/bioinformatics-acceptance-2026-12-05.md) into a
-repeatable suite. It uses the same 10 conversations and 62 turns.
+This turns the 2026-12-05 bioinformatics acceptance into a repeatable suite. It uses the same 10 conversations and 62 turns.
 
 ## Two modes
 

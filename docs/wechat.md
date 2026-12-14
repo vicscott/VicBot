@@ -13,7 +13,7 @@ you register and configure with Tencent.
 The bridge is transport only. It authenticates the callback, normalizes a message, calls the existing
 paper intake at standard scope, and delivers a passive reply or report. It does not own a second
 memory, a separate context policy, a separate task store or full trust; those stay in the library,
-context bundle and durable task engine ([product-roadmap.md](product-roadmap.md#the-core-points)).
+context bundle and durable task engine.
 
 > **Status.** The adapter, signature/AES handling, allowlist, article reader and mock tests are in
 > this build. The listener has also been exercised over loopback with a signed GET verification and
@@ -183,6 +183,25 @@ destination on either iPhone or Android; there is no honest direct "share to Vic
 WeChat.
 
 A social link alone is still refused: it does not identify a paper.
+
+### Reading the page itself
+
+Two things decide whether a body arrives at all, and both are properties of the page, not of VicBot:
+
+- **The signed share link.** `mp.weixin.qq.com` serves an article to the URL that carried it, `chksm`
+  included. The canonical identity above exists for dedupe and drops exactly those parameters, and the
+  canonical URL is answered with a redirect to `mp/appmsgcaptcha` — a page that says
+  「环境异常，完成验证后即可继续访问」 and contains no article. So a reading task fetches the link the
+  person actually sent, and files the result under the canonical URL.
+- **A browser identity.** The same signed link answers a non-browser user agent with the same captcha
+  page. The fetch therefore introduces itself as the browser the page is written for
+  (`WECHAT_PAGE_UA` in `src/article-intake.ts`), the identity `wechat-article.ts` already used.
+
+The order is direct fetch first, headless browser second: a browser is the more suspicious client of
+the two, and it is what WeChat answers with a captcha. A page that comes back as a wall is refused
+rather than saved — a verification notice parsed into evidence reads like an article and cites
+nothing — and the browser is asked instead. When both fail, the task settles `blocked` with one
+sentence naming both causes and what to do next (paste the text, or retry later).
 
 ## Replies and reports
 

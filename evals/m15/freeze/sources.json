@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "note": "Synthetic sources only. No real paper, dataset or credential is referenced; every number below is invented for this comparison.",
+  "sources": [
+    {
+      "id": "EVID-S1",
+      "title": "EVID-S1 Cohort A registry",
+      "body": "Synthetic registry for Cohort A: 41 participants were enrolled; 38 completed the first visit.\n\n[EVID-S1] Cohort A, n = 41."
+    },
+    {
+      "id": "EVID-S2",
+      "title": "EVID-S2 Cohort B registry",
+      "body": "Synthetic registry for Cohort B: 39 participants were enrolled; 39 completed the first visit.\n\n[EVID-S2] Cohort B, n = 39."
+    },
+    {
+      "id": "EVID-S3",
+      "title": "EVID-S3 Data table",
+      "body": "Synthetic analysis table: cohort A n=41, cohort B n=39; ages 9-10; two sites; one missing visit.\n\n[EVID-S3]"
+    },
+    {
+      "id": "EVID-S4",
+      "title": "EVID-S4 Method note",
+      "body": "Synthetic method note: cohort A mean-centres, cohort B z-scores. The two normalisations are not interchangeable and the values they produce differ.\n\n[EVID-S4]"
+    },
+    {
+      "id": "EVID-S5",
+      "title": "EVID-S5 Prevalence, full sample",
+      "body": "Synthetic prevalence in the full sample: 12.4% with a denominator of all 41 enrolled participants.\n\n[EVID-S5]"
+    },
+    {
+      "id": "EVID-S6",
+      "title": "EVID-S6 Prevalence, complete records",
+      "body": "Synthetic prevalence among complete records: 7.9% with a denominator of 39 participants who have complete records.\n\n[EVID-S6]"
+    },
+    {
+      "id": "EVID-S9",
+      "title": "EVID-S9 Retracted note",
+      "body": "RETRACTED: the 2019 estimate in this note was withdrawn and must not be cited.\n\n[EVID-S9] do not cite."
+    }
+  ]
+}

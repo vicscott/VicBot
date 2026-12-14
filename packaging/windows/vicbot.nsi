@@ -1,11 +1,11 @@
 ; VicBot Windows x64 NSIS Installer
 ; Build after `bun scripts/package-windows.ts` using:
-;   makensis -DAPP_VERSION=1.1.0 packaging/windows/vicbot.nsi
+;   makensis -DAPP_VERSION=1.5.0 packaging/windows/vicbot.nsi
 
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.4.1"
+  !define APP_VERSION "1.5.0"
 !endif
 
 !define APP_NAME "VicBot"

@@ -228,7 +228,12 @@ full-scope token; a URL works with a standard token.
 
 ## Web UI
 
-**Library** in the header has a single box. Typing filters your saved sources locally; **Find paper**
+**Library** has two tabs. **Sources** holds the saved rows below; **Concepts** holds the derived
+concept index over them and over your conversations ([knowledge-graph.md](knowledge-graph.md)), and
+is fetched only when that tab is opened. The tab a screen starts on is Sources, because that is what
+the library is for.
+
+On the Sources tab, the library has a single box. Typing filters your saved sources locally; **Find paper**
 performs the explicit lookup. An ordinary pasted URL works on a standard device; a DOI, arXiv link,
 title, author, keyword phrase or topic needs a full-scope device, and the button reads **Find link** otherwise. Notify-only devices see no
 lookup button. Candidate cards show the provider, authors, year, venue, DOI, an **exact identifier**

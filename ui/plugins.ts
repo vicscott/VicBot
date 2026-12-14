@@ -6,7 +6,7 @@
  * The daemon is the authority (`GET /v1/meta` → `plugins`); this module only mirrors it.
  */
 
-export type PluginId = "wechat" | "alarms" | "mail" | "libraryImport";
+export type PluginId = "wechat" | "alarms" | "mail" | "libraryImport" | "telegram" | "feishu" | "x";
 
 /**
  * What a plugin may add to the Settings navigation.
@@ -25,7 +25,11 @@ export const SETTINGS_PAGES: Record<PluginId, { page: string | null; gate: "plug
   wechat: { page: "wechat", gate: "plugin" },
   mail: { page: "mail", gate: "plugin" },
   libraryImport: { page: "library", gate: "core" },
+  // Not default plugins: each is installed and configured only inside the market.
   alarms: { page: null, gate: "plugin" },
+  telegram: { page: null, gate: "plugin" },
+  feishu: { page: null, gate: "plugin" },
+  x: { page: null, gate: "plugin" },
 };
 
 /** The Settings pages a plugin's own installation state controls. */
@@ -37,7 +41,7 @@ export function pluginGatedPages(): [PluginId, string][] {
 
 export type PluginStates = Record<PluginId, boolean>;
 
-const absent: PluginStates = { wechat: false, alarms: false, mail: false, libraryImport: false };
+const absent: PluginStates = { wechat: false, alarms: false, mail: false, libraryImport: false, telegram: false, feishu: false, x: false };
 let states: PluginStates = { ...absent };
 const listeners = new Set<() => void>();
 

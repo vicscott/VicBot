@@ -320,5 +320,5 @@ standard device persisted across reload; after the token was revoked, the page r
 unreachable banner, opened Pair and stopped creating new stream attempts; with the daemon stopped
 instead, the offline banner appeared and the token was kept; after restart the page reconnected and
 reported a live connection. The current shell cache revision is 5; activation removes older `vicbot-shell-*` caches. That
-check used the Paseo browser on macOS; it did not exercise iOS/Android installation or Web Push,
+check used a desktop browser on macOS; it did not exercise iOS/Android installation or Web Push,
 which is not implemented.

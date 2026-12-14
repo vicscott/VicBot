@@ -1,4 +1,5 @@
 import { beforeEach, expect, test } from "bun:test";
+import { authorise } from "./authorisation";
 import { createPairCode, redeemPairCode } from "../src/auth";
 import { execute, cleanUsage, USAGE_MAX_COST, USAGE_MAX_TOKENS } from "../src/engine/execute";
 import { policyFor } from "../src/engine/policy";
@@ -178,8 +179,11 @@ function fakeHarness(events: () => AsyncGenerator<VEvent>): Installed {
 async function executeOn(t: Task, r: Run, fake: Installed) {
   const store = db();
   const policy = policyFor("standard", "read", { toolCalls: 30, minutes: 5, cost: 1 });
-  const session = store.putSession({ id: `s_${r.id}`, taskId: t.id, harness: "src", nativeId: null, cwd: "/tmp", state: "live", lostReason: null, createdAt: NOW, usedAt: NOW });
-  return execute(t, fake, r, { runId: r.id, cwd: "/tmp", system: null, prompt: "go", policy, resume: null, sessionDir: "/tmp/s" }, policy, session);
+  // A run without an attempt is not authorised: the executor may only use a permission, never mint one.
+  const run = { ...r, attemptId: r.attemptId ?? authorise(t, NOW) };
+  store.putRun(run);
+  const session = store.putSession({ id: `s_${run.id}`, taskId: t.id, harness: "src", nativeId: null, cwd: "/tmp", state: "live", lostReason: null, createdAt: NOW, usedAt: NOW });
+  return execute(t, fake, run, { runId: run.id, cwd: "/tmp", system: null, prompt: "go", policy, resume: null, sessionDir: "/tmp/s" }, policy, session);
 }
 
 test("execute sums usage deltas as they arrive and persists them before the run ends", async () => {

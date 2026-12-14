@@ -6,6 +6,11 @@ import type { HarnessPolicy, ServeRole } from "../harness/types";
 import type { Effort, Route, Trust } from "../types";
 import { TRUSTS } from "../types";
 import type { Reserve } from "./budget";
+import { flag } from "../flags";
+import { botForRole, resolveExecution, type BotId, type ExecutionRequest } from "../bots/spec";
+import type { Capability } from "../context/scope";
+import { grantForTask } from "../context/scope";
+import type { Task } from "../types";
 
 const SANDBOX: Record<Trust, HarnessPolicy["sandbox"]> = { read: "read-only", workspace: "workspace-write", full: "danger-full-access" };
 const TOOLS: Record<Trust, HarnessPolicy["tools"]> = { read: "read", workspace: "edit", full: "all" };
@@ -87,6 +92,94 @@ export function selectHarness(opts: { route: Route; effort: Effort; role: ServeR
     if (pick) return pick;
   }
   return null;
+}
+
+/** What a run asked for, before anything has been chosen. */
+export interface RunRequest {
+  route: Route;
+  effort: Effort;
+  role: ServeRole;
+  designated?: string | null;
+  exclude?: string[];
+  strictExclude?: boolean;
+  web?: boolean;
+}
+
+export interface HarnessChoice {
+  /** The harness the run will use, or null when it cannot start. */
+  h: Installed | null;
+  /** The bot this run is for, when a task was supplied. */
+  bot: BotId | null;
+  /** Why nothing can run, in a sentence an operator can act on. */
+  reason: string | null;
+  /** Every constraint this environment could not meet. */
+  unmet: string[];
+  /** The harness that was asked for and refused, when a designation could not be honoured. */
+  fallbackFrom: string | null;
+}
+
+/**
+ * Picks the harness for a run, and says why.
+ *
+ * With `execution.resolver` off this is exactly `selectHarness`. With it on, the resolver decides
+ * whether a harness *may* run — its route, its capabilities, the budget, the person's designation —
+ * and the existing policy still decides *which* one, so there is one ranking rather than two that can
+ * disagree. A blocked run carries the resolver's reasons instead of a generic sentence, because a
+ * blocked run is the one place somebody needs to know what to install.
+ */
+export function chooseHarness(opts: RunRequest, task?: Task): HarnessChoice {
+  const picked = selectHarness(opts);
+  if (!flag("execution.resolver") || !task) {
+    return { h: picked, bot: null, reason: null, unmet: [], fallbackFrom: null };
+  }
+  if (!picked && opts.strictExclude && opts.exclude?.length) {
+    // The policy already refused because everything left was excluded. The resolver must not then
+    // choose one of them by rank, which is exactly the defect the second review reproduced.
+    return { h: null, bot: null, reason: `every available harness is excluded: ${opts.exclude.join(", ")}`, unmet: [`every available harness is excluded: ${opts.exclude.join(", ")}`], fallbackFrom: null };
+  }
+  const bot = botForRole(task.role);
+  const required: Capability[] = [];
+  // Web access is a preference, not a capability gate: the policy already prefers a harness with web
+  // search and falls back to the rest, because a task can usually be done without it. Making it
+  // required would refuse a run that worked before this resolver existed.
+  if (opts.route === "build") required.push("write");
+  const request: ExecutionRequest = {
+    exclude: opts.exclude ?? [],
+    strictExclude: !!opts.strictExclude,
+    bot: bot.id,
+    route: opts.route,
+    skills: bot.skills,
+    modelProfile: bot.profile,
+    effort: opts.effort,
+    shape: task.shape,
+    designated: opts.designated ?? null,
+    grant: grantForTask(task),
+    requiredCapabilities: required,
+    budget: {
+      toolCalls: Math.max(0, task.budget.toolCalls - task.used.toolCalls),
+      minutes: Math.max(0, task.budget.minutes - task.used.minutes),
+      cost: Math.max(0, task.budget.cost - task.used.cost),
+    },
+    // A person naming a harness means it: a substitution would be a different run under the same name.
+    strict: !!opts.designated,
+  };
+  const resolved = resolveExecution(request, available(), (pool) => (picked && pool.some((h) => h.manifest.id === picked.manifest.id) ? picked : null));
+  if (!resolved.harness) {
+    // A spent budget is not a harness problem: the engine's budget gate owns that decision and blocks
+    // with a card the person can extend. Reporting it here as "no harness" would replace a card with a
+    // dead end, so the resolver's sentence is kept and the choice is left to the policy.
+    const budgetOnly = resolved.unmet.length > 0 && resolved.unmet.every((item) => item.includes("the budget for this run is spent"));
+    if (budgetOnly) return { h: picked, bot: bot.id, reason: resolved.unmet.join("; "), unmet: [], fallbackFrom: null };
+    return { h: null, bot: bot.id, reason: `no harness can run this: ${resolved.unmet.join("; ")}`, unmet: resolved.unmet, fallbackFrom: resolved.fallbackFrom };
+  }
+  const chosen = picked && picked.manifest.id === resolved.harness ? picked : harness(resolved.harness);
+  return {
+    h: chosen,
+    bot: bot.id,
+    reason: resolved.fallbackFrom ? `${resolved.fallbackFrom} could not serve: ${resolved.reasons.join("; ")}` : null,
+    unmet: resolved.unmet,
+    fallbackFrom: resolved.fallbackFrom,
+  };
 }
 
 function waitText(ms: number): string {

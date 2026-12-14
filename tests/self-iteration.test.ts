@@ -7,6 +7,7 @@ import { createTask } from "../src/engine/create";
 import { openCard } from "../src/engine/host";
 import { parseProposal, proposalData, proposalFromData, proposalText } from "../src/engine/proposal";
 import { settle } from "../src/engine/settle";
+import { openAttempt } from "../src/engine/attempt";
 import { answerCard } from "../src/engine/tasks";
 import { db, Store, useStore } from "../src/store";
 import { seedTemplates } from "../src/templates";
@@ -303,13 +304,26 @@ const PROPOSAL_B = [
   "WHY: B evidence.",
 ].join("\n");
 
+/**
+ * A re-run is a new try, not a repeated completion.
+ *
+ * The lifecycle rule that a finished task is finished means a second `settle(done)` is a duplicate and
+ * changes nothing — which is what makes a late delivery harmless. A real re-run therefore reopens the
+ * task and issues a new attempt first, exactly as `wake` does for a retry.
+ */
+function rerun(taskId: string, result: string, reason: string): void {
+  db().transition(taskId, ["done", "failed", "blocked", "cancelled"], "working", {}, reason);
+  openAttempt(db().task(taskId)!, Date.now(), reason, "retry");
+  settle(taskId, "done", reason, { result });
+}
+
 test("a re-run retires the old proposal card and approval uses the card's snapshot", () => {
   const source = review();
   settle(source.id, "done", "first", { result: PROPOSAL });
   const first = db().cards({ open: true, taskId: source.id }).find((c) => c.kind === "proposal")!;
   expect(proposalFromData(first.data?.proposal)).toMatchObject({ title: "Retry a failed review once", route: "build" });
 
-  settle(source.id, "done", "second", { result: PROPOSAL_B });
+  rerun(source.id, PROPOSAL_B, "second");
   expect(db().card(first.id)!.status).toBe("expired");
   const open = db().cards({ open: true, taskId: source.id }).filter((c) => c.kind === "proposal");
   expect(open.length).toBe(1);
@@ -324,7 +338,7 @@ test("a re-run retires the old proposal card and approval uses the card's snapsh
   expect(created.goal).toContain("Do the B work");
 
   // A later re-run can be kept or dismissed, but never offers a Create the one-task rule refuses.
-  settle(source.id, "done", "third", { result: PROPOSAL });
+  rerun(source.id, PROPOSAL, "third");
   const later = db().cards({ open: true, taskId: source.id }).find((c) => c.kind === "proposal")!;
   expect(later.options.map((o) => o.id)).toEqual(["keep", "dismiss"]);
   expect(later.title).toBe("This review already started a task");
@@ -357,7 +371,7 @@ test("an old follow-up outside the newest-200 window still blocks a second task"
   expect(db().improvementFor(source.id)!.id).toBe(created.id);
 
   // A re-run's card knows the review already started a task even without the legacy link.
-  settle(source.id, "done", "second", { result: PROPOSAL_B });
+  rerun(source.id, PROPOSAL_B, "second");
   const reopened = db().cards({ open: true, taskId: source.id }).find((c) => c.kind === "proposal")!;
   expect(reopened.options.map((o) => o.id)).toEqual(["keep", "dismiss"]);
   expect(reopened.body).toContain(`#${created.id} was already created`);
@@ -461,6 +475,9 @@ test("a proposal card is retired when its review leaves done", () => {
     const source = review();
     settle(source.id, "done", "one proposal", { result: PROPOSAL });
     const card = db().cards({ open: true, taskId: source.id }).find((c) => c.kind === "proposal")!;
+    // A re-run is a new attempt, which is what lets a finished task leave done; a settle without one
+    // is a late decision and is refused.
+    openAttempt(db().task(source.id)!, Date.now(), "the re-run");
     settle(source.id, to, `the re-run ${to}`);
     expect(db().card(card.id)!.status).toBe("expired");
     expect(() => answerCard(card.id, "create", null, me)).toThrow("already answered");

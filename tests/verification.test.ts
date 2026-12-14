@@ -9,6 +9,7 @@ import { captureBrief } from "../src/engine/brief";
 import { execute } from "../src/engine/execute";
 import { finish, latestPersonRequest, review, supportReview, wake } from "../src/engine/loop";
 import { resetAdmissionState } from "../src/engine/spend";
+import { authorise } from "./authorisation";
 import type { FetchedPage } from "../src/retrieval";
 import type { SupportCheck } from "../src/support";
 import { policyFor } from "../src/engine/policy";
@@ -143,7 +144,7 @@ test("finish blocks with a card when the contract asks for a review but no revie
   setHarnesses([]);
   const t = task();
   store.putTask(t);
-  await finish(t, null, "the answer");
+  await finish(t, null, "the answer", false, authorise(t));
 
   const after = store.task(t.id)!;
   expect(after.status).toBe("blocked");
@@ -267,7 +268,7 @@ test("a review sees the latest follow-up in its bundle", async () => {
       writeFileSync(join(dir, ".vicbot", "verdict.json"), JSON.stringify({ decision: "pass", reason: "matches the follow-up" }));
     }),
   ]);
-  await finish(t, null, "The original long answer.");
+  await finish(t, null, "The original long answer.", false, authorise(t));
   expect(prompt).toContain("Latest request from the person");
   expect(prompt).toContain("把刚才的报告精简成三句话，发到科室群");
   expect(store.task(t.id)!.status).toBe("done");
@@ -299,13 +300,13 @@ test("finish refuses an empty direct result, but accepts an empty text with a de
   const store = db();
   const empty = task({ id: "t_empty_finish", goal: "empty", contract: { acceptance: [], constraints: [], artifacts: [] } });
   store.putTask(empty);
-  await finish(empty, null, "   ");
+  await finish(empty, null, "   ", false, authorise(empty));
   expect(store.task(empty.id)!.status).toBe("queued");
   expect(store.checks(empty.id).at(-1)).toMatchObject({ checkId: "deliverable", ok: false });
 
   const artifact = task({ id: "t_artifact_finish", goal: "artifact", contract: { acceptance: [], constraints: [], artifacts: ["out.txt"] } });
   store.putTask(artifact);
-  await finish(artifact, null, "", true);
+  await finish(artifact, null, "", true, authorise(artifact));
   expect(store.task(artifact.id)!.status).toBe("done");
 });
 
@@ -315,7 +316,7 @@ test("a reviewer that files no verdict is retried once, then blocks without blam
   const t = task({ cwd });
   store.putTask(t);
   setHarnesses([fakeHarness("reviewer", () => {})]);
-  await finish(t, null, "the answer");
+  await finish(t, null, "the answer", false, authorise(t));
 
   expect(store.task(t.id)!.status).toBe("blocked");
   expect(store.task(t.id)!.statusReason).toContain("review unavailable");
@@ -366,7 +367,7 @@ test("a reviewer that times out without a verdict blocks instead of marking the 
   globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
     originalSetTimeout(handler, timeout === 60_000 ? 15 : timeout, ...args)) as typeof setTimeout;
   try {
-    await finish(t, null, "the answer");
+    await finish(t, null, "the answer", false, authorise(t));
   } finally {
     globalThis.setTimeout = originalSetTimeout;
   }
@@ -396,7 +397,7 @@ test("a review that hits its tool ceiling blocks once instead of retrying or bla
       yield { kind: "exit" as const, code: 0 };
     }),
   ]);
-  await finish(t, null, "the answer");
+  await finish(t, null, "the answer", false, authorise(t));
 
   expect(store.task(t.id)!.status).toBe("blocked");
   expect(store.task(t.id)!.statusReason).toContain("review unavailable");
@@ -415,7 +416,7 @@ test("a task cancelled during review is not sent to a second reviewer", async ()
       yield { kind: "exit" as const, code: 0 };
     }),
   ]);
-  await finish(t, null, "the answer");
+  await finish(t, null, "the answer", false, authorise(t));
 
   expect(store.task(t.id)!.status).toBe("cancelled");
   expect(store.runs(t.id).filter((r) => r.purpose === "verify")).toHaveLength(1);
@@ -432,7 +433,7 @@ test("a reviewer that files a pass lets the task finish done", async () => {
       writeFileSync(join(dir, ".vicbot", "verdict.json"), JSON.stringify({ decision: "pass", reason: "solid, the source matches" }));
     }),
   ]);
-  await finish(t, null, "the answer");
+  await finish(t, null, "the answer", false, authorise(t));
 
   expect(store.task(t.id)!.status).toBe("done");
   expect(store.checks(t.id).at(-1)).toMatchObject({ checkId: "review", ok: true });
@@ -521,7 +522,7 @@ test("a run that exceeds its cost ceiling is stopped", async () => {
   const store = useStore(new Store(":memory:"));
   const t = task({ harness: "src" });
   store.putTask(t);
-  const r = run({ harness: "src" });
+  const r = { ...run({ harness: "src" }), attemptId: authorise(t) };
   const manifest = parseManifest({
     id: "src",
     name: "source cost",
@@ -572,7 +573,8 @@ test("a run's verdict uses the brief it started with, not a contract edited late
   const t = task({ status: "working", contract: live });
   db().putTask(t);
   const pinned = { acceptance: [{ id: "cite", kind: "citations" as const, minCoverage: 0.7 }], constraints: [], artifacts: [] };
-  const r = run({ brief: captureBrief({ ...t, contract: pinned }) });
+  // The run carries the attempt it belongs to: a verdict is published by the execution that produced it.
+  const r = { ...run({ brief: captureBrief({ ...t, contract: pinned }) }), attemptId: authorise(t) };
   db().putRun(r);
 
   await finish(t, r, "The policy took effect.");
@@ -647,22 +649,30 @@ setInterval(() => {}, 1000);
 test.skipIf(process.platform === "win32")("a command check does not hang when an exited shell leaves a descendant holding its pipes", async () => {
   const dir = mkdtempSync(join(tmpdir(), "vicbot-check-pipe-"));
   const pidFile = join(dir, "pids");
-  const script = join(dir, "exit-with-pipe.ts");
-  writeFileSync(script, `import { writeFileSync } from "node:fs";
-const g = Bun.spawn([process.execPath, "-e", "process.on('SIGTERM',()=>{}); setInterval(()=>{},1000)"], { stdin: "ignore", stdout: "inherit", stderr: "inherit" });
-writeFileSync(${JSON.stringify(pidFile)}, String(g.pid));
-process.exit(0);
-`);
+  const script = join(dir, "exit-with-pipe.sh");
+  // The fixture is a shell that leaves one long-lived child holding its stdout and stderr. It used to
+  // be a Bun program that spawned a Bun grandchild, and that is what made this test fail six times in
+  // review, at the baseline and at the current commit alike: the fixture needed 260–416 ms (1,632 ms
+  // under load) to start two interpreters, while the measurement deadline was 200 ms, so the check
+  // killed the command before its pid file existed and the test then reported ENOENT. A fixture that
+  // has to be faster than the deadline it measures cannot pass on a busy host, whatever the code does.
+  // `sleep` starts in milliseconds, holds the same pipes, and leaves the same question — so the
+  // deadline is the one that was always here, and every assertion below is unchanged.
+  writeFileSync(script, `sleep 30 & echo $! > "${pidFile}"\n`);
   let grandchild: number | undefined;
   try {
     const started = Date.now();
-    // The shell and its direct Bun child exit, but the grandchild keeps stdout/stderr open. The
-    // check must return at its deadline instead of awaiting pipe EOF forever, and it must not signal
-    // the old process group after the shell has exited.
-    const result = await runCommand(`${process.execPath} ${script}`, dir, 0.2);
+    // The shell exits, but its child keeps stdout/stderr open. The check must return at its deadline
+    // instead of awaiting pipe EOF forever, and it must not signal the old process group after the
+    // shell has exited.
+    const result = await runCommand(`sh ${script}`, dir, 0.2);
     expect(Date.now() - started).toBeLessThan(5000);
     expect(result.ok).toBe(false);
     expect(result.detail).toContain("timed out");
+    // The pid file is written by the descendant as it starts. Waiting for it, bounded, keeps a slow host
+    // from being reported as a killed process — and if the group really was signalled, it never appears.
+    const until = Date.now() + 3000;
+    while (Date.now() < until && !existsSync(pidFile)) await Bun.sleep(20);
     grandchild = Number(readFileSync(pidFile, "utf8").trim());
     const state = processState(grandchild);
     expect(state).not.toBeNull();
@@ -756,7 +766,7 @@ test("support review fetches cited pages, sends bounded excerpts, and records su
   const outcome = await supportReview(t, supportCheck, answer, async (url) => {
     fetches += 1;
     return supportPage(url, secret);
-  });
+  }, authorise(t));
   expect(outcome.ok).toBe(true);
   expect(outcome.detail).toContain("1/1 selected claim(s) supported");
   expect(outcome.detail).toContain("Model-judged support, not proof");
@@ -781,19 +791,19 @@ test("support review fails closed on missing or malformed reviewer output and bl
   store.putTask(t);
 
   setHarnesses([fakeHarness("reviewer", () => {}, "<support>{not json}</support>")]);
-  const malformed = await supportReview(t, supportCheck, answer, async (url) => supportPage(url, "The policy took effect in 2024."));
+  const malformed = await supportReview(t, supportCheck, answer, async (url) => supportPage(url, "The policy took effect in 2024."), authorise(t));
   expect(malformed.ok).toBe(false);
   expect(malformed.detail).toContain("not valid JSON");
   expect(malformed.detail).toContain("reviewed by reviewer");
   expect(store.runs(t.id).at(-1)).toMatchObject({ outcome: "support-fail", verdict: null });
 
   setHarnesses([fakeHarness("reviewer", () => {}, "reviewed")]);
-  const missing = await supportReview(t, supportCheck, answer, async (url) => supportPage(url, "The policy took effect in 2024."));
+  const missing = await supportReview(t, supportCheck, answer, async (url) => supportPage(url, "The policy took effect in 2024."), authorise(t));
   expect(missing.ok).toBe(false);
   expect(missing.detail).toContain("no <support> block");
 
   setHarnesses([]);
-  const blocked = await supportReview(t, supportCheck, answer, async (url) => supportPage(url, "The policy took effect in 2024."));
+  const blocked = await supportReview(t, supportCheck, answer, async (url) => supportPage(url, "The policy took effect in 2024."), authorise(t));
   expect(blocked).toMatchObject({ ok: false, blocked: true });
   expect(blocked.detail).toContain("no reviewer harness");
 });
@@ -864,12 +874,12 @@ test("verify runs with tools:none on non-build tasks without artifacts and caps 
 
   const exploreTask = task({ id: "t_v_explore", route: "explore" });
   store.putTask(exploreTask);
-  const r1 = await review(exploreTask, { id: "review", kind: "judge", rubric: "check it" }, "The solid answer.");
+  const r1 = await review(exploreTask, { id: "review", kind: "judge", rubric: "check it" }, "The solid answer.", authorise(exploreTask));
   expect(r1.ok).toBe(true);
 
-  const buildTask = task({ id: "t_v_build", route: "build" });
+  const buildTask = task({ id: "t_v_build", route: "build", role: "build" });
   store.putTask(buildTask);
-  const r2 = await review(buildTask, { id: "review", kind: "judge", rubric: "check it" }, "Built the module.");
+  const r2 = await review(buildTask, { id: "review", kind: "judge", rubric: "check it" }, "Built the module.", authorise(buildTask));
   expect(r2.ok).toBe(true);
 
   expect(seen).toEqual([
