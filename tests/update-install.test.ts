@@ -50,7 +50,7 @@ interface Feed {
 
 /** A release feed and its files, served through a fetch that never touches the network. */
 function releaseFeed(opts: Feed = {}) {
-  const name = opts.assetName ?? "vicbot-darwin-arm64";
+  const name = opts.assetName ?? `vicbot-darwin-${process.arch}`;
   const body = opts.assetBody ?? VERSION_SCRIPT;
   const digest = sha(body);
   const sums = opts.sums === undefined ? `${digest}  ${name}\n` : opts.sums;
@@ -199,7 +199,7 @@ describe("installing a release", () => {
 
   test("a wrong checksum deletes the download and touches nothing", async () => {
     const at = installedProgram(join(dir(), "vicbot"), "1.4.1");
-    const feed = releaseFeed({ sums: `${"c".repeat(64)}  vicbot-darwin-arm64\n` });
+    const feed = releaseFeed({ sums: `${"c".repeat(64)}  vicbot-darwin-${process.arch}\n` });
     const final = await installUpdate({ status: feed.status, fetch: feed.fetch, exec: at, platform: "darwin", home: dir(), restart: () => true });
     expect(final.phase).toBe("failed");
     expect(final.problem).toContain("does not match its published checksum");

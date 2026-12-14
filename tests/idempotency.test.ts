@@ -111,7 +111,7 @@ async function boundedText(stream: ReadableStream<Uint8Array>, ms = 5_000): Prom
 async function crash(dir: TempHome, mode: "before-commit" | "after-commit" | "before-effects" | "mid-effect" | "mid-told" | "mid-note"): Promise<void> {
   const child = Bun.spawn([process.execPath, FIXTURE, mode], {
     cwd: ROOT,
-    env: { ...process.env, VICBOT_HOME: dir.path, VICBOT_HARNESSES: "null" },
+    env: { ...process.env, VICBOT_HOME: dir.path, VICBOT_MEMORY_DIR: join(dir.path, "memory"), VICBOT_HARNESSES: "null" },
     stdout: "pipe",
     stderr: "pipe",
   });

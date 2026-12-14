@@ -31,6 +31,7 @@ test("CLI start, status and stop manage one background daemon across invocations
   const env = {
     ...process.env,
     VICBOT_HOME: testHome,
+    VICBOT_MEMORY_DIR: join(testHome, "memory"),
     VICBOT_PORT: String(port),
     VICBOT_HOST: "127.0.0.1",
     VICBOT_LOCAL_TRUST: "1",
@@ -64,6 +65,7 @@ function daemon(dataDir: string, port: number, harness = "null", extraEnv: Recor
     env: {
       ...process.env,
       VICBOT_HOME: dataDir,
+      VICBOT_MEMORY_DIR: join(dataDir, "memory"),
       VICBOT_PORT: String(port),
       VICBOT_HOST: "127.0.0.1",
       VICBOT_LOCAL_TRUST: "1",
