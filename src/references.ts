@@ -1,4 +1,5 @@
 import type { Task, ThreadRow } from "./types";
+import { hasDeliverableContent, requestMentionsProtocol, sanitizeDeliveredText } from "./answer/presentation";
 
 /**
  * Presentation-only cleanup for internal memory paths. A person should see the conversation a
@@ -30,7 +31,16 @@ export function humanizeSourcePaths(text: string): string {
 
 /** Older rows may predate the write-time cleanup; apply the same presentation on read. */
 export function presentTask(task: Task): Task {
-  return task.result ? { ...task, result: humanizeSourcePaths(task.result) } : task;
+  if (!task.result) return task;
+  const preserveProtocol = requestMentionsProtocol([task.goal, task.title].join("\n"));
+  const result = sanitizeDeliveredText(humanizeSourcePaths(task.result), {
+    preserveProtocol,
+    preserveCode: true,
+    root: task.cwd,
+  });
+  const invalid = !!task.result.trim() && !hasDeliverableContent(result, { allowProtocol: preserveProtocol });
+  const { resultInvalid: _stale, ...rest } = task;
+  return { ...rest, result, ...(invalid ? { resultInvalid: true } : {}) };
 }
 
 export function presentThreadRow(row: ThreadRow): ThreadRow {

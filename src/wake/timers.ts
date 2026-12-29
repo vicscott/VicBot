@@ -1,15 +1,19 @@
+import { resumeInterrupted } from '../engine/long-run';
 import { TIMERS } from "../config";
 import { logEvent } from "../log";
 import { feedbackTick } from "../feedback";
 import { telemetryTick } from "../telemetry";
 import { updateTick } from "../update";
 import { watchTick } from "../watch";
+import { sourceWatchTick } from "../telegram-source-watch";
+import { followupTick, prepareFollowup,prepareSuggestion } from '../followups';
 import { alarmTick } from "../alarms";
 import { db } from "../store";
 import { kick } from "./kick";
 import { runKeeper } from "./keeper";
 
 let timer: Timer | null = null;
+let followupCheckedAt = 0;
 let telemetryCheckedAt = 0;
 const TELEMETRY_CHECK_MS = 10 * 60 * 1000;
 
@@ -18,6 +22,10 @@ export function timerTick(now = Date.now()): number {
   const store = db();
   let fired = 0;
   for (const t of store.dueTimers(now)) {
+    if(t.payload.job==='objective-recovery'){
+      if(resumeInterrupted(t,now))fired++;
+      continue;
+    }
     if (!store.fireTimer(t)) continue;
     fired += 1;
     if (t.payload.job === "keeper") {
@@ -45,11 +53,18 @@ export function startTimers(): void {
   }
   // Watches use their own durable table; the tick is only the wake mechanism.
   watchTick();
+  sourceWatchTick();
   timer ??= setInterval(() => {
     timerTick();
     watchTick();
+    sourceWatchTick();
     alarmTick();
     const now = Date.now();
+    if (now - followupCheckedAt >= 60_000) {
+      followupCheckedAt=now;
+      void prepareFollowup(now).then(()=>prepareSuggestion()).catch(()=>logEvent('error','followup.error',{error:'catalog lookup failed'}));
+      try { followupTick(now); } catch (err) { logEvent('error','followup.error',{error: String(err)}); }
+    }
     if (now - telemetryCheckedAt >= TELEMETRY_CHECK_MS) {
       telemetryCheckedAt = now;
       void telemetryTick(now);

@@ -1,4 +1,5 @@
 import { selectHarness } from "./policy";
+import { resolveBinding } from "../workspace/binding";
 import { dailyCapSnapshot } from "./spend";
 import { db } from "../store";
 import { kick } from "../wake/kick";
@@ -40,15 +41,24 @@ export function pauseResumeEventFor(
 ): { kind: InboxKind; payload?: Record<string, unknown> } {
   if (purpose === "verify" || task.status === "verifying") return { kind: "verify" };
   if (opts.synthesis || task.meta.synthesized === "1") return { kind: "start", payload: { synthesis: true } };
-  if (opts.origin === "chair") return { kind: "start", payload: { chair: true } };
+  // Resuming a management phase asks for management again; the binding, not this payload, decides
+  // whether the Host or a branch Chair answers it. `chair: true` is kept for rows that already hold it.
+  if (opts.origin === "chair" || opts.origin === "plan" || purpose === "chair" || purpose === "plan")
+    return { kind: "start", payload: opts.origin === "plan" || purpose === "plan" ? { plan: true } : { chair: true } };
   if (purpose === "continue" && task.result) return { kind: "continue", payload: { nudge: "continue after the host pause cleared" } };
   return { kind: "start" };
 }
 
-function waitingRole(task: Task): "worker" | "chair" | "tune" {
+function waitingRole(task: Task): "worker" | "chair" | "tune" | "plan" {
   if (task.role === "chair") return "chair";
   if (task.role === "tune") return "tune";
   return "worker";
+}
+
+/** The serve role a paused planning phase needs: the Host plans, a branch Chair chairs. */
+function planningRole(task: Task): "plan" | "chair" | null {
+  const binding = resolveBinding(task);
+  return binding ? (binding.manager === "chair" ? "chair" : "plan") : null;
 }
 
 /** True only when the environmental condition that paused the task has cleared. */
@@ -61,16 +71,22 @@ export function canAutoResumePaused(task: Task, now = Date.now()): boolean {
       return !dailyCapSnapshot(now).reached;
     case "review":
       return /no reviewer|no available|not installed|no harness|reviewer harness/i.test(pause.reason) && reviewerHarnessFor(task) !== null;
-    case "harness":
+    case "harness": {
+      // A planning pause asks which harness could take the management turn; the Talk binding says
+      // which role that is, and an unbound branch must not resume by guessing.
+      const planned = pause.checkpoint === "route";
+      const role = planned ? planningRole(task) : waitingRole(task);
+      if (!role) return false;
       return (
         selectHarness({
           route: task.route ?? "explore",
           effort: task.effort,
-          role: waitingRole(task),
+          role,
           designated: task.designated,
           web: task.web,
         }) !== null
       );
+    }
     default:
       return false;
   }

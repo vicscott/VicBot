@@ -59,8 +59,8 @@ test("CLI start, status and stop manage one background daemon across invocations
   }
 });
 
-function daemon(dataDir: string, port: number, harness = "null", extraEnv: Record<string, string> = {}): ReturnType<typeof Bun.spawn> {
-  const child = Bun.spawn([process.execPath, join(ROOT, "src/cli.ts"), "serve"], {
+function daemon(dataDir: string, port: number, harness = "null", extraEnv: Record<string, string> = {}, preload?:string): ReturnType<typeof Bun.spawn> {
+  const child = Bun.spawn([process.execPath, ...(preload?['--preload',preload]:[]), join(ROOT, "src/cli.ts"), "serve"], {
     cwd: ROOT,
     env: {
       ...process.env,
@@ -219,6 +219,227 @@ async function waitDead(pid: number, ms = 6000): Promise<boolean> {
   return false;
 }
 
+test('HTTP vision outage, semantic 503 and same-id retry reuse the original upload once',async()=>{
+  const dir=home(), port=await freePort();
+  const child=daemon(dir,port,'null',{VICBOT_SEMANTIC_FIXTURE:'1'},join(ROOT,'tests/fixtures/talk-vision.ts'));
+  await healthy(port,5000);
+  const png=new Uint8Array(40); png.set([137,80,78,71,13,10,26,10]);png.set([73,72,68,82],12);
+  const upload=await fetch(`http://127.0.0.1:${port}/v1/attachments`,{method:'POST',headers:{'content-type':'image/png','x-vicbot-name':'retry.png'},body:png});
+  expect(upload.ok).toBe(true);
+  const {attachment}=await upload.json() as {attachment:{id:string}};
+  const initial=await postEvent(port,{type:'say',text:'Describe this image',fresh:true,attachments:[attachment.id]}) as {task:{id:string},row:{id:number}};
+  const trace=()=>readFileSync(join(dir,'models.log'),'utf8').trim().split('\n');
+  for(let i=0;i<150 && !(await tasks(port)).some(t=>t.id===initial.task.id&&t.status==='done');i++)await Bun.sleep(25);
+  expect(trace()).toEqual(['understand','vision']);
+  const req={type:'say',context:initial.task.id,text:'解释识别失败并重新识别',id:'retry-image',clientMsgId:'retry-image'};
+  const unavailable=await apiJson(port,'/v1/events',{method:'POST',body:req});
+  expect(unavailable.status).toBe(503);
+  const retry=await postEvent(port,req) as {note:{recognitionRowId:number}};
+  expect(retry.note.recognitionRowId).toBe(initial.row.id);
+  await postEvent(port,req);
+  for(let i=0;i<150 && trace().length<5;i++)await Bun.sleep(25);
+  child.kill('SIGTERM'); await waitExit(child);
+  expect(trace()).toEqual(['understand','vision','understand','understand','vision']);
+  const {Database}=await import('bun:sqlite');
+  const sql=new Database(join(dir,'vicbot-v1.db'),{readonly:true});
+  try {expect(sql.query('SELECT id,text FROM attachments').all()).toEqual([{id:attachment.id,text:expect.stringContaining('recognized fixture')}]);}
+  finally {sql.close();}
+});
+
+test("a restarted HTTP daemon resolves the second reading before and after Talk promotion", async () => {
+  const dir = home(),
+    port = await freePort();
+  const boot = async (target = "") => {
+    const child = daemon(
+      dir,
+      port,
+      "null",
+      { VICBOT_SEMANTIC_FIXTURE: "1", ORDINAL_TARGET: target },
+      join(ROOT, "tests/fixtures/ordinal.ts"),
+    );
+    await healthy(port, 5000);
+    return child;
+  };
+  let child = await boot();
+  const talk = await postEvent(port, { type: "talk.create" });
+  const { id } = talk.conversation as { id: string };
+  const ids: string[] = [];
+  for (const name of ["alpha", "beta", "gamma"]) {
+    const shared = await postEvent(port, {
+      type: "say",
+      conversationId: id,
+      share: true,
+      read: true,
+      text: `https://mp.weixin.qq.com/s/${name}`,
+    });
+    ids.push(shared.taskId as string);
+  }
+  expect(new Set(ids).size).toBe(3);
+  for (const promote of [false, true]) {
+    if (promote) {
+      const view = await apiJson<{ conversation: { revision: number } }>(port, `/v1/conversations?id=${id}`);
+      await postEvent(port, {
+        type: "talk.convert",
+        conversationId: id,
+        expectedRevision: view.body.conversation.revision,
+        goal: "compare articles",
+      });
+    }
+    child.kill("SIGTERM");
+    expect(await waitExit(child)).toBe(0);
+    child = await boot(ids[1]);
+    const result = await postEvent(port, { type: "say", conversationId: id, text: "第二篇讲了什么" });
+    expect(result.row).toMatchObject({ conversationId: id, taskId: ids[1] });
+  }
+  child.kill("SIGTERM");
+  expect(await waitExit(child)).toBe(0);
+});
+
+test('paired devices preserve reading ownership across authenticated restarts and the phone resumes', async()=>{
+  const dir = home(), port = await freePort();
+  const boot = async (trust:boolean,target='')=>{
+    const child = daemon(dir,port,'null',{VICBOT_LOCAL_TRUST:trust?'1':'0',VICBOT_SEMANTIC_FIXTURE:'1',ORDINAL_TARGET:target},join(ROOT,'tests/fixtures/ordinal.ts'));
+    await healthy(port);
+    return child;
+  };
+  const stop = async(child:Awaited<ReturnType<typeof boot>>)=>{child.kill('SIGTERM');expect(await waitExit(child)).toBe(0);};
+  const mint = async(name:string)=>{
+    const {body:{code}} = await apiJson<{code:string}>(port,'/v1/devices/code',{body:{scope:'full'}});
+    const paired = await apiJson<{token:string}>(port,'/v1/devices/pair',{body:{code,name}});
+    expect(paired.status).toBe(200);
+    return paired.body.token;
+  };
+  const initial = await boot(true);
+  const phone = await mint('fixture phone'), desktop = await mint('fixture desktop');
+  expect(phone!==desktop).toBe(true);
+  await stop(initial);
+  const sender = await boot(false);
+  const talk = await apiJson<{conversation:{id:string}}>(port,'/v1/events',{token:phone,body:{type:'talk.create',id:crypto.randomUUID()}});
+  expect(talk.status,JSON.stringify(talk.body)).toBe(200);
+  const conversationId = talk.body.conversation.id;
+  const ids:string[]=[];
+  for(const name of ['blue','green','orange']) {
+    const share = await apiJson<{taskId:string}>(port,'/v1/events',{token:phone,body:{type:'say',id:crypto.randomUUID(),conversationId,share:true,read:true,text:`https://mp.weixin.qq.com/s/${name}`}});
+    expect(share.status).toBe(200); ids.push(share.body.taskId);
+  }
+  expect(new Set(ids).size).toBe(3);
+  await stop(sender);
+  for (const [device,token] of [['desktop',desktop],['phone',phone]] as const) {
+    const receiver = await boot(false,ids[1]);
+    const body={type:'say',id:crypto.randomUUID(),conversationId,text:'第二篇讲了什么',clientMsgId:`fixture-${device}`};
+    const result=await apiJson<{row:{taskId:string;conversationId:string}}>(port,'/v1/events',{token,body});
+    if (device==='desktop') {
+      expect(result.status).toBe(403);
+      expect(JSON.stringify(result.body)).toContain('reading belongs to another device or channel');
+    } else {
+      expect(result.status).toBe(200);
+      expect(result.body.row).toMatchObject({conversationId,taskId:ids[1]});
+    }
+    await stop(receiver);
+  }
+},30000);
+
+test('device read receipts stay separate, replay without work and preserve a quoted Talk through a daemon restart',async()=>{
+  const dir=home(),port=await freePort();
+  const boot=async(local:boolean)=>{
+    const child=daemon(dir,port,'null',{VICBOT_LOCAL_TRUST:local?'1':'0',VICBOT_SEMANTIC_FIXTURE:'1',
+      VICBOT_SEMANTIC_FIXTURE_EXECUTION:JSON.stringify({route:'explore',effort:'quick',shape:'single',chat:true})});
+    await healthy(port);
+    return child;
+  };
+  const stop=async(child:Awaited<ReturnType<typeof boot>>)=>{child.kill('SIGTERM');expect(await waitExit(child)).toBe(0);};
+  const mint=async(scope:string)=>{
+    const {body:{code}}=await apiJson<{code:string}>(port,'/v1/devices/code',{body:{scope}});
+    const result=await apiJson<{token:string,device:{id:string}}>(port,'/v1/devices/pair',{body:{code,name:'receipt fixture '+scope}});
+    expect(result.status).toBe(200);return result.body;
+  };
+  const desktop=await boot(true);
+  const a=await mint('standard'),b=await mint('full'),notify=await mint('notify');
+  const {id}=(await postEvent(port,{type:'talk.create'})).conversation as {id:string};
+  const other=((await postEvent(port,{type:'talk.create'})).conversation as {id:string}).id;
+  const first=await postEvent(port,{type:'say',conversationId:id,text:'Here is my initial record.'}) as {row:{id:number},task:{id:string}};
+  await waitTaskStatus(port,first.task.id,['done']);
+  type Row={id:number,author:string,conversationId:string,kind:string,text:string,quote?:{rowId:number}};
+  const history=async(token?:string)=>(await apiJson<{rows:Row[]}>(port,`/v1/conversations?id=${id}`,{token})).body.rows;
+  const rows=await history();
+  const answer=rows.find(r=>r.author==='host' && r.kind==='report')!;
+  expect(answer?.conversationId).toBe(id);
+  const path='/v1/conversations/read';
+  const state=async(token?:string,after=0)=>apiJson<{readState:{unread:number,latest:number},receipts:{rowId:number,readAt:number}[],next:number}>(port,`/v1/conversations?id=${id}&view=read-state&after=${after}`,{token});
+  const read=async(token?:string,extra:Record<string,unknown>={})=>apiJson<{readState:{unread:number},receipts:{rowId:number,readAt:number}[]}>(port,path,{token,body:{conversationId:id,rowIds:[answer.id],...extra}});
+  expect((await state()).body).toMatchObject({readState:{unread:1,latest:answer.id},receipts:[]});
+  expect((await read()).body.readState.unread).toBe(0);
+  await stop(desktop);
+  const phone=await boot(false);
+  expect((await read()).status).toBe(401);
+  expect((await read(notify.token)).status).toBe(403);
+  expect((await history(a.token))).toEqual(rows);
+  for(const bad of [{device:b.device.id},{conversationId:other},{rowIds:[first.row.id]},{rowIds:[answer.id,99999999]},
+    {rowIds:[]},{rowIds:['1']},{rowIds:[1.5]},{rowIds:Array(101).fill(answer.id)}])expect((await read(a.token,bad)).status).toBe(400);
+  expect((await state(a.token)).body).toMatchObject({readState:{unread:1},receipts:[]});
+  const [left,right]=await Promise.all([read(a.token),read(a.token)]);
+  expect(left.status).toBe(200);expect(right.body).toEqual(left.body);
+  expect(left.body.receipts).toEqual([{rowId:answer.id,readAt:expect.any(Number)}]);
+  const seen=(await state(a.token)).body;
+  expect(seen).toMatchObject({readState:{unread:0},receipts:left.body.receipts});
+  expect((await state(a.token,seen.next)).body.receipts).toEqual([]);
+  expect((await state(b.token)).body).toMatchObject({readState:{unread:1},receipts:[]});
+  const page=await apiJson<{conversations:{id:string,readState:{unread:number}}[]}>(port,'/v1/conversations?view=read-state',{token:b.token});
+  expect(page.body.conversations.find(c=>c.id===id)?.readState.unread).toBe(1);
+  expect(await history(a.token)).toEqual(rows);
+  await stop(phone);
+  const resumed=await boot(false);
+  expect((await state(a.token)).body).toEqual(seen);
+  const msg={id:crypto.randomUUID(),clientMsgId:'one-device-retry',type:'say',conversationId:id,quote:{rowId:answer.id},text:'Continue with this reply.'};
+  const send=()=>apiJson<{row:Row}>(port,'/v1/events',{token:a.token,body:msg});
+  const posted=await send();expect(posted.status,JSON.stringify(posted.body)).toBe(200);
+  expect(posted.body.row).toMatchObject({conversationId:id,quote:{rowId:answer.id}});
+  expect((await send()).body.row.id).toBe(posted.body.row.id);
+  await waitTaskStatusWithToken();
+  async function waitTaskStatusWithToken(){
+    for(let i=0;i<200;i++){
+      const h=await history(a.token);
+      if(h.some(r=>r.id>posted.body.row.id && r.kind==='report'))return;
+      await Bun.sleep(25);
+    }
+    throw Error('missing follow-up report');
+  }
+  const continued=await history(b.token);
+  expect(continued.filter(r=>r.author==='person')).toHaveLength(2);
+  expect(continued.filter(r=>r.kind==='report')).toHaveLength(2);
+  expect((await state(a.token)).body.readState.unread).toBe(1);
+  expect((await state(b.token)).body.readState.unread).toBe(2);
+  expect((await apiJson(port,`/v1/devices/${a.device.id}/revoke`,{token:b.token,body:{}})).status).toBe(200);
+  expect((await read(a.token)).status).toBe(401);
+  await stop(resumed);
+  const {Database}=await import('bun:sqlite');
+  const sql=new Database(join(dir,'vicbot-v1.db'),{readonly:true});
+  try{
+    expect(sql.query('SELECT count(*) n FROM conversation_read').get()).toEqual({n:2});
+    expect(sql.query("SELECT count(*) n FROM runs WHERE data->>'$.templateRole'='chat' AND data->>'$.initiator' NOT LIKE 'model-call:%'").get()).toEqual({n:2});
+  }finally{sql.close();}
+});
+
+test('Talk promotion races over HTTP and recovers by original id on daemon restart',async()=>{
+  const dataDir=home(),port=await freePort();
+  const first=daemon(dataDir,port);await healthy(port);
+  const talk=await postEvent(port,{type:'talk.create'});
+  const {id,revision}=talk.conversation as {id:string;revision:number};
+  const convert={type:'talk.convert',conversationId:id,expectedRevision:revision,goal:'compare reports'};
+  const [left,right]=await Promise.all([postEvent(port,convert),postEvent(port,convert)]);
+  expect(left.conversation).toEqual(right.conversation);
+  const taskId=(left.task as {id:string}).id;
+  expect((await tasks(port)).filter(t=>t.id===taskId)).toHaveLength(1);
+  first.kill('SIGTERM');expect(await waitExit(first)).toBe(0);
+  const second=daemon(dataDir,port);await healthy(port);
+  const result=await fetch(`http://127.0.0.1:${port}/v1/conversations?id=${id}`);
+  expect(result.status).toBe(200);
+  expect(await result.json()).toMatchObject({conversation:{id,taskId,kind:'main',revision:2}});
+  const activity=await fetch(`http://127.0.0.1:${port}/v1/conversations?id=${id}&view=activity`);
+  expect(((await activity.json()) as {activity:unknown[]}).activity.length).toBeGreaterThan(0);
+  second.kill('SIGTERM');expect(await waitExit(second)).toBe(0);
+});
+
 test("the data-directory lock is exclusive and reusable", () => {
   const path = join(home(), "daemon.lock.db");
   const first = acquireLock(path);
@@ -288,6 +509,48 @@ test("a second daemon exits 2 and leaves the owner untouched", async () => {
   first.kill("SIGTERM");
   expect(await waitExit(first)).toBe(0);
 });
+
+test("a short second question in the same client view finishes before the first worker", async () => {
+  const port = await freePort();
+  const child = daemon(home(), port, "null", { VICBOT_NULL_DELAY_MS: "600" });
+  try {
+    await healthy(port);
+    const first = await postEvent(port, { type: "say", text: "Compare the two publications #null:rework" });
+    const original = (first.task as { id: string }).id;
+    const next = await postEvent(port, { type: "say", context: original, text: "现在几点了？ #null:triage=reply" });
+    const quick = (next.task as { id: string }).id;
+    expect(quick).not.toBe(original);
+    await waitTaskStatus(port, quick, ["done"]);
+    expect((await tasks(port)).find(t => t.id === original)?.status).not.toBe("done");
+    await waitTaskStatus(port, original, ["done"]);
+  } finally {
+    child.kill("SIGTERM");
+    await waitExit(child);
+  }
+}, 20_000);
+
+test("six client messages in one view run five at once and keep the sixth queued", async () => {
+  const port = await freePort();
+  const child = daemon(home(), port, "null", { VICBOT_CONCURRENCY: "9", VICBOT_NULL_DELAY_MS: "1200" });
+  try {
+    await healthy(port);
+    const ids: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const response = await postEvent(port, { type: "say", text: `Explain test topic ${i} #null:triage=reply`, context: ids[0] });
+      ids.push((response.task as { id: string }).id);
+    }
+    expect(new Set(ids).size).toBe(6);
+    await waitTaskStatus(port, ids[4]!, ["working"]);
+    const active = await tasks(port);
+    expect(active.filter(t => t.status === "working")).toHaveLength(5);
+    expect(active.find(t => t.id === ids[5])?.status).toBe("queued");
+    await waitTaskStatus(port, ids[5]!, ["done"]);
+    expect((await tasks(port)).filter(t => t.status === "done")).toHaveLength(6);
+  } finally {
+    child.kill("SIGTERM");
+    await waitExit(child);
+  }
+}, 20_000);
 
 test("SIGTERM drains, keeps the task, and a restart reuses the data directory", async () => {
   const dataDir = home();
@@ -378,13 +641,12 @@ test("the default WeChat plugin can be removed and reinstalled across daemon res
     VICBOT_WECHAT_PATH: "/wechat",
     VICBOT_WECHAT_REQUIRE_SAFE: "0",
     VICBOT_WECOM_TOKEN: "",
-    VICBOT_WEIXIN_BOT_TOKEN: "",
   };
   const path = "/v1/market/wechat-connection";
   const callback = `http://127.0.0.1:${callbackPort}/wechat`;
   const first = daemon(testHome, port, "null", env);
   await healthy(port);
-  expect((await apiJson(port, path)).body).toMatchObject({ installed: true, officialAccount: true });
+  expect((await apiJson(port, path)).body).toEqual({ installed: true, officialAccount: true, customerService: false });
   expect((await fetch(callback)).status).toBe(400);
   expect((await apiJson(port, path, { method: "PUT", body: { installed: false } })).body).toMatchObject({ installed: false, officialAccount: true });
   await expect(fetch(callback)).rejects.toThrow();
@@ -650,7 +912,9 @@ test("SIGTERM drains a harness that ignores SIGTERM", async () => {
   const dataDir = home();
   const dir = join(dataDir, "harness", "stubborn");
   mkdirSync(dir, { recursive: true });
-  const pidFile = join(dir, "pid");
+  // The plugin runs behind the host's isolation boundary: somewhere it may actually write.
+  const workspace=mkdtempSync(join(tmpdir(), 'vicbot-stubborn-'));
+  const pidFile = join(workspace, 'pid');
   writeFileSync(
     join(dir, "harness.json"),
     JSON.stringify({
@@ -686,7 +950,7 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
   const port = await freePort();
   const child = daemon(dataDir, port, "stubborn");
   await healthy(port);
-  const created = (await postEvent(port, { type: "say", text: "do something long", fresh: true, route: "explore", effort: "quick" })) as { task?: { id: string } };
+  const created = (await postEvent(port, { type: "say", text: "do something long", fresh: true, cwd: workspace, route: "build", effort: "quick" })) as { task?: { id: string } };
   expect(created.task?.id).toBeTruthy();
   await waitFile(pidFile, 20_000);
   const pid = Number(readFileSync(pidFile, "utf8"));

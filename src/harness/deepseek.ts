@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HOME } from "../config";
 import type { VEvent } from "../types";
+import { externalIsolation } from "./isolation";
 import { drive, spawnJsonl, summarize } from "./proc";
 import type { Adapter, HarnessRun, Manifest, RunSpec } from "./types";
 
@@ -70,7 +71,7 @@ function inputOf(line: Record<string, unknown>): string {
 }
 
 export function deepseekParser(onSession: (id: string) => void) {
-  let sawText = false;
+  let lastText = "";
   const started = new Set<string>();
   return (line: Record<string, unknown>): VEvent[] => {
     switch (line.type) {
@@ -83,8 +84,9 @@ export function deepseekParser(onSession: (id: string) => void) {
       }
       case "text": {
         const text = typeof line.text === "string" ? line.text : "";
-        if (!text) return [];
-        sawText = true;
+        // dsh clips projected strings at 8 KiB. Its final event carries the lossless answer.
+        if (!text || line.truncated === true) return [];
+        lastText = text;
         return [{ kind: "text", text }];
       }
       case "thinking": {
@@ -107,9 +109,7 @@ export function deepseekParser(onSession: (id: string) => void) {
         return line.status === "failed" ? [{ kind: "error", text: String(line.message ?? "the run failed") }] : [];
       case "final": {
         const answer = typeof line.answer === "string" ? line.answer : typeof line.text === "string" ? line.text : "";
-        // The committed text events already carried the answer; only a stream that produced none
-        // needs the final copy, so a conversation never shows the same paragraph twice.
-        return !sawText && answer.trim() ? [{ kind: "text", text: answer }] : [];
+        return answer.trim() && answer !== lastText ? [{ kind: "text", text: answer }] : [];
       }
       case "error":
         return [{ kind: "error", text: String(line.message ?? "error") }];
@@ -123,13 +123,17 @@ export function create(manifest: Manifest): Adapter {
   return {
     manifest,
     spawn(spec): HarnessRun {
+      // The CLI has no flag that removes every tool. Refusing is the only honest answer: running it
+      // would silently turn a no-tools run into one with shell and file access.
+      if (spec.policy.tools === "none") throw new Error("deepseek cannot run a no-tools task; use pi");
       let session: string | null = spec.resume;
       const prompt = spec.system ? `${spec.system}\n\n${spec.prompt}` : spec.prompt;
       const argv = deepseekArgv(manifest.entry.cmd, spec);
       const overlay = credentialsOverlay();
       // Launcher options must precede the task, so the overlay goes before the JSON flag's tail.
       if (overlay) argv.splice(argv.indexOf("--json"), 0, "--patch", overlay);
-      const proc = spawnJsonl(argv, { cwd: spec.cwd, stdin: prompt, env: spec.env });
+      // The credentials overlay is a host-provided file inside VicBot's home; grant reading it.
+      const proc = spawnJsonl(argv, { cwd: spec.cwd, stdin: prompt, env: spec.env, isolation: externalIsolation(spec, { readable: overlay ? [overlay] : [] }) });
       return {
         events: drive(proc, deepseekParser((id) => (session = id))),
         sessionId: () => session,

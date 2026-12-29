@@ -107,7 +107,7 @@ test("a compiled binary boots and runs its bundled surfaces outside the checkout
     mkdirSync(work);
     writeFileSync(join(work, "note.txt"), "one\n");
 
-    const build = spawnTracked([process.execPath, "build", "--compile", "src/cli.ts", "--outfile", bin], {
+    const build = spawnTracked([process.execPath, "build", "--compile", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "src/cli.ts", "--outfile", bin], {
       cwd: ROOT,
       stdout: "pipe",
       stderr: "pipe",
@@ -134,7 +134,10 @@ test("a compiled binary boots and runs its bundled surfaces outside the checkout
         VICBOT_HOST: "127.0.0.1",
         VICBOT_LOCAL_TRUST: "1",
         VICBOT_HARNESSES: "pi,codex,null,deepseek",
-        // Keep the probe deterministic and on the bundled in-process null harness.
+        // The image must ship Pi even though this smoke test has no model credentials. The CLI
+        // driver's probe then reports Pi unavailable without PATH, so selection reaches the null
+        // fixture. The SDK worker itself is covered by tests/pi-runtime.test.ts.
+        VICBOT_PI_DRIVER: "cli",
         PATH: emptyBin,
       },
       stdout: "pipe",
@@ -164,11 +167,12 @@ test("a compiled binary boots and runs its bundled surfaces outside the checkout
 
     const meta = (await (await fetch(`${baseUrl}/v1/meta`)).json()) as { harness?: { id: string; available: boolean }[] };
     const ids = (meta.harness ?? []).map((h) => h.id).sort();
-    expect(ids).toEqual(["codex", "deepseek", "null", "pi"]);
+    // Codex and DSH are optional stdio plugins now; the compiled image ships Pi and the null fixture.
+    expect(ids).toEqual(["null", "pi"]);
     expect(meta.harness?.find((h) => h.id === "null")?.available).toBe(true);
 
     const templates = (await (await fetch(`${baseUrl}/v1/templates`)).json()) as { role: string }[];
-    expect(templates.map((t) => t.role).sort()).toEqual(["build", "chair", "chat", "explore", "operate", "triage", "tune", "verify"]);
+    expect(templates.map((t) => t.role).sort()).toEqual(["build", "chair", "chat", "explore", "operate", "plan", "triage", "tune", "verify"]);
 
     const market = (await (await fetch(`${baseUrl}/v1/market`)).json()) as { packs?: { pack: { id: string } }[] };
     expect((market.packs ?? []).map((p) => p.pack.id).sort()).toEqual(["biostatistics", "brain-mri", "genomics-variants", "scrna-seq", "spatial-omics"]);

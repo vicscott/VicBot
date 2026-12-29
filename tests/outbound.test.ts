@@ -40,6 +40,19 @@ test("an existing NO_PROXY list is extended, not replaced", () => {
   expect(env.NO_PROXY).toBe("example.com,10.0.0.0/8,127.0.0.1,localhost,::1");
 });
 
+test("daemon proxy exclusions preserve existing hosts and survive repeated setup", () => {
+  const env: NodeJS.ProcessEnv = {
+    HTTPS_PROXY: "http://127.0.0.1:7897",
+    no_proxy: "example.com",
+    VICBOT_NO_PROXY: " qyapi.weixin.qq.com, example.com, ",
+  };
+  applyOutboundProxy(env, dir);
+  applyOutboundProxy(env, dir);
+  expect(env.NO_PROXY).toBe("example.com,qyapi.weixin.qq.com,127.0.0.1,localhost,::1");
+  expect(env.no_proxy).toBe(env.NO_PROXY);
+  expect(env.HTTPS_PROXY).toBe("http://127.0.0.1:7897");
+});
+
 test("the environment wins over the file", () => {
   writeFileSync(join(dir, "proxy"), "http://127.0.0.1:7897");
   const env: NodeJS.ProcessEnv = { HTTPS_PROXY: "http://127.0.0.1:1080" };

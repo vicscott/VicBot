@@ -1,11 +1,11 @@
 ; VicBot Windows x64 NSIS Installer
 ; Build after `bun scripts/package-windows.ts` using:
-;   makensis -DAPP_VERSION=1.5.0 packaging/windows/vicbot.nsi
+;   makensis -DAPP_VERSION=1.5.1 packaging/windows/vicbot.nsi
 
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "1.5.0"
+  !define APP_VERSION "1.5.1"
 !endif
 
 !define APP_NAME "VicBot"
@@ -39,7 +39,18 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
+!macro StopInstalledVicBot
+  ; Pass the path as data. Never terminate a different user's or portable vic.exe.
+  System::Call 'kernel32::SetEnvironmentVariable(t "VICBOT_INSTALL_TARGET", t "$INSTDIR\vic.exe") i.r0'
+  nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-Process -Name vic -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq $$env:VICBOT_INSTALL_TARGET } | Stop-Process -Force"'
+  Pop $0
+!macroend
+
 Section "VicBot Core" SecCore
+  ; An update starts this setup while the old daemon still owns vic.exe. Windows locks a running
+  ; executable, so replacing it would fail with "file in use". Stop it only after the person has
+  ; confirmed on the wizard pages above: the updater launched this setup, not the other way round.
+  !insertmacro StopInstalledVicBot
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\vic.exe"
   File "${STAGE_DIR}\vicbot.cmd"
@@ -68,7 +79,7 @@ Section "VicBot Core" SecCore
 SectionEnd
 
 Section "Uninstall"
-  nsExec::ExecToLog 'taskkill /IM vic.exe /F'
+  !insertmacro StopInstalledVicBot
   Delete "$DESKTOP\VicBot.lnk"
   RMDir /r "$SMPROGRAMS\VicBot"
   Delete "$INSTDIR\vic.exe"

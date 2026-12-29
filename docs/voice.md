@@ -110,6 +110,6 @@ with 413, a missing or empty body with 400, a provider failure with 502 and an u
 - `src/transcribe.ts` — endpoint configuration, type and size checks, timeout, bounded response,
   key redaction and the OpenAI-compatible request.
 - `src/server.ts` — `POST /v1/transcribe` and the `/v1/meta` capability.
-- `ui/app.ts`, `ui/index.html`, `ui/style.css` — recording, limits, upload and cursor insertion.
+- `ui/features/thread/voice.ts` and `composer.ts` — recording, limits, upload and cursor insertion.
 - `src/telegram.ts` — bounded voice-note download and text framing.
 - `tests/transcribe.test.ts` and the voice case in `tests/telegram.test.ts`.

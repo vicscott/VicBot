@@ -25,7 +25,7 @@ test("router: syntax-only parser handles @harness designation without keyword wo
   expect(designated.triage).toBe(false);
   expect(designated.text).toBe("fix this bug");
   expect(designated.route).toBe("explore");
-  expect(designated.effort).toBe("standard");
+  expect(designated.effort).toBe("quick");
   expect(designated.confidence).toBe(1);
 
   const piDesignated = route("@pi-fast quick check");
@@ -65,47 +65,58 @@ test("router: bounded Chinese and English asks take one direct quick chat turn",
     "Quickly explain what a monad is in two sentences.",
     "Draft a short note asking my advisor to move our meeting.",
   ]) {
-    const decision = route(text);
+    expect(route(text).triage).toBe(true);
+    const decision = route(text, "direct");
     expect(decision).toMatchObject({ route: "explore", effort: "quick", shape: "single", chat: true, triage: false, web: false, research: false });
     expect(decision.reason).toContain("direct quick reply");
   }
   expect(route("@pi 用两句话解释 CAP 定理")).toMatchObject({ designated: "pi", effort: "quick", shape: "designated", triage: false });
 });
 
-test("workload: bounded, current-fact, build, split and systematic-research asks get different envelopes", () => {
-  expect(estimateWorkload("用两句话解释 CAP 定理")).toMatchObject({ level: "light", effort: "quick", shape: "single", web: false, research: false, direct: true });
-
-  expect(estimateWorkload("今天上海天气怎么样？")).toMatchObject({ level: "complex", effort: "standard", shape: "single", web: true, research: false });
-  expect(estimateWorkload("What is the latest price for the Lite plan?")).toMatchObject({ level: "complex", effort: "standard", web: true });
-
-  expect(estimateWorkload("在工作目录修复 parser.ts 并运行测试")).toMatchObject({ level: "complex", effort: "standard", shape: "single", web: false });
-  expect(estimateWorkload("Fix the parser and run its tests")).toMatchObject({ level: "complex", effort: "standard", shape: "single" });
-
-  expect(estimateWorkload("帮我把这份 30 页 PDF 分成三部分并行总结")).toMatchObject({ level: "complex", effort: "standard", shape: "orchestrated", orchestrate: true });
-
-  expect(estimateWorkload("系统综述 2021–2026 年 GLP-1 对心血管结局的影响")).toMatchObject({ level: "complex", effort: "deep", shape: "orchestrated", web: true, research: true });
-  expect(estimateWorkload("Deep research the policy evidence")).toMatchObject({ level: "complex", effort: "deep", shape: "orchestrated", web: true, research: true });
-  expect(estimateWorkload("Systematically compare GCAM, MESSAGEix and TIMES/MARKAL for industrial decarbonization")).toMatchObject({
-    level: "complex",
-    effort: "deep",
-    shape: "orchestrated",
-    web: false,
-    research: false,
-  });
+test("workload: a neutral fallback never infers effort, web or research from wording", () => {
+  const texts = [
+    "用两句话解释 CAP 定理",
+    "今天上海天气怎么样？",
+    "What is the latest price for the Lite plan?",
+    "在工作目录修复 parser.ts 并运行测试",
+    "Fix the parser and run its tests",
+    "帮我把这份 30 页 PDF 分成三部分并行总结",
+    "系统综述 2021–2026 年 GLP-1 对心血管结局的影响",
+    "Deep research the policy evidence",
+    "Systematically compare GCAM, MESSAGEix and TIMES/MARKAL for industrial decarbonization",
+    "请让多个子代理讨论后做深度研究",
+  ];
+  for (const text of texts) {
+    expect(estimateWorkload(text)).toEqual({
+      level: "light",
+      effort: "quick",
+      cap: "deep",
+      shape: "single",
+      research: false,
+      web: false,
+      orchestrate: false,
+      direct: false,
+      signals: ["neutral fallback"],
+    });
+  }
+  expect(estimateWorkload("用两句话解释 CAP 定理", "direct")).toMatchObject({ level: "light", effort: "quick", shape: "single", direct: true });
 });
 
-test("an explicit multi-agent discussion takes the chair route even alongside deep research", () => {
-  const text = "请让多个子代理讨论后做深度研究";
-  const task = createTask({ goal: text, route: "explore", effort: "standard" });
-  expect(route(text)).toMatchObject({ triage: true, shape: "orchestrated", research: false, web: true });
+test("structured triage decisions still choose research, web and orchestration", () => {
+  const task = createTask({ goal: "neutral request", route: "explore", effort: "quick" });
   expect(resolveDispatchPlan(task, { mode: "dispatch", route: "explore", research: true })).toMatchObject({
-    shape: "orchestrated", research: false, web: true,
+    shape: "orchestrated", research: true, web: true, effort: "deep",
   });
-  expect(estimateWorkload("什么是多代理讨论？").orchestrate).toBe(false);
+  expect(resolveDispatchPlan(task, { mode: "dispatch", route: "explore", effort: "deep", web: true })).toMatchObject({
+    shape: "single", research: false, web: true, effort: "deep",
+  });
+  expect(resolveDispatchPlan(task, { mode: "dispatch", route: "explore", orchestrate: true })).toMatchObject({
+    shape: "orchestrated", research: false,
+  });
 });
 
 test("intake: a bounded ask starts chat directly, while explicit effort still wins", () => {
-  const direct = intake("用两句话解释 CAP 定理", {}, { device: "test", scope: "full" });
+  const direct = intake("用两句话解释 CAP 定理", {}, { device: "test", scope: "full" }, {kind:"chat", language:"zh", question:true, anaphoric:false, action:false});
   expect(direct.task).toMatchObject({ route: "explore", effort: "quick", shape: "single", role: "chat", web: false });
   expect(direct.task?.meta.triageOriginal).toBeUndefined();
 
@@ -130,7 +141,7 @@ test("router: account, host status and tentative ideas stay with front-desk tria
   }
 });
 
-test("triage: the workload envelope prevents over-spend and shortchanges on current facts or split work", () => {
+test("triage: only the validated decision raises the neutral envelope", () => {
   const triage = (goal: string) =>
     createTask({
       goal,
@@ -140,26 +151,23 @@ test("triage: the workload envelope prevents over-spend and shortchanges on curr
       meta: { triageOriginal: goal },
     });
 
-  const simple = resolveDispatchPlan(triage("用两句话解释 CAP 定理"), { mode: "dispatch", route: "explore", effort: "deep" });
-  expect(simple).toMatchObject({ route: "explore", effort: "quick", shape: "single", web: false, research: false });
+  const neutral = resolveDispatchPlan(triage("用两句话解释 CAP 定理"), { mode: "dispatch", route: "explore" });
+  expect(neutral).toMatchObject({ route: "explore", effort: "quick", shape: "single", web: false, research: false });
 
-  const current = resolveDispatchPlan(triage("今天上海天气怎么样？"), { mode: "dispatch", route: "explore", effort: "quick", research: false });
-  expect(current).toMatchObject({ route: "explore", effort: "standard", shape: "single", web: true, research: false });
+  const explicit = resolveDispatchPlan(triage("neutral request"), { mode: "dispatch", route: "explore", effort: "standard", web: true });
+  expect(explicit).toMatchObject({ route: "explore", effort: "standard", shape: "single", web: true, research: false });
 
-  const split = resolveDispatchPlan(triage("帮我把这份 30 页 PDF 分成三部分并行总结"), { mode: "dispatch", route: "explore", effort: "quick" });
-  expect(split).toMatchObject({ route: "explore", effort: "standard", shape: "orchestrated", web: false, research: false });
-
-  const deepResearch = resolveDispatchPlan(triage("系统综述 2021–2026 年 GLP-1 对心血管结局的影响"), { mode: "dispatch", route: "explore" });
+  const deepResearch = resolveDispatchPlan(triage("neutral request"), { mode: "dispatch", route: "explore", research: true });
   expect(deepResearch).toMatchObject({ route: "explore", effort: "deep", shape: "orchestrated", web: true, research: true });
 });
 
-test("triage: continuing an existing discussion estimates the current request and respects research opt-outs", () => {
+test("triage: a follow-up uses the current request with the same neutral fallback", () => {
   const discussion = createTask({
-    goal: "系统综述药物对心血管结局的影响",
+    goal: "neutral earlier request",
     route: "explore",
     effort: "quick",
     role: "triage",
-    meta: { triageOriginal: "系统综述药物对心血管结局的影响" },
+    meta: { triageOriginal: "neutral earlier request" },
   });
   const current = resolveDispatchPlan(discussion, { mode: "dispatch" }, "用两句话总结上一轮的结论");
   expect(current).toMatchObject({ effort: "quick", shape: "single", web: false, research: false });

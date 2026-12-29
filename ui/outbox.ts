@@ -20,6 +20,8 @@ export type OutboxState = "pending" | "sending" | "uncertain" | "rejected" | "bl
 export interface OutboxPayload {
   type: "say";
   text: string;
+  /** A share-sheet item: the server files its links instead of turning the text into a task. */
+  source?: "share";
   [key: string]: unknown;
 }
 
@@ -225,6 +227,10 @@ export function updateOutboxItem(items: readonly OutboxItem[], id: string, patch
   return items.map((item) => (item.id === id ? { ...item, ...patch, revision: item.revision + 1, updatedAt: now } : item));
 }
 
+export function clearDeliveryNotice(nodes: Iterable<{dataset:{deliveryId?:string};remove():void}>, id:string):void {
+  for(const node of nodes) if(node.dataset.deliveryId===id) node.remove();
+}
+
 export function removeOutbox(items: readonly OutboxItem[], id: string): OutboxItem[] {
   return items.filter((item) => item.id !== id);
 }
@@ -247,7 +253,9 @@ export function retryable(item: Pick<OutboxItem, "state">): boolean {
   return item.state === "pending" || item.state === "uncertain";
 }
 
-export const OUTBOX_SENDING_STALE_MS = 60_000;
+// Allow the 90s intake budget plus transport time. A new Talk first posts its own event.
+export const EVENT_TIMEOUT_MS = 105_000;
+export const OUTBOX_SENDING_STALE_MS = EVENT_TIMEOUT_MS * 2 + 15_000;
 
 /**
  * A row can be attempted if it is pending/uncertain, or if it has been stuck in `sending` long

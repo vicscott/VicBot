@@ -188,7 +188,7 @@ for (const def of selected) {
     const bodies = accessible.map((entry) => entry.firstParagraph);
     if (def.kind === "control") {
       const at = Date.now();
-      const decision = decideContinuity({ text: def.ask, now: at });
+      const decision = decideContinuity({ text: def.ask, now: at, intent: { kind: "recall", language: "zh", question: true, anaphoric: false, action: false } });
       const record = capture({
         caseId: def.id,
         group,

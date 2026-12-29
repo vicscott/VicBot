@@ -276,6 +276,122 @@ export async function xPost(text: string): Promise<{ id: string; url: string }> 
   return { id, url: user ? `https://x.com/${user.username}/status/${id}` : `https://x.com/i/web/status/${id}` };
 }
 
+/**
+ * A reply is a post that names the post it answers. Nothing here decides whether a reply should
+ * happen: `src/social/reply.ts` owns the plan and the confirmation, this only carries an already
+ * confirmed request to X.
+ */
+export async function xReply(text: string, inReplyTo: string): Promise<{ id: string; url: string }> {
+  const body = text.trim();
+  if (!body) throw new XError("a reply needs text");
+  if (body.length > 25_000) throw new XError("that reply is longer than X accepts");
+  const target = xPostIdOf(inReplyTo);
+  if (!target) throw new XError("a reply needs the status id or link of the post it answers");
+  const data = await call("/tweets", {
+    method: "POST",
+    headers: { authorization: `Bearer ${await accessToken()}`, "content-type": "application/json" },
+    body: JSON.stringify({ text: body, reply: { in_reply_to_tweet_id: target } }),
+  });
+  const row = (data.data ?? {}) as Record<string, unknown>;
+  const id = typeof row.id === "string" ? row.id : "";
+  if (!id) throw new XError("X accepted the reply but returned no post id", 502);
+  const user = stored().user;
+  return { id, url: user ? `https://x.com/${user.username}/status/${id}` : `https://x.com/i/web/status/${id}` };
+}
+
+/* ── reading one post ───────────────────────────────────────────────────── */
+
+const POST_ID = /^[1-9]\d{0,24}$/;
+const X_HOST = /^(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com$/i;
+
+/**
+ * Upper bound on one post's text, in characters.
+ *
+ * A saved note is capped by the library, and a post that needs more than this is a thread, not one
+ * post. Refusing to guess which part is "the" post is the honest answer.
+ */
+const MAX_POST_CHARS = 12_000;
+
+/** The numeric status id in `https://x.com/<user>/status/<id>`, or in a bare id, or null. */
+export function xPostIdOf(ref: string): string | null {
+  const value = ref.trim();
+  if (POST_ID.test(value)) return value;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (!X_HOST.test(url.hostname.toLowerCase())) return null;
+  const match = /\/(?:status|statuses)\/(\d{1,25})(?:\/|$)/.exec(url.pathname);
+  return match?.[1] ?? null;
+}
+
+/**
+ * The one address for a post.
+ *
+ * `twitter.com`, `mobile.x.com` and `x.com/user/status/123?s=20&t=…` are the same post, so anything
+ * that stores or compares posts uses this form. A username X returned is kept as X spells it; a
+ * link that only carried `/i/web/status/<id>` has no username to trust.
+ */
+export function xPostUrl(id: string, username?: string | null): string {
+  return username ? `https://x.com/${username}/status/${id}` : `https://x.com/i/status/${id}`;
+}
+
+/** One post as X returned it, with the author the API named rather than the one in the link. */
+export interface XPost {
+  images?: string[];
+  id: string;
+  text: string;
+  createdAt: string;
+  author: XUser;
+  /** Always the canonical `x.com/<author>/status/<id>` address this post was read as. */
+  url: string;
+}
+
+/**
+ * Read one post by link or id with the authorized account.
+ *
+ * The author comes from `includes.users`, matched on `author_id`, because the link's username is
+ * whatever the sharer typed and the account may have been renamed. A post whose author cannot be
+ * resolved is refused: the caller saves this as a knowledge record and would otherwise attribute
+ * someone else's words.
+ */
+export async function xReadPost(ref: string): Promise<XPost> {
+  const id = xPostIdOf(ref);
+  if (!id) throw new XError("that is not an X post link; share x.com/<user>/status/<id> or the status id", 400);
+  const data = await call(`/tweets/${id}?tweet.fields=created_at,author_id,attachments&expansions=author_id,attachments.media_keys&media.fields=type,url&user.fields=username,name`, {
+    headers: { authorization: `Bearer ${await accessToken()}` },
+  });
+  const row = (data.data ?? {}) as Record<string, unknown>;
+  const postId = typeof row.id === "string" && row.id ? row.id : id;
+  const users = ((data.includes ?? {}) as { users?: Record<string, unknown>[] }).users;
+  const list = Array.isArray(users) ? users : [];
+  const user = list.find((candidate) => String(candidate.id ?? "") === String(row.author_id ?? "")) ?? list[0];
+  const authorId = typeof user?.id === "string" ? user.id : "";
+  const username = typeof user?.username === "string" ? user.username.trim() : "";
+  if (!authorId || !username) throw new XError("X returned a post without an identifiable author; nothing was saved", 502);
+  const text = typeof row.text === "string" ? row.text : "";
+  const keys = (row.attachments as { media_keys?: unknown })?.media_keys;
+  const media = (data.includes as { media?: Record<string, unknown>[] })?.media;
+  const images: string[] = [];
+  if (Array.isArray(keys) && Array.isArray(media)) for (const key of keys) {
+    const item = media.find(m => m.media_key === key && m.type === "photo");
+    if (typeof item?.url === "string" && /^https:\/\/pbs\.twimg\.com\/media\//i.test(item.url)) images.push(item.url);
+    if (images.length === 10) break;
+  }
+  if (!text.trim() && !images.length) throw new XError("that post has no readable text", 502);
+  if (text.length > MAX_POST_CHARS) throw new XError(`that post is longer than ${MAX_POST_CHARS} characters; save the part you mean to keep`, 413);
+  return {
+    id: postId,
+    ...(images.length ? { images } : {}),
+    text,
+    createdAt: typeof row.created_at === "string" ? row.created_at : "",
+    author: { id: authorId, username, name: typeof user?.name === "string" && user.name.trim() ? user.name.trim() : username },
+    url: xPostUrl(postId, username),
+  };
+}
+
 export async function xTimeline(limit = 10): Promise<{ id: string; text: string; createdAt: string; url: string }[]> {
   const row = stored();
   if (!row.user) throw new XError("X is not connected", 409);

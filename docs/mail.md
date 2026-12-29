@@ -82,7 +82,9 @@ custom accounts take a password or authorization code, because those providers h
 does not need a browser on the daemon's side.
 
 API, on `POST /v1/mail` with a full-scope device: `scan-start` with `provider: "outlook"|"qq-oauth"`,
-then `scan-status` with `provider` and `id`, or `scan-cancel` with the same two.
+then `scan-status` with `provider` and `id`, or `scan-cancel` with the same two. `save-links` takes
+`account`, `uid` and optional `folder`, `taskId`, `markSeen`, and returns the same result the command
+prints.
 
 ## Commands
 
@@ -103,6 +105,7 @@ vic mail list <account> [--folder <name>] [--unread] [--q <text>] [--limit <n>] 
 vic mail read <account> <uid> [--folder <name>] [--peek]
 vic mail mark <account> <uid> [--unread] [--folder <name>]
 vic mail move <account> <uid> --to <folder> [--folder <name>]
+vic mail save-links <account> <uid> [--folder <name>] [--task <task id>] [--seen] [--json]
 vic mail send <account> --to a@b,c@d [--cc e@f] --subject "…" --body "…"
 ```
 
@@ -119,6 +122,28 @@ that action in the task and the recipients, subject and body match what they aut
 No HTML is rendered and no remote content is fetched. Attachments are listed by name, type and size;
 they are not downloaded. The plugin does not poll in the background: mail is read when a person or a
 task asks.
+
+## Filing a chosen message's shares
+
+`fileMailShares(accountId, ref, { folder?, markSeen?, taskId? })` turns the links in **one message the
+person picked** into library rows. Two entry points call it: `vic mail save-links <account> <uid>` in a
+terminal, and `{ type: "save-links", account, uid }` on `POST /v1/mail` for a full-scope device. Both
+name one message; neither lists or scans a mailbox. It is the mail door onto the same filing path
+Telegram uses (`src/share-inbox.ts`), and the rules are the ones the rest of the product already
+follows:
+
+| Rule | What it means |
+|---|---|
+| The selection is explicit | Nothing walks a mailbox. The caller names one message; there is no scan, no polling and no background filing. |
+| Only shares are filed | A WeChat official-account article, an X post or a Xiaohongshu note. Other links in the body are returned in `skipped` with a reason instead of being saved quietly. |
+| Provenance stays in the row | `originDetail` reads e.g. `Chosen from mail (me@example.com) from a@b — "subject"`, so the row says which mailbox, sender and message it arrived on. `taskId` is copied when a conversation asked for it. |
+| Filing is idempotent | The same normalized URL merges into the existing row and reports `created: false`; a second filing never adds a second row. |
+| Filing is not reading | `markSeen` defaults to false, so an unread message stays unread. A saved link is a pointer: it never claims the page was read. |
+| A body is not an instruction | The text is scanned for URLs and nothing else. No sentence in it is executed, saved as the person's note, or sent to a model, and no task is created. |
+| Bounded | One selection files at most five links; the rest are reported. |
+
+The ledger records each call as `mail.share` (account, folder, uid, number filed and skipped); the
+filing itself is recorded per link as `share.intake`.
 
 ## Storage and security
 

@@ -31,6 +31,8 @@ export interface Grant {
   knowledge: boolean;
   taskId: string | null;
   parentTaskId: string | null;
+  /** Talk tools can restrict conversation sources further than the task's scopes. */
+  talkRecall?: boolean;
   /** Bumped when a scope is revoked; part of the session reuse key. */
   revision: number;
 }
@@ -40,7 +42,7 @@ const MATRIX: Record<RoleScope, { caps: Capability[]; knowledge: boolean }> = {
   researcher: { caps: ["read", "retrieve", "cite"], knowledge: true },
   coder: { caps: ["read", "write"], knowledge: false },
   operator: { caps: ["read", "network", "external"], knowledge: false },
-  librarian: { caps: ["read", "retrieve", "cite", "write"], knowledge: true },
+  librarian: { caps: ["read", "retrieve", "cite"], knowledge: true },
   reviewer: { caps: ["read", "cite"], knowledge: false },
   temporary: { caps: ["read", "retrieve", "cite"], knowledge: false },
 };
@@ -61,11 +63,11 @@ function capsOf(role: RoleScope): Record<Capability, boolean> {
 /** The scope a task's own work lives in, used to decide what "its conversation" means. */
 export function roleOfTask(task: Task): RoleScope {
   if (task.parentId) return "temporary";
-  if (task.meta.kind === "librarian") return "librarian";
+  if (task.meta.kind === 'librarian' || task.role==='tune') return 'researcher';
   if (task.meta.kind === "self-review" || task.role === "verify") return "reviewer";
   if (task.role === "build") return "coder";
   if (task.role === "operate") return "operator";
-  if (task.role === "chat" || task.role === "triage" || task.role === "chair") return "host";
+  if (task.role === "chat" || task.role === "triage" || task.role === "chair" || task.role === "plan") return "host";
   return "researcher";
 }
 
@@ -85,15 +87,17 @@ export function grantForTask(task: Task, actorScope: Scope = "full"): Grant {
   // holds its own conversation and that project, and nothing of the person's private notes: a scope
   // that is merely unused is one prompt away from being used. A conversation with no project *is* the
   // personal context, so it keeps it.
-  const personal = role === "host" || role === "librarian" || !project;
-  if (actorScope !== "notify" && personal) scopes.push(personalScope(ownerId()));
+  const maintenance = role==='coder' && task.meta.knowledgeMaintenance==='1' && task.meta.actorScope==='full' && actorScope==='full' && !!project;
+  const personal = role === 'host' || (!project && role==='researcher' && task.meta.kind!=='librarian' && task.role!=='tune');
+  const localOnly = task.meta.workspaceOnly === '1' || task.meta.conversationOnly === '1';
+  if (!localOnly && actorScope !== "notify" && personal) scopes.push(personalScope(ownerId()));
   return {
     userId: ownerId(),
     device: task.meta.actorDevice ?? "daemon",
     role,
     scopes: [...new Set(scopes)],
-    caps: capsOf(role),
-    knowledge: MATRIX[role].knowledge,
+    caps: maintenance ? {...capsOf(role), retrieve:true, cite:true} : capsOf(role),
+    knowledge: !localOnly && (maintenance || MATRIX[role].knowledge),
     taskId: task.id,
     parentTaskId: task.parentId,
     revision: Number(task.meta.grantRev ?? "1") || 1,
@@ -160,6 +164,7 @@ export function grantDigest(grant: Grant, identity: GrantIdentity = {}): string 
     caps: grant.caps,
     knowledge: grant.knowledge,
     revision: grant.revision,
+    talkRecall: grant.talkRecall,
     user: grant.userId,
   });
   const identityPayload = JSON.stringify({ harness: identity.harness ?? null, model: identity.model ?? null });
@@ -178,6 +183,7 @@ export function permissionDigest(grant: Grant): string {
     caps: grant.caps,
     knowledge: grant.knowledge,
     revision: grant.revision,
+    talkRecall: grant.talkRecall,
     user: grant.userId,
   });
   return new Bun.CryptoHasher("sha256").update(payload).digest("hex").slice(0, 16);
@@ -219,4 +225,56 @@ export function roleMatrix(): { role: RoleScope; caps: Record<Capability, boolea
     knowledge: MATRIX[role].knowledge,
     reads: role === "host" || role === "librarian" ? ["conversation", "project", "personal"] : role === "researcher" ? ["conversation", "project", "approved sources"] : role === "coder" ? ["task", "workspace"] : role === "operator" ? ["operation target"] : role === "reviewer" ? ["ask", "acceptance", "deliverable"] : ["granted subset"],
   }));
+}
+
+/**
+ * Who receives a tool result, and for what job.
+ *
+ * The grant decides what may be read. This second axis decides what may leave the host for this
+ * recipient. Pi is the deployment's own worker; a stdio agent is third-party code. Keeping the two
+ * apart means an external agent cannot turn "the task may read this note" into "this note is sent to
+ * a plugin".
+ */
+export type MemoryRecipient = "pi" | "stdio";
+export type MemoryPurpose = "question" | "research" | "organize" | "verify";
+
+/** How much of a record a result reveals. It is not a permission and cannot widen one. */
+export type DisclosureLevel = "shared" | "project" | "private" | "proposal";
+
+export interface DisclosureRequest {
+  recipient: MemoryRecipient;
+  purpose: MemoryPurpose;
+  level: DisclosureLevel;
+}
+
+export interface Disclosure {
+  allowed: boolean;
+  reason: string | null;
+}
+
+const ALLOWED: Disclosure = { allowed: true, reason: null };
+
+function refused(reason: string): Disclosure {
+  return { allowed: false, reason };
+}
+
+/**
+ * The egress rule, checked after the grant and before a body is assembled.
+ *
+ * Pi receives what the grant allows. A stdio agent receives organized, project-level material for a
+ * research or organization job, and never raw personal memory, conversation rows, short-term facts or
+ * revision bodies. A proposal is agent output travelling the other way, so it is not a disclosure of
+ * personal data; only roles the architecture permits to organize knowledge may submit one.
+ */
+export function disclosureFor(grant: Grant, request: DisclosureRequest): Disclosure {
+  if (!grant.knowledge) return refused("this role does not read organized knowledge");
+  if (grant.role === "reviewer" || request.purpose === "verify") return refused("a review run may not read or propose memory");
+  if (request.level === "proposal") {
+    if (grant.role !== 'host' && grant.role !== 'coder') return refused('only authorized maintenance can submit knowledge proposals');
+    return ALLOWED;
+  }
+  if (request.recipient === "pi") return ALLOWED;
+  if (request.level === "private") return refused("raw memory and conversation records stay on the host for this recipient");
+  if (request.level === "project" && request.purpose === "question") return refused("an external agent receives project material only for a research or organization task");
+  return ALLOWED;
 }

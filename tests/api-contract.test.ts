@@ -130,8 +130,19 @@ test("documented scope, security and SSE details match the served handlers", () 
   const full = describeRoutes(routeMap()).filter((route) => route.scope === "full").map((route) => `${route.method} ${route.path}`);
   expect(full.sort()).toEqual(
     [
+      "DELETE /v1/academic-access",
+      "GET /v1/academic-access",
       "GET /v1/devices",
+      'GET /v1/objectives','POST /v1/objectives',
+      'GET /v1/workflows','POST /v1/workflows','GET /v1/ideas','POST /v1/ideas',
+      "GET /v1/extensions",
+      "POST /v1/extensions",
+      "GET /v1/followups",
+      "PUT /v1/followups",
       "GET /v1/devices/direct",
+      "GET /v1/memory/proposals/:id/review",
+      "GET /v1/knowledge/candidates",
+      "GET /v1/memory/forget",
       "GET /v1/system/logs",
       "GET /v1/wecom-kf/pair",
       "POST /v1/wecom-kf/pair",
@@ -142,19 +153,30 @@ test("documented scope, security and SSE details match the served handlers", () 
       "POST /v1/harness/:id/disable",
       "POST /v1/harness/:id/enable",
       "POST /v1/harness/reload",
+      "PUT /v1/content/policy",
       "PUT /v1/harness/roles",
+      "PUT /v1/models",
       "PUT /v1/harness/settings",
       "PUT /v1/market/wechat-connection",
       "POST /v1/mail",
       "PUT /v1/market/alarms",
       "PUT /v1/market/library-import",
+      "PUT /v1/market/xhs",
       "PUT /v1/market/telegram",
       "POST /v1/market/telegram",
+      "POST /v1/market/telegram/sources",
+      "GET /v1/market/telegram/user",
+      "POST /v1/market/telegram/user",
+      "POST /v1/market/telegram/source-watches",
       "PUT /v1/market/feishu",
       "POST /v1/market/feishu",
       "PUT /v1/market/x",
       "POST /v1/market/x",
+      "POST /v1/library/cards",
       "POST /v1/library/import",
+      "POST /v1/knowledge/candidates",
+      "POST /v1/knowledge/extract",
+      "POST /v1/memory/forget",
       "POST /v1/alarms",
       "POST /v1/alarms/:id/pause",
       "POST /v1/alarms/:id/resume",
@@ -303,6 +325,7 @@ test("request bodies document the fields the handlers actually read", () => {
   expect(properties(body("/v1/library"))).toEqual(
     expect.arrayContaining(["url", "title", "note", "tags", "taskId", "origin", "originDetail", "authors", "year", "venue", "doi", "metadataSource", "articleMetadata", "articlePaper", "articleEvidence", "articleContentPath", "articleRecovery", "articleUnderstanding", "articleMemory", "understandingTaskId"]),
   );
+  expect(properties(body("/v1/library/cards"))).toEqual(["action"]);
   expect(properties(body("/v1/library/lookup"))).toEqual(["query"]);
   expect(properties(body("/v1/library/{id}/update"))).toEqual(expect.arrayContaining(["title", "note", "tags", "authors", "year", "venue", "doi"]));
   expect(properties(body("/v1/market/{id}/enable"))).toEqual(["enabled"]);
@@ -313,5 +336,6 @@ test("request bodies document the fields the handlers actually read", () => {
   const settings = doc.paths["/v1/harness/settings"].put as Json;
   expect(settings.requestBody.content["application/json"].schema.$ref).toBe("#/components/schemas/HarnessPreferenceInput");
   expect(properties("HarnessPreferenceInput")).toEqual(["route", "effort", "id"]);
-  expect((doc.components.schemas.EventRequest as Json).oneOf).toHaveLength(18);
+  expect((doc.components.schemas.EventRequest as Json).oneOf).toHaveLength(25);
+  expect((doc.components.schemas.EventRequest as Json).oneOf.find((schema: Json) => schema.properties.type.const === 'talk.context.revoke')?.required).toEqual(['type','id','conversationId']);
 });

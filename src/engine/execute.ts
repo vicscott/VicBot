@@ -1,14 +1,29 @@
 import { accessSync, constants, statSync } from "node:fs";
+import { captureCallReads } from '../governance/read-ledger';
+import { producerRequestKey, recordRequestReads } from '../continuity/request-evidence';
+import { researchBridge } from './research-bridge';
 import { db } from "../store";
+import { memoryEpoch } from "../knowledge/graph";
+import { grantForTask, permissionDigest } from "../context/scope";
+import { resolveTalkFrame } from '../context/talk-frame';
+import { synthesisCurrent } from "../answer/synthesis";
+import { hasDeliverableContent, hasUnparsedProtocol, requestMentionsProtocol, stripProtocolBlocks } from "../answer/presentation";
+import { memoryGateway } from "../knowledge/gateway";
 import { recordStartFailure, recordStartSuccess } from "../harness/health";
 import type { HarnessPolicy, HarnessRun, RunSpec } from "../harness/types";
 import type { Installed } from "../harness/registry";
-import type { Run, Session, Status, Task, Usage } from "../types";
-import { interrupted, live } from "./live";
+import type { Run, Session, Status, Task, Usage, VEvent } from "../types";
+import { claimStop, interrupted, live } from "./live";
 import { LoopGuard } from "./loopguard";
 import { noteRun, noteToolCall } from "../continuity/metrics";
-import { endSpan, mirrorTracesForAttempt, startSpan } from "../trace";
-import { attemptById, endAttemptById, markRunning, permitFor } from "./attempt";
+import { endSpan, mirrorTracesForAttempt, observeIntakeRun, startSpan } from "../trace";
+import { attemptById, endAttemptById, markRunning, permitFor, permissionProblem, submissionProblem } from "./attempt";
+import { runningMemoryCurrent, sessionGrantKey } from "./session";
+import {openTalkView} from '../workspace/talk-view';
+import { readWorkspaceFile } from '../workspace/projection';
+import { awaitPeerNotice } from '../workspace/exchanges';
+import { teamPrompt,teamTools,callTeamTool } from '../workspace/runtime';
+import { workspaceForRun, workspaceProblem } from "../workspace";
 
 export interface Executed {
   final: string | null;
@@ -35,9 +50,63 @@ export interface Executed {
   refused: string | null;
   /** What the task should become when the refusal ends the run; null leaves the status to the caller. */
   refusedStatus: Status | null;
+  /**
+   * True when the harness's stream ended without ever reporting an exit: a thrown stream, or a stream
+   * that simply stopped. The text it produced and any verdict file it wrote are incomplete by
+   * definition, so a caller must not read them as an answer. A deliberate stop (ceiling, cancel,
+   * revocation) also ends without an exit and is reported through `limit`/`refused`/the task status
+   * first, which keeps its own meaning.
+   */
+  streamBroken: boolean;
+  /**
+   * True when a text event was an unparsed DSML/tool-call block rather than an answer. The block is
+   * discarded before it can become a task result; a request that explicitly asks about the protocol
+   * is excluded and keeps the quotation.
+   */
+  protocolText?: boolean;
 }
 
 export const LEASE_MS = 120_000;
+
+/**
+ * The live channel an execution-stage observer may use.
+ *
+ * It exists only while the harness is running and the run has not been refused, stopped or capped.
+ * The observer still owns the authority: it rechecks the grant and the evidence versions before
+ * calling `steer`, because this control can only answer "was the text sent", not "is it current".
+ */
+import { currentState } from './host-state';
+import { watchState } from './host-publisher';
+export interface StageControl {
+  steer(text: string): boolean;
+}
+
+/**
+ * The instruction appended to a knowledge-only run. The tool allowlist is the enforcement; this
+ * sentence is what keeps the model from spending its budget probing for a filesystem path it was
+ * never given. Personal history, session stores and the VicBot database are not model-readable.
+ */
+export const KNOWLEDGE_ONLY_INSTRUCTION =
+  "This is a knowledge question. Use only the memory and knowledge tools the host exposes. Do not read, list, search or inspect files, session stores, databases, logs or the VicBot home directory. If those tools cannot answer, answer from your own knowledge and state clearly what you could not verify.";
+
+/**
+ * The last tool gate before a knowledge-only run reaches an adapter.
+ *
+ * Pi can host the host-executed memory tools; a stdio adapter can too when the executor supplied a
+ * host bridge, and every other adapter is reduced to no tools because its own toolset would be
+ * filesystem access under another name. The per-run tool ceiling is deliberately unchanged. Session
+ * safety is decided beside the session row in `execute`: a knowledge-only run may resume only a
+ * session whose `sessionGrantKey` already names this mode.
+ */
+export function knowledgeOnlyRunSpec(spec: RunSpec, harnessId: string, canHostTools = harnessId === "pi"): RunSpec {
+  const tools: HarnessPolicy["tools"] = spec.policy.tools === "none" ? "none" : harnessId === "pi" || canHostTools ? "knowledge" : "none";
+  return {
+    ...spec,
+    knowledgeOnly: true,
+    system: spec.system ? `${spec.system}\n\n${KNOWLEDGE_ONLY_INSTRUCTION}` : KNOWLEDGE_ONLY_INSTRUCTION,
+    policy: { ...spec.policy, trust: "read", sandbox: "read-only", tools, network: false, web: false },
+  };
+}
 
 /**
  * Whether a harness is a real model or a stand-in.
@@ -51,7 +120,7 @@ export function fakeAdapter(installed: Installed): boolean {
 }
 
 /** A provider refusing the credentials. Retrying the same run repeats the refusal. */
-const AUTH_ERROR = /\b(?:401|403)\b|permission_error|authentication_error|invalid[ _-]?api[ _-]?key|unauthori[sz]ed|api key/i;
+const AUTH_ERROR = /\b(?:401|403)\b|permission_error|authentication_error|credential store read failed|invalid[ _-]?api[ _-]?key|unauthori[sz]ed|api key/i;
 
 /** A provider billing/quota exhaustion error (HTTP 402, budget/allowance exhausted). */
 const QUOTA_ERROR =
@@ -117,11 +186,31 @@ export function cleanUsage(raw: { input?: unknown; output?: unknown; cacheRead?:
  * Owns one harness process: streams its events into the transcript, enforces the run ceilings and the
  * loop guard at every step, and records the native session id.
  */
-export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec, policy: HarnessPolicy, session: Session, otherSpent?: () => number): Promise<Executed> {
+import { botForRole } from '../bots/spec';
+
+/** The role ceiling applies even when an old task was granted full trust. */
+export function rolePolicy(task: Task, run: Pick<Run,'purpose'|'templateRole'>, policy: HarnessPolicy): HarnessPolicy {
+  const role = run.purpose==='verify'||task.meta.kind==='self-review' ? 'reviewer'
+    : run.templateRole==='chair'||run.templateRole==='plan' ? 'host'
+    : run.purpose==='tune'||task.meta.kind==='librarian' ? 'researcher' : botForRole(task.role).id;
+  // External writes belong to account-bound host adapters, never a worker shell.
+  if(role==='operator') return {...policy,confinedRole:'operator',trust:'read',network:false,web:false,sandbox:'read-only',tools:policy.tools==='none'?'none':'read'};
+  if(role==='librarian') throw Error('legacy role requires reauthorization');
+  const edit = role==='coder' && policy.trust!=='read' && (policy.tools==='edit'||policy.tools==='all');
+  const tools = policy.tools==='none'||policy.tools==='knowledge' ? policy.tools : edit?'edit':'read';
+  return {...policy,confinedRole:role,tools,trust:edit?'workspace':'read',sandbox:edit?'workspace-write':'read-only',network:false,web:(role==='researcher' || (task.role==='chat' && run.templateRole==='chat')) && policy.web};
+}
+
+export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec, policy: HarnessPolicy, session: Session, otherSpent?: () => number, stageObserver?: (event: VEvent, control: StageControl) => void): Promise<Executed> {
   const store = db();
   const started = Date.now();
   const usage: Usage = { input: 0, output: 0, cacheRead: 0, cost: 0 };
-  const out: Executed = { final: null, toolCalls: 0, usage, usageEvents: 0, usageIssues: [], usageCostReported: false, minutes: 0, limit: null, trip: null, exitCode: null, spawnError: null, refused: null, refusedStatus: null };
+  const out: Executed = { final: null, toolCalls: 0, usage, usageEvents: 0, usageIssues: [], usageCostReported: false, minutes: 0, limit: null, trip: null, exitCode: null, spawnError: null, refused: null, refusedStatus: null, streamBroken: false, protocolText: false };
+  let latestRequest = "";
+  try {
+    latestRequest = db().threadFor([task.planKey && task.parentId ? task.id : task.rootId || task.id], 40).filter((row) => row.author === "person").at(-1)?.text ?? "";
+  } catch {}
+  const allowsProtocol = requestMentionsProtocol([latestRequest, run.brief?.goal ?? "", task.goal, task.title].join("\n"));
   // The attempt is issued at the scheduler entry and bound to this run there. The executor does not
   // create one: an executor that can issue its own permission when the old one lapsed has no
   // permission model, and a run that cannot name its attempt is a run nobody can attribute.
@@ -135,6 +224,17 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
   // Before the harness exists. A queued turn can outlive its permission, and starting a process for
   // work that may no longer run is the expensive half of getting this wrong. The check names the
   // attempt: a permission issued for a newer try is not this run's to borrow.
+  const epoch = memoryEpoch();
+  const rootId = task.rootId || task.id;
+  const boundFrame = db().task(rootId)?.meta.talkFrameId;
+  const frameCurrent = () => !boundFrame || resolveTalkFrame(rootId).frame?.id === boundFrame;
+  if (!frameCurrent() || !synthesisCurrent(task) || (task.meta.memoryBriefEpoch && (!epoch || task.meta.memoryBriefEpoch !== String(epoch))) ||
+      (session.memoryEpoch && session.memoryEpoch !== epoch)) {
+    out.refused = "memory changed before execution, request fresh evidence";
+    out.refusedStatus = "blocked";
+    store.event(task.id, run.id, {kind:"permit", action:"refused", attemptId, reason:out.refused});
+    return out;
+  }
   const before = permitFor(task, { attemptId });
   if (!before.ok) {
     out.refused = before.reason;
@@ -142,9 +242,205 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
     store.event(task.id, run.id, { kind: "permit", action: "refused", attemptId, reason: before.reason });
     return out;
   }
+  // Knowledge-only is decided by the turn and enforced here, immediately before a process exists.
+  // Tool restriction is unconditional. Resume is narrower: a knowledge-only run may continue a
+  // session whose grant key already names this mode, but an old dev/explore transcript is refused
+  // by the key mismatch and the native id is dropped. That is the session half of the restriction:
+  // a task that was blocked while it had file-scanning history must not hand it to a plain question.
   // A cancel can land while verification is fetching pages, when no harness handle exists to mark
   // in `interrupted`. The durable status is the authority in that window.
   const cancelledNow = (): boolean => interrupted.has(task.id) || store.task(task.id)?.status === "cancelled";
+  spec = {...spec,policy:rolePolicy(task,run,spec.policy)};
+  const knowledgeOnly = spec.knowledgeOnly === true || spec.policy.tools === "knowledge";
+  // The workspace gate runs before a harness exists. If the prompt already carried the inline view,
+  // this only revalidates the recorded versions and grants; otherwise it binds the run and appends
+  // the same assignment-scoped view. Only named refs are delivered: no executable can enumerate a
+  // workspace directory, because none is mounted.
+  const workspaceEligible = !knowledgeOnly && !run.initiator?.startsWith('model-call:') && run.purpose !== "verify" && run.purpose !== "tune" &&
+    !["self-review", "article", "librarian"].includes(task.meta.kind ?? "") && task.meta.articleReading !== "1" &&
+    ["explore", "build", "operate"].includes(run.templateRole) &&
+    !["chat", "triage", "chair", "verify", "tune"].includes(task.role);
+  const projectedReads:(()=>void)[]=[];
+  const teamEnabled=workspaceEligible && h.manifest.id==='pi' && spec.policy.tools!=='none' && task.meta.knowledgeMaintenance!=='1' && teamTools(task,run);
+  if (workspaceEligible) {
+    try {
+      const invalid = workspaceProblem(task, run.id);
+      if (invalid) {
+        out.refused = `workspace unavailable: ${invalid}`;
+        out.refusedStatus = "blocked";
+        store.event(task.id, run.id, { kind: "permit", action: "refused", attemptId, reason: out.refused });
+        return out;
+      }
+      // The prompt contains untrusted text. Only an engine lookup can establish a binding.
+      {
+        const view = workspaceForRun(task, run.id);
+        if (view.problem) {
+          out.refused = `workspace unavailable: ${view.problem}`;
+          out.refusedStatus = "blocked";
+          store.event(task.id, run.id, { kind: "permit", action: "refused", attemptId, reason: out.refused });
+          return out;
+        }
+        if (view.text) {
+          const team = teamPrompt(task, run,teamEnabled,confirm=>projectedReads.push(confirm));
+          spec = { ...spec, prompt: [spec.prompt,view.text,team].filter(Boolean).join('\n\n') };
+          store.event(task.id, run.id, {
+            kind: "notice",
+            text: `workspace assignment ${view.assignmentId ?? "unknown"} r${view.assignmentRevision ?? "?"}: ${view.refs.map((ref) => `${ref.domain}:${ref.ref}@v${ref.version}`).join(", ")} (inline view, no directory mounted)`,
+          });
+        }
+      }
+    } catch (err) {
+      out.refused = `workspace unavailable: ${err instanceof Error ? err.message : String(err)}`;
+      out.refusedStatus = "blocked";
+      store.event(task.id, run.id, { kind: "permit", action: "refused", attemptId, reason: out.refused });
+      return out;
+    }
+  }
+  // The bridge is built before the final spec because the adapter's allowlist is derived from it.
+  // It holds no authority by itself; every call re-reads the task, the attempt and the memory epoch.
+  const gatewayPurpose = run.purpose === "verify"
+    ? "verify"
+    : task.meta.kind === "librarian" || task.meta.knowledgeMaintenance==='1' || run.purpose === "tune"
+      ? "organize"
+      : undefined;
+  // A management turn (branch Chair or Host planning) decides shape and checks; it is not a reader of
+  // private memory, so it receives no host memory tools.
+  const memoryTools = run.purpose === "verify" || run.templateRole === "chair" || run.templateRole === "plan"
+    ? null
+    : memoryGateway(task, attemptId, spec.policy, cancelledNow, {
+        // Only the bundled Pi worker is the local recipient. Every optional runtime — stdio or an
+        // in-process adapter that calls a remote model — is treated as external.
+        recipient: h.manifest.id === "pi" ? "pi" : "stdio",
+        harnessId: h.manifest.id,
+        ...(gatewayPurpose ? { purpose: gatewayPurpose } : {}),
+        readOnly: knowledgeOnly,
+        talk: run.talkHistory,
+      });
+  const baseTools = workspaceEligible && h.manifest.id==='pi' && spec.policy.tools!=='none' && task.meta.knowledgeMaintenance!=='1' ? {
+    names:[...(memoryTools?.names ?? []),'workspace_read',...(teamEnabled?['team_send','team_inbox']:[])],
+    async call(name:string,input:unknown) {
+      if(teamEnabled && (name==='team_send'||name==='team_inbox')) {
+        const ended = () => cancelledNow() || store.run(run.id)?.status !== 'running';
+        if (name === 'team_inbox') await awaitPeerNotice(task, ended);
+        if (ended()) throw Error('Team run ended');
+        return callTeamTool(task,run,name,input);
+      }
+      if (name!=='workspace_read') {
+        if (!memoryTools) throw Error('Unavailable tool');
+        return memoryTools.call(name,input);
+      }
+      const live=store.task(task.id);
+      if (!live || cancelledNow() || store.run(run.id)?.status!=='running' || !attemptId || submissionProblem(task.id,attemptId) || permissionProblem(live)) throw Error('This run is no longer authorized');
+      return readWorkspaceFile(live,run.id,input);
+    },
+  } : memoryTools;
+  let privateContext=!!(session.reads?.length || run.readRefs?.length || run.talkHistory?.recall || run.talkHistory?.overview || run.talkHistory?.noteLayout);
+  const extraTools = h.manifest.id==='pi' && !knowledgeOnly ? researchBridge(task,run,spec,()=>{
+    const now=store.task(task.id);
+    if(!now || cancelledNow() || out.refused || out.limit || out.trip || out.streamBroken || store.run(run.id)?.status!=='running' ||
+       !permitFor(now,{attemptId}).ok || submissionProblem(task.id,attemptId) || permissionProblem(now)) return null;
+    return now;
+  },()=>privateContext || !!session.reads?.length || !!run.readRefs?.length) : null;
+  const hostTools = extraTools ? {
+    names:[...extraTools.names,...(baseTools?.names??[])],
+    call(name:string,input:unknown) {
+      if(extraTools.names.includes(name)) return extraTools.call(name,input);
+      if (!baseTools?.names.includes(name)) throw Error('Unavailable tool');
+      // Set this before dispatch, including when the read fails or is cancelled.
+      privateContext=true;
+      return baseTools.call(name,input);
+    },
+  } : baseTools;
+  if(extraTools) spec={...spec,system:[spec.system,extraTools.instructions].filter(Boolean).join('\n\n')};
+  let activeSpec = knowledgeOnly ? knowledgeOnlyRunSpec(spec, h.manifest.id, h.manifest.capabilities.hostTools === true) : spec;
+  if(task.meta.knowledgeMaintenance==='1' && run.purpose!=='verify') {
+    if(!hostTools || !hostTools.names.includes('memory_propose') || (h.manifest.id!=='pi' && !h.manifest.capabilities.hostTools)) {
+      out.refused='authorized project governance tools unavailable';
+      out.refusedStatus='blocked';
+      return out;
+    }
+    activeSpec={...activeSpec,system:`${activeSpec.system??''}\nOnly submit project changes through the governance proposal tools. Approval stays with the person.`,policy:{...activeSpec.policy,tools:'knowledge',network:false,trust:'read',sandbox:'read-only',web:false}};
+  }
+  const activePolicy = activeSpec.policy;
+  // The model the harness was asked to use, when this harness accepts one. Session identity uses
+  // it instead of the last model the harness reported, because the request is what the next turn
+  // will ask for again. Without a selection, the historical actual-model rule is unchanged.
+  const selectedModel = activeSpec.model ? `${activeSpec.model.provider ? `${activeSpec.model.provider}/` : ""}${activeSpec.model.id}` : null;
+  const sessionModelIdentity = (): string | null => selectedModel ?? task.meta.model ?? null;
+  // Pi reports provider/id on session readiness and the raw id on usage.
+  // Match only the exact id from this run. Keep the full provider identity
+  // on the worker cursor and preserve the actual usage report on the run.
+  let readyModel: string | undefined;
+  const noteActualModel = (reported: string | undefined, ready = false): void => {
+    if (!reported) return;
+    if (ready && h.manifest.id === 'pi') readyModel = reported;
+    run.model = reported;
+    // Separate decision, image and review sessions never own the worker cursor.
+    if (run.purpose === 'verify' || run.initiator?.startsWith('model-call:') || session.taskId !== task.id) return;
+    const separator = readyModel?.indexOf('/') ?? -1;
+    const actual = !ready && readyModel && separator > 0 && readyModel.slice(separator + 1) === reported ? readyModel : reported;
+    const current = store.task(task.id);
+    if (!current || current.meta.model === actual) return;
+    // A new session may learn its model on startup. Never relabel an existing
+    // transcript if a different model was reported while resuming it.
+    if (!selectedModel && !activeSpec.resume) {
+      const grant = grantForTask(task);
+      const currentKey = sessionGrantKey(task, grant, { harness: session.harness, model: task.meta.model ?? null });
+      if (session.grantKey === currentKey) session.grantKey = sessionGrantKey(task, grant, { harness: session.harness, model: actual });
+    }
+    store.patchTask(task.id, { meta: { ...current.meta, model: actual } });
+  };
+  if (knowledgeOnly) {
+    const grant = grantForTask(task);
+    const expectedKey = sessionGrantKey(task, grant, { harness: h.manifest.id, model: sessionModelIdentity() });
+    const permissionKey = permissionDigest(grant);
+    const unsafeResume = !!activeSpec.resume && (session.harness !== h.manifest.id || session.cwd !== activeSpec.cwd || session.grantKey !== expectedKey);
+    if (unsafeResume || !activeSpec.resume) {
+      activeSpec = { ...activeSpec, resume: null };
+      const changed = !!session.nativeId || session.grantKey !== expectedKey || session.permissionKey !== permissionKey;
+      session.nativeId = null;
+      session.state = "live";
+      session.lostReason = null;
+      if (epoch > 0) session.memoryEpoch = epoch;
+      session.grantKey = expectedKey;
+      session.permissionKey = permissionKey;
+      if (changed) store.putSession({ ...session, usedAt: Date.now() });
+    }
+    store.event(task.id, run.id, {
+      kind: "notice",
+      text:
+        activePolicy.tools === "knowledge"
+          ? `knowledge-only run: only host memory and knowledge tools may be exposed; filesystem, session and database inspection is disabled${activeSpec.resume ? " (continuing this task's knowledge-only session)" : " (fresh native session; earlier file history is not resumed)"}`
+          : "knowledge-only run: no tools are available on this harness; filesystem, session and database inspection is disabled",
+    });
+  }
+  if(hostTools && h.manifest.id==='pi' && h.manifest.entry.kind==='in-process' && activePolicy.tools!=='none'){
+    const script=process.env.VICBOT_PI_CODEMODE==='1' && knowledgeOnly && !!memoryTools && !extraTools &&
+      !task.parentId && !task.meta.readingSnapshot && task.meta.knowledgeMaintenance!=='1' &&
+      !run.initiator?.startsWith('model-call:') && ['work','continue','rework'].includes(run.purpose) &&
+      ['chat','explore'].includes(run.templateRole) && ['chat','explore'].includes(task.role);
+    const requestKey=attemptId && producerRequestKey(task.id,attemptId);
+    activeSpec={...activeSpec,piGateway:{script,noteLayout:!!run.talkHistory?.noteLayout,
+      accepted(readers) {
+        store.ledger({taskId:task.id,runId:run.id,action:'pi.gateway',initiator:'engine',device:null,
+          detail:{version:2,configured:process.env.VICBOT_PI_CODEMODE==='1',offered:readers.length>0,readers}});
+      },
+      capture(callId,work){
+        return captureCallReads(work,reads=>{
+          if(requestKey && !recordRequestReads(task,requestKey,reads,{source:'tool',attemptId,runId:run.id,callId})) {
+            out.refused='The read could not be assigned to the active request.';
+            throw Error(out.refused);
+          }
+        });
+      },
+      current(){
+      const now=store.task(task.id);
+      return !!now && now.role===task.role && now.meta.actorDevice===task.meta.actorDevice && now.meta.actorScope===task.meta.actorScope &&
+        !cancelledNow() && !out.refused && !out.limit && !out.trip && !out.streamBroken && store.run(run.id)?.status==='running' &&
+        out.toolCalls+(otherSpent?.()??0)<=activePolicy.maxToolCalls && permitFor(now,{attemptId}).ok && frameCurrent() &&
+        (!knowledgeOnly || (epoch===memoryEpoch() && (!run.hostState || currentState(run.hostState))));
+    }}};
+  }
   let produced = false;
   /** When the harness was first observed alive. The attempt to start is a different moment. */
   let startedAt: number | null = null;
@@ -161,6 +457,8 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
   // with whatever request touched the task most recently, which is a different question.
   const trace = attemptById(attemptId)?.traceId ?? null;
   const realHarness = !fakeAdapter(h);
+  const preflight=!trace && run.initiator==='model-call:semantics'
+    ? {taskId:task.id,attemptId,runId:run.id,harness:h.manifest.id,began:Date.now(),real:realHarness} : null;
   // Opened at the attempt to start, not at success: a harness that never answers still cost a spawn, and
   // `started` is what separates "it ran" from "we asked it to". Statuses here are the run's, not the task's.
   const runSpan = trace ? startSpan({ traceId: trace, kind: "run", taskId: task.id, attemptId, runId: run.id, detail: h.manifest.id, started: false }) : null;
@@ -174,16 +472,32 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
     : [];
   const toolSpans = new Map<string, string>();
   let handle: HarnessRun;
+  let talkView:ReturnType<typeof openTalkView>=null;
   try {
-    handle = h.adapter.spawn(spec);
+    talkView=openTalkView(task,run,activeSpec.prompt);
+    const continuedChat = !!activeSpec.resume && task.role === 'chat' && !task.parentId && run.templateRole === 'chat' &&
+      !run.initiator?.startsWith('model-call:') && ['work','continue','rework'].includes(run.purpose) && activeSpec.policy.trust === 'read';
+    if (h.manifest.id === 'pi' && h.manifest.entry.kind === 'in-process' && (task.meta.talkFrameId || continuedChat)) {
+      let reported = false;
+      activeSpec = {...activeSpec, compactChat:continuedChat, onPromptCheck(state, summarySha256) {
+        if (reported) return;
+        reported = true;
+        try {
+          store.ledger({taskId:task.id,runId:run.id,action:'pi.prompt-check',initiator:'engine',device:null,
+            detail:{state,...(summarySha256 ? {summarySha256} : {})}});
+        } catch { /* Diagnostics must not interrupt a running request. */ }
+      }};
+    }
+    handle = h.adapter.spawn(hostTools ? { ...activeSpec, hostTools } : activeSpec);
   } catch (err) {
+    talkView?.close();
     out.spawnError = (err as Error).message;
     // A task directory that vanished is not evidence against the harness; only a spawn failure
     // with a usable working directory counts toward the start-failure breaker.
     let cwdOk = true;
     try {
-      cwdOk = statSync(spec.cwd).isDirectory();
-      if (cwdOk) accessSync(spec.cwd, constants.R_OK | constants.X_OK);
+      cwdOk = statSync(activeSpec.cwd).isDirectory();
+      if (cwdOk) accessSync(activeSpec.cwd, constants.R_OK | constants.X_OK);
     } catch {
       cwdOk = false;
     }
@@ -191,20 +505,83 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
     store.event(task.id, run.id, { kind: "error", text: `could not start ${h.manifest.id}: ${out.spawnError}` });
     // The run span was opened at the attempt to start, so it has to be closed here too: a harness that
     // never started is a fact about the run, not an absence of one.
+    if (preflight) observeIntakeRun({...preflight,ended:Date.now(),status:'start-failed',started:false,startAt:null});
     if (runSpan) endSpan(runSpan, { status: "start-failed", real: realHarness, started: false });
     for (const spanId of mirrorSpans) endSpan(spanId, { status: "start-failed", real: realHarness, started: false });
     return out;
   }
   live.set(task.id, handle);
-  markRunning(attemptId, run.id);
-  const guard = new LoopGuard();
-  const timer = setTimeout(() => {
-    out.limit = { reason: "time", text: `the run reached its ${policy.maxMinutes} min ceiling` };
-    handle.kill();
-  }, policy.maxMinutes * 60_000);
-  const lease = setInterval(() => store.renewJob(task.id, LEASE_MS), 30_000);
+  const unwatch=run.hostState ? watchState(run.id,run.hostState,()=>{
+    if (run.purpose==='verify' || !handle.steer || store.notes(task.id,'queued').length) return;
+    handle.steer('Host notice: the authorized state version changed. Stop using the previous evidence. Do not take further actions or submit the old result.');
+  }) : undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let lease: ReturnType<typeof setInterval> | undefined;
+  /** True only when the harness itself reported an `exit` event: the one proof that it ended. */
+  let exited = false;
+  /** True once the loop is reading; before that a throw is a failed start, not a broken stream. */
+  let streaming = false;
+  /** One stop request per run: the ceiling, the usage guard and a failed stream must not each kill. */
+  let stopRequested = false;
+  /**
+   * Asks the harness to stop, once across the whole process. `kill()` is the adapter's only stop channel
+   * and the adapter contract does not promise it is idempotent, so this claim is shared with the external
+   * cancel and revocation paths (`live.ts`): whichever asks first owns the one stop. A stop that throws is
+   * recorded rather than raised: it must not replace the reason the run is ending, and it must not skip
+   * cleanup.
+   */
+  const stopHarness = (): void => {
+    if (!claimStop(handle)) return;
+    stopRequested = true;
+    try {
+      handle.kill();
+    } catch (err) {
+      try {
+        store.event(task.id, run.id, { kind: "error", text: `could not stop ${h.manifest.id}: ${(err as Error).message}` });
+      } catch {}
+    }
+  };
   try {
+    // Everything after the spawn is inside the try. A failure in the first write (for example the row
+    // cannot be marked running) must still reach the cleanup below, or a spawned harness would outlive
+    // the run with no handle left to reach it.
+    markRunning(attemptId, run.id);
+    const guard = new LoopGuard();
+    timer = setTimeout(() => {
+      out.limit = { reason: "time", text: `the run reached its ${activePolicy.maxMinutes} min ceiling` };
+      stopHarness();
+    }, activePolicy.maxMinutes * 60_000);
+    lease = setInterval(() => store.renewJob(task.id, LEASE_MS), 30_000);
+    streaming = true;
     for await (const ev of handle.events) {
+      if (!out.refused && !runningMemoryCurrent(task, session)) {
+        out.refused = "memory changed during execution, restart with fresh context";
+        out.refusedStatus = "blocked";
+        out.final = null;
+        stopHarness();
+      }
+      if (out.refused && ev.kind !== "usage" && ev.kind !== "exit") continue;
+      // A stage boundary is observed, never awaited: dynamic recall must not delay the harness. The
+      // observer rechecks the task's permission and the record's versions before it accepts a result.
+      if (stageObserver && (ev.kind === "tool" || ev.kind === "source")) {
+        // The channel is created per event so it reads the live stopping state. `steer` is optional
+        // by adapter contract; false means this harness has no mid-run channel, not that recall failed.
+        const control: StageControl = {
+          steer: (text: string): boolean => {
+            if (out.refused || out.limit || out.trip || out.streamBroken || out.exitCode !== null || !text.trim() || !handle.steer) return false;
+            try {
+              handle.steer(text);
+              return true;
+            } catch {
+              return false;
+            }
+          },
+        };
+        try { stageObserver(ev, control); } catch { /* recall is context; it cannot stop the run */ }
+      }
+      if(!out.refused&&projectedReads.length&&['text','tool','thinking','usage'].includes(ev.kind)) {
+        for(const confirm of projectedReads.splice(0))confirm();
+      }
       // A session, output, tool, source, usage or notice proves the command runs. Errors and an
       // exit alone do not: those are what a broken startup looks like.
       if (!produced && (ev.kind === "session" || ev.kind === "text" || ev.kind === "thinking" || ev.kind === "tool" || ev.kind === "source" || ev.kind === "usage" || ev.kind === "notice")) {
@@ -213,22 +590,43 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
         // A cancelled task is draining; its last events are not evidence about harness health.
         if (!cancelledNow()) recordStartSuccess(h);
       }
-      if (!produced && ev.kind === "error") startProblem = ev.text;
-      if (ev.kind === "error" && !out.limit && isAuthError(ev.text)) {
-        out.limit = { reason: "auth", text: `the model provider rejected the credentials: ${ev.text.replace(/\s+/g, " ").slice(0, 300)}` };
-        handle.kill();
-      } else if (ev.kind === "error" && !out.limit && isQuotaError(ev.text)) {
-        out.limit = { reason: "quota", text: `the model provider reported exhausted quota or budget: ${ev.text.replace(/\s+/g, " ").slice(0, 300)}` };
-        handle.kill();
+      if (ev.kind === 'error' && !out.limit && isQuotaError(ev.text)) {
+        out.limit = {reason:'quota',text:'The model provider reported exhausted quota.'};
+        stopHarness();
+      } else if (ev.kind === 'error' && !out.limit && isAuthError(ev.text)) {
+        out.limit = {reason:'auth',text:/permission_error/i.test(ev.text) ? 'The model provider refused access (permission_error).' : 'The model provider refused access.'};
+        stopHarness();
       }
+      if (!produced && ev.kind === 'error') startProblem = out.limit?.text ?? ev.text;
       let recorded = ev;
+      if (ev.kind === 'error' && (out.limit?.reason === 'quota' || out.limit?.reason === 'auth')) recorded={...ev,text:out.limit.text};
+      if(ev.kind==='tool' && ev.name==='team_send')recorded={...ev,input:'[team message]'};
       let stop = false;
       if (ev.kind === "session" && ev.id !== session.nativeId) {
         session.nativeId = ev.id;
+        if (ev.note) session.lostReason = ev.note;
         store.putSession({ ...session, state: "live", usedAt: Date.now() });
       }
-      if (ev.kind === "text" && ev.text.trim()) out.final = ev.text;
-      if (ev.kind === "exit") out.exitCode = ev.code;
+      if (ev.kind === "session" && ev.model) noteActualModel(ev.model, true);
+      if (ev.kind === "text" && ev.text.trim()) {
+        if (!allowsProtocol && hasUnparsedProtocol(ev.text)) {
+          const readable = stripProtocolBlocks(ev.text);
+          out.protocolText = true;
+          out.final = hasDeliverableContent(readable) ? readable : null;
+          if (!out.final) {
+            store.event(task.id, run.id, {
+              kind: "notice",
+              text: "the harness returned an unparsed tool-call protocol instead of a readable answer; the block was discarded",
+            });
+          }
+        } else {
+          out.final = ev.text;
+        }
+      }
+      if (ev.kind === "exit") {
+        out.exitCode = ev.code;
+        exited = true;
+      }
       if (ev.kind === "usage") {
         out.usageEvents += 1;
         if (firstUsageAt === null) firstUsageAt = Date.now();
@@ -241,21 +639,14 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
         out.usageCostReported = out.usageEvents === 1 ? read.costKnown : out.usageCostReported && read.costKnown;
         // The raw transcript keeps only the accepted values; the run record carries the issue list.
         recorded = { kind: "usage", ...read.usage, costReported: read.costKnown, ...(ev.model ? { model: ev.model } : {}) };
-        if (ev.model && ev.model !== run.model) {
-          run.model = ev.model;
-          // The model the adapter actually used belongs on the task, not only on the run: a resume
-          // key is computed from it, and a transcript assembled for one model must not be resumed by
-          // another. Reading the task here keeps the write to the one place that learns the truth.
-          const current = store.task(task.id);
-          if (current && current.meta.model !== ev.model) store.patchTask(task.id, { meta: { ...current.meta, model: ev.model } });
-        }
+        if (ev.model) noteActualModel(ev.model);
         if (read.issues.length) {
           out.limit = { reason: "usage", text: `the harness reported invalid usage (${read.issues.join("; ")}); the run was stopped because spend could not be verified` };
           stop = true;
-          handle.kill();
-        } else if (usage.cost > policy.maxCost && !out.limit) {
-          out.limit = { reason: "cost", text: "the run reached its $" + policy.maxCost.toFixed(2) + " cost ceiling" };
-          handle.kill();
+          stopHarness();
+        } else if (usage.cost > activePolicy.maxCost && !out.limit) {
+          out.limit = { reason: "cost", text: "the run reached its $" + activePolicy.maxCost.toFixed(2) + " cost ceiling" };
+          stopHarness();
         }
         // Persist as the messages arrive: a daemon crash must not turn a charged run into "no usage".
         run.usage = usage;
@@ -274,7 +665,7 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
           out.refused = during.reason;
           out.refusedStatus = during.status;
           store.event(task.id, run.id, { kind: "permit", action: "revoked", attemptId, reason: during.reason });
-          handle.kill();
+          stopHarness();
           stop = true;
         }
         out.toolCalls += 1;
@@ -285,25 +676,53 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
         // that is visibly spending.
         run.toolCalls = out.toolCalls;
         store.putRun(run);
-        if (out.toolCalls + (otherSpent?.() ?? 0) > policy.maxToolCalls && !out.limit) {
-          out.limit = { reason: "budget", text: `the run used its ${policy.maxToolCalls} tool calls` };
-          handle.kill();
+        if (out.toolCalls + (otherSpent?.() ?? 0) > activePolicy.maxToolCalls && !out.limit) {
+          out.limit = { reason: "budget", text: `the run used its ${activePolicy.maxToolCalls} tool calls` };
+          stopHarness();
+        }
+      }
+      if(ev.kind==='tool' && ev.phase==='end') {
+        const span=toolSpans.get(ev.id);
+        if(span) {
+          endSpan(span,{status:ev.ok===false?'failed':ev.resultState??'done',real:realHarness});
+          toolSpans.delete(ev.id);
         }
       }
       const trip = guard.observe(ev);
       if (trip && !out.trip && !out.limit) {
         out.trip = trip.reason;
-        handle.kill();
+        stopHarness();
       }
-      store.event(task.id, run.id, recorded);
+      // Keep raw image transcriptions, provider errors and reasoning out of transcripts.
+      if ((!spec.images || ev.kind === "usage" || ev.kind === "exit") && (!out.refused || ev.kind === "usage" || ev.kind === "exit")) store.event(task.id, run.id, recorded);
       if (stop) break;
     }
   } catch (err) {
+    if (!streaming) {
+      // The run never reached its stream: stop what was spawned and let the caller keep the original
+      // error. `wake` reports it as an engine failure and settles the task from its own rules.
+      stopHarness();
+      throw err;
+    }
+    out.streamBroken = true;
     store.event(task.id, run.id, { kind: "error", text: `harness stream failed: ${(err as Error).message}` });
+    stopHarness();
   } finally {
-    clearTimeout(timer);
-    clearInterval(lease);
-    live.delete(task.id);
+    unwatch?.();
+    if (timer) clearTimeout(timer);
+    if(talkView&&!talkView.close()){
+      out.refused='Talk workspace changed during execution';out.refusedStatus='blocked';out.final=null;
+    }
+    if (lease) clearInterval(lease);
+    // No `exit` event means the harness was never observed to end: ask it to stop *before* the handle
+    // below is released, because after that nothing in this process can reach it. An explicit exit is
+    // the only proof of a clean stop, and a stream that simply ends is not one.
+    if (!exited) {
+      out.streamBroken = true;
+      stopHarness();
+    }
+    // A newer run for this task may already own the slot; remove only this run's own handle.
+    if (live.get(task.id) === handle) live.delete(task.id);
   }
   out.minutes = (Date.now() - started) / 60_000;
   // After the run: a result is not published on the strength of a permission that ended mid-flight.
@@ -321,6 +740,14 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
   // stopped on purpose (cancel, budget, loop or time ceiling) is excluded.
   if (!produced && !out.spawnError && !out.limit && !out.trip && !out.refused && !cancelledNow() && out.exitCode !== null && out.exitCode !== 0) {
     recordStartFailure(h, startProblem ?? `exited ${out.exitCode} before producing output`);
+  }
+  const workspaceIssue = workspaceEligible ? workspaceProblem(store.task(task.id) ?? task, run.id) : null;
+  if (workspaceIssue || !frameCurrent() || !synthesisCurrent(task) || !runningMemoryCurrent(task, session)) {
+    out.refused ??= workspaceIssue ?? "memory changed during execution, restart with fresh context";
+    out.refusedStatus ??= "blocked";
+    out.final = null;
+    session.state = "lost";
+    session.lostReason = out.refused;
   }
   store.putSession({ ...session, usedAt: Date.now() });
   // The run and its model request, closed once with what the adapter actually told us.
@@ -347,25 +774,29 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
         : "stopped";
   if (runSpan) endSpan(runSpan, { status: runStatus, real: realHarness, started: produced, startAt: startedAt });
   for (const spanId of mirrorSpans) endSpan(spanId, { status: runStatus, real: realHarness, started: produced, startAt: startedAt, modelRequests: null, tokens: null, cost: null });
-  for (const spanId of toolSpans.values()) endSpan(spanId, { status: "done", real: realHarness });
+  for (const spanId of toolSpans.values()) endSpan(spanId, { status: 'interrupted', real: realHarness });
   // The model span is written only when there is something to say about model calls: a real adapter that
   // answered, or one that declared a countable promise. A run that never started has no model span at all,
   // and a fake adapter gets a `real: false` record so "L0 made no model call" stays measurable.
-  if (trace && (realHarness ? produced : true)) {
+  if ((trace || preflight) && (realHarness ? produced : true)) {
     // A usage event says a request *finished*. Its time is recorded as what it is — the first usage —
     // and the request-start column stays empty, because no adapter here reports a start. Writing the
     // completion time as the start reported a 494 ms first request in a run that answered at 141 ms.
     const at = firstUsageAt ?? Date.now();
-    const modelSpan = startSpan({ traceId: trace, kind: "model", taskId: task.id, attemptId, runId: run.id, detail: h.manifest.id, now: at });
-    endSpan(modelSpan, {
+    const model = {
       status: observable ? "observed" : realHarness ? "unknown" : "fixture",
-      real: realHarness,
-      requestStartAt: null,
-      now: at,
       modelRequests: realHarness ? (observable ? out.usageEvents : null) : 0,
       tokens: realHarness && out.usageEvents > 0 ? out.usage.input + out.usage.output + out.usage.cacheRead : null,
       cost: realHarness && out.usageEvents > 0 && out.usageCostReported ? out.usage.cost : null,
-    });
+    };
+    if (trace) {
+      const modelSpan = startSpan({ traceId: trace, kind: "model", taskId: task.id, attemptId, runId: run.id, detail: h.manifest.id, now: at });
+      endSpan(modelSpan,{...model,real:realHarness,requestStartAt:null,now:at});
+    } else if (preflight) {
+      observeIntakeRun({...preflight,ended:Date.now(),status:runStatus,started:produced,startAt:startedAt,model:{...model,at}});
+    }
+  } else if (preflight) {
+    observeIntakeRun({...preflight,ended:Date.now(),status:runStatus,started:produced,startAt:startedAt});
   }
   return out;
 }

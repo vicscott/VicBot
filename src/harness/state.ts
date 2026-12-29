@@ -35,7 +35,7 @@ export class HarnessStateError extends Error {}
 const file = () => process.env.VICBOT_HARNESS_STATE ?? join(HOME, "harness-state.json");
 const HARNESS_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 const PREFERENCE_SLOT = /^(?:explore|build|operate)\/(?:quick|standard|deep)$/;
-const ROLE_SLOT = /^(?:worker|chair|verify|tune)$/;
+const ROLE_SLOT = /^(?:worker|chair|verify|tune|plan)$/;
 
 export function validHarnessId(id: string): boolean {
   return HARNESS_ID.test(id);

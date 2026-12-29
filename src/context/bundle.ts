@@ -4,6 +4,7 @@ import { browserEnabled, browserPrompt } from "../browser";
 import { mailAccounts, mailboxInstalled } from "../mailbox";
 import { BOUNDS, LIMITS } from "../config";
 import { packBlock } from "../market";
+import { pluginCapabilitiesBlock, pluginCapabilitiesBriefing } from "../plugin-capabilities";
 import { outlookConfigured } from "../outlook";
 import { createHash } from "node:crypto";
 import { db } from "../store";
@@ -12,13 +13,17 @@ import type { Rendered } from "../templates";
 import type { Attachment, AttachmentPrompt, MemoryArea, Note, PromptKind, Task } from "../types";
 import { factsFor, instructions, memoryCatalogWith, progress, projectForTask, searchMemory, withNoteSnapshot, type MemoryHit, type MemoryProject } from "../wake/memory";
 import { fitContext, type Section } from "./budget";
+import { decisionFactsForSelection, type DecisionSnapshot } from "../consistency";
 import { grantForTask } from "./scope";
-import { recentTopics, topicBrief, topicForRoot } from "../recent-topic";
+import { workspaceForRun, type WorkspaceRunView } from "../workspace";
+import { currentDecisions, pendingSampleChanges, recentTopics, supersededMessageIds, topicBrief, topicForRoot } from "../recent-topic";
 import { envelope, escapeMarkers } from "./envelope";
-import { workerLibraryBlock } from "../engine/library-intent";
+import { relevantLibrarySources, workerLibraryBlock } from "../engine/library-intent";
 import { parseRoutingKeywords } from "../engine/lexicon";
 import { CUSTOM_CWD_META, taskWorkspaceFiles } from "../engine/workspace-index";
 import { conversationState, conversationStateText, readConversationState } from "../conversation-state";
+import { evidenceChecklistForBundle } from "../continuity/evidence-ledger";
+import { resumeRecordForRun } from "../engine/resume-record";
 import { flag } from "../flags";
 import { readablePages } from "../wiki";
 import type { Grant } from "./scope";
@@ -49,7 +54,28 @@ export interface Bundle {
    */
   obtained: {
     decisions: string[];
+    decisionSnapshot?: DecisionSnapshot;
     notes: string[];
+    /** `pageId@vN` of the wiki pages this turn could offer. */
+    wiki: string[];
+    /** `attachmentId@v<updatedAt>#pN` of the attachment pages this turn could offer. */
+    attachments: string[];
+    /** `topicId@r<revision>` of the short-term subjects this turn read. */
+    topics: string[];
+    /** `taskId@v<updatedAt>` of the recent-conversation roster entries this turn read. */
+    taskSummaries: string[];
+    /** `sourceId@v<updatedAt>` of the saved Library entries the worker block carried. */
+    library: string[];
+    /** `id@v<version>` of the notes whose catalogue lines this turn actually rendered. */
+    catalogNotes: string[];
+    /**
+     * `lib:<id>@v<updatedAt>` or `row:<id>@v<ts>` of the durable evidence checklist this turn could
+     * carry. A source listed here was located by this conversation, not merely matched by the Library
+     * block; a later session can verify the same version.
+     */
+    evidenceChecklist: string[];
+    /** `domain:ref@vN` of the workspace files this turn's assignment made readable. */
+    workspace: string[];
   };
   provided: {
     /** Message refs of the decisions this turn's block carried. */
@@ -58,16 +84,32 @@ export interface Bundle {
     notes: string[];
     /** `id@v<version>` of every note the recall obtained, kept or not. */
     recalled: string[];
+    /** `pageId@vN` of the wiki pages the memory section delivered whole. */
+    wiki: string[];
+    /** `attachmentId@v<updatedAt>#pN` of the attachment pages that survived the budget. */
+    attachments: string[];
     /** `<attachment id>#p<page>` of the pages rendered. */
     pages: string[];
     /** Whether the memory section survived the budget: whole, partly, cut, or absent. */
     memory: "whole" | "partly" | "cut" | "absent";
+    /** Checklist refs the prompt actually carried; empty when the section was cut. */
+    evidenceChecklist: string[];
+    /** Workspace refs that survived the context budget; the view is inline, never a directory. */
+    workspace: string[];
   };
   /** New or changed short-memory facts for a continuing session that does not get the full prefix. */
   deltaMemory?: string;
 }
 
 export interface BundleInput {
+  /** Third-party runtimes request memory through the disclosure-checked tool bridge. */
+  externalRecipient?: boolean;
+  /** Exclude general memory and the recent-task roster for an isolated answer or tool request. */
+  omitAmbientMemory?: boolean;
+  recallOtherChats?: boolean;
+  /** An explicitly selected tool will do the note lookup. Do not prefill its answer. */
+  deferNoteLookup?: boolean;
+  noteLayout?: boolean;
   task: Task;
   template: Rendered;
   kind: PromptKind;
@@ -92,6 +134,11 @@ export interface BundleInput {
    * tell one message from the next without guessing from timestamps.
    */
   origin?: { trace?: string | null; attempt?: string | null };
+  /**
+   * Bind this prompt to one run's workspace assignment. The scheduler passes the id it already
+   * created; omitting it leaves the existing directory-based context paths untouched.
+   */
+  workspace?: { runId: string };
 }
 
 function ago(ms: number): string {
@@ -101,7 +148,7 @@ function ago(ms: number): string {
 
 /** One recalled note or chunk. The reason is part of the prompt so the model can weigh the match. */
 function memoryHitText(hit: MemoryHit): string {
-  const where = `From #${hit.note.source || "unknown"}${hit.note.updated ? `, updated ${hit.note.updated.slice(0, 10)}` : ""}`;
+  const where = `From #${hit.note.source || "unknown"} · origin=${hit.note.origin}${hit.note.updated ? `, updated ${hit.note.updated.slice(0, 10)}` : ""}`;
   const why = hit.whole ? "whole note; key or subject matches this task" : `chunk ${hit.ord + 1}/${hit.chunks}; ${hit.why}`;
   const scope = hit.note.visibility === "global" ? "global" : hit.note.projectLabel;
   const title = hit.note.title !== hit.note.subject ? ` · ${hit.note.title}` : "";
@@ -229,19 +276,12 @@ function noteSearch(input: {
  * labels. The envelope carries the root id and every line its message ref, so a reader can trace
  * the words back to the row they came from instead of trusting a summary.
  */
-function decisionsBlock(root: Task, grant: Grant): { text: string; refs: string[] } {
-  if (!grant.knowledge) return { text: "", refs: [] };
-  let topic: ReturnType<typeof topicForRoot>;
-  try {
-    topic = topicForRoot(root.id);
-  } catch {
-    return { text: "", refs: [] };
-  }
+function decisionsBlock(root: Task, topic: ReturnType<typeof topicForRoot>): { text: string; refs: string[]; superseded?: Set<string>; snapshot?: DecisionSnapshot; topic?: string } {
   if (!topic?.decisions.length) return { text: "", refs: [] };
   const lines: string[] = [];
   const refs: string[] = [];
   let used = 0;
-  for (const [index, decision] of [...topic.decisions].reverse().slice(0, 3).entries()) {
+  for (const [index, decision] of currentDecisions(topic.decisions).reverse().slice(0, 3).entries()) {
     const text = decision.text.replace(/\s+/g, " ").trim().slice(0, 320);
     if (!text) continue;
     const ref = decision.refs.find((item) => item.kind === "message");
@@ -253,21 +293,60 @@ function decisionsBlock(root: Task, grant: Grant): { text: string; refs: string[
     used += line.length + 1;
   }
   if (!lines.length) return { text: "", refs: [] };
-  return { text: "## Decisions for this conversation (host-maintained, newest first)\n" + envelope("conversation-decisions", root.id, lines.join("\n"), 900), refs };
+  const superseded = supersededMessageIds(topic.decisions);
+  const snapshot = { rootId: root.id, revision: topic.revision, facts: decisionFactsForSelection(topic.decisions, refs) };
+  return { text: "## Decisions for this conversation (host-maintained, newest first)\n" + envelope("conversation-decisions", root.id, lines.join("\n"), 900), refs, superseded, snapshot, topic: `${topic.topicId}@r${topic.revision}` };
+}
+
+/** One root reading per turn, shared by triage and work. Never retain it across requests. */
+function conversationContext(root: Task, task: Task, grant: Grant) {
+  const state = conversationState(root);
+  let topic: ReturnType<typeof topicForRoot> = null;
+  if (grant.knowledge) {
+    try {
+      const candidate = topicForRoot(root.id);
+      if (candidate && grant.scopes.includes(candidate.scopeId) && candidate.projectId === (root.meta.project ?? "")) topic = candidate;
+    } catch {
+      // The conversation itself remains available if its derived topic cannot be read.
+    }
+  }
+  const snapshot = withoutPendingSampleChanges(state, topic);
+  const decisions = decisionsBlock(root, topic);
+  // The source-labelled facts block owns these lines. Reuse the same read and keep them out of state.
+  const factsText = root.id === task.id
+    ? (snapshot.facts ? `From #${root.id}:\n${snapshot.facts}` : "")
+    : factsFor(task).trim();
+  return { snapshot, decisions, factsText, stateText: conversationStateText({ ...snapshot, facts: "" }, decisions.superseded) };
+}
+
+interface MemoryBlockRead {
+  text: string;
+  notes: string[];
+  decisionRefs: string[];
+  decisionSnapshot?: DecisionSnapshot;
+  wiki: string[];
+  topics: string[];
+  catalogNotes: string[];
 }
 
 function memoryBlock(
   task: Task,
   latestRequest?: string,
   origin?: { trace?: string | null; attempt?: string | null },
-): { text: string; notes: string[]; decisionRefs: string[] } {
+  includeCatalog = true,
+  recallOtherChats = true,
+  deferNoteLookup = false,
+  noteLayout = false,
+): MemoryBlockRead {
   // The grant decides whether this turn reads organized knowledge at all. A coder gets its task and
   // its folder; an operator gets the operation. Neither gets the person's notes, because a prompt is
   // the easiest place to leak a private note into a transcript.
   const grant = grantForTask(task);
+  if (task.role==='chat' && !task.parentId) grant.talkRecall=recallOtherChats;
+  if (task.meta.articleReading === "1") return { text: "", notes: [], decisionRefs: [], wiki: [], topics: [], catalogNotes: [] };
   if (!grant.knowledge) {
     noteSearch({ task, stage: "worker", query: latestRequest ?? task.goal, signal: latestRequest ?? task.goal, limit: 0, skip: "no-knowledge", origin, catalogue: null });
-    return { text: "", notes: [], decisionRefs: [] };
+    return { text: "", notes: [], decisionRefs: [], wiki: [], topics: [], catalogNotes: [] };
   }
   // An L1 turn is a follow-up on one subject: it reads that subject's short-term brief and nothing
   // else. No catalogue, no long-term recall, no library — the point of the level is that answering
@@ -276,34 +355,40 @@ function memoryBlock(
   if (continuity) {
     // An L1 turn reads its brief by design: the row says so, so it is not read later as a miss.
     noteSearch({ task, stage: "worker", query: latestRequest ?? task.goal, signal: latestRequest ?? task.goal, limit: 0, skip: "continuity-brief", origin, catalogue: null });
-    return { text: `## Short-term context for this follow-up (the only context this turn reads)\n${envelope("continuity-brief", task.id, continuity, 6000)}`, notes: [], decisionRefs: [] };
+    return { text: `## Short-term context for this follow-up (the only context this turn reads)\n${envelope("continuity-brief", task.id, continuity, 6000)}`, notes: [], decisionRefs: [], wiki: [], topics: [], catalogNotes: [] };
   }
   const project = projectForTask(task);
   const areas = recallAreas(task);
-  const root = db().task(task.rootId) ?? task;
+  const root = task.parentId && task.planKey ? task : db().task(task.rootId) ?? task;
   // conversationState is the reader with a freshness check: it returns the stored snapshot only
   // while it still matches this task's rows, and rebuilds it otherwise. Reading the file directly
   // skipped that check, so a correction made after the first turn never reached this prompt.
-  const snapshot = conversationState(root);
-  const state = conversationStateText(snapshot);
+  const { snapshot, decisions, factsText, stateText: state } = conversationContext(root, task, grant);
+
   const standing = instructions().trim().slice(0, LIMITS.instructionsChars);
   // Short-term memory, scoped: only the subjects this grant may read, and only summaries.
-  const shortTerm = recentTopicsFor(root, grant)
-    .map((topic) => topicBrief(topic))
-    .join("\n\n");
-  const factsText = factsFor(task).trim();
+  const shortTopics = recentTopicsFor(root, grant, recallOtherChats);
+  const shortTerm = shortTopics.map((topic) => topicBrief(topic)).join("\n\n");
   const resumeOnly = Boolean(latestRequest && /^(?:继续(?:吧|做|上次的任务)?|接着做(?:吧)?|接着上次做|(?:please )?(?:continue|go on|keep going))[。.!！\s]*$/iu.test(latestRequest.trim()) &&
     (factsText || snapshot.deliverable || snapshot.progress || snapshot.pending.length));
   // The catalogue is read once, and its metadata is handed to the judgement below: the wake
   // observation must not parse the note store a second time.
-  const catalogRead = resumeOnly ? null : memoryCatalogWith(2400, project, areas);
+  // A catalogue line exposes its subject and version and creates a real read dependency.
+  // Ordinary Talk gets the matched notes only, including on the first turn.
+  const catalogRead = deferNoteLookup || resumeOnly || !includeCatalog ? null : memoryCatalogWith(2400, project, areas);
   const catalog = catalogRead ? catalogRead.text.trim() : "";
-  const wikiText = wikiReadable(grant) ? wikiPages(task, latestRequest) : "";
+  const wikiRead = wikiReadable(grant) ? wikiPages(task, grant, latestRequest) : { text: "", refs: [] };
+  const wikiText = wikiRead.text;
   const query = task.title + "\n" + (latestRequest ?? task.goal);
   // One call, one row: the denominator this path did not have.
-  const hits = noteSearch({ task, stage: "worker", query, signal: latestRequest ?? task.goal, limit: 3, project, areas, skip: resumeOnly ? "resume-only" : undefined, origin, catalogue: catalogRead?.notes ?? null });
-  const noteText = hits.map(memoryHitText).join("\n\n");
-  const decisions = decisionsBlock(root, grant);
+  const matches = noteSearch({ task, stage: "worker", query, signal: latestRequest ?? task.goal, limit: 3, project, areas, skip: deferNoteLookup && !noteLayout ? 'explicit-note-lookup' : resumeOnly ? "resume-only" : undefined, origin, catalogue: catalogRead?.notes ?? null });
+  // A script must know the shape of its input before calling the reader. Expose only
+  // the matching note's format, with numeric values elided. It remains a real read.
+  const named=noteLayout ? matches.filter(h=>h.note.subject && latestRequest?.includes(h.note.subject)) : [];
+  const hits=noteLayout ? (named.length===1 && named[0]!.whole && named[0]!.excerpt.length<=240 && /\d/u.test(named[0]!.excerpt) ? named : []) : matches;
+  let field=0;
+  const noteText = noteLayout ? hits.map(h=>envelope('note-layout',h.note.id,
+    h.excerpt.replace(/[+−-]?\d+(?:\.\d+)?/gu,()=>`v[${field++}]`))).join('') : hits.map(memoryHitText).join("\n\n");
   const text = [
     catalog ? envelope("memory-catalog", "catalog", catalog, 2400) : "",
     "Keep agreed constraints and pending steps in short memory. Suggest long memory for durable preferences, decisions, reusable methods, and supported findings. The host sends long suggestions for review. Skip secrets, guesses, small talk, transcripts, and duplicates. Use global visibility only for person-wide facts.",
@@ -312,7 +397,8 @@ function memoryBlock(
     standing ? `## Standing instructions from the person\n${escapeMarkers(standing)}` : "",
     shortTerm ? `## Recent subjects (short-term memory, scoped to this turn)\n${envelope("recent-topics", task.id, shortTerm, 3000)}` : "",
     factsText ? `## Facts from this conversation\n${envelope("memory-facts", task.id, factsText, LIMITS.factsChars)}` : "",
-    noteText ? `## Long-term notes that match this task\n${noteText}` : "",
+    noteText && noteLayout ? `## Input layout for a combined read and calculation\nThe indexed v fields are placeholders for numbers in the returned note. Supply the exact title and an array of arithmetic expressions to codemode. It calls tools.memory_search and evaluates every expression on that same read. Compute all requested results together. Round only for presentation.\n${noteText}` :
+    noteText ? `## Long-term notes that match this task\nWhen using a note, cite its source conversation (the exact #t identifier below). Distinguish recalled material from new suggestions.\n${noteText}` : "",
     decisions.text,
     // What we currently think, as a dated and versioned reading with its sources. It sits after the
     // person's own notes on purpose: their words outrank our summary of them.
@@ -321,7 +407,15 @@ function memoryBlock(
   ]
     .filter(Boolean)
     .join("\n\n");
-  return { text, notes: hits.map((hit) => `${hit.note.id}@v${hit.note.version}`), decisionRefs: decisions.refs };
+  return {
+    text,
+    notes: hits.map((hit) => `${hit.note.id}@v${hit.note.version}`),
+    decisionRefs: decisions.refs,
+    decisionSnapshot: decisions.snapshot,
+    wiki: wikiRead.refs,
+    topics: [...shortTopics.map((topic) => `${topic.topicId}@r${topic.revision}`), ...(decisions.topic ? [decisions.topic] : [])],
+    catalogNotes: catalogRead ? catalogRead.shown.map((note) => `${note.id}@v${note.version}`) : [],
+  };
 }
 
 /** Reading the wiki is a flag and a permission, and both have to be on. */
@@ -336,10 +430,10 @@ function wikiReadable(grant: Grant): boolean {
  * "this is what we settled on and here is why", and small enough that it cannot crowd out the words
  * the person actually just said.
  */
-function wikiPages(task: Task, latestRequest?: string): string {
+function wikiPages(task: Task, grant: Grant, latestRequest?: string): { text: string; refs: string[] } {
   const query = `${task.title}\n${latestRequest ?? task.goal}`;
-  const pages = readablePages(grantForTask(task));
-  if (!pages.length) return "";
+  const pages = readablePages(grant);
+  if (!pages.length) return { text: "", refs: [] };
   const terms = query.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((word) => word.length >= 2);
   const scored = pages
     .map((page) => {
@@ -348,15 +442,18 @@ function wikiPages(task: Task, latestRequest?: string): string {
       return { page, score };
     })
     .filter((row) => row.score > 0)
-    .sort((a, b) => b.score - a.score || b.page.updated - a.page.updated);
-  return scored
-    .slice(0, 2)
-    .map(({ page }) => {
-      const cites = page.sources.slice(0, 3).map((source) => `${source.kind}:${source.id}`).join(", ");
-      const state = page.partial ? " (some evidence was withdrawn)" : "";
-      return `### ${page.title}${state} · v${page.version}\n${page.body.slice(0, 600)}${cites ? `\n_sources: ${cites}_` : ""}`;
-    })
-    .join("\n\n");
+    .sort((a, b) => b.score - a.score || b.page.updated - a.page.updated)
+    .slice(0, 2);
+  return {
+    text: scored
+      .map(({ page }) => {
+        const cites = page.sources.slice(0, 3).map((source) => `${source.kind}:${source.id}`).join(", ");
+        const state = page.partial ? " (some evidence was withdrawn)" : "";
+        return `### ${page.title}${state} · v${page.version} · Wiki synthesis (check against primary sources and user decisions)\n${page.body.slice(0, 600)}${cites ? `\n_sources: ${cites}_` : ""}`;
+      })
+      .join("\n\n"),
+    refs: scored.map(({ page }) => `${page.id}@v${page.version}`),
+  };
 }
 
 function checksText(task: Task): string {
@@ -455,9 +552,9 @@ function clipLine(text: string, max: number): string {
  * Worker-only, read-only roster of recent root conversations and their workspaces so cross-topic
  * summaries and follow-ups know exact project paths without scanning `$HOME` or `/tmp`.
  */
-function workerRecentTasksBlock(task: Task, now: number): string {
+function workerRecentTasksBlock(task: Task, now: number): { text: string; refs: string[] } {
   const grant = grantForTask(task);
-  if (!grant.knowledge || task.meta.continuityBrief || task.meta.actorScope === "notify") return "";
+  if (!grant.knowledge || task.meta.continuityBrief || task.meta.actorScope === "notify") return { text: "", refs: [] };
   const project = projectForTask(task).id;
   const roots = db()
     .tasks(80)
@@ -470,16 +567,15 @@ function workerRecentTasksBlock(task: Task, now: number): string {
         now - t.updatedAt < RECENT_ROSTER_HORIZON_MS,
     )
     .filter((other) => {
-      // A roster exposes titles, file paths and result excerpts just like a memory hit.
-      if ((task.meta.project ?? "") !== (other.meta.project ?? "")) return false;
-      if (project !== "general" || other.meta.projectId || other.meta.projectLabel) {
-        if (projectForTask(other).id !== project) return false;
-      }
+      // A roster exposes titles, file paths and result excerpts just like a memory hit, so the same
+      // rule applies: another project's title does not belong in this turn. The project is derived,
+      // never read from a marker that a named project does not write, and it only ever excludes.
+      if (projectForTask(other).id !== project) return false;
       const topic = topicForRoot(other.id);
       return !topic || grant.scopes.includes(topic.scopeId);
     })
     .slice(0, RECENT_ROSTER_LIMIT);
-  if (!roots.length) return "";
+  if (!roots.length) return { text: "", refs: [] };
   const lines = [
     "Read-only roster of recent conversations and workspaces on this host. Use these paths directly when summarizing or cross-referencing earlier projects instead of scanning $HOME or /tmp.",
   ];
@@ -492,7 +588,10 @@ function workerRecentTasksBlock(task: Task, now: number): string {
     const tail = t.result ? ` · last: ${clipLine(t.result, 72)}` : "";
     lines.push(`- #${t.id} [${t.status}, ${t.route ?? "explore"}, ${ago(now - t.updatedAt)} ago] ${clipLine(t.title, 64)}${ws}${tags}${tail}`);
   }
-  return `## Recent conversations and workspaces (worker only, read-only)\n${envelope("recent-tasks", "roster", lines.join("\n"), 1800)}`;
+  return {
+    text: `## Recent conversations and workspaces (worker only, read-only)\n${envelope("recent-tasks", "roster", lines.join("\n"), 1800)}`,
+    refs: roots.map((item) => `${item.id}@v${item.updatedAt}`),
+  };
 }
 
 /**
@@ -505,12 +604,14 @@ function workerRecentTasksBlock(task: Task, now: number): string {
  * derives the same project stay, which keeps same-project cross-session recall and ordinary personal
  * continuation; a topic whose source conversation is gone is excluded rather than assumed to be ours.
  */
-function recentTopicsFor(root: Task, grant: Grant): ReturnType<typeof recentTopics> {
+function recentTopicsFor(root: Task, grant: Grant, recallOtherChats: boolean): ReturnType<typeof recentTopics> {
   const mine = projectForTask(root).id;
-  return recentTopics({ scopes: grant.scopes, now: Date.now(), limit: 6 }).filter((topic) => {
+  const onlyRoot = recallOtherChats ? undefined : root.id;
+  return recentTopics({ scopes: grant.scopes, onlyRoot, now: Date.now(), limit: 6 }).filter((topic) => {
     if (topic.rootId === root.id) return true;
     const source = db().task(topic.rootId);
-    if (!source) return false;
+    if (!source || source.status==='cancelled' || source.meta.mergedInto || source.meta.conversationOnly==='1' || source.meta.workspaceOnly==='1')return false;
+    if(root.meta.projectBound==='1' && (root.meta.project!==source.meta.project || (source.meta.parallel??'')!==(root.meta.parallel??'')))return false;
     return projectForTask(source).id === mine;
   });
 }
@@ -532,21 +633,45 @@ export function taskBlock(task: Task): string {
   return lines.join("\n");
 }
 
+/**
+ * The conversation state a worker reads must not assert a correction that names no analysis.
+ *
+ * The state is assembled from the person's own recent requests, so an unnamed "样本量更正为 n=46" arrives
+ * here as a "current focus" and as a recent request. Whoever reads it cannot tell which analysis it belongs
+ * to, which is the definition of something that is not an instruction. It stays in the record, and it is
+ * removed from this projection.
+ */
+function withoutPendingSampleChanges(state: ReturnType<typeof conversationState>, topic: ReturnType<typeof topicForRoot>): ReturnType<typeof conversationState> {
+  if (!topic) return state;
+  const pending = pendingSampleChanges(topic).map((item) => item.text);
+  if (!pending.length) return state;
+  const keep = (text: string): boolean => pending.every((item) => !text.includes(item));
+  return {
+    ...state,
+    currentFocus: keep(state.currentFocus) ? state.currentFocus : "",
+    pending: state.pending.filter(keep),
+    recentRequests: state.recentRequests.filter(keep),
+    recentRequestIds: state.recentRequestIds?.filter((_, index) => keep(state.recentRequests[index] ?? "")),
+  };
+}
+
 export function buildBundle(input: BundleInput): Bundle {
   const { task, template } = input;
   const now = Date.now();
   if (input.template.role === "triage") {
-    const standing = instructions().trim().slice(0, LIMITS.instructionsChars);
+    const isolated = input.externalRecipient || !grantForTask(task).knowledge;
+    const standing = isolated ? "" : instructions().trim().slice(0, LIMITS.instructionsChars);
     const sections: Section[] = [];
     // Inject long-term memory into `volatile` (not `stable`/`memory`) so the cacheable system
     // prefix stays byte-identical across triage turns while direct replies still see profile/notes.
     const project = projectForTask(task);
-    const root = db().task(task.rootId) ?? task;
+    const root = task.parentId && task.planKey ? task : db().task(task.rootId) ?? task;
     // Same freshness-aware reader as the worker path: a correction that arrived after the snapshot
     // was first written must be in the state this stage sees, without anyone opening a detail view.
-    const state = conversationStateText(conversationState(root));
+    const { decisions, factsText, stateText: state } = conversationContext(root, task, grantForTask(task));
     // Catalogue and recall in one raw read, each filtering for itself.
     const { catalog, catalogRead, recalledHits, hasLongNotes } = withNoteSnapshot(() => {
+      if (isolated || task.meta.articleReading === "1") return { catalog: "", catalogRead: null, recalledHits: [], hasLongNotes: false };
       const catalogRead = memoryCatalogWith(1800, project, recallAreas(task));
       const catalog = catalogRead.text.trim();
       const hasLongNotes = Boolean(catalog && !catalog.includes("- (none yet)"));
@@ -555,10 +680,8 @@ export function buildBundle(input: BundleInput): Bundle {
       return { catalog, catalogRead, recalledHits, hasLongNotes };
     });
     const recalled = recalledHits.map(memoryHitText).join("\n\n");
-    const factsText = factsFor(task).trim();
-    const decisions = decisionsBlock(root, grantForTask(task));
     const noted = recalledHits.map((hit) => `${hit.note.id}@v${hit.note.version}`);
-    const triageMem = [
+    const triageMem = input.externalRecipient ? "" : [
       hasLongNotes ? envelope("memory-catalog", "catalog", catalog, 1800) : "",
       recalled ? `## Long-term notes matching this message\n${recalled}` : "",
       decisions.text,
@@ -568,6 +691,8 @@ export function buildBundle(input: BundleInput): Bundle {
       .filter(Boolean)
       .join("\n\n");
     if (triageMem) sections.push({ name: "triage-memory", text: triageMem, cutOrder: 0, keep: "head" });
+    const pluginBrief = task.meta.readChoices===undefined?pluginCapabilitiesBriefing(task):'';
+    if (pluginBrief) sections.push({ name: "plugin-capabilities", text: pluginBrief, cutOrder: 1, keep: "head" });
     if (input.kind === "recovery" && input.lastResult) {
       sections.push({ name: "last-result", text: `## Last answer\n${envelope("previous-run", "last", input.lastResult, LIMITS.reworkAnswerChars)}`, cutOrder: 2, keep: "head" });
     }
@@ -599,13 +724,29 @@ export function buildBundle(input: BundleInput): Bundle {
       ask: input.ask,
       cut: fitted.cut,
       templateHash: template.hash,
-      obtained: { decisions: decisions.refs, notes: noted },
+      obtained: {
+        decisions: decisions.refs,
+        decisionSnapshot: decisions.snapshot,
+        notes: noted,
+        wiki: [],
+        attachments: [],
+        topics: decisions.topic ? [decisions.topic] : [],
+        taskSummaries: [],
+        library: [],
+        catalogNotes: catalogRead ? catalogRead.shown.map((note) => `${note.id}@v${note.version}`) : [],
+        evidenceChecklist: [],
+        workspace: [],
+      },
       provided: {
-        decisions: cutNames.has("triage-memory") ? [] : decisions.refs,
+        decisions: input.externalRecipient || cutNames.has("triage-memory") ? [] : decisions.refs,
         notes: cutNames.has("triage-memory") ? [] : noted,
         recalled: noted,
+        wiki: [],
+        attachments: [],
         pages: [],
         memory: cutNames.has("triage-memory") ? "cut" : triageMem ? "whole" : "absent",
+        evidenceChecklist: [],
+        workspace: [],
       },
     };
   }
@@ -616,18 +757,69 @@ export function buildBundle(input: BundleInput): Bundle {
   // decision, so only the roles that do the work see it.
   // One raw read for the whole memory block: the catalogue and the recall share it, each still
   // filtering for itself. Scoped to this call, so nothing is cached across requests.
-  const memBlock = workerPrompt ? withNoteSnapshot(() => memoryBlock(task, input.latestRequest, input.origin)) : { text: "", notes: [], decisionRefs: [] };
+  const memBlock = workerPrompt && !input.externalRecipient && !input.omitAmbientMemory
+    ? withNoteSnapshot(() => memoryBlock(task, input.latestRequest, input.origin, input.template.role !== 'chat', input.recallOtherChats, input.deferNoteLookup, input.noteLayout))
+    : { text: "", notes: [], decisionRefs: [], wiki: [], topics: [], catalogNotes: [] };
   const mem = memBlock.text;
+  // The durable evidence checklist belongs to the conversation, not to one run. It is read after
+  // memory so a recovered session can see what it already located and what it actually used.
+  const evidence = workerPrompt && !input.externalRecipient
+    ? evidenceChecklistForBundle(task, input.latestRequest, { contextReset: input.kind !== "delta" })
+    : null;
+  // The workspace view is inline and assignment-scoped. It is built here, before the cut, so the
+  // record names the exact versions the run was offered; the executor rechecks the same run before
+  // the harness starts. A missing required file becomes an explicit block, never a silent omission.
+  const workspaceView: WorkspaceRunView | null = workerPrompt && input.workspace
+    ? workspaceForRun(task, input.workspace.runId)
+    : null;
+  let taskSummaryRefs: string[] = [];
   const sections: Section[] = [];
   if (input.kind !== "delta") {
     const prog = progress(task.id).trim();
     if (prog) sections.push({ name: "progress", text: `## Progress so far\n${prog}`, cutOrder: 3, keep: "tail" });
   }
+  const restarted = input.kind === "recovery" || (input.extra ?? []).some((section) => section.name === "recover");
   if (input.kind === "recovery") {
-    sections.push({ name: "recovery", text: "## Recovery\nThe previous session was lost. You start fresh: rely on the progress above and the files in the working root, and do not assume earlier tool output." });
+    sections.push({ name: "recovery", text: "## Recovery\nThe previous session was lost. You start fresh: rely on the progress above, the durable evidence checklist below and the files in the working root, and do not assume earlier tool output." });
     if (input.lastResult) sections.push({ name: "last-result", text: `## Last answer\n${envelope("previous-run", "last", input.lastResult, LIMITS.reworkAnswerChars)}`, cutOrder: 2, keep: "head" });
   }
-  for (const x of input.extra ?? []) sections.push({ name: x.name, text: x.source ? envelope(x.source, x.name, x.text, x.chars ?? LIMITS.reworkFailureChars) : x.text, cutOrder: x.source ? 1 : undefined, keep: "head" });
+  if (workerPrompt && restarted && task.meta.actorScope !== 'notify') {
+    // The previous native transcript did not travel with the task. A different harness or a restarted
+    // process receives the durable continuation record instead: completed receipts, missing work,
+    // source versions, invalidation, budget and the authorisation this turn actually holds. This is
+    // also included when the same harness could resume: a delta transcript is not a record of which
+    // side effect is already complete.
+    const record = resumeRecordForRun(task, !!input.externalRecipient);
+    sections.push({ name: "recovery-record", text: envelope("engine", "recovery-record", record.text, 9_000), cutOrder: 0, keep: "head", whole: true });
+  }
+  if (evidence?.text) {
+    // Source titles and excerpts are untrusted data, even when the host assembled the record.
+    sections.push({ name: "task-evidence", text: envelope("task-evidence", task.id, evidence.text, 7200), cutOrder: 4, keep: "head" });
+  }
+  if (workspaceView?.problem) {
+    sections.push({
+      name: "workspace-unavailable",
+      text: `## Workspace unavailable\n${workspaceView.problem}\nDo not guess the missing material or read a path outside this view.`,
+      cutOrder: 0,
+      whole: true,
+    });
+  } else if (workspaceView?.text) {
+    sections.push({ name: "workspace-assignment", text: workspaceView.text, cutOrder: 1, whole: true });
+  }
+  const partEnvelope = (x: NonNullable<BundleInput["extra"]>[number]): Section => {
+    if (!x.source) return { name: x.name, text: x.text };
+    const source = x.source;
+    const cap = x.chars ?? LIMITS.reworkFailureChars;
+    const text = envelope(source, x.name, x.text, cap);
+    const group = source === "engine" && /^(research|upstream)-/.exec(x.name)?.[1];
+    if (!group) return { name: x.name, text, cutOrder: 1, keep: "head" };
+    const overhead = envelope(source, x.name, "").length + 40; // Reserve the truncation notice too.
+    return {
+      name: x.name, text, cutOrder: 1, partGroup: group,
+      excerpt: available => available <= overhead ? "" : envelope(source, x.name, x.text, Math.min(cap, available - overhead)),
+    };
+  };
+  for (const x of input.extra ?? []) sections.push(partEnvelope(x));
   const notes = input.notes ?? [];
   if (notes.length) sections.push({ name: "notes", text: `## Messages from the person since the last turn\n${notes.map((n) => envelope("person", n.id, n.text)).join("\n")}` });
   if (workerPrompt && input.attachments?.manifest.length) {
@@ -667,19 +859,21 @@ export function buildBundle(input: BundleInput): Bundle {
     }
   }
   const rem = input.remaining;
-  if (workerPrompt && input.kind !== "delta") {
+  if (workerPrompt && !input.externalRecipient && !input.omitAmbientMemory && input.recallOtherChats!==false && input.kind !== "delta") {
     const roster = workerRecentTasksBlock(task, now);
-    if (roster) sections.push({ name: "recent-tasks", text: roster, cutOrder: 1, keep: "head" });
+    if (roster.text) {
+      sections.push({ name: "recent-tasks", text: roster.text, cutOrder: 1, keep: "head" });
+      taskSummaryRefs = roster.refs;
+    }
   }
   sections.push({
     name: "clock",
     text: `## Now\n${new Date(now).toISOString()} · task opened ${ago(now - task.createdAt)} ago${rem ? ` · budget left: ${rem.toolCalls} tool calls, ${Math.round(rem.minutes)} min` : ""} · trust: ${task.trust}`,
   });
-  // A delta prompt does not resend the system prefix, so facts written after the first turn would
-  // otherwise never reach a preamble-style harness. Send the bounded fact sheet with every delta.
-  const deltaMemory = input.kind === "delta" && workerPrompt ? mem : "";
+  // A continuing session must respect the same cut as a fresh prompt.
   const fitted = fitContext([{ name: "memory", text: mem, cutOrder: 0, keep: "head" }, ...sections], input.maxChars ?? LIMITS.contextChars);
   const [memSection, ...rest] = fitted.sections;
+  const deltaMemory = input.kind === "delta" && workerPrompt ? memSection!.text : "";
   // What the renderer kept. A section the budget dropped is not "provided", however well the answer
   // later quotes it — and a partial cut cannot be checked by eye, so it stays "partly".
   const cutNames = new Set(fitted.cut);
@@ -690,7 +884,11 @@ export function buildBundle(input: BundleInput): Bundle {
       : cutNames.has("memory (partly)")
         ? "partly"
         : "whole";
-  const pageNames = (input.attachments?.pages ?? []).map((page) => `attachment-page:${page.id}:${page.page}`);
+  const pageRefs = (input.attachments?.pages ?? []).map((page) => ({
+    name: `attachment-page:${page.id}:${page.page}`,
+    ref: `${page.id}@v${page.version}#p${page.page}`,
+  }));
+  const providedPages = pageRefs.filter((row) => !cutNames.has(row.name));
   // Pack guidance is working context for a worker. It must never reach a reviewer, judge, support
   // reviewer or chair: those prompts decide checks and verdicts, and an installed pack must not be
   // able to steer that decision.
@@ -700,26 +898,44 @@ export function buildBundle(input: BundleInput): Bundle {
   const browser = workerPrompt && (input.browser ?? browserEnabled(task)) ? browserPrompt(task) : "";
   const outlook = workerPrompt ? outlookBlock() : "";
   const mail = workerPrompt ? mailBlock() : "";
+  const plugins = workerPrompt && task.meta.readChoices===undefined ? pluginCapabilitiesBlock(task) : "";
   // Saved Library context is working material for the roles that do the task. Reviewers and chairs
   // must decide checks and verdicts without person-curated context steering that decision.
-  const library = workerPrompt ? workerLibraryBlock(task) : "";
+  const libraryItems = workerPrompt && task.meta.articleReading !== "1" ? relevantLibrarySources(task) : [];
+  const library = workerPrompt && task.meta.articleReading !== "1" ? workerLibraryBlock(task) : "";
   return {
     kind: input.kind,
     stable: template.text,
-    task: [taskBlock(task), library, browser, outlook, mail, packs].filter(Boolean).join("\n\n"),
+    task: [taskBlock(task), library, browser, plugins, outlook, mail, packs].filter(Boolean).join("\n\n"),
     memory: memSection!.text ? `# Memory\n${memSection!.text}` : "",
     volatile: rest.map((s) => s.text).filter(Boolean).join("\n\n"),
     ask: input.ask,
     cut: fitted.cut,
     templateHash: template.hash,
     deltaMemory,
-    obtained: { decisions: memBlock.decisionRefs, notes: memBlock.notes },
+    obtained: {
+      decisions: memBlock.decisionRefs,
+      decisionSnapshot: memBlock.decisionSnapshot,
+      notes: memBlock.notes,
+      wiki: memBlock.wiki,
+      attachments: pageRefs.map((row) => row.ref),
+      topics: memBlock.topics,
+      taskSummaries: taskSummaryRefs,
+      library: [...new Set([...libraryItems.map((item) => `${item.id}@v${item.updatedAt}`), ...(evidence?.libraryRefs ?? [])])],
+      catalogNotes: memBlock.catalogNotes,
+      evidenceChecklist: evidence?.refs ?? [],
+      workspace: (workspaceView?.refs ?? []).map((ref) => `${ref.domain}:${ref.ref}@v${ref.version}`),
+    },
     provided: {
       decisions: memoryState === "whole" ? memBlock.decisionRefs : [],
       notes: memoryState === "whole" ? memBlock.notes : [],
       recalled: memBlock.notes,
-      pages: pageNames.filter((name) => !cutNames.has(name)).map((name) => name.replace(/^attachment-page:/, "").replace(/:([0-9]+)$/, "#p$1")),
+      wiki: memoryState === "whole" ? memBlock.wiki : [],
+      attachments: providedPages.map((row) => row.ref),
+      pages: providedPages.map((row) => row.name.replace(/^attachment-page:/, "").replace(/:([0-9]+)$/, "#p$1")),
       memory: memoryState,
+      evidenceChecklist: evidence && !cutNames.has("task-evidence") && !cutNames.has("task-evidence (partly)") ? evidence.providedRefs : [],
+      workspace: cutNames.has("workspace-assignment") ? [] : (workspaceView?.refs ?? []).map((ref) => `${ref.domain}:${ref.ref}@v${ref.version}`),
     },
   };
 }

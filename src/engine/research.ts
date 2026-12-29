@@ -1,4 +1,10 @@
 import type { Contract, PlanItem, Task } from "../types";
+import {
+  SEMANTIC_RESEARCH_PLANS,
+  validResearchFanout,
+  type SemanticResearchPlan,
+  type SemanticResearchRouting,
+} from "../semantics/research";
 
 /** A deep-research request gets a bounded deterministic plan; no chair call decides the shape. */
 export function isResearch(task: Pick<Task, "meta">): boolean {
@@ -38,9 +44,9 @@ function evidenceContract(): Contract {
   };
 }
 
-/** Vetted plan shapes. Selection is deterministic and stored on the task; a model never invents one. */
-export const RESEARCH_PLANS = ["general", "comparison", "quantitative"] as const;
-export type ResearchPlanKey = (typeof RESEARCH_PLANS)[number];
+/** Vetted plan shapes. The semantic decision selects one; the task stores the key it was given. */
+export const RESEARCH_PLANS = SEMANTIC_RESEARCH_PLANS;
+export type ResearchPlanKey = SemanticResearchPlan;
 
 export interface ResearchTemplate {
   key: ResearchPlanKey;
@@ -53,24 +59,23 @@ const LABELS: Record<ResearchPlanKey, string> = {
   quantitative: "dataset and statistics",
 };
 
-/** Explicit comparison language. A bare "VS Code" is excluded; a second "vs" still matches. */
-const COMPARISON = /\b(compare|comparison|comparative|versus|trade[- ]?offs?|alternatives?|which (?:is|one is) better|better choice)\b|\bvs\.?\b(?!\s+code\b)|(对比|比较|相比|哪个更好|如何选择|优缺点)/i;
-/** Quantitative or dataset language. "rates the proposals" is not a rate; a topic rate or "rate of" is. */
-const QUANTITATIVE =
-  /\b(datasets?|data sets?|statistics?|statistical|indicators?|metrics?|measurements?|census|surveys?|samples?|percentages?|numbers?)\b|\b(?:unemployment|employment|inflation|growth|interest|fertility|mortality|birth|death|poverty|crime|vaccination|literacy|gdp|population)\s+rates?\b|\brates?\s+of\b|(数据|统计|指标|样本|调查|比例|增长率|数值)/i;
-
 /**
- * Pick one of the vetted templates. A task created by this version stores its key in meta, so a
- * renewal keeps the same shape even if the wording or the heuristics later change.
+ * Pick one of the vetted templates from structured input only. A stored key wins so a renewal keeps
+ * the same shape; the semantic decision's plan is used when the task has no stored key yet; absent
+ * or unknown values degrade to the bounded general plan. The request text is never re-read here.
  */
-export function researchTemplate(task: { goal: string; meta?: Task["meta"] }): ResearchTemplate {
+export function researchTemplate(task: {
+  meta?: Task["meta"];
+  routing?: SemanticResearchRouting | null;
+}): ResearchTemplate {
   const stored = task.meta?.researchPlan;
   if (typeof stored === "string" && (RESEARCH_PLANS as readonly string[]).includes(stored)) {
     return { key: stored as ResearchPlanKey, label: LABELS[stored as ResearchPlanKey] };
   }
-  const question = task.goal.replace(/\s+/g, " ").trim();
-  if (COMPARISON.test(question)) return { key: "comparison", label: LABELS.comparison };
-  if (QUANTITATIVE.test(question)) return { key: "quantitative", label: LABELS.quantitative };
+  const routed = task.routing?.plan;
+  if (routed && (RESEARCH_PLANS as readonly string[]).includes(routed)) {
+    return { key: routed, label: LABELS[routed] };
+  }
   return { key: "general", label: LABELS.general };
 }
 
@@ -195,94 +200,38 @@ const BUILDERS: Record<Exclude<ResearchPlanKey, "general">, (question: string) =
   quantitative: quantitativePlan,
 };
 
-const SUBQUESTION_CHARS = 300;
-
-function cleanSubquestion(raw: string): string | null {
-  const text = raw.replace(/\s+/g, " ").replace(/^[-–—•]\s+/, "").trim();
-  if (text.length < 6 || text.length > SUBQUESTION_CHARS) return null;
-  if (/https?:\/\//i.test(text)) return null;
-  if (!/[\p{L}\p{N}]/u.test(text)) return null;
-  const words = text.split(/\s+/).filter(Boolean).length;
-  if (words < 2 && !/[㐀-鿿]/.test(text)) return null;
-  return text;
-}
-
-/** Numbered or bulleted source entries are not sub-questions; skip them without invalidating the list. */
-function sourceOnly(raw: string): boolean {
-  const text = raw.replace(/\s+/g, " ").trim();
-  return /^(?:https?:\/\/\S+|\[[^\]]+\]\(\S+\)|<https?:\/\/[^>]+>)$/i.test(text);
-}
-
 /**
- * Extract only explicit sub-questions from the request, never from prose. A numbered line (2 or 3
- * items) is enough; bulleted lists must consist entirely of questions. Fenced code, blockquotes,
- * tables and source-style lines carrying URLs are skipped. Four or more items fall back to the
- * ordinary single-evidence plan rather than silently dropping part of the question.
+ * Validate the fan-out the semantic decision returned. Only a general plan with two or three
+ * substantive, explicit sub-questions fans out; a single item, four or more, a URL or a bare word
+ * leaves the ordinary single-evidence plan instead of blocking the task.
  */
-export function researchSubquestions(text: string): string[] | null {
-  let fenced = false;
-  let numberedLines = 0;
-  let bulletLines = 0;
-  const numbered: string[] = [];
-  const bullets: string[] = [];
-  for (const raw of text.split("\n")) {
-    if (/^\s*(?:```|~~~)/.test(raw)) {
-      fenced = !fenced;
-      continue;
-    }
-    if (fenced) continue;
-    const line = raw.trim();
-    if (!line || line.startsWith(">") || line.startsWith("|")) continue;
-    const n = /^(?:\d{1,2}[.)、]|[（(]\d{1,2}[)）]|[一二三四五六七八九十]+[、.)])\s*(.+)$/.exec(line);
-    if (n) {
-      if (sourceOnly(n[1]!)) continue;
-      numberedLines++;
-      const item = cleanSubquestion(n[1]!);
-      if (item) numbered.push(item);
-      continue;
-    }
-    const b = /^[-*•]\s+(.+)$/.exec(line);
-    if (b) {
-      if (sourceOnly(b[1]!)) continue;
-      bulletLines++;
-      const item = cleanSubquestion(b[1]!);
-      if (item) bullets.push(item);
-    }
-  }
-  // Count the raw lines: an unparseable fourth item still means the request had four.
-  if (numberedLines > 3) return null;
-  if (bulletLines > 3) return null;
-  // Every counted line must have parsed; an over-long or one-word item falls back, it is not dropped.
-  if (numbered.length === numberedLines && numbered.length >= 2 && numbered.length <= 3) return numbered;
-  if (
-    bullets.length === bulletLines &&
-    bullets.length >= 2 &&
-    bullets.length <= 3 &&
-    bullets.every((b) => /[?？]\s*$/.test(b))
-  ) {
-    return bullets;
-  }
-  return null;
+export function researchSubquestions(routing?: SemanticResearchRouting | null): string[] | null {
+  if (!routing || routing.plan !== "general") return null;
+  return validResearchFanout(routing.subquestions);
 }
 
-/** A validated, stored fan-out plan; invalid or absent metadata never creates extra children. */
-export function pinnedSubquestions(meta?: Task["meta"]): string[] | null {
+/** A validated, stored or structured fan-out; invalid or absent input never creates extra children. */
+export function pinnedSubquestions(
+  meta?: Task["meta"],
+  routing?: SemanticResearchRouting | null,
+): string[] | null {
   const raw = meta?.researchFanout;
-  if (typeof raw !== "string") return null;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed) || parsed.length < 2 || parsed.length > 3) return null;
-    const items = parsed.map((x) => (typeof x === "string" ? cleanSubquestion(x) : null));
-    return items.every((x): x is string => !!x) ? items : null;
-  } catch {
-    return null;
+  if (typeof raw === "string") {
+    try {
+      return validResearchFanout(JSON.parse(raw));
+    } catch {
+      return null;
+    }
   }
+  return researchSubquestions(routing);
 }
 
-export function researchPlan(task: Pick<Task, "goal" | "meta">): PlanItem[] {
+export function researchPlan(
+  task: Pick<Task, "goal" | "meta"> & { routing?: SemanticResearchRouting | null },
+): PlanItem[] {
   const question = task.goal.replace(/\s+/g, " ").trim();
   const template = researchTemplate(task);
-  if (template.key === "general") return generalPlan(question, pinnedSubquestions(task.meta));
+  if (template.key === "general") return generalPlan(question, pinnedSubquestions(task.meta, task.routing));
   return BUILDERS[template.key](question);
 }
 

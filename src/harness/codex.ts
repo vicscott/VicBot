@@ -1,4 +1,5 @@
 import type { VEvent } from "../types";
+import { externalIsolation } from "./isolation";
 import { drive, spawnJsonl, summarize } from "./proc";
 import type { Adapter, HarnessRun, Manifest, RunSpec } from "./types";
 
@@ -76,9 +77,12 @@ export function create(manifest: Manifest): Adapter {
   return {
     manifest,
     spawn(spec): HarnessRun {
+      // The CLI has no flag that removes every tool. Refusing is the only honest answer: running it
+      // would silently turn a no-tools run into one with shell and file access.
+      if (spec.policy.tools === "none") throw new Error("codex cannot run a no-tools task; use pi");
       let session: string | null = spec.resume;
       const prompt = spec.system ? `${spec.system}\n\n${spec.prompt}` : spec.prompt;
-      const proc = spawnJsonl(codexArgv(manifest.entry.cmd, spec), { cwd: spec.cwd, stdin: prompt, env: spec.env });
+      const proc = spawnJsonl(codexArgv(manifest.entry.cmd, spec), { cwd: spec.cwd, stdin: prompt, env: spec.env, isolation: externalIsolation(spec) });
       return {
         events: drive(proc, codexParser((id) => (session = id))),
         sessionId: () => session,

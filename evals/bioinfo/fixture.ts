@@ -8,7 +8,7 @@ if (process.argv.includes("--version")) {
   process.exit(0);
 }
 
-const [engine, trace] = process.argv.slice(2);
+const [engine] = process.argv.slice(2);
 const tag = (fields: Record<string, unknown>, final = "") =>
   `${final}\n<verdict>${JSON.stringify({ decision: "pass", reason: "controlled fixture", ...fields })}</verdict>`;
 const emit = (fields: object) => console.log(JSON.stringify(fields));
@@ -48,7 +48,12 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
   const preferred = requests.filter(({ ask, id }) => (!localTrial || id === localTrial) && prompt.includes(ask));
   const notesAt = prompt.lastIndexOf("## Messages from the person");
   const notes = notesAt >= 0 ? prompt.slice(notesAt) : "";
-  const request = preferred.filter(({ ask }) => notes.includes(ask)).at(-1) ?? preferred[0];
+  // A retrieved note may quote an earlier turn verbatim. Prefer the current request over its evidence.
+  const askAt = prompt.lastIndexOf("# Now do this\n");
+  const askText = askAt < 0 ? "" : prompt.slice(askAt);
+  const request = preferred.filter(({ ask }) => notes.includes(ask)).at(-1)
+    ?? preferred.filter(({ ask }) => askText.includes(ask)).at(-1)
+    ?? preferred.toSorted((a, b) => prompt.lastIndexOf(b.ask) - prompt.lastIndexOf(a.ask))[0];
   const trial = request?.id ?? localTrial;
   const index = request?.index ?? -1;
   const triage = prompt.includes("VicBot's front-desk triage assistant");
@@ -61,7 +66,7 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
   const attachmentBody = prompt.includes("A03,P2,,treatment") && prompt.includes("A01,P1,A,control");
   const latestMemory = prompt.includes("QW-v2-frozen");
   const oldMemory = prompt.includes("QW-v1-results");
-  appendFileSync(trace!, JSON.stringify({
+  appendFileSync('.vicbot/fixture-turns.jsonl', JSON.stringify({
     at: Date.now(), here, engine, trial, index, chars: prompt.length, cursor, resuming,
     role: triage ? "triage" : verify ? "verify" : chair ? "chair" : "worker", attachmentBody,
     latestMemory, oldMemory, recovery: prompt.includes("previous session was lost"),

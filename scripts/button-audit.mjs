@@ -8,16 +8,17 @@
  * would, seeds real rows through the HTTP API, then clicks the static and dynamic buttons and
  * checks an observable effect for each. It records page errors, console errors and failed requests.
  *
- * This is deliberately outside `bun test`: it needs system Chrome. It uses a fresh temporary home
+ * This is deliberately outside `bun test`: it needs Ego-Lite. It uses a fresh temporary home
  * and a loopback port. It never touches an existing daemon.
  */
-import { chromium } from "playwright-core";
+import { launchEgo, runInEgo, freePort, fixture } from "./ego-qa.mjs";
+import console from "node:console";
+runInEgo(import.meta.url);
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 
-const ROOT = resolve(import.meta.dir, "..");
-const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const ROOT = resolve(import.meta.dirname, "..");
 const PREFIX = "vicbot-button-audit-";
 
 let child = null;
@@ -31,12 +32,6 @@ const pageErrors = [];
 const consoleErrors = [];
 const httpFailures = [];
 
-function freePort() {
-  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
-  const port = probe.port;
-  probe.stop(true);
-  return port;
-}
 
 function checkedRemove(path, identity) {
   if (!path) return false;
@@ -79,9 +74,9 @@ function drain(stream, name) {
 async function stopChild() {
   if (!child) return;
   if (child.exitCode === null) child.kill("SIGTERM");
-  const stopped = await Promise.race([child.exited.then(() => true), Bun.sleep(8_000).then(() => false)]);
+  const stopped = await Promise.race([child.exited.then(() => true), fixture.sleep(8_000).then(() => false)]);
   if (!stopped && child.exitCode === null) child.kill("SIGKILL");
-  if (child.exitCode === null) await Promise.race([child.exited, Bun.sleep(3_000)]);
+  if (child.exitCode === null) await Promise.race([child.exited, fixture.sleep(3_000)]);
 }
 
 async function health(port, ms = 20_000) {
@@ -95,7 +90,7 @@ async function health(port, ms = 20_000) {
     } catch (err) {
       last = err.message;
     }
-    await Bun.sleep(80);
+    await fixture.sleep(80);
   }
   throw new Error(`daemon on ${port} did not become healthy: ${last}`);
 }
@@ -115,8 +110,8 @@ async function api(base, path, { method = "GET", body, token, headers = {}, raw 
 }
 
 function pairingCode(dataDir) {
-  const result = Bun.spawnSync(
-    [process.execPath, "-e", 'import { createPairCode } from "./src/auth.ts"; console.log(createPairCode("full").code);'],
+  const result = fixture.spawnSync(
+    ["bun", "-e", 'import { createPairCode } from "./src/auth.ts"; console.log(createPairCode("full").code);'],
     { cwd: ROOT, env: { ...process.env, VICBOT_HOME: dataDir, VICBOT_LOCAL_TRUST: "0" }, stdout: "pipe", stderr: "pipe" },
   );
   if (result.exitCode !== 0) throw new Error(`could not create a pairing code: ${result.stderr.toString() || result.stdout.toString()}`);
@@ -136,7 +131,7 @@ async function waitFor(fn, label, ms = 15_000, every = 80) {
     } catch (err) {
       last = err.message;
     }
-    await Bun.sleep(every);
+    await fixture.sleep(every);
   }
   throw new Error(`timed out waiting for ${label}: ${last}`);
 }
@@ -968,14 +963,13 @@ async function main() {
   home = mkdtempSync(join(tmpdir(), PREFIX));
   homeIdentity = lstatSync(home);
   mkdirSync(join(home, "logs"), { recursive: true });
-  const port = freePort();
+  const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const seedCode = pairingCode(home);
   const uiCode = pairingCode(home);
 
-  if (!(await Bun.file(CHROME).exists())) throw new Error(`Chrome not found at ${CHROME}; set CHROME_PATH to a Chromium executable`);
 
-  child = Bun.spawn([process.execPath, join(ROOT, "src/cli.ts"), "serve"], {
+  child = fixture.spawn(["bun", join(ROOT, "src/cli.ts"), "serve"], {
     cwd: ROOT,
     env: {
       ...process.env,
@@ -998,9 +992,15 @@ async function main() {
   const token = paired.token;
   const seeded = await seed(base, token);
 
-  browser = await chromium.launch({ executablePath: CHROME, headless: true });
+  browser = await launchEgo();
   context = await browser.newContext({ viewport: { width: 1440, height: 1100 }, acceptDownloads: true });
-  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
+  // Keep clipboard writes inside the fixture.
+  await context.addInitScript(() => {
+    let text = "";
+    Object.defineProperty(navigator, "clipboard", { value: {
+      writeText: async value => { text = value; }, readText: async () => text,
+    } });
+  });
   let confirmCount = 0;
   context.on("page", (pg) => {
     pg.on("dialog", async (d) => {
@@ -1016,10 +1016,6 @@ async function main() {
     });
   });
   const pg = await context.newPage();
-  await pg.on("dialog", async (d) => {
-    confirmCount += 1;
-    await d.accept().catch(() => {});
-  });
 
   // Unpaired first: the auth banner and the automatic pair dialog must both be usable.
   await pg.goto(base, { waitUntil: "domcontentloaded" });

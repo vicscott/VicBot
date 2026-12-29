@@ -43,6 +43,14 @@ test("the JSON projection becomes one session, text, thinking and tool pair", ()
   expect(end?.ok).toBe(true);
 });
 
+test("a truncated projection yields the full structured answer from the final event", () => {
+  const parse = deepseekParser(() => {});
+  const text = JSON.stringify({ data: "脑图谱".repeat(1500) });
+  parse({ type: "text", text: "Starting the review" });
+  expect(parse({ type: "text", text: Buffer.from(text).subarray(0, 8192).toString(), truncated: true })).toEqual([]);
+  expect(parse({ type: "final", text })).toEqual([{ kind: "text", text }]);
+});
+
 test("a final answer still shows when the stream carried no text event", () => {
   const parse = deepseekParser(() => {});
   const events = parse({ type: "final", answer: "Only in the final event." });

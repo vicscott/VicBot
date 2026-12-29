@@ -134,7 +134,8 @@ test("an amendment waits for active work, then cancels a queued external part at
   const starts = db().inbox(parent.id).filter((event) => event.kind === "start");
   expect(starts).toHaveLength(1);
   expect(starts[0]!.dedupe).toBe(`amendment:${parent.id}:1`);
-  expect(starts[0]!.payload).toMatchObject({ chair: true, initiator: "person" });
+  expect(starts[0]!.payload).toMatchObject({ plan: true, initiator: "person" });
+  expect(starts[0]!.payload.chair).toBeUndefined();
   expect(String(starts[0]!.payload.evidence)).toContain("Deliver a CSV as well.");
   expect(String(starts[0]!.payload.evidence)).toContain("Do not change the source files.");
   expect(String(starts[0]!.payload.evidence)).toContain("cannot grant trust");
@@ -142,6 +143,28 @@ test("an amendment waits for active work, then cancels a queued external part at
   expect(String(starts[0]!.payload.evidence)).toContain("Partial result from the first round.");
 
   expect(schedulePlanAmendmentReplan(updated).action).toBe("none");
+});
+
+test('a paused branch and late old-round completion cannot close the revised goal',async()=>{
+  const {applyEvent}=await import('../src/server');
+  const {parent,kids}=installedPlan();
+  const stale=db().task(parent.id)!;
+  applyEvent({type:'branch.pause',id:'pause-old',conversationId:kids[1]!.id,expectedRevision:1},me);
+  expect(db().claimJob(kids[0]!.id,'active',60000,parent.cwd)).toBe(true);
+  message(parent.id,'Include the revised appendix','push',me);
+  coordinate(stale);
+  expect(db().task(parent.id)?.renewals).toBe(0);
+  settle(kids[0]!.id,'done','late',{result:'old round result'});
+  db().releaseJob(kids[0]!.id);
+  coordinate(stale);
+  const revised=db().task(parent.id)!;
+  expect(revised.renewals).toBe(1);
+  expect(db().task(kids[1]!.id)?.status).toBe('cancelled');
+  expect(createChildren(revised,parts)).toBeNull();
+  coordinate(stale);
+  expect(db().task(parent.id)).toMatchObject({status:'waiting_child',renewals:1});
+  expect(db().task(parent.id)?.contract.constraints).toEqual(['Keep the existing requirements.',`[Plan amendment ${planAmendments(revised)[0]!.id}] Include the revised appendix`]);
+  expect(db().children(parent.id).filter(t=>!kids.some(k=>k.id===t.id))).toHaveLength(2);
 });
 
 test("a failure renewal folds amendments into its one existing renewal", () => {
@@ -319,7 +342,8 @@ test("a queued synthesis is superseded by the amended brief before it can start"
   await wake(parent.id, db().claimInbox(parent.id));
   expect(db().runs(parent.id)).toHaveLength(0);
   const [replan] = db().inbox(parent.id).filter((event) => event.status === "pending" && event.kind === "start");
-  expect(replan?.payload).toMatchObject({ chair: true, evidence: expect.stringContaining("Use the revised question.") });
+  expect(replan?.payload).toMatchObject({ plan: true, evidence: expect.stringContaining("Use the revised question.") });
+  expect(replan?.payload.chair).toBeUndefined();
 });
 
 test("strict-review retry with text amends a completed plan instead of reviewing stale output", () => {
@@ -337,11 +361,12 @@ test("strict-review retry with text amends a completed plan instead of reviewing
   expect(db().inbox(parent.id).filter((event) => event.kind === "verify")).toHaveLength(0);
   const starts = db().inbox(parent.id).filter((event) => event.kind === "start");
   expect(starts).toHaveLength(1);
-  expect(starts[0]!.payload.chair).toBe(true);
+  expect(starts[0]!.payload.plan).toBe(true);
+  expect(starts[0]!.payload.chair).toBeUndefined();
   expect(db().notes(parent.id, "queued").map((note) => note.text)).toEqual(["Return CSV instead."]);
 });
 
-test("chair retry starts a chair turn and preserves optional text as a note", () => {
+test("a corrected plan retry queues a management turn and preserves optional text as a note", () => {
   const task = createTask({ goal: "Plan the work", route: "explore", effort: "standard", shape: "orchestrated" });
   settle(task.id, "blocked", "the chair plan was invalid");
   const noText = blockedCard(task.id, { retryChair: "1" });
@@ -351,7 +376,8 @@ test("chair retry starts a chair turn and preserves optional text as a note", ()
   expect(db().task(task.id)!.status).toBe("queued");
   let starts = db().inbox(task.id).filter((event) => event.kind === "start");
   expect(starts).toHaveLength(1);
-  expect(starts[0]!.payload).toMatchObject({ chair: true, initiator: "person" });
+  expect(starts[0]!.payload).toMatchObject({ plan: true, initiator: "person" });
+  expect(starts[0]!.payload.chair).toBeUndefined();
   expect(db().notes(task.id)).toHaveLength(0);
 
   settle(task.id, "blocked", "the chair plan was invalid again");
@@ -362,5 +388,6 @@ test("chair retry starts a chair turn and preserves optional text as a note", ()
   expect(db().inbox(task.id).filter((event) => event.kind === "note")).toHaveLength(0);
   starts = db().inbox(task.id).filter((event) => event.kind === "start");
   expect(starts).toHaveLength(2);
-  expect(starts[1]!.payload).toMatchObject({ chair: true, initiator: "person" });
+  expect(starts[1]!.payload).toMatchObject({ plan: true, initiator: "person" });
+  expect(starts[1]!.payload.chair).toBeUndefined();
 });

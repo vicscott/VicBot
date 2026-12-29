@@ -10,7 +10,7 @@ import { rememberAccepted } from "../src/engine/loop";
 import { db, Store, useStore } from "../src/store";
 import { pick, seedTemplates } from "../src/templates";
 import type { Task } from "../src/types";
-import { commitStagedMemory, controlMemory, correctMemory, memoryRevisions, personMemoryRequest, reviewMemoryCandidate, stageMemory } from "../src/memory-commit";
+import { commitPersonMemory, commitStagedMemory, controlMemory, correctMemory, memoryRevisions, personMemoryRequest, reviewMemoryCandidate, stageMemory } from "../src/memory-commit";
 import {
   chunksFor,
   ensureMemory,
@@ -32,6 +32,88 @@ import {
   searchMemory,
   writeAtomic,
 } from "../src/wake/memory";
+
+import { grantForTask } from "../src/context/scope";
+import { retrieve } from "../src/knowledge/retrieve";
+
+function saveRule(t: Task, text: string) {
+  commitPersonMemory(t, text, { device: "test", scope: "full" }, t.id);
+  return db().addThread({ author: "person", kind: "say", text, taskId: t.id, cardId: null, pointer: `task:${t.id}`, delivery: "sent" });
+}
+
+const oldRule = "记住：以后我的科研分析统一用双侧 α=0.05，多重校正默认 Holm。";
+const newRule = "记住：以后我的科研分析统一用单侧 α=0.025，多重校正默认 BH，之前那条规则作废。";
+
+test("an explicit replacement retires the previous personal rule but preserves the historical quote", () => {
+  const t = task();
+  db().putTask(t);
+  const first = saveRule(t, oldRule);
+  saveRule(t, newRule);
+  expect(longNotes()).toHaveLength(2);
+  expect(searchMemory("科研分析统一用", { limit: 8 }).map(hit => hit.note.text)).toEqual([newRule]);
+  const grant = grantForTask(t);
+  const current = retrieve("科研分析统一用", "current", grant).hits;
+  expect(current.some(hit => hit.snippet.includes("0.025"))).toBe(true);
+  expect(current.some(hit => hit.snippet.includes("0.05"))).toBe(false);
+  expect(retrieve("科研分析统一用", "history", grant).hits.some(hit => hit.kind === "message" && hit.ref === String(first.id))).toBe(true);
+});
+
+test("a person's explicit project convention correction survives a new conversation without crossing projects", () => {
+  const t = task({ meta: { project: "海棠" } });
+  db().putTask(t);
+  const first = "记住海棠课题组的长期约定：产物放 ArchiveOne。";
+  const next = "更正海棠课题组的长期约定：产物放 ArchiveTwo。";
+  saveRule(t, first);
+  saveRule(t, next);
+  const notes = longNotes();
+  expect(notes.find(n => n.text === next)?.corrects).toContain(notes.find(n => n.text === first)!.id);
+  const visible = (project: string) => retrieve("海棠课题组的长期约定", "current", grantForTask(task({ id: "t_new", rootId: "t_new", meta: { project } }))).hits.filter(h => h.kind === "note");
+  expect(visible("海棠").map(h => h.snippet).join(" ")).toContain("ArchiveTwo");
+  expect(visible("海棠").map(h => h.snippet).join(" ")).not.toContain("ArchiveOne");
+  expect(visible("丁香")).toHaveLength(0);
+  expect(personMemoryRequest(t, "更正海棠课题组的长期约定：改为 ArchiveThree 吗？")).toBeNull();
+});
+
+test("a folder basename does not grant a named project access to that folder's notes", () => {
+  const folder = task({ meta: { customCwd: "1" }, cwd: "/tmp/team/Orchid" });
+  db().putTask(folder);
+  saveRule(folder, "记住：产物目录 FolderOnlyArchive。");
+  const grant = grantForTask(task({ id: "other", rootId: "other", meta: { project: "Orchid" } }));
+  expect(retrieve("FolderOnlyArchive", "current", grant).hits).toHaveLength(0);
+});
+
+test("no retirement from a question, a different subject or another conversation", () => {
+  const t = task();
+  const other = task({ id: "t_other", rootId: "t_other" });
+  db().putTask(t);
+  db().putTask(other);
+  saveRule(t, oldRule);
+  saveRule(other, newRule);
+  saveRule(t, "记住：以后我的科研分析统一用单侧检验，之前那条规则作废吗？");
+  saveRule(t, "记住：以后我的科研作图统一用黑色，之前那条规则作废。");
+  const otherSubject = task({ id: "t_subject", rootId: "t_subject" });
+  db().putTask(otherSubject);
+  saveRule(otherSubject, "记住：以后我的科研制图统一用折线图。");
+  saveRule(otherSubject, "记住：以后我的科研排版统一用宋体，之前那条规则作废。");
+  expect(longNotes().every(note => !note.corrects)).toBe(true);
+  expect(searchMemory("科研分析统一用", { limit: 8 }).some(hit => hit.note.text === oldRule)).toBe(true);
+});
+
+test("a third explicit revision supersedes both previous versions without hiding other preferences", () => {
+  const t = task();
+  db().putTask(t);
+  saveRule(t, "记住：以后我的科研制图统一用折线图。");
+  saveRule(t, oldRule);
+  saveRule(t, newRule);
+  const latest = "记住：以后我的科研分析统一用双侧 α=0.01，上一条规则作废。";
+  saveRule(t, latest);
+  const active = searchMemory("科研分析统一用", { limit: 8 }).map(hit => hit.note.text);
+  expect(active).toContain(latest);
+  expect(active).not.toContain(oldRule);
+  expect(active).not.toContain(newRule);
+  expect(searchMemory("科研制图", { limit: 8 }).some(hit => hit.note.text.includes("折线图"))).toBe(true);
+  expect(longNotes()).toHaveLength(4);
+});
 
 let previous: string | undefined;
 
@@ -385,6 +467,20 @@ test("model-authored memory is not written until the task is done", () => {
   store.patchTask("t_root", { status: "done" });
   rememberAccepted("t_root", verdict);
   expect(facts("t_root")).toContain("hidden: written too early");
+  expect(store.ledgerRows('t_root').find(x=>x.action==='memory.commit')).toMatchObject({initiator:'engine',detail:{origin:'model',short:1,long:0}});
+});
+
+test('a standalone Talk keeps its source rows without turning model summaries into unversioned task facts',()=>{
+  const t=task({role:'chat',status:'done',result:'OK'});db().putTask(t);
+  const row=db().addThread({author:'person',kind:'say',text:'The workshop has 213 seats.',taskId:t.id,cardId:null,pointer:null,delivery:'sent'});
+  const short={key:'workshop',scope:'short' as const,text:'Estimated workshop registration 213'};
+  rememberAccepted(t.id,{decision:'pass',reason:'done',remember:[short]});
+  expect(facts(t.id)).toBe('');
+  stageMemory(t,[short],`row:${row.id}`);
+  expect(commitStagedMemory(t.id,{device:'engine',scope:'full'})).toEqual([]);
+  expect(db().ledgerRows(t.id).filter(x=>x.action==='memory.commit')).toEqual([]);
+  expect(db().threadRow(row.id)?.text).toBe(row.text);
+  expect(db().task(t.id)?.meta.pendingMemory).toBeUndefined();
 });
 
 
@@ -556,6 +652,66 @@ test("staged memory deduplicates and clears malformed or empty candidates", () =
   db().patchTask(stored.id, { meta: { pendingMemory: "not json" } });
   stageMemory(stored, [], "row:5");
   expect(db().task(stored.id)!.meta.pendingMemory).toBeUndefined();
+});
+
+test("a follow-up request is not the decision supporting the model's sample note", () => {
+  const t = task({ status: "done" });
+  db().putTask(t);
+  const say = (text: string) => db().addThread({ author: "person", kind: "say", text, taskId: t.id, cardId: null, pointer: null, delivery: "sent" });
+  say("决定：主分析样本量改为 n=44。");
+  const request = say("请总结主分析的结论。");
+  const key = "cohort-summary";
+  rememberAccepted(t.id, { decision: "pass", reason: "summary", remember: [
+    { key, text: "主分析样本量 n=44。", scope: "long", visibility: "global", area: "research" },
+  ] });
+  const proposal = db().memoryCandidates()[0]!;
+  expect(proposal.write.sourceRef).toBe(`row:${request.id}`);
+  say("决定：样本量更正为 n=46。");
+  reviewMemoryCandidate(proposal.id, { action: "accept" }, { device: "test", scope: "standard" });
+  expect(longNotes().find(note => note.key === key)?.sourceRef).toBe(`row:${request.id}`);
+  expect(searchMemory(key)).toHaveLength(0);
+  expect(retrieve(key, "history", grantForTask(t)).hits.find(h => h.kind === "note")?.state).toBe("superseded");
+});
+
+test("a summary request cannot borrow a sample decision from another task or a different figure", () => {
+  const t = task({ status: "done" });
+  const other = task({ id: "t_elsewhere", rootId: "t_elsewhere", status: "done" });
+  db().putTask(t);
+  db().putTask(other);
+  const say = (taskId: string, text: string) => db().addThread({ author: "person", kind: "say", text, taskId, cardId: null, pointer: null, delivery: "sent" });
+  say(t.id, "决定：样本量改为 n=80。");
+  say(other.id, "决定：样本量改为 n=44。");
+  say(t.id, "请总结分析结果。");
+  const key = "secondary-cohort";
+  rememberAccepted(t.id, { decision: "pass", reason: "summary", remember: [
+    { key, text: "对照组样本量 n=44。", scope: "long", visibility: "global", area: "research" },
+  ] });
+  const proposal = db().memoryCandidates()[0]!;
+  say(t.id, "决定：样本量更正为 n=81。");
+  reviewMemoryCandidate(proposal.id, { action: "accept" }, { device: "test", scope: "standard" });
+  expect(searchMemory(key).map(h => h.note.key)).toEqual([key]);
+});
+
+test("a reviewed model note cannot keep a corrected sample size in current recall", () => {
+  const t = task({ status: "done" });
+  db().putTask(t);
+  const actor = { device: "test", scope: "standard" };
+  const say = (text: string) => db().addThread({ author: "person", kind: "say", text, taskId: t.id, cardId: null, pointer: null, delivery: "sent" });
+  const original = say("决定：样本量改为 n=44。");
+  const key = "cohort-enrollment";
+  stageMemory(t, [{ key, text: "主分析样本量 n=44。", scope: "long", visibility: "global", area: "research" }], `row:${original.id}`);
+  commitStagedMemory(t.id, actor);
+  const candidate = db().memoryCandidates()[0]!;
+  expect(searchMemory(key)).toHaveLength(0);
+  reviewMemoryCandidate(candidate.id, { action: "accept" }, actor);
+  expect(searchMemory(key)[0]?.note.origin).toBe("model");
+  say("决定：随访期修正为 12 周。");
+  expect(searchMemory(key)).toHaveLength(1);
+  say("决定：样本量更正为 n=46。");
+  expect(searchMemory(key)).toHaveLength(0);
+  expect(longNotes().find(note => note.key === key)?.text).toBe("主分析样本量 n=44。");
+  expect(retrieve(key, "current", grantForTask(t)).hits.some(hit => hit.kind === "note")).toBe(false);
+  expect(retrieve(key, "history", grantForTask(t)).hits.some(hit => hit.kind === "note" && hit.state === "superseded")).toBe(true);
 });
 
 test("suggestions require review, preserve provenance and deduplicate replays", () => {

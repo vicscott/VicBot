@@ -5,6 +5,8 @@ import { DECISIONS, EFFORTS, ROUTES, type Brief, type PlanItem, type Verdict, ty
 import { normalizeDiscussionCast, normalizeDiscussionMessage, normalizeDiscussionRoundSummary } from "./discussion";
 import { normalizeKeywords } from "./lexicon";
 import { normalizeTriage } from "./triage";
+import { readCoverage } from './delivery-coverage';
+import { stripVerdictMarkers } from "../answer/presentation";
 
 export const VERDICT_PATH = ".vicbot/verdict.json";
 
@@ -14,6 +16,14 @@ const list = (v: unknown, n: number, each = 300): string[] => (Array.isArray(v) 
 export function parseBrief(v: unknown): Brief | undefined {
   if (!v || typeof v !== "object") return undefined;
   const b = v as Record<string, unknown>;
+  // Missing optional legacy fields are normalized. Never shorten a path, acceptance
+  // condition or restriction to make a handoff fit the wire budget.
+  if (typeof b.goal !== 'string' || b.goal.trim().length > 600 ||
+      (b.done_when != null && (typeof b.done_when !== 'string' || b.done_when.trim().length > 400))) return undefined;
+  for (const values of [b.constraints,b.artifacts]) {
+    if (values != null && (!Array.isArray(values) || values.length > 10 ||
+      values.some(item => typeof item !== 'string' || !item.trim() || item.length > 200))) return undefined;
+  }
   const goal = cap(b.goal, 600);
   if (!goal) return undefined;
   const brief: Brief = {
@@ -26,12 +36,8 @@ export function parseBrief(v: unknown): Brief | undefined {
     ...(b.browser === true ? { browser: true } : {}),
   };
   while (JSON.stringify(brief).length > LIMITS.briefChars) {
-    const longest = (["tried", "open_questions", "constraints", "artifacts"] as const).find((k) => brief[k].length);
-    if (!longest) {
-      brief.goal = brief.goal.slice(0, Math.max(100, brief.goal.length - 200));
-      brief.done_when = brief.done_when.slice(0, 200);
-      break;
-    }
+    const longest = (["tried", "open_questions"] as const).find((k) => brief[k].length);
+    if (!longest) return undefined;
     brief[longest].pop();
   }
   return brief;
@@ -46,6 +52,9 @@ function parsePlan(v: unknown): PlanItem[] | undefined {
     if (!key || !goal) return [];
     const route = ROUTES.includes(p.route as never) ? (p.route as PlanItem["route"]) : "explore";
     const effort = EFFORTS.includes(p.effort as never) ? (p.effort as PlanItem["effort"]) : "standard";
+    const covers = Array.isArray(p.covers)
+      ? [...new Set(p.covers.filter((id): id is number => typeof id === "number" && Number.isInteger(id) && id > 0 && id <= 200))]
+      : [];
     return [
       {
         key,
@@ -54,6 +63,7 @@ function parsePlan(v: unknown): PlanItem[] | undefined {
         effort,
         dependsOn: list(p.dependsOn, 6, 24),
         artifacts: list(p.artifacts, 10, 200),
+        ...(covers.length ? { covers } : {}),
         ...(p.web === true ? { web: true } : {}),
         ...(p.browser === true ? { browser: true } : {}),
       },
@@ -66,9 +76,21 @@ export function normalize(raw: unknown): Verdict | null {
   if (!raw || typeof raw !== "object") return null;
   const v = raw as Record<string, unknown>;
   if (!DECISIONS.includes(v.decision as never)) return null;
-  const reason = cap(v.reason, LIMITS.verdictReason);
+  // A complete handoff already states its purpose in the brief. Never infer a
+  // successful completion or authorize an operation from free-form prose.
+  const reason = cap(v.reason, LIMITS.verdictReason) ?? (v.decision === "handoff" && ROUTES.includes(v.route as never)
+    ? cap(parseBrief(v.brief)?.goal, LIMITS.verdictReason) : undefined);
   if (!reason) return null;
   const out: Verdict = { decision: v.decision as Verdict["decision"], reason };
+  if (Object.hasOwn(v,'communication')) out.communication = v.communication;
+  // Some reviewers close coverage one brace early. Accept a single explicit
+  // missing list in either position, never infer an empty list or merge two.
+  const nested = v.coverage;
+  const coverage = !Object.hasOwn(v, 'missing') ? readCoverage(nested)
+    : nested && typeof nested === 'object' && !Array.isArray(nested) && !Object.hasOwn(nested, 'missing')
+      ? readCoverage({ ...nested, missing: v.missing })
+      : undefined;
+  if (coverage) out.coverage = coverage;
   const ask = cap(v.ask, LIMITS.verdictAsk);
   if (ask) out.ask = ask;
   const brief = parseBrief(v.brief);
@@ -79,6 +101,7 @@ export function normalize(raw: unknown): Verdict | null {
       const r = (f ?? {}) as Record<string, unknown>;
       return { title: cap(r.title, 200) ?? "", severity: cap(r.severity, 20) ?? "info", evidence: cap(r.evidence, 600) ?? "" };
     });
+  if (v.stateProposal !== undefined) out.stateProposal=v.stateProposal;
   if (Array.isArray(v.remember))
     out.remember = v.remember.slice(0, 10).flatMap((m) => {
       const r = (m ?? {}) as Record<string, unknown>;
@@ -101,7 +124,16 @@ export function normalize(raw: unknown): Verdict | null {
   const wake = v.wake as Record<string, unknown> | undefined;
   if (wake && typeof wake.afterMinutes === "number" && wake.afterMinutes > 0) out.wake = { afterMinutes: Math.min(wake.afterMinutes, 7 * 24 * 60), note: cap(wake.note, 500) ?? "follow up" };
   const plan = parsePlan(v.plan);
-  if (plan?.length) out.plan = plan;
+  if (plan?.length) {
+    out.plan = plan;
+    if (v.exchanges!==undefined) out.exchanges=v.exchanges as Verdict['exchanges'];
+    const brief=v.description as Record<string,unknown>|undefined;
+    const goal=cap(brief?.goal,1200);
+    if(brief && goal){
+      const list=(key:string):string[]=>Array.isArray(brief[key])?brief[key].slice(0,12).flatMap(value=>cap(value,500)??[]):[];
+      out.description={goal,requirements:list('requirements'),assumptions:list('assumptions'),constraints:list('constraints'),questions:list('questions'),deliverables:list('deliverables'),acceptance:list('acceptance')};
+    }
+  }
   const cast = normalizeDiscussionCast(v.cast);
   if (cast) out.cast = cast;
   const discussionMessage = normalizeDiscussionMessage(v.discussionMessage);
@@ -144,6 +176,25 @@ export function readVerdict(cwd: string | null, since: number, finalText: string
   return fromTag(finalText, "no verdict.json");
 }
 
+// Review-only framing repair. A complete JSON object can have a redundant
+// closing delimiter or an escaped slash on the closing tag. Never create missing fields,
+// accept untagged text, alter a verdict file, or skip coverage validation.
+export function readReviewVerdict(cwd:string|null,since:number,text:string|null) {
+  const read=readVerdict(cwd,since,text);
+  if(read.verdict || !text || !text.trim().startsWith('<verdict>')) return read;
+  const escaped=text.trim().endsWith('<\\/verdict>');
+  if(!escaped && !text.trim().endsWith('</verdict>')) return read;
+  const raw=text.trim().slice(9,escaped?-11:-10).trim();
+  const suffix=escaped ? '' : ['</coverage>}', '</coverage>', '}'].find(end=>raw.endsWith('}'+end));
+  if(suffix===undefined || !raw.startsWith('{') || raw.includes('<verdict>') || raw.includes('</verdict>')) return read;
+  try {
+    const verdict=normalize(JSON.parse(raw.slice(0,raw.length-suffix.length)));
+    if(verdict?.coverage && (verdict.decision==='pass'||verdict.decision==='fail'))
+      return {verdict,source:'tag' as const,note:escaped?'Unescaped the review closing tag.':`Removed a redundant ${suffix} after the complete review object.`};
+  } catch { /* other malformed payloads remain unverified */ }
+  return read;
+}
+
 function fromTag(text: string | null, why: string): { verdict: Verdict | null; source: VerdictSource; note?: string } {
   const matches = [...(text ?? "").matchAll(/<verdict>([\s\S]*?)<\/verdict>/g)];
   const last = matches.at(-1)?.[1];
@@ -156,10 +207,14 @@ function fromTag(text: string | null, why: string): { verdict: Verdict | null; s
   return { verdict: null, source: "missing", note: why };
 }
 
-/** Strips the verdict tag and leaked harness directives (e.g. `::browser-complete{...}`) from text shown to the person. */
+/**
+ * Strips the verdict tag, a leaked inline verdict phrase (for example `` `verdict: pass` `` or
+ * `verdict: pass（部分完成）`) and harness directives such as `::browser-complete{...}`.
+ *
+ * Fenced code is kept: a person who asked what the protocol looks like must still see the quotation.
+ * Protocol blocks themselves are handled by `sanitizeDeliveredText`, which knows whether the request
+ * was about the protocol.
+ */
 export function stripVerdict(text: string): string {
-  return text
-    .replace(/<verdict>[\s\S]*?<\/verdict>/g, "")
-    .replace(/^[ \t]*::[a-z0-9_-]+\{[^\n]*\}[ \t]*\r?\n?/gim, "")
-    .trim();
+  return stripVerdictMarkers(text ?? "");
 }

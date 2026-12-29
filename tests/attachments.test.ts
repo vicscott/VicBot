@@ -119,6 +119,28 @@ test("text upload is extracted, searchable with a snippet, and removable with it
   expect(removeAttachment(a.id)).toBe(false);
 });
 
+test("an image message is read before the chat answer and stays attached on follow-up", async () => {
+  const { prepareMessageImages } = await import("../src/engine/message-vision");
+  const file = await upload("icon.png", await Bun.file(join(import.meta.dir, "../ui/icons/icon-192.png")).bytes());
+  const { task } = intake("图里有什么？", { fresh: true, attachments: [file.id] }, actor);
+  expect(task?.role).toBe("chat");
+  let calls = 0;
+  const vision = async () => { calls++; return ["黑色字母 V，彩色背景"]; };
+  await prepareMessageImages(task!.id, vision);
+  await prepareMessageImages(task!.id, vision);
+  expect(calls).toBe(1);
+  expect(promptsForTurn(task!.rootId, "什么颜色？").excerpts[0]?.excerpt).toContain("彩色背景");
+  expect(storedRow(file.id).status).toBe("ready");
+});
+
+test("raster uploads retain original bytes and do not claim extracted text", async () => {
+  const bytes = new Uint8Array(await Bun.file(join(import.meta.dir, '../ui/icons/icon-192.png')).arrayBuffer());
+  const item = await upload('figure.png', bytes, 'text/html');
+  expect(item.mime).toBe('image/png');
+  expect(item.status).toBe('empty');
+  expect(await Bun.file(blobPath(storedRow(item.id).sha256)).bytes()).toEqual(bytes);
+});
+
 test("a PDF is extracted in a subprocess and the original bytes stay downloadable", async () => {
   const bytes = pdfFixture("VicBot attachment fixture", 2);
   const a = await upload("paper.pdf", bytes, "application/pdf");

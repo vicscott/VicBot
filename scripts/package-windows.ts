@@ -60,7 +60,7 @@ mkdirSync(STAGE_DIR, { recursive: true });
 
 // 1. Cross-compile / compile standalone Windows x64 binary.
 const exePath = join(STAGE_DIR, "vic.exe");
-run(["bun", "build", "--compile", "--target=bun-windows-x64", join(ROOT, "src", "cli.ts"), "--outfile", exePath]);
+run(["bun", "build", "--compile", "--target=bun-windows-x64", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", join(ROOT, "src", "cli.ts"), join(ROOT, "src", "harness", "codemode-worker.ts"), "--outfile", exePath]);
 
 // 2. Build Windows AppIcon.ico from existing PNG icons.
 const png192 = readFileSync(join(ROOT, "ui", "icons", "icon-192.png"));

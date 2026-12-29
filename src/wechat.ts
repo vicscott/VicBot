@@ -1,14 +1,20 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { bus } from "./bus";
-import { intake, type Actor, type IntakeResult } from "./engine/tasks";
+import type { Actor, IntakeResult } from "./engine/tasks";
+import { intakeMessage } from "./engine/intake";
 import { statusSummary, taskStatus } from "./engine/host";
 import type { LookupDeps } from "./lookup";
 import { db } from "./store";
 import { oneLine } from "./urls";
 import { safeWechatError, wechatConfig, wechatProblem, type WechatConfig } from "./wechat-config";
-import { decodeHtml, type WechatArticle } from "./wechat-article";
+import { readingAbstractText } from "./reading-abstract";
+import { readingReport } from "./reading-report";
+import { readingCardText, routeReading } from "./reading-flow";
+import { queueWechatReading } from "./wechat-reading";
+import { decodeHtml, wechatArticleUrls, type WechatArticle } from "./wechat-article";
 import { wechatInbox, type WechatIntakeResult } from "./wechat-intake";
 import { articleReportLines } from "./article-report";
+import { resolveContentReading } from "./content-policy";
 
 /**
  * WeChat Official Account bridge: one opt-in callback listener, no main-daemon exposure.
@@ -62,6 +68,7 @@ export function newWechatState(): WechatState {
 }
 
 export interface WechatMessage {
+  mediaId?: string | null;
   to: string;
   from: string;
   type: string;
@@ -175,6 +182,7 @@ export function parseWechatMessage(xml: string): WechatMessage {
     to: tagValue(xml, "ToUserName") ?? "",
     from: tagValue(xml, "FromUserName") ?? "",
     type: tagValue(xml, "MsgType") ?? "",
+    ...(tagValue(xml, "MediaId") ? { mediaId: tagValue(xml, "MediaId") } : {}),
     content: tagValue(xml, "Content") ?? "",
     title: tagValue(xml, "Title"),
     description: tagValue(xml, "Description"),
@@ -420,6 +428,7 @@ function openidForRoot(state: WechatState, root: string): string | null {
 }
 
 function formatChatResult(result: IntakeResult, openid: string, state: WechatState, before: number, canSend: boolean): string {
+  if (result.answer) return clipUtf8(result.answer.text);
   if (result.task) {
     bindWechatConversation(state, result.task, openid);
     const route = result.task.route ? `${result.task.route} · ${result.task.effort}` : "waiting for a route";
@@ -449,14 +458,16 @@ async function handleMessage(msg: WechatMessage, cfg: WechatConfig, state: Wecha
   if (!msg.from) return "";
   if (!cfg.openIds.has(msg.from)) return allowlistReply(cfg, msg.from);
   if (msg.type === "event") return msg.event === "subscribe" ? helpFor(cfg) : "";
-  if (msg.type !== "text" && msg.type !== "link") return helpFor(cfg);
+  const image = msg.type === "image" && cfg.chat ? msg.mediaId : null;
+  if (!image && msg.type !== "text" && msg.type !== "link") return helpFor(cfg);
 
-  let body = rawFromMessage(msg);
+  let body = image ? "请读取图片并总结其中的内容。" : rawFromMessage(msg);
   if (!body) return helpFor(cfg);
   if (/^\/(?:help|start)(?:@\w+)?(?:\s|$)/i.test(body)) return helpFor(cfg);
   if (/^\/id(?:@\w+)?(?:\s|$)/i.test(body)) return `Your WeChat OpenID is ${msg.from}.`;
   if (/^\/status(?:@\w+)?(?:\s|$)/i.test(body)) {
-    const current = state.current.get(msg.from);
+    const selected = state.current.get(msg.from);
+    const current = selected && (db().task(selected)?.meta.mergedInto || selected);
     const task = current ? db().task(current) : null;
     return clipUtf8(task && task.status !== "cancelled" ? taskStatus(task) : statusSummary());
   }
@@ -489,7 +500,7 @@ async function handleMessage(msg: WechatMessage, cfg: WechatConfig, state: Wecha
   // conversational input; paper-inbox-only mode keeps its existing link behaviour.
   const paper = explicitPaper || (!fresh && !cfg.chat && hasPaperCandidate(body));
   if (paper && (!body || (msg.type !== "link" && !hasPaperCandidate(body)))) return helpFor(cfg);
-  if (!paper && !cfg.chat) return helpFor(cfg);
+  if (!paper && !cfg.chat && msg.type !== "text") return helpFor(cfg);
 
   const key = msg.msgId ? `wechat:${cfg.appId ?? "plain"}:${msg.from}:${msg.msgId}` : null;
   if (key) {
@@ -505,14 +516,26 @@ async function handleMessage(msg: WechatMessage, cfg: WechatConfig, state: Wecha
   const work = (async (): Promise<string> => {
     try {
       let reply: string;
-      if (paper) {
+      const articleDecision = resolveContentReading("wechat-article", { channel: { auto: deps.readArticle ?? cfg.readArticles, source: "channel" } });
+      const wantsPage = read ? articleDecision.allowed : articleDecision.auto;
+      // An explicit article provider owns its own fetch. Default callbacks enqueue Core work
+      // immediately so WeChat does not have to wait for a publisher or a browser.
+      const links = paper && brief && wantsPage && !deps.article ? wechatArticleUrls(body) : [];
+      const decision = !paper && !fresh && msg.type === "text" ? routeReading(body, actorFor(msg.from), id => openidForRoot(state, id) === msg.from, state.current.get(msg.from)) : null;
+      if (decision) reply = decision.reply || "请在原会话上传 PDF。";
+      else if (!paper && !cfg.chat) return helpFor(cfg);
+      else if (links.length === 1) {
+        const reading = queueWechatReading(links[0]!, msg.title ?? "", actorFor(msg.from), "wechat:" + createHash("sha256").update(msg.from).digest("hex"));
+        bindWechatConversation(state, db().task(reading.id)!, msg.from);
+        reply = "已收藏，正在读取正文。" + (deps.send ? "稍后会发回这里。" : "请在客户端查看结果。") + " #" + reading.id;
+      } else if (paper) {
         // An allowlisted sender explicitly asked for a paper; resolving public catalog metadata is
         // safe even at standard scope. Saving still happens if the catalog is unavailable.
         const r = await wechatInbox(body, { brief, allowCatalog: true, effort: "standard" }, actorFor(msg.from), {
           article: deps.article,
           lookup: deps.lookup,
           // `/paper save` never fetches a page; explicit `/read` or the account opt-in does.
-          readArticle: brief && (read || (deps.readArticle ?? cfg.readArticles)),
+          readArticle: brief && wantsPage,
         });
         if (r.task) {
           bindWechatConversation(state, r.task, msg.from);
@@ -521,7 +544,13 @@ async function handleMessage(msg: WechatMessage, cfg: WechatConfig, state: Wecha
         reply = formatIntake(r, !!deps.send);
       } else {
         const before = db().thread(0, 1).at(-1)?.id ?? 0;
-        const result = intake(body, { context: fresh ? undefined : state.current.get(msg.from), fresh }, actorFor(msg.from));
+        const selected = fresh ? undefined : state.current.get(msg.from);
+        const file = image ? await (await import("./attachments")).receiveWechatImage(cfg.api, await wechatAccessToken(cfg, deps), image, actorFor(msg.from), deps.fetch) : null;
+        const result = await intakeMessage(body, {
+          ...(file ? { attachments: [file.id] } : {}),
+          parallel: "wechat:" + createHash("sha256").update(msg.from).digest("hex"),
+          context: selected && (db().task(selected)?.meta.mergedInto || selected), fresh,
+        }, actorFor(msg.from));
         reply = formatChatResult(result, msg.from, state, before, !!deps.send);
       }
       if (key) db().remember(key, reply);
@@ -665,12 +694,25 @@ export async function handleWechatRequest(
 /** Reports for conversations started in WeChat go back to the OpenID that started them. */
 export function attachWechatForwarding(cfg: WechatConfig, state: WechatState, send: WechatSender): () => void {
   return bus.on((m) => {
-    if (m.type !== "thread" || m.row.author !== "host" || m.row.delivery !== "sent" || m.row.kind !== "report" || !m.row.taskId) return;
+    if (m.type === "card" && m.card.status === "open" && m.card.data?.readingStage && m.card.taskId) {
+      const openid = openidForRoot(state, m.card.taskId);
+      const body = readingCardText(m.card);
+      if (openid && body) void send(openid, body).catch(err => console.warn(`WeChat: ${safeWechatError(cfg, err)}`));
+      return;
+    }
+    if (m.type !== "thread" || m.updated || m.row.author !== "host" || m.row.delivery !== "sent" || !m.row.taskId) return;
     const task = db().task(m.row.taskId);
+    const preview = m.row.kind === "say" && task?.meta.previewRowId === String(m.row.id) && task.meta.previewRequestId === task.meta.articleRequestId;
+    if (preview && task?.meta.readingPhase === "choice") return;
+    const abstract = task?.meta.readingAbstractRow === String(m.row.id) && task.meta.readingAbstractRequest === task.meta.articleRequestId && task.meta.readingPhase === "choice";
+    if (!abstract && !preview && m.row.kind !== "report") return;
     const root = task?.rootId;
     const openid = root ? openidForRoot(state, root) : null;
     if (!openid) return;
-    void send(openid, m.row.text).catch((err: unknown) => console.warn(`WeChat: ${safeWechatError(cfg, err)}`));
+    const source = task?.meta.articleSourceId ? db().savedSource(task.meta.articleSourceId) : null;
+    const brief = source?.articleUnderstanding;
+    const text = abstract && task ? readingAbstractText(task) : source && brief?.reportStyle === "guided" && brief.language === "zh" && brief.briefText === m.row.text ? readingReport(source, true) : m.row.text;
+    void send(openid, text).catch((err: unknown) => console.warn(`WeChat: ${safeWechatError(cfg, err)}`));
   });
 }
 

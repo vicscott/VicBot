@@ -18,8 +18,9 @@ import type { WakeNote } from "../types";
  *   - multiplied by the experiment's decay, is that score high enough to suggest a look?
  *
  * It takes no hits, no prompt and no title. `postcheck` then records what the ordinary search
- * actually did, and the two are stored side by side. Nothing reads either of them back: the same
- * notes are recalled, the same prompt is built, the same answer is delivered.
+ * actually did, and the two are stored side by side. The prompt builder still treats them as
+ * measurements. M17.5's dynamic recall reads the same `WakePrior` for an execution-stage search:
+ * the gate and the 1/n weight are the same values, not a second scoring scheme.
  */
 
 export interface WakePrior {
@@ -135,7 +136,7 @@ export function signalTerms(text: string): string[] {
  * reach the start of this request, `complete` is false — the first stage cannot be proven, so the
  * gate stays shut rather than guessing.
  */
-export function readPrior(taskId: string, trace: string): WakePrior {
+export function readPrior(taskId: string, trace: string | null, attempt?: string | null): WakePrior {
   const prior: WakePrior = { successes: 0, early: false, held: new Set(), queries: [], signals: [], stages: [], complete: true };
   const LIMIT = 200;
   let rows: ReturnType<ReturnType<typeof db>["recentEvents"]>;
@@ -144,21 +145,25 @@ export function readPrior(taskId: string, trace: string): WakePrior {
   } catch {
     return { ...prior, complete: false };
   }
+  const belongs = (event: { trace?: string; attempt?: string }): boolean => trace
+    ? event.trace === trace
+    : !!attempt && event.attempt === attempt;
   if (rows.length >= LIMIT && rows[0]) {
     // The oldest row in the window must belong to this request, or its first stage is out of sight.
-    const oldest = rows[0].event as { trace?: string };
-    if (oldest.trace !== trace) prior.complete = false;
+    const oldest = rows[0].event as { trace?: string; attempt?: string };
+    if (!belongs(oldest)) prior.complete = false;
   }
   let firstAdded: number | null = null;
   for (const row of rows) {
     const event = row.event as {
       kind: "memory";
       trace?: string;
+      attempt?: string;
       stage?: string;
       queryHash?: string;
       wake?: WakeNote;
     };
-    if (event.trace !== trace) continue;
+    if (!belongs(event)) continue;
     if (event.stage) prior.stages.push(event.stage);
     if (event.queryHash) prior.queries.push(event.queryHash);
     if (event.wake?.pre?.signalHash) prior.signals.push(`${event.stage ?? "?"}:${event.wake.pre.signalHash}`);
@@ -174,7 +179,7 @@ export function readPrior(taskId: string, trace: string): WakePrior {
 export interface WakePlan {
   trace: string | null;
   attempt: string | null;
-  stage: "triage" | "worker";
+  stage: "triage" | "worker" | "execution";
   /** The words the stage searches with. Used for the search row, never for the signal. */
   query: string;
   queryHash: string;
@@ -188,13 +193,13 @@ export interface WakePlan {
 /** The gate, from a prior that is handed in: no database, no cache, no hits. */
 export function decideFrom(
   prior: WakePrior,
-  input: { trace?: string | null; attempt?: string | null; stage: "triage" | "worker"; query: string; skip?: string },
+  input: { trace?: string | null; attempt?: string | null; stage: "triage" | "worker" | "execution"; query: string; skip?: string },
 ): WakePlan {
   const trace = input.trace ?? null;
   const queryHash = createHash("sha256").update(input.query).digest("hex").slice(0, 12);
   const gateReason: PreNote["gateReason"] = input.skip
     ? "skipped"
-    : !trace
+    : !trace && !input.attempt
       ? "no-request-identity"
       : !prior.complete
         ? "unprovable-window"
@@ -224,7 +229,7 @@ export function planWake(input: {
   taskId: string;
   trace?: string | null;
   attempt?: string | null;
-  stage: "triage" | "worker";
+  stage: "triage" | "worker" | "execution";
   query: string;
   skip?: string;
 }): WakePlan {

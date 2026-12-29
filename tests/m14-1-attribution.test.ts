@@ -131,7 +131,17 @@ test("the same identifier with different content is refused instead of replacing
   expect(db().tasks()).toHaveLength(1);
   expect(db().task(first.task!.id)!.status).toBe("queued");
   expect(traceById(first.traceId!)!.taskId).toBe(first.task!.id);
-  expect(traces()).toHaveLength(1);
+  // The refusal is its own terminal request under the same logical id. It must not borrow the
+  // admitted message's `client_msg_id`, or the retry would be replayed as an answer.
+  const all = traces();
+  expect(all).toHaveLength(2);
+  expect(all.filter(t=>t.clientMsgId!==null)).toHaveLength(1);
+  const refused = all.find((row) => row.status === "conflict")!;
+  expect(refused.clientMsgId).toBeNull();
+  expect(refused.requestRef).toBe("msg_same_id");
+  expect(refused.taskId).toBe(first.task!.id);
+  expect(refused.endedAt).not.toBeNull();
+  expect(JSON.stringify(refused)).not.toContain("something else entirely");
 });
 
 test("a replay of a finished request answers with the task, not with a second run", async () => {

@@ -110,7 +110,7 @@ jobs:
           for target in bun-darwin-arm64 bun-darwin-x64 bun-linux-x64 bun-linux-arm64; do
             out="dist/release/vicbot-${target#bun-}"
             echo "building $out"
-            bun build --compile --minify --external playwright-core --target "$target" src/cli.ts --outfile "$out"
+            bun build --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target "$target" src/cli.ts src/harness/codemode-worker.ts --outfile "$out"
             test -s "$out"
           done
       - uses: actions/upload-artifact@v4
@@ -158,13 +158,16 @@ jobs:
             echo "VICBOT_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
             echo "VICBOT_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
           else
+            # A one-run signing key permits sideloading this build only. Its password is never stored in the repository.
+            TEMP_PASSWORD=$(openssl rand -hex 32)
+            echo "::add-mask::$TEMP_PASSWORD"
             keytool -genkeypair -v -keystore "$KS_PATH" -keyalg RSA -keysize 2048 -validity 10000 \
-              -alias vicbot -storepass vicbotrelease -keypass vicbotrelease \
+              -alias vicbot -storepass "$TEMP_PASSWORD" -keypass "$TEMP_PASSWORD" \
               -dname "CN=VicBot, OU=Mobile, O=VicBot, L=Local, S=Local, C=US"
             echo "VICBOT_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
-            echo "VICBOT_KEYSTORE_PASSWORD=vicbotrelease" >> "$GITHUB_ENV"
+            echo "VICBOT_KEYSTORE_PASSWORD=$TEMP_PASSWORD" >> "$GITHUB_ENV"
             echo "VICBOT_KEY_ALIAS=vicbot" >> "$GITHUB_ENV"
-            echo "VICBOT_KEY_PASSWORD=vicbotrelease" >> "$GITHUB_ENV"
+            echo "VICBOT_KEY_PASSWORD=$TEMP_PASSWORD" >> "$GITHUB_ENV"
           fi
       - name: Build signed Android APK
         working-directory: mobile/android

@@ -4,7 +4,7 @@
  *
  *   bun scripts/draft-recovery-browser.mjs
  *
- * Starts a throwaway loopback daemon with two real paired devices and system Chrome, then checks:
+ * Starts a throwaway loopback daemon with two real paired devices and Ego-Lite, then checks:
  * a Home draft survives reload, each conversation keeps its own text/quote/attachment, New keeps its
  * route, two tabs do not share drafts, Send clears the draft, a deleted staged file is reported both
  * live and when found on restore (or rejected into the outbox if Send races the check), a send that
@@ -16,13 +16,14 @@
  * This is deliberately outside `bun test`: it needs a browser and is slower than the unit suite.
  * It uses a fresh temporary home and loopback only. It never touches an existing daemon.
  */
-import { chromium } from "playwright-core";
+import { launchEgo, runInEgo, freePort, fixture } from "./ego-qa.mjs";
+import console from "node:console";
+runInEgo(import.meta.url);
 import { lstatSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 
-const ROOT = resolve(import.meta.dir, "..");
-const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const ROOT = resolve(import.meta.dirname, "..");
 const PREFIX = "vicbot-draft-probe-";
 const DRAFT_KEY = "vicbot.drafts.v1";
 let child = null;
@@ -31,12 +32,6 @@ let home = null;
 let homeIdentity = null;
 const logs = [];
 
-function freePort() {
-  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
-  const port = probe.port;
-  probe.stop(true);
-  return port;
-}
 
 function checkedRemove(path, identity) {
   if (!path) return false;
@@ -91,10 +86,10 @@ function drain(stream, name) {
 async function stopChild() {
   if (!child) return true;
   if (child.exitCode === null) child.kill("SIGTERM");
-  const stopped = await Promise.race([child.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
+  const stopped = await Promise.race([child.exited.then(() => true), fixture.sleep(10_000).then(() => false)]);
   if (stopped && child.exitCode !== null) return true;
   if (child.exitCode === null) child.kill("SIGKILL");
-  const killed = await Promise.race([child.exited.then(() => true), Bun.sleep(5_000).then(() => false)]);
+  const killed = await Promise.race([child.exited.then(() => true), fixture.sleep(5_000).then(() => false)]);
   return killed && child.exitCode !== null;
 }
 
@@ -109,7 +104,7 @@ async function health(port, ms = 20_000) {
     } catch (err) {
       last = err.message;
     }
-    await Bun.sleep(100);
+    await fixture.sleep(100);
   }
   throw new Error(`daemon on ${port} did not become healthy: ${last}`);
 }
@@ -129,8 +124,8 @@ async function api(base, path, { method = "GET", body, token } = {}) {
 }
 
 function pairingCode(dataDir) {
-  const result = Bun.spawnSync(
-    [process.execPath, "-e", 'import { createPairCode } from "./src/auth.ts"; console.log(createPairCode("full").code);'],
+  const result = fixture.spawnSync(
+    ["bun", "-e", 'import { createPairCode } from "./src/auth.ts"; console.log(createPairCode("full").code);'],
     {
       cwd: ROOT,
       env: { ...process.env, VICBOT_HOME: dataDir, VICBOT_LOCAL_TRUST: "0" },
@@ -154,7 +149,7 @@ async function waitInput(page, expected, ms = 10_000) {
   while (Date.now() < end) {
     last = await page.locator("#input").inputValue().catch(() => "");
     if (last === expected) return;
-    await Bun.sleep(80);
+    await fixture.sleep(80);
   }
   throw new Error(`composer did not become ${JSON.stringify(expected)}; saw ${JSON.stringify(last.slice(0, 200))}`);
 }
@@ -184,7 +179,7 @@ async function waitForPeople(base, token, text, count, ms = 10_000) {
   while (Date.now() < end) {
     last = (await personRows(base, token, text)).length;
     if (last === count) return;
-    await Bun.sleep(100);
+    await fixture.sleep(100);
   }
   throw new Error(`expected ${count} person row(s) containing ${JSON.stringify(text)}, saw ${last}`);
 }
@@ -197,7 +192,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
 
     // 1. Home draft survives a reload.
     await page.locator("#input").fill("home draft text");
-    await Bun.sleep(500);
+    await fixture.sleep(500);
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator("#input").waitFor({ state: "visible" });
     await waitInput(page, "home draft text");
@@ -211,13 +206,13 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
     await page.locator("#input").fill("conversation draft");
     await page.locator("#attach-file").setInputFiles(note);
     await page.locator(".attach-chip").first().waitFor({ state: "visible" });
-    await Bun.sleep(700);
+    await fixture.sleep(700);
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator("#input").waitFor({ state: "visible" });
     await waitInput(page, "conversation draft");
     assert(await page.locator("#quote").isVisible(), "the quote was not restored");
     assert(await page.locator(".attach-chip").first().isVisible(), "the attachment chip was not restored");
-    assert(new URL(page.url()).searchParams.get("c") === taskId, "the conversation target was not preserved");
+    assert(new URL(await page.url()).searchParams.get("c") === taskId, "the conversation target was not preserved");
     console.log("ok  a conversation draft restores its text, quote, attachment and target");
 
     // 2b. A deletion seen on the live stream removes the staged chip and says so.
@@ -258,7 +253,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
       await quiet.locator("#input").fill("offline draft");
       await quiet.locator("#attach-file").setInputFiles(note);
       await quiet.locator(".attach-chip").first().waitFor({ state: "visible" });
-      await Bun.sleep(700);
+      await fixture.sleep(700);
       await quiet.reload({ waitUntil: "domcontentloaded" });
       await quiet.locator("#input").waitFor({ state: "visible" });
       await waitInput(quiet, "offline draft");
@@ -278,7 +273,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
       // the message must stay in the outbox instead of vanishing with the composer.
       await quiet.locator("#attach-file").setInputFiles(note);
       await quiet.locator(".attach-chip").first().waitFor({ state: "visible" });
-      await Bun.sleep(700);
+      await fixture.sleep(700);
       await quiet.reload({ waitUntil: "domcontentloaded" });
       await quiet.locator("#input").waitFor({ state: "visible" });
       await waitInput(quiet, "offline draft");
@@ -310,11 +305,11 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
     await page.locator("#params").waitFor({ state: "visible" });
     await page.locator('#route-seg button[data-route="explore"]').click();
     await page.locator("#params-btn").click();
-    await Bun.sleep(400);
+    await fixture.sleep(400);
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator("#input").waitFor({ state: "visible" });
     await waitInput(page, "new draft");
-    assert(new URL(page.url()).searchParams.get("new") === "1", "New conversation did not stay in the URL");
+    assert(new URL(await page.url()).searchParams.get("new") === "1", "New conversation did not stay in the URL");
     assert(await page.locator('#route-seg button[data-route="explore"]').evaluate((el) => el.classList.contains("on")), "the route choice was not restored");
     console.log("ok  a New-conversation draft keeps its route and destination across reload");
 
@@ -322,7 +317,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
     const second = await context.newPage();
     await ready(second, base);
     await second.locator("#input").fill("second tab draft");
-    await Bun.sleep(500);
+    await fixture.sleep(500);
     await second.reload({ waitUntil: "domcontentloaded" });
     await second.locator("#input").waitFor({ state: "visible" });
     await waitInput(second, "second tab draft");
@@ -346,7 +341,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
     await second.locator("#task-list li").filter({ hasText: title }).first().click();
     await waitInput(second, "");
     await second.locator("#input").fill("shared words");
-    await Bun.sleep(400);
+    await fixture.sleep(400);
     let releaseSend;
     const gate = new Promise((resolve) => (releaseSend = resolve));
     let markStarted;
@@ -374,7 +369,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
       await second.locator("#send").click();
       await Promise.race([
         started,
-        Bun.sleep(10_000).then(() => {
+        fixture.sleep(10_000).then(() => {
           throw new Error("the delayed send never reached the daemon request");
         }),
       ]);
@@ -383,7 +378,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
       await waitInput(second, "shared words");
       release();
       await waitForPeople(base, tokenA, "shared words", 1);
-      await Bun.sleep(500);
+      await fixture.sleep(500);
       assert((await second.locator("#input").inputValue()) === "shared words", "a finishing send cleared the destination opened meanwhile");
       await second.reload({ waitUntil: "domcontentloaded" });
       await second.locator("#input").waitFor({ state: "visible" });
@@ -400,11 +395,11 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
     // hold identical text, and the old cleanup would have cleared the one opened meanwhile.
       await second.locator("#nav-list li.home").click();
     await second.locator("#input").fill("queue race text");
-    await Bun.sleep(400);
+    await fixture.sleep(400);
     await second.locator("#task-list li").filter({ hasText: title }).first().click();
     await waitInput(second, "");
     await second.locator("#input").fill("queue race text");
-    await Bun.sleep(400);
+    await fixture.sleep(400);
     await second.evaluate(() => {
       window.__delayOutboxComplete = true;
       const proto = IDBTransaction.prototype;
@@ -429,11 +424,11 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
       });
     });
     await second.locator("#send").click();
-    await Bun.sleep(150);
+    await fixture.sleep(150);
     await second.locator("#nav-list li.home").click();
     await waitInput(second, "queue race text");
     await waitForPeople(base, tokenA, "queue race text", 1);
-    await Bun.sleep(800);
+    await fixture.sleep(800);
     assert((await second.locator("#input").inputValue()) === "queue race text", "a delayed outbox write cleared the destination opened meanwhile");
     await second.reload({ waitUntil: "domcontentloaded" });
     await second.locator("#input").waitFor({ state: "visible" });
@@ -474,7 +469,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
     await page.locator("#task-list li").filter({ hasText: title }).first().click();
     await waitInput(page, "");
     await page.locator("#input").fill("failure across navigation");
-    await Bun.sleep(400);
+    await fixture.sleep(400);
     let releaseSend;
     const gate = new Promise((resolve) => (releaseSend = resolve));
     let markStarted;
@@ -504,7 +499,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
       await page.locator("#send").click();
       await Promise.race([
         started,
-        Bun.sleep(10_000).then(() => {
+        fixture.sleep(10_000).then(() => {
           throw new Error("the failing direct send never reached the daemon request");
         }),
       ]);
@@ -512,7 +507,7 @@ async function run(base, tokenA, tokenB, deviceA, taskId, title, note) {
       await page.locator("#input").fill("home after failure");
       await waitInput(page, "home after failure");
       release();
-      await Bun.sleep(800);
+      await fixture.sleep(800);
       assert((await page.locator("#input").inputValue()) === "home after failure", "a failed send wrote into the destination opened meanwhile");
       await page.locator("#task-list li").filter({ hasText: title }).first().click();
       await waitInput(page, "failure across navigation");
@@ -579,10 +574,10 @@ async function main() {
   homeIdentity = lstatSync(home);
   const note = join(home, "draft-note.md");
   writeFileSync(note, "# Draft note\n\nRecovery probe text.\n");
-  const port = freePort();
+  const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const code = pairingCode(home);
-  child = Bun.spawn([process.execPath, join(ROOT, "src/cli.ts"), "serve"], {
+  child = fixture.spawn(["bun", join(ROOT, "src/cli.ts"), "serve"], {
     cwd: ROOT,
     env: {
       ...process.env,
@@ -614,8 +609,7 @@ async function main() {
   const title = task.title;
   await waitForPeople(base, a.token, "seed question for draft recovery", 1);
 
-  if (!(await Bun.file(CHROME).exists())) throw new Error(`Chrome not found at ${CHROME}; set CHROME_PATH to a Chromium executable`);
-  browser = await chromium.launch({ executablePath: CHROME, headless: true });
+  browser = await launchEgo();
 
   await run(base, a.token, b.token, a.device.id, task.id, title, note);
   console.log("all draft recovery browser probes passed");

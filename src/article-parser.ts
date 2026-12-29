@@ -121,6 +121,21 @@ function plainLines(html: string): string[] {
 function contentSections(html: string): Section[] {
   const marker = /<div\b[^>]*\bid=["']js_content["'][^>]*>/i.exec(html);
   const academic = /<(?:div|article)\b[^>]*\bclass=["'][^"']*(?:c-article-body|article-body|article__body)(?=["'\s])[^"']*["'][^>]*>/i.exec(html);
+  if (!marker) {
+    const pmc = /<section\b[^>]*class=["'][^"']*\bmain-article-body\b[^"']*["'][^>]*>/i.exec(html);
+    if (pmc) {
+      const body = html.slice(pmc.index + pmc[0].length).split(/<section[^>]+(?:back-matter|ref-list)|<\/article>/i)[0]!;
+      const sections: Section[] = [];
+      for (const part of body.split(/(?=<h2\b)/i)) {
+        const heading = /^<h2\b[^>]*>([\s\S]*?)<\/h2>/i.exec(part);
+        if (!heading) continue;
+        const name = plainText(heading[1]!).trim();
+        if (/references|bibliography|supplementary material/i.test(name)) break;
+        sections.push({ name: /methods/i.test(name) ? "Methods" : /^summary$/i.test(name) ? "Abstract" : name, html: part.slice(heading[0].length) });
+      }
+      if (sections.length) return sections;
+    }
+  }
   const bodyTag = marker ?? academic;
   if (!bodyTag) return [];
   const start = (bodyTag.index ?? 0) + bodyTag[0].length;
@@ -288,7 +303,7 @@ export function parseArticleContent(html: string, url: string, forwarded = ""): 
   };
   record.evidence = makeArticleEvidence(sections.length ? sections.map((section) => ({ section: section.name, text: section.text })) : fullText.length >= 20 ? [{ section: "body", text: fullText }] : [], url);
   record.paper = {
-    doi: headDoi(html),
+    doi: headDoi(html, !/\bid=["']js_content["']/i.test(html)),
     pmid: headPmid(html),
     arxiv: headArxiv(html),
     title: academicTitle,
@@ -333,11 +348,16 @@ export function parseArticleContent(html: string, url: string, forwarded = ""): 
  * inside the article is still markup to the page and plain text to a regex, and a DOI that swallows
  * the escape ("10.1038/s41583-026-01093-7\x3c/span...") resolves to nothing.
  */
-function headDoi(html: string): string | null {
+function headDoi(html: string, scanBody: boolean): string | null {
   const explicit = metaFirst(html, ["citation_doi", "prism.doi", "dc.identifier.doi"]);
   if (explicit) {
     const match = /(10\.\d{4,9}\/[^\s"'<>\\]+)/.exec(explicit);
     if (match) return match[1]!.replace(/[.,;:）)]+$/u, "").toLowerCase();
+  }
+  if (!scanBody) {
+    // A WeChat commentary can cite many papers. Only use an explicitly labelled original link.
+    const original = /原文链接[：:]\s*[^<\r\n]{0,150}?\bDOI\s*[:：]?\s*(10\.\d{4,9}\/[^\s"'<>\\，。；（）]+)/i.exec(html);
+    return original?.[1]?.replace(/[.,;:）)]+$/u, '').toLowerCase() || null;
   }
   for (const match of html.matchAll(/\b10\.\d{4,9}\/[^\s"'<>\\()\[\]{}。，；：！？、（）【】「」《〉〈“”‘’]+/g)) {
     const doi = match[0].replace(/[.,;:]+$/u, "").toLowerCase();

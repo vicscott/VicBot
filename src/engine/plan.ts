@@ -10,8 +10,15 @@ import { openCard } from "./host";
 import { PLAN_REPLAN_META, completePlanAmendmentReplan, planAmendmentHeld, schedulePlanAmendmentReplan } from "./plan-amendment";
 import { advancePlanDiscussion, planDiscussion, preparePlanDiscussion, startPlanDiscussion } from "./plan-discussion";
 import { synthesisParts } from "./research";
+import { buildHandoffPacket, recordHandoffPacket } from "./handoff-packet";
+import { resolveTalkFrame } from "../context/talk-frame";
+import { bindingProblem, ensureBranchChair, resolveBinding, type ChairRef } from "../workspace/binding";
 import { defaultTrust, lowerTrust } from "./policy";
 import { settle } from "./settle";
+import { PLAN_REQUIREMENT_MAP_META, REQUIREMENT_STATE_META, readRequirementState } from './delivery-coverage';
+import { planCoverageProblem, planRequirementCovers, planRequirementMapValue, planRequirementMapping } from './plan-obligations';
+import { parallelEvidence } from '../workspace/parallel-evidence';
+import { gateReadySteps, gateSynthesis } from "../autonomy/steps";
 
 /**
  * A failed or cancelled part invalidates the plan. A blocked part does not: it is waiting for the
@@ -32,7 +39,7 @@ function requiredDeliverables(parent: Pick<Task, "contract">): string[] {
 }
 
 /** Validates a chair's plan: size, unique keys, known dependencies, no cycles. */
-export function validatePlan(plan: PlanItem[], parent?: Pick<Task, "contract">): string | null {
+export function validatePlan(plan: PlanItem[], parent?: Pick<Task, "contract"> & Partial<Pick<Task, "meta">>): string | null {
   if (!plan.length) return "the plan is empty";
   if (plan.length > LIMITS.planChildren) return `the plan has ${plan.length} parts; at most ${LIMITS.planChildren}`;
   const keys = new Set(plan.map((p) => p.key));
@@ -49,6 +56,9 @@ export function validatePlan(plan: PlanItem[], parent?: Pick<Task, "contract">):
     const planned = new Set(plan.flatMap(effectiveArtifacts));
     const missing = requiredDeliverables(parent).filter((path) => !planned.has(path));
     if (missing.length) return `the plan does not produce required deliverable(s): ${missing.join(", ")}`;
+    const requirements = parent.meta ? readRequirementState(parent as Pick<Task, "meta">) : null;
+    const requirementProblem = planCoverageProblem(plan, requirements);
+    if (requirementProblem) return requirementProblem;
   }
   return null;
 }
@@ -75,25 +85,49 @@ const partName = (t: Task) => t.planKey?.split(":").slice(1).join(":") || t.id;
  * thinking, is newer — and the plan and its answer would be attributed to it. The caller knows which
  * execution is planning, so it says so; the record stores it and nothing re-derives it later.
  */
-export function createChildren(parent: Task, plan: PlanItem[], cast?: DiscussionCast, requestTrace?: string | null): string | null {
-  const bad = validatePlan(plan, parent);
+import {validateExchanges,type Exchange} from '../workspace/exchanges';
+export function createChildren(parent: Task, plan: PlanItem[], cast?: DiscussionCast, requestTrace?: string | null, description?: import('../types').Verdict['description'], authority?: ChairRef | null, exchanges?:Exchange[]): string | null {
+  if (process.env.VICBOT_TALK_TASK_DRAIN === '1') return 'new plan branches are paused during drain';
+  const store = db();
+  const live = store.task(parent.id);
+  if (!live || live.renewals !== parent.renewals || live.meta[REQUIREMENT_STATE_META] !== parent.meta[REQUIREMENT_STATE_META] ||
+      (live.meta[REQUIREMENT_STATE_META] && !readRequirementState(live))) {
+    return 'the planning round or active requirements changed before dispatch. Refresh the plan before starting any part.';
+  }
+  const bad = validatePlan(plan, live) ?? validateExchanges(plan,exchanges);
   if (bad) return bad;
+  // Who may create branches: the Host of a main Talk, or the live Chair of this branch. A call that
+  // names another branch's Chair is refused here as well as at the receipt, so a plan dispatched with
+  // a copied authority cannot start work in a branch it does not manage.
+  const parentBinding = resolveBinding(parent);
+  if (authority) {
+    if (!parentBinding || parentBinding.manager !== "chair" || parentBinding.instanceId !== authority.instanceId || parentBinding.generation !== authority.generation)
+      return "the Chair binding changed before this plan was applied; no part was started";
+  } else if (!parentBinding) {
+    return bindingProblem(parent) ?? "this task has no resolvable manager; no part was started";
+  }
   if (parent.meta[PLAN_REPLAN_META] && plan.some((part) => part.route === "operate" || part.browser)) {
     return "a requirement change needs fresh authorization for any host or browser operation. Re-plan the available evidence and ask the person to authorize a separate operation.";
   }
   const discussion = preparePlanDiscussion(parent, cast);
   if (discussion.error) return discussion.error;
-  const store = db();
   const prefix = round(parent);
-  const stored = store.task(parent.id)?.meta ?? parent.meta;
+  const stored = live.meta;
   // An explicit request wins; without one the plan keeps the request it already had, and a plan created
   // with neither has none. Never "the newest open trace": that is how a message nobody dispatched took
   // over a plan it never asked for.
   const request = requestTrace ?? (typeof stored.requestTrace === "string" && stored.requestTrace ? stored.requestTrace : null);
+  const talk = resolveTalkFrame(parent.rootId || parent.id);
+  const requirements = readRequirementState(parent);
+  const covers = new Map((planRequirementCovers(plan, requirements) ?? []).map((row) => [row.planKey, row.requirementIds]));
+  const childByKey = new Map<string, Pick<Task, "id" | "planKey">>();
   store.tx(() => {
-    if (request) store.patchTask(parent.id, { meta: { ...(store.task(parent.id)?.meta ?? parent.meta), requestTrace: request } });
-    if (discussion.state) startPlanDiscussion(parent, discussion.state);
     for (const item of plan) {
+      const requirementIds = covers.get(item.key) ?? [];
+      const childMeta: Record<string, string> = {};
+      if (item.browser && browserAvailable()) childMeta.browser = "1";
+      else if (item.route === "explore") childMeta.browser = "0";
+      if (requirementIds.length) childMeta.requirementIds = JSON.stringify(requirementIds);
       const child = createTask({
         goal: `${item.goal}\n\nThis is one part of a larger task: ${parent.title}`,
         title: `${item.key}: ${item.goal.split("\n")[0]!.slice(0, 70)}`,
@@ -105,12 +139,46 @@ export function createChildren(parent: Task, plan: PlanItem[], cast?: Discussion
         trust: lowerTrust(parent.ceiling, defaultTrust(item.route)),
         planKey: prefix + item.key,
         dependsOn: item.dependsOn.map((d) => prefix + d),
-        contract: item.contract ?? { acceptance: [], constraints: parent.contract.constraints, artifacts: effectiveArtifacts(item) },
-        meta: item.browser && browserAvailable() ? { browser: "1" } : item.route === "explore" ? { browser: "0" } : undefined,
+        contract: item.contract ? {...item.contract,constraints:[...new Set([...parent.contract.constraints,...item.contract.constraints])]} : { acceptance: [], constraints: parent.contract.constraints, artifacts: effectiveArtifacts(item) },
+        meta: Object.keys(childMeta).length ? childMeta : undefined,
       });
+      childByKey.set(item.key, { id: child.id, planKey: child.planKey });
+      // The branch and its one live Chair are written in this same transaction. A part without a
+      // Chair is a branch nobody may manage, and a later repair would let a receipt arrive against a
+      // generation the branch never created.
+      ensureBranchChair(child.id, parent.rootId || parent.id);
+      // The receiver gets an explicit packet: sender, receiver, target brief, requirements,
+      // permission ceiling, budget and the sender's work summary. The prompt is a transport, not the
+      // authority; loop.ts validates the packet again at the receiving turn.
+      const packet = buildHandoffPacket({
+        from: parent,
+        to: child,
+        purpose: "plan-part",
+        refs: talk.state === "ok" && talk.frame
+          ? [{ order: 1, kind: "message", label: "frozen Talk frame", ref: `talk-frame:${talk.frame.id}` }]
+          : [],
+        requirements: {
+          goal: child.goal,
+          doneWhen: [`part ${child.planKey} is recorded done`, ...child.contract.acceptance.map((check) => `${check.id}: ${check.kind}`)],
+          constraints: child.contract.constraints,
+          artifacts: child.contract.artifacts,
+          acceptance: child.contract.acceptance.map((check) => check.id),
+        },
+      });
+      recordHandoffPacket(packet);
       if (!item.dependsOn.length && !planAmendmentHeld(parent)) store.enqueue(child.id, "start", {}, `start:${child.id}`);
       else if (item.dependsOn.length) store.patchTask(child.id, { statusReason: `waits for ${item.dependsOn.join(", ")}` });
     }
+    const mapping = planRequirementMapping(parent, plan, childByKey, requirements);
+    const meta: Record<string, string> = { ...stored, teamExchanges: exchanges?.length ? JSON.stringify(exchanges) : "" };
+    if (mapping) meta[PLAN_REQUIREMENT_MAP_META] = planRequirementMapValue(mapping);
+    else delete meta[PLAN_REQUIREMENT_MAP_META];
+    delete meta.planCoverageRetry;
+    if (description || exchanges?.length || stored.teamExchanges || mapping || stored[PLAN_REQUIREMENT_MAP_META] || stored.planCoverageRetry) {
+      store.patchTask(parent.id, { meta: description ? { ...meta, hostBrief: JSON.stringify({ ...description, traceId: request }) } : meta });
+    }
+    if (request) store.patchTask(parent.id, { meta: { ...(store.task(parent.id)?.meta ?? parent.meta), requestTrace: request } });
+    if (discussion.state) startPlanDiscussion(parent, discussion.state);
     store.transition(parent.id, "any", "waiting_child", {}, `${plan.length} part(s) planned`);
     completePlanAmendmentReplan(parent.id);
     if (planAmendmentHeld(parent)) store.enqueue(parent.id, "child", {});
@@ -156,13 +224,16 @@ export function planCompletionRecord(parent: Task, kids = db().children(parent.i
   const current = currentRound(parent, kids);
   if (!current.length) return "";
   const deliverables = requiredPlanDeliverables(parent, kids);
+  const parallel = parallelEvidence(parent);
   return [
     "## Planned-part completion",
     `All ${current.length} planned part(s) are represented below. The final deliverable must account for every part goal and reconcile conflicts; concatenating the part answers is not completion.`,
     deliverables.length ? `Required files: ${deliverables.join(", ")}` : "Required files: none declared.",
     ...current.map((kid) => {
       const result = (kid.result ?? "(no answer)").replace(/\s+/g, " ").trim().slice(0, 900);
-      return `- ${partName(kid)} [${kid.status}] ${kid.goal.split("\n")[0]!.slice(0, 240)}\n  Result: ${result}`;
+      const work = parallel?.parts.find(part => part.task === kid.id)?.work;
+      const timing = work ? ` Recorded concurrent work: [${work.startedAt}, ${work.endedAt}) ms.` : '';
+      return `- ${partName(kid)} [${kid.status}] ${kid.goal.split("\n")[0]!.slice(0, 240)}\n  Completion dependencies: ${JSON.stringify(kid.dependsOn)}.${timing}\n  Result: ${result}`;
     }),
   ].join("\n");
 }
@@ -170,6 +241,11 @@ export function planCompletionRecord(parent: Task, kids = db().children(parent.i
 /** A child settled: start what is now unblocked, renew the plan on failure, or verify the whole. */
 export function coordinate(parent: Task): void {
   const store = db();
+  // Child notifications may carry a snapshot from before an amendment. Never
+  // settle a superseded round or ignore a newer requirement in the same round.
+  const live = store.task(parent.id);
+  if (!live || live.renewals !== parent.renewals) return;
+  parent = live;
   const kids = store.children(parent.id);
   if (!kids.length) return;
   const latest = kids.at(-1)!;
@@ -216,11 +292,15 @@ export function coordinate(parent: Task): void {
     for (const k of current) if (!FINAL.includes(k.status)) settle(k.id, "cancelled", "the plan was renewed");
     store.patchTask(parent.id, { renewals: parent.renewals + 1 });
     store.transition(parent.id, "any", "queued", {}, `re-planning (renewal ${parent.renewals + 1})`);
-    store.enqueue(parent.id, "start", { chair: true, evidence: `Earlier plan results:\n${evidence}` }, `renew:${parent.id}:${parent.renewals + 1}`, requestTraceFor(parent));
+    store.enqueue(parent.id, "start", { plan: true, evidence: `Earlier plan results:\n${evidence}` }, `renew:${parent.id}:${parent.renewals + 1}`, requestTraceFor(parent));
     kick();
     return;
   }
-  const ready = current.filter((k) => k.status === "queued" && k.dependsOn.every((d) => byKey.get(d)?.status === "done"));
+  // A part whose dependency delivered a result computed from an input version the person has not
+  // decided on yet does not start on its own. It is parked with the reason and the version, the other
+  // ready parts start, and the shared question is one card. `ready` still means "its dependencies are
+  // done"; this is the narrower question of what the result it would consume was computed from.
+  const ready = gateReadySteps(parent, current.filter((k) => k.status === "queued" && k.dependsOn.every((d) => byKey.get(d)?.status === "done")));
   for (const k of ready) {
     const context = k.dependsOn
       .map((depKey) => {
@@ -247,6 +327,14 @@ export function coordinate(parent: Task): void {
     return;
   }
   if (current.length && current.every((k) => k.status === "done")) {
+    // A child result is adopted only while it is still the child this plan created. A merged or
+    // re-parented task can be "done" for another target; its text is not this parent's deliverable.
+    const detached = current.filter((k) => k.meta.mergedInto || k.parentId !== parent.id || k.rootId !== parent.rootId);
+    if (detached.length) {
+      const why = `the plan has completed part(s) that no longer belong to this task: ${detached.map((k) => `${k.planKey ?? k.id}→${k.meta.mergedInto ?? "other parent"}`).join(", ")}`;
+      settle(parent.id, "blocked", why);
+      return;
+    }
     const discussion = planDiscussion(parent);
     const missing = missingPlanDeliverables(parent, current);
     if (missing.length) {
@@ -270,6 +358,10 @@ export function coordinate(parent: Task): void {
       return;
     }
     if (discussion && advancePlanDiscussion(parent, discussion, current)) return;
+    // Every part is done, but a result the final deliverable would consume was computed from an input
+    // version the person has not decided on yet. The synthesis waits for that decision; the parts keep
+    // their results and nothing is re-run behind the person's back.
+    if (gateSynthesis(parent, current)) return;
     const result = current.map((k) => `## ${partName(k)}\n${k.result ?? "(no answer)"}`).join("\n\n");
     store.patchTask(parent.id, { result });
     // A research plan is not a pile of parts: the parent writes one cited answer from all of them.

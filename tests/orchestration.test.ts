@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { authorise } from "./authorisation";
 import { createTask } from "../src/engine/create";
-import { loadDiscussion } from "../src/engine/discussion";
+import { DISCUSSION_META, loadDiscussion } from "../src/engine/discussion";
 import { review, wake } from "../src/engine/loop";
 import { createChildren, validatePlan } from "../src/engine/plan";
 import { reservedBudget, resetAdmissionState } from "../src/engine/spend";
@@ -266,6 +266,10 @@ test("a real chair plan runs addressed rounds, restores reservations, synthesize
   expect(db().task(parent.id)).toMatchObject({ status: "done", result: "The baseline is supported by two measurements [c1]." });
   expect(db().runs(parent.id).at(-1)?.harness).toBe("outside");
   expect(reviewed).toBe(true);
+  // The main Talk's plan, round reviews and synthesis are Host-managed: the chair-role harness is
+  // used as the planning adapter, but no run under this Talk carries the Chair identity or template.
+  expect(db().runs(parent.id).some((run) => run.purpose === "chair")).toBe(false);
+  expect(db().runs(parent.id).filter((run) => run.templateRole === "plan").length).toBeGreaterThanOrEqual(2);
 });
 
 test("a discussion round reserves the entire batch or waits, and a blocking objection stops synthesis", async () => {
@@ -274,11 +278,12 @@ test("a discussion round reserves the entire batch or waits, and a blocking obje
   const evidence = discussionHarness("evidence", ["worker"], () => { throw new Error("cancelled participant started"); });
   setHarnesses([objection, evidence]);
   const parent = createTask({
-    goal: "请让多个子代理讨论这个选择",
+    goal: "Plan the choice with a structured discussion",
     route: "explore",
     effort: "standard",
     shape: "orchestrated",
     contract: { acceptance: [], constraints: [], artifacts: [] },
+    meta: { [DISCUSSION_META.required]: "1" },
   });
   const plan: PlanItem[] = [{ key: "facts", goal: "Collect the facts", route: "explore", effort: "quick", dependsOn: [], artifacts: [] }];
   expect(createChildren(parent, plan)).toContain("requires a structured discussion cast");

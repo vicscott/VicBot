@@ -84,6 +84,10 @@ test("filler phrases and clause-crossing fragments are not offered", () => {
   expect(labels.every((label) => !/[的了着过吗呢]/.test(label))).toBe(true);
 });
 
+test("receipts, retrieval counts and buttons cannot create keyword candidates", () => {
+  expect(extractKeywords("资料库共 13 条 DNA\n已收录 RNA\n回复「PCR」查看\nSaved sources: ATAC-seq")).toEqual([]);
+});
+
 test("an acronym is a keyword even when it appears once, and the same text gives the same list", () => {
   const text = "We ran Perturb-seq on the cells. RAG and CRISPR came up once.";
   const first = extractKeywords(text, 6).map((c) => c.label);

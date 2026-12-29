@@ -1,0 +1,109 @@
+.task-review, .review-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 22px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.task-review { padding: 22px clamp(14px, 2vw, 30px) 44px; }
+.task-review.compact { padding: 0; }
+.task-review .bar { flex-wrap: wrap; gap: 10px; min-height: 36px; padding: 0; }
+.task-review .bar h2 { min-width: 0; font-size: 17px; white-space: normal; }
+.task-review .group, .task-review .line { min-width: 0; }
+.task-review .line { flex-wrap: wrap; }
+.task-review .line > div:first-child { flex: 1 1 180px; }
+.review-actions, .claim-links, .record-scope {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.review-actions code { margin-right: auto; color: var(--ink-2); }
+.review-warning { color: var(--warn); }
+.source-excerpt { display: block; margin-top: 6px; }
+.claim-links a { text-decoration: underline; text-underline-offset: 3px; }
+.review-text {
+  max-height: 44vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  background: var(--well);
+  border: 1px solid var(--line);
+  padding: 14px;
+  font-size: 14px;
+  line-height: 1.65;
+  min-width: 0;
+}
+pre.review-text { font: 13px/1.6 var(--mono); }
+.review-fold { border-top: 1px solid var(--line); }
+.review-fold summary { cursor: pointer; padding: 10px 0; }
+.record-scope { padding-block: 6px; }
+@media (max-width: 760px) {
+  .task-review { gap: 16px; }
+  .task-review .btn.small { min-height: 40px; }
+}
+
+/* Markdown from a task result is read the way the main conversation reads it. */
+.review-markdown {
+  max-height: 60vh;
+  min-width: 0;
+  overflow: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  background: var(--well);
+  color: var(--ink);
+  font-size: 14px;
+  line-height: 1.65;
+}
+.review-markdown .md {
+  min-width: 0;
+}
+.review-markdown .md > :first-child {
+  margin-top: 0;
+}
+.review-markdown .md > :last-child {
+  margin-bottom: 0;
+}
+.review-markdown .md :is(p, ul, ol, blockquote) {
+  margin: 0 0 0.8em;
+}
+.review-markdown .md :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.15em 0 0.4em;
+  font: 600 1.08em/1.4 var(--display);
+  overflow-wrap: anywhere;
+}
+.review-markdown .md h1 {
+  font-size: 1.3em;
+}
+.review-markdown .md h2 {
+  font-size: 1.18em;
+}
+.review-markdown .md .md-table {
+  margin: 0 0 0.9em;
+  overflow-x: auto;
+}
+.review-markdown .md table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94em;
+}
+.review-markdown .md :is(th, td) {
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.review-markdown .md th {
+  background: var(--sheet);
+  white-space: normal;
+  font-weight: 600;
+}
+.claim-text {
+  font-weight: 400;
+}
+.claim-text code {
+  overflow-wrap: anywhere;
+}

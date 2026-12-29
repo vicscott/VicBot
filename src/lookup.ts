@@ -45,7 +45,7 @@ const OPENALEX = "https://api.openalex.org/works";
 const CROSSREF = "https://api.crossref.org/works";
 const PUBMED_SEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi";
 const PUBMED_SUMMARY = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi";
-const ALLOWED_HOSTS = new Set(["api.openalex.org", "api.crossref.org", "eutils.ncbi.nlm.nih.gov"]);
+const ALLOWED_HOSTS = new Set(["api.openalex.org", "api.crossref.org", "eutils.ncbi.nlm.nih.gov", "export.arxiv.org"]);
 const OPENALEX_SELECT = "id,doi,title,publication_year,authorships,primary_location,type,cited_by_count";
 const CONTROL = /[\u0000-\u001F\u007F-\u009F​-‏‪-‮⁠-⁯﻿]+/g;
 const DOI_RE = /(10\.\d{4,9}\/[^\s"'<>]+)/i;
@@ -496,6 +496,10 @@ function pubmedSummaryUrl(ids: string[]): string {
 }
 
 async function readJson(url: string, provider: PaperProvider, deps: LookupDeps): Promise<unknown> {
+  return JSON.parse(await readMetadata(url, provider, deps, "application/json"));
+}
+
+async function readMetadata(url: string, provider: PaperProvider, deps: LookupDeps, accept: string): Promise<string> {
   const target = await assertPublicUrl(url, deps.lookupHost);
   if (!ALLOWED_HOSTS.has(target.hostname)) throw new Error(`unexpected metadata host ${target.hostname}`);
   const request = deps.request ?? ((u: string, init: RequestInit) => fetch(u, init));
@@ -505,7 +509,7 @@ async function readJson(url: string, provider: PaperProvider, deps: LookupDeps):
     const res = await request(target.toString(), {
       redirect: "error",
       signal: controller.signal,
-      headers: { "user-agent": "VicBot/1.0 (library lookup)", accept: "application/json" },
+      headers: { "user-agent": "VicBot/1.0 (library lookup)", accept },
     });
     if (!res.ok) throw new ProviderHttpError(provider, res.status, res.headers.get("retry-after"));
     if (!res.body) throw new Error("empty metadata response");
@@ -522,11 +526,36 @@ async function readJson(url: string, provider: PaperProvider, deps: LookupDeps):
       }
       chunks.push(value);
     }
-    const body = new TextDecoder().decode(concat(chunks));
-    return JSON.parse(body) as unknown;
+    return new TextDecoder().decode(concat(chunks));
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** PubMed EFetch returns the citation and abstract only. Never request PMC here. */
+export async function pubmedAbstractRecord(key: { pmid?: string; doi?: string; title?: string }, deps: LookupDeps) {
+  let id = key.pmid;
+  if (!id) {
+    const value = (key.doi || key.title || "").replace(/["\[\]\r\n]/g, " ").trim();
+    if (!value || value.length > 300) return null;
+    const params = new URLSearchParams({ db: "pubmed", retmode: "json", retmax: "2", term: key.doi ? `"${value}"[doi]` : value.split(/\s+/).map(word => `"${word}"[Title]`).join(" AND ") });
+    const result = asRecord(await readJson(PUBMED_SEARCH + "?" + params, "pubmed", deps));
+    const ids = asArray(asRecord(result?.esearchresult)?.idlist);
+    if (ids.length !== 1) return null;
+    id = asText(ids[0]);
+  }
+  if (!/^\d{1,10}$/.test(id)) return null;
+  const xml = await readMetadata("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&retmode=xml&id=" + id, "pubmed", deps, "application/xml");
+  const article = /<PubmedArticle>([\s\S]*?)<\/PubmedArticle>/.exec(xml)?.[1];
+  if (!article || /<PMID\b[^>]*>(\d+)<\/PMID>/.exec(article)?.[1] !== id) return null;
+  const title = htmlToText(/<ArticleTitle>([\s\S]*?)<\/ArticleTitle>/.exec(article)?.[1] ?? "");
+  const doi = normalizeDoi(/<ArticleId\b[^>]*IdType="doi"[^>]*>([^<]+)</i.exec(article.split("<ReferenceList")[0]!)?.[1]);
+  const original = /<Abstract>([\s\S]*?)<\/Abstract>/.exec(article)?.[1] ?? "";
+  const abstract = [...original.matchAll(/<AbstractText\b([^>]*)>([\s\S]*?)<\/AbstractText>/g)].map(m => {
+    const label = /\bLabel="([^"]+)"/.exec(m[1]!)?.[1];
+    return htmlToText((label ? label + ": " : "") + m[2]);
+  }).filter(Boolean).join("\n\n");
+  return { pmid: id, title, doi, abstract };
 }
 
 function concat(chunks: Uint8Array[]): Uint8Array {
@@ -595,21 +624,32 @@ function crossrefCandidate(value: unknown, match: PaperLookupParsed["kind"]): Pa
     })
     .filter(Boolean)
     .slice(0, LOOKUP.maxAuthors);
-  const issued = asRecord(work.issued);
-  const parts = asArray(issued?.["date-parts"]);
-  const first = asArray(parts[0]);
+  const first = [work.issued, work["published-online"], work["published-print"]]
+    .map(date => asArray(asArray(asRecord(date)?.["date-parts"])[0]))
+    .find(parts => yearFrom(parts[0])) ?? [];
   return {
     url,
     title,
     authors,
     year: yearFrom(first[0]),
-    venue: clean(asArray(work["container-title"])[0], LOOKUP.maxVenueChars) || null,
+    venue: clean(asArray(work["container-title"])[0] || asRecord(asArray(work.institution)[0])?.name, LOOKUP.maxVenueChars) || null,
     doi,
     kind: clean(work.type, 40) || null,
     provider: "crossref",
     match,
     savedId: null,
   };
+}
+
+/** Resolve one identifier even when the publisher's full text is unavailable. */
+export async function crossrefCitation(raw: string, deps: LookupDeps = {}) {
+  const doi = normalizeDoi(raw);
+  if (!doi) return null;
+  const response = asRecord(await readJson(crossrefUrl(doi), "crossref", deps));
+  const work = asRecord(response?.message);
+  const candidate = crossrefCandidate(work, "doi");
+  if (!work || !candidate?.doi || normalizeDoi(candidate.doi) !== doi || candidate.title === candidate.doi || candidate.title === candidate.url) return null;
+  return { ...candidate, volume: clean(work.volume, 50) || null, issue: clean(work.issue, 50) || null, pages: clean(work.page, 100) || null };
 }
 
 function pubmedCandidate(value: unknown, match: PaperLookupParsed["kind"]): PaperCandidate | null {
@@ -722,6 +762,7 @@ const PROVIDER_LABEL: Record<PaperProvider, string> = {
   openalex: "OpenAlex",
   crossref: "Crossref",
   pubmed: "PubMed",
+  arxiv: "arXiv",
 };
 
 const label = (provider: PaperProvider): string => PROVIDER_LABEL[provider];
@@ -779,7 +820,13 @@ async function runLookup(parsed: PaperLookupParsed, query: string, deps: LookupD
   let candidates: PaperCandidate[] = [];
   let provider: PaperProvider | null = null;
 
-  if (parsed.kind === "doi" && parsed.doi) {
+  if (parsed.doi?.startsWith("10.48550/arxiv.")) {
+    try {
+      candidates = (await arxivStudies(parsed.doi, deps)).map(r => r.candidate);
+      if (candidates.length) provider = "arxiv";
+    } catch (err) { failures.push(failureOf("arxiv", err)); }
+  }
+  if (!candidates.length && parsed.kind === "doi" && parsed.doi) {
     const want = parsed.doi.toLowerCase();
     // OpenAlex indexes Crossref, DataCite and arXiv DOIs; Crossref is the fallback for a DOI that
     // OpenAlex does not have. A returned DOI must equal the requested DOI; a near match is not saved.
@@ -807,7 +854,7 @@ async function runLookup(parsed: PaperLookupParsed, query: string, deps: LookupD
         if (!notFound(err)) failures.push(failureOf("crossref", err));
       }
     }
-  } else {
+  } else if (!candidates.length) {
     try {
       const json = await readJson(openAlexUrl(parsed, query, deps.openAlexKey), "openalex", deps);
       const results = asArray(asRecord(json)?.results);
@@ -832,6 +879,12 @@ async function runLookup(parsed: PaperLookupParsed, query: string, deps: LookupD
     }
   }
 
+  if (!candidates.length && (parsed.title || parsed.topic || parsed.keywords)) {
+    try {
+      candidates = (await arxivStudies(parsed.title || parsed.topic || parsed.keywords!, deps, parsed.kind)).map(r => r.candidate);
+      if (candidates.length) provider = "arxiv";
+    } catch (err) { failures.push(failureOf("arxiv", err)); }
+  }
   candidates = dedupe(candidates).filter(usable);
   candidates = sortCandidates(candidates, parsed);
   // When one title match is clearly stronger than the rest, do not pad the answer with weakly
@@ -873,6 +926,12 @@ function hash(value: string): string {
 }
 
 /** Test seam: an in-memory cache should not leak between tests. */
+/** Talk may reuse public metadata after a deliberate Library lookup. Never initiate network I/O here. */
+export function cachedDoiLookup(doi: string): PaperLookupResult | null {
+  const cached = cache.get(`doi:${doi}`);
+  return cached && Date.now() - cached.at < LOOKUP.cacheMs ? cached.value : null;
+}
+
 export function clearLookupCache(): void {
   cache.clear();
   inFlight.clear();
@@ -905,4 +964,95 @@ export async function lookupPapers(raw: unknown, deps: LookupDeps = {}): Promise
     .finally(() => inFlight.delete(key));
   inFlight.set(key, promise);
   return promise;
+}
+
+/**
+ * Reading-phase helpers. They deliberately expose no URL builder and no raw provider payload: a
+ * caller can confirm one title or DOI and receives only bounded candidate fields plus the abstract.
+ */
+export interface LookupStudyRecord {
+  candidate: PaperCandidate;
+  abstract: string;
+}
+
+/** Atom metadata, never follow a link supplied by an entry. */
+export async function arxivStudies(query: string, deps: LookupDeps, kind: PaperLookupParsed["kind"] = "title"): Promise<LookupStudyRecord[]> {
+  const id = /^(?:10\.48550\/arxiv\.|arxiv:\s*|https?:\/\/arxiv\.org\/(?:abs|pdf)\/)([a-z-]+\/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?$/i.exec(query.trim())?.[1]?.toLowerCase();
+  const term = query.replace(/["\r\n]/g, " ").trim().slice(0, 300);
+  if (!id && (!term || /^10\.\d+\//.test(term))) return [];
+  const params = new URLSearchParams({max_results: "3"});
+  if (id) params.set("id_list", id);
+  else params.set("search_query", (kind === "title" ? "ti:" : "all:") + '"' + term + '"');
+  const xml = await readMetadata("https://export.arxiv.org/api/query?" + params, "arxiv", deps, "application/atom+xml");
+  const items: LookupStudyRecord[] = [];
+  for (const entry of xml.matchAll(/<entry\b[^>]*>([\s\S]*?)<\/entry>/gi)) {
+    const body = entry[1]!;
+    const field = (name: string) => htmlToText(new RegExp("<" + name + "\\b[^>]*>([\\s\\S]*?)</" + name + ">", "i").exec(body)?.[1] ?? "");
+    const match = /^https?:\/\/arxiv\.org\/abs\/([a-z-]+\/\d{7}|\d{4}\.\d{4,5})(v\d+)?$/i.exec(field("id"));
+    const ref = match?.[1]?.toLowerCase();
+    const title = field("title").slice(0, 300);
+    if (!ref || !title || (id && ref !== id)) continue;
+    const authors = [...body.matchAll(/<name>([^<]+)<\/name>/gi)].slice(0, LOOKUP.maxAuthors).map(m => htmlToText(m[1]!));
+    items.push({candidate: { title, authors, year: yearFrom(field("published").slice(0,4)), venue: "arXiv", kind: "preprint", provider: "arxiv", match: id ? "doi" : kind, savedId: null,
+      url: "https://arxiv.org/abs/" + ref + (match?.[2] || ""), doi: "10.48550/arxiv." + ref }, abstract: field("summary").slice(0,20000) });
+    if (items.length >= 3) break;
+  }
+  return items;
+}
+
+function abstractText(value: unknown): string {
+  const raw = asText(value);
+  if (!raw) return "";
+  const text = htmlToText(
+    raw
+      .replace(/<jats:title\b[^>]*>[\s\S]*?<\/jats:title>/gi, " ")
+      .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, " "),
+  )
+    .replace(CONTROL, " ")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\s+/g, " ")
+    .replace(/^abstract\b[\s:.-]*/i, "")
+    .trim();
+  return clip(text, 20_000);
+}
+
+function crossrefStudy(value: unknown, match: PaperLookupParsed["kind"]): LookupStudyRecord | null {
+  const work = asRecord(value);
+  const candidate = work ? crossrefCandidate(work, match) : null;
+  return candidate ? { candidate, abstract: abstractText(work?.abstract) } : null;
+}
+
+/** Confirm an explicit title against at most three Crossref records. */
+export async function crossrefTitleStudy(title: string, deps: LookupDeps = {}): Promise<LookupStudyRecord[]> {
+  const query = clean(title, LOOKUP.maxTitleChars);
+  if (!query) return [];
+  const params = new URLSearchParams({ "query.title": query, rows: "3" });
+  const json = asRecord(await readJson(`${CROSSREF}?${params.toString()}`, "crossref", deps));
+  return asArray(asRecord(json?.message)?.items)
+    .map((item) => crossrefStudy(item, "title"))
+    .filter((item): item is LookupStudyRecord => !!item);
+}
+
+/** Read one explicitly supplied DOI from Crossref, with the same DOI check as crossrefCitation. */
+export async function crossrefDoiStudy(raw: string, deps: LookupDeps = {}): Promise<LookupStudyRecord | null> {
+  const doi = normalizeDoi(raw);
+  if (!doi) return null;
+  const json = asRecord(await readJson(crossrefUrl(doi), "crossref", deps));
+  const record = crossrefStudy(asRecord(json?.message), "doi");
+  return record && record.candidate.doi?.toLowerCase() === doi ? record : null;
+}
+
+/** Verify a matched DOI in OpenAlex and return its raw PMCID value for canonicalization. */
+export async function openAlexDoiStudy(raw: string, deps: LookupDeps = {}): Promise<{ candidate: PaperCandidate; pmcid: string | null; pmid: string | null } | null> {
+  const doi = normalizeDoi(raw);
+  if (!doi) return null;
+  const json = asRecord(await readJson(openAlexUrl({ kind: "doi", doi }, `https://doi.org/${doi}`, deps.openAlexKey), "openalex", deps));
+  const candidate = json ? openAlexCandidate(json, "doi") : null;
+  if (!candidate?.doi || candidate.doi.toLowerCase() !== doi) return null;
+  const pmc = asArray(json?.locations).flatMap(location => {
+    const item = asRecord(location);
+    return [asText(item?.landing_page_url), asText(item?.pdf_url)];
+  }).find(url => /^https?:\/\/(?:pmc\.ncbi\.nlm\.nih\.gov|www\.ncbi\.nlm\.nih\.gov\/pmc)\/articles\/PMC\d+/i.test(url));
+  const pmid = /^(?:https?:\/\/pubmed\.ncbi\.nlm\.nih\.gov\/)?(\d{5,10})\/?$/i.exec(asText(asRecord(json?.ids)?.pmid))?.[1] || null;
+  return { candidate, pmid, pmcid: asText(asRecord(json?.ids)?.pmcid).trim() || pmc || null };
 }

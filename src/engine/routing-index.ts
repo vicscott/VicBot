@@ -2,7 +2,7 @@ import { db } from "../store";
 import type { Task } from "../types";
 import { mergeRoutingKeywords, parseRoutingKeywords, ROUTING_KEYWORDS_META } from "./lexicon";
 
-export type KeywordSource = "worker" | "chair";
+export type KeywordSource = "worker" | "chair" | "plan";
 
 /**
  * Persist topic terms on the conversation root. The task meta is the fast index used by preview and

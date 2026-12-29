@@ -1,4 +1,6 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync, lstatSync, realpathSync } from "node:fs";
+import {scanWorkspaceFiles} from './workspace-index';
+import {sep} from 'node:path';
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { claimsForAnswer, isNoChangeClaim } from "../citations";
@@ -8,6 +10,7 @@ import { drainStream, killTree, spawnTree } from "../daemon/children";
 import type { ArtifactReceipt, Check, CheckReceipt, Task } from "../types";
 import { articleBriefCheck, articleEvidenceCheck } from "../article-understanding";
 import { capabilityCheck } from "../capabilities/registry";
+import { emptyResultProblem, outlineResultProblem, reviewedPlanDraft } from "./acceptance";
 
 export interface CheckOutcome {
   check: Check;
@@ -15,6 +18,9 @@ export interface CheckOutcome {
   detail: string;
   /** The check could not run for an environmental reason; retrying the work will not help. */
   blocked?: boolean;
+  /** Requirement ids the reviewer did not establish as met, for a narrowed rework decision. */
+  failedRequirements?: number[];
+  verifiedGaps?: number[];
   /** Paths, hashes, commands and exit codes observed by this check. */
   receipt?: CheckReceipt;
 }
@@ -64,6 +70,19 @@ export interface CommandResult {
 }
 
 /** A deterministic file receipt. Hashing bytes is independent of what the model says about them. */
+export function deliveryFiles(task:Task){
+  if(task.meta.fileDelivery!=='1')return '';
+  const root=realpathSync(task.cwd);let left=24000;
+  const inputs=scanWorkspaceFiles(root,256).filter(name=>task.goal.includes(name)&&!task.contract.artifacts.includes(name)&&/\.(txt|tex|md|csv|bib|tsv)$/i.test(name));
+  return [...task.contract.artifacts,...inputs].map(name=>{
+    const file=resolve(root,name);
+    if(!file.startsWith(root+sep)||lstatSync(file).isSymbolicLink()||realpathSync(file)!==file)throw Error('Invalid output path');
+    const stat=statSync(file);if(!stat.isFile()||stat.size>8_000_000)throw Error('Unsupported output');
+    const bytes=readFileSync(file);const digest=createHash('sha256').update(bytes).digest('hex');
+    const text=bytes.includes(0)?'':bytes.toString('utf8').slice(0,left);left-=text.length;
+    return `${inputs.includes(name)?'Input reference only, never an output':'Delivered file'} ${name} SHA256 ${digest}\n${text}`;
+  }).join('\n');
+}
 export function fileReceipt(cwd: string, path: string): ArtifactReceipt {
   const full = resolve(cwd, path);
   if (!existsSync(full)) return { path, exists: false, sha256: null, bytes: null };
@@ -255,7 +274,7 @@ export async function runDeterministic(task: Task, check: Check, opts: Determini
 }
 
 export type ReviewerCheck = Extract<Check, { kind: "judge" | "support" }>;
-export type Reviewer = (check: ReviewerCheck) => Promise<{ ok: boolean; detail: string; blocked?: boolean }>;
+export type Reviewer = (check: ReviewerCheck) => Promise<{ ok: boolean; detail: string; blocked?: boolean; failedRequirements?: number[] }>;
 
 /**
  * Deterministic checks first; reviews only when they all pass, so a broken build never costs a review.
@@ -268,6 +287,45 @@ export async function verify(
 ): Promise<{ outcomes: CheckOutcome[]; human: Extract<Check, { kind: "human" }>[]; artifacts: ArtifactReceipt[] }> {
   const outcomes: CheckOutcome[] = [];
   const artifacts = task.contract.artifacts.map((path) => fileReceipt(task.cwd, path));
+  // Only an explicit, evidenced request for a blank template may pass this structural gate.
+  const empty = emptyResultProblem(task.result);
+  const checksTemplate = task.meta.deliveryCoverage === '1' && !task.parentId && task.contract.acceptance.some(c=>c.kind==='judge');
+  const outline = checksTemplate ? outlineResultProblem(task.result) : null;
+  if (outline) {
+    return {
+      outcomes: [{ check: { id: "deliverable", kind: "judge", rubric: "The result must contain developed content, not only an outline." }, ok: false, detail: outline }],
+      human: [],
+      artifacts,
+    };
+  }
+  if (empty && !checksTemplate && !reviewedPlanDraft(task)) {
+    return {
+      outcomes: [{ check: { id: "deliverable", kind: "judge", rubric: "The result must contain substantive content, not only a template." }, ok: false, detail: empty }],
+      human: [],
+      artifacts,
+    };
+  }
+  if (checksTemplate && task.meta.fileDelivery === '1') {
+    for (const artifact of artifacts) {
+      const name = artifact.path;
+      if (!/\.(pdf|json)$/iu.test(name)) continue;
+      const check = {id:`open:${name}`,kind:'artifact' as const,path:name};
+      try {
+        const root = realpathSync(task.cwd);
+        const path = resolve(root,name);
+        if (!path.startsWith(root+sep) || realpathSync(path)!==path || !artifact.sha256 || !artifact.bytes || artifact.bytes>8_000_000) throw Error();
+        if (/\.pdf$/iu.test(name)) {
+          const {extractPdf}=await import('../attachments');
+          if (!(await extractPdf(path)).pages) throw Error();
+        } else JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(readFileSync(path)));
+        if (fileReceipt(root,name).sha256!==artifact.sha256) throw Error();
+        outcomes.push({check,ok:true,detail:`Opened and parsed ${name}`,receipt:artifact});
+      } catch {
+        outcomes.push({check,ok:false,detail:`Cannot verify that ${name} opens and parses at the submitted version.`,receipt:artifact});
+      }
+    }
+    if (outcomes.some(o=>!o.ok)) return {outcomes,human:[],artifacts};
+  }
   for (const check of task.contract.acceptance) {
     const r = await runDeterministic(task, check);
     if (r) outcomes.push(r);

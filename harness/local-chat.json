@@ -1,0 +1,14 @@
+{
+  "id": "local-chat",
+  "name": "Local Chat Completions",
+  "protocol": "1.0",
+  "entry": { "kind": "in-process", "module": "local-chat", "cmd": ["local-chat"] },
+  "probe": [],
+  "capabilities": {
+    "approvals": false, "steering": false, "resume": "none",
+    "effort": ["low", "medium", "high"], "sandbox": ["workspace"],
+    "images": false, "system": "append", "web": false, "usage": "per-request"
+  },
+  "routes": ["explore"], "serves": [{"route":"explore"}],
+  "roles": ["worker", "verify", "chair", "tune"], "rank": 99, "cost": "free"
+}

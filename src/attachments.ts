@@ -4,6 +4,7 @@ import { extname, join } from "node:path";
 import { ATTACHMENT_DIR, COMPILED, LIMITS, ROOT } from "./config";
 import { killTree, readStreamText, spawnTree } from "./daemon/children";
 import { extractSharedArchive } from "./shared-archive";
+import { activeAttachments } from './context/active-attachments';
 import { db, newId } from "./store";
 import type {
   Attachment,
@@ -35,7 +36,7 @@ export const ATTACHMENTS = {
   maxTotalTextChars: 100_000_000,
   maxPdfPages: 300,
   maxTextChars: 400_000,
-  maxExcerptFiles: 6,
+  maxExcerptFiles: 10,
   maxExcerptChars: LIMITS.attachmentExcerptChars,
   /** Pages one turn may read, and how much of a page is shown. Bounded so a question cannot grow. */
   maxPagesPerTurn: 2,
@@ -51,6 +52,12 @@ export const ATTACHMENTS = {
   maxNameChars: 200,
 };
 
+/**
+ * Media references reuse attachment blobs by content hash. The table name is shared so a removal or
+ * an orphan sweep can see a surviving reference instead of unlinking bytes a delivered image names.
+ */
+export const MEDIA_IMAGE_TABLE = "media_image";
+
 export class AttachmentError extends Error {
   constructor(
     readonly status: number,
@@ -65,7 +72,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
 const strictDecoder = new TextDecoder("utf-8", { fatal: true });
 
-export type AttachmentKind = "pdf" | "text" | "zip";
+export type AttachmentKind = "pdf" | "text" | "zip" | "image";
 
 /** Decode the browser's encoded filename, strip any path, and keep it single-line and short. */
 export function safeName(raw: string): string {
@@ -83,6 +90,9 @@ export function safeName(raw: string): string {
 function detectKind(name: string, bytes: Uint8Array): AttachmentKind {
   const header = decoder.decode(bytes.slice(0, 5));
   const ext = extname(name).toLowerCase();
+  if (ext === ".png" && bytes.length >= 33 && [137,80,78,71,13,10,26,10].every((v,i)=>bytes[i]===v) && decoder.decode(bytes.slice(12,16)) === "IHDR") return "image";
+  if ((ext === ".jpg" || ext === ".jpeg") && bytes.length > 4 && bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 && bytes.at(-2) === 255 && bytes.at(-1) === 217) return "image";
+  if (ext === ".webp" && header.startsWith("RIFF") && decoder.decode(bytes.slice(8,12)) === "WEBP") return "image";
   if (header === "%PDF-") return "pdf";
   if (ext === ".zip") {
     if (bytes[0] === 0x50 && bytes[1] === 0x4b && (
@@ -301,6 +311,19 @@ export interface UploadActor {
 }
 
 /** Store one raw-body upload and extract its text. A readable file is kept even if extraction fails. */
+export async function receiveWechatImage(api: string, token: string, mediaId: string, actor: UploadActor, request = fetch) {
+  try {
+    const url = new URL(api + "/cgi-bin/media/get");
+    url.searchParams.set("access_token", token);
+    url.searchParams.set("media_id", mediaId);
+    const response = await request(url.href, { redirect: "error", signal: AbortSignal.timeout(15000) });
+    if (!response.ok || !response.body) throw new Error();
+    const bytes = await readBounded(new Request("http://localhost/", { method: "POST", body: response.body }));
+    const ext = bytes[0] === 137 ? "png" : bytes[0] === 82 ? "webp" : "jpg";
+    return await uploadAttachment(new Request("http://localhost/", { method: "POST", headers: { "x-vicbot-name": "wechat." + ext }, body: bytes.buffer as ArrayBuffer }), actor);
+  } catch { throw new Error("微信图片下载或校验失败，请重新发送图片。"); }
+}
+
 export async function uploadAttachment(req: Request, actor: UploadActor): Promise<Attachment> {
   await acquireUpload();
   try {
@@ -321,7 +344,7 @@ export async function uploadAttachment(req: Request, actor: UploadActor): Promis
     }
     const now = Date.now();
     const id = newId("a");
-    const mime = mimeFor(name, req.headers.get("content-type"));
+    const mime = kind === "image" ? (/\.png$/i.test(name) ? "image/png" : /\.webp$/i.test(name) ? "image/webp" : "image/jpeg") : mimeFor(name, req.headers.get("content-type"));
     store.putAttachment({
       id,
       sha256: hash,
@@ -357,6 +380,9 @@ export async function uploadAttachment(req: Request, actor: UploadActor): Promis
         text = decoder.decode(bytes).replace(/\r\n/g, "\n").replace(/\u0000/g, "");
         truncated = text.length > ATTACHMENTS.maxTextChars;
         text = text.slice(0, ATTACHMENTS.maxTextChars);
+      } else if (kind === "image") {
+        // Preserve the original bytes without indexing binary data as text.
+        status = "empty";
       } else if (kind === "zip") {
         ({ text, truncated } = await extractSharedArchive(bytes, ATTACHMENTS.maxTextChars));
       } else {
@@ -472,7 +498,11 @@ export function removeAttachment(id: string): boolean {
   // Delete the metadata first. If the unlink then fails, the blob is a sweepable orphan; the reverse
   // order would leave a row that still charges the quota and a download that can never succeed.
   if (!store.deleteAttachment(id)) return false;
-  if (store.countBySha(a.sha256) === 0) {
+  // A message image reference is not ownership: once the person removes the file, its message media
+  // row can no longer authorize a read. A saved-source reference keeps its own temporary lifetime,
+  // so only message rows are released here.
+  releaseMessageMediaRefs(id);
+  if (!blobStillReferenced(a.sha256)) {
     try {
       removeBlob(a.sha256);
     } catch {}
@@ -566,9 +596,29 @@ export function indexRefs(rows: ThreadRow[]): ThreadRow[] {
     }
     return map.get(id);
   };
-  return rows.map((row) =>
-    row.attachments?.length ? { ...row, attachments: row.attachments.map((ref) => ({ ...ref, index: numberOf(row.taskId, ref.id) })) } : row,
-  );
+  return rows.map(row => {
+    if (row.author !== "person" || !row.taskId) return row;
+    const imageText: NonNullable<ThreadRow["imageText"]> = [];
+    const attachments = row.attachments?.map((ref, i) => {
+      const index = numberOf(row.taskId, ref.id);
+      const current = index && ref.mime.startsWith("image/") ? db().storedAttachment(ref.id) : null;
+      if (current?.taskId === row.taskId && current.text) imageText.push({ number: i + 1, text: current.text });
+      return { ...(current ? refOf(current) : ref), index };
+    });
+    // A task can later be reused. Only annotate the original share that names this source.
+    if (!attachments?.length && /https?:\/\//i.test(row.text)) {
+      const task = db().task(row.taskId);
+      const url = task?.meta.articleUrl;
+      if (url && task?.meta.articleSourceId && row.text.includes(url)) {
+        const source = db().savedSource(task.meta.articleSourceId);
+        for (const item of source?.articleEvidence ?? []) {
+          const match = /(?:^|:)image (\d+) \(vision\)$/.exec(item.section);
+          if (match) imageText.push({ number: Number(match[1]), text: item.text });
+        }
+      }
+    }
+    return { ...row, ...(attachments ? { attachments } : {}), ...(imageText.length ? { imageText } : {}) };
+  });
 }
 
 export function unclaimedView(): AttachmentListView {
@@ -640,8 +690,9 @@ export function attachmentManifest(all: Attachment[]): string {
     // executor reads: "第 2 份" must mean the same file to both of them.
     const parts = [`[${index + 1}] ${a.name.slice(0, 60)}`, size(a.bytes)];
     if (a.pages !== null) parts.push(`${a.pages} page${a.pages === 1 ? "" : "s"}`);
-    if (a.status === "empty") parts.push("no extractable text");
-    else if (a.status === "failed") parts.push(`text extraction failed: ${(a.error ?? "unknown error").slice(0, 80)}`);
+    if (a.status === "pending") parts.push("still processing; the file has been received, do not ask for it again");
+    else if (a.status === "empty") parts.push("no extractable text");
+    else if (a.status === "failed") parts.push(`text extraction failed: ${(a.error ?? "unknown error").slice(0, 80)}; the upload was received`);
     else parts.push(`${a.textChars.toLocaleString()} text chars${a.textTruncated ? " (cut)" : ""}`);
     return `- ${parts.join(" · ")}`;
   });
@@ -694,7 +745,7 @@ export function pagesRequested(text: string, cap = ATTACHMENTS.maxPagesPerTurn):
  */
 /** The conversation's files in the order they arrived: file 1 is the first one the person attached. */
 export function orderedFiles(all: Attachment[]): Attachment[] {
-  return [...all].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  return [...all].sort((a, b) => (a.seq ?? a.createdAt) - (b.seq ?? b.createdAt) || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
 
 export interface PageAsk {
@@ -872,10 +923,10 @@ export function promptsForTurn(
   rootId: string,
   ask = "",
 ): { manifest: Attachment[]; excerpts: AttachmentPrompt[]; pages: AttachmentPageExcerpt[]; pageNotes: string[]; listedOnly: boolean } {
-  const all = orderedFiles(db().attachmentsForRoot(rootId, ATTACHMENTS.maxFilesPerTask));
+  const all = orderedFiles(activeAttachments(rootId, ATTACHMENTS.maxFilesPerTask));
   const excerpts: AttachmentPrompt[] = [];
   for (const a of all) {
-    if (excerpts.length >= ATTACHMENTS.maxExcerptFiles) break;
+    if (excerpts.length >= ATTACHMENTS.maxExcerptFiles && !a.mime.startsWith("image/")) continue;
     if (!a.textChars) continue;
     const text = db().storedAttachment(a.id)?.text ?? "";
     if (!text) continue;
@@ -918,9 +969,37 @@ function storedBlobShas(): string[] {
   return found;
 }
 
+/** Hashes a media row still names. The table is created on first media use. */
+function mediaReferencedShas(): Set<string> {
+  try {
+    const rows = db().db.query(`SELECT DISTINCT sha256 FROM ${MEDIA_IMAGE_TABLE} WHERE withdrawn_at IS NULL`).all() as { sha256: string }[];
+    return new Set(rows.map((row) => row.sha256));
+  } catch (err) {
+    // Before the first media use the table does not exist. Any other failure must not look like
+    // "no references": deleting a shared blob on a database error is not recoverable.
+    if (/no such table/i.test((err as Error).message)) return new Set();
+    throw err;
+  }
+}
+
+/** Drop message media references whose attachment row was just removed. Source rows keep their TTL. */
+function releaseMessageMediaRefs(attachmentId: string): void {
+  try {
+    db().db.query(`DELETE FROM ${MEDIA_IMAGE_TABLE} WHERE message_id IS NOT NULL AND attachment_id = ?`).run(attachmentId);
+  } catch (err) {
+    if (!/no such table/i.test((err as Error).message)) throw err;
+  }
+}
+
+/** A blob is removed only when no attachment row and no media row names its bytes. */
+function blobStillReferenced(hash: string): boolean {
+  return db().countBySha(hash) > 0 || mediaReferencedShas().has(hash);
+}
+
 /** Remove blobs no row references: the recoverable half of a failed or interrupted removal. */
 function sweepOrphanBlobs(): number {
   const known = db().attachmentShas();
+  for (const hash of mediaReferencedShas()) known.add(hash);
   let removed = 0;
   for (const hash of storedBlobShas()) {
     if (known.has(hash)) continue;

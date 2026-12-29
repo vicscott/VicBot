@@ -242,7 +242,7 @@ async function strictTurn(manifest: Manifest, cwd: string, timeoutMs: number): P
     }
   };
   const protocol = (async (): Promise<void> => {
-    write({ t: "hello", protocol: "1.3", caps: {}, resume: null });
+    write({ t: "hello", protocol: "1.4", caps: {}, resume: null });
     let turnSent = false;
     for (;;) {
       let line: string | null;

@@ -1,4 +1,4 @@
-import type { VEvent } from "./types";
+import type { Task, VEvent } from "./types";
 
 /** One line of visible progress. `key` lets a tool's end update the line its start opened. */
 export interface Step {
@@ -8,6 +8,26 @@ export interface Step {
 }
 
 type ProgressLanguage = "en" | "zh";
+
+export function articleProgress(task: Pick<Task, "meta" | "status">, language: ProgressLanguage): string | null {
+  if (task.meta.articleReading !== "1" || !["queued", "working"].includes(task.status)) return null;
+  const zh = language === "zh";
+  if (task.meta.readingSourceKind === "xiaohongshu" && task.meta.readingPhase === "preview") return zh ? "正在整理小红书速览" : "Preparing the Xiaohongshu preview";
+  if (task.meta.readingPhase === "preview") return zh ? "正在整理公众号速览" : "Preparing the article preview";
+  if (task.meta.readingPhase === "abstract") return zh ? "正在解读作者摘要" : "Reading the abstract";
+  if (task.meta.readingPhase && task.meta.articlePrepared === "1" && task.meta.readingSearch === "0") return zh ? "正在整理文章要点和背景" : "Reviewing the article";
+  if (task.meta.readingPhase && task.meta.articlePrepared === "1") return zh ? "已取得原文，正在整理研究结果并对照公众号观点" : "Comparing the paper with the shared article";
+  if (task.meta.articlePrepared === "1") return zh ? "正文已保存，正在核对资料、整理速览" : "Source saved. Checking details and drafting the brief";
+  if (task.meta.articlePreparing && task.meta.articlePreparing === task.meta.articleRequestId) {
+    if (task.meta.articleStage === "vision") return zh ? "正在提取图片中的文字和图表信息" : "Reading images and charts";
+    // Legacy tasks stored this stage before the vision pipeline; new work never writes it.
+    if (task.meta.articleStage === "ocr") return zh ? "正在识别来源图片中的文字" : "Reading text from source images";
+    if (task.meta.articleStage === "browser") return zh ? "直接读取未成功，正在用浏览器读取正文" : "Trying the browser after direct retrieval failed";
+    if (task.meta.articleStage === "lookup") return zh ? "正文已保存，正在查找论文并核对出处" : "Source saved. Looking up the paper and checking its citation";
+  }
+  if (task.meta.articlePreparing === task.meta.articleRequestId && task.meta.articlePreparing) return zh ? "正在读取正文、核对出处" : "Reading the article and checking its source";
+  return zh ? "阅读任务正在排队" : "Queued for reading";
+}
 
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
@@ -39,6 +59,8 @@ export function describeTool(name: string, input: string, language: ProgressLang
   if (path?.includes(".vicbot/")) return zh ? "记录检查结论" : "Filing its verdict";
   if (path?.startsWith("skill://")) return zh ? "加载技能" : "Loading a skill";
   if (path && /^(local|artifact|memory):\/\//.test(path)) return zh ? "读取此前的结果" : "Rereading its earlier output";
+  if (n.startsWith("memory_")) return zh ? "查找已保存的记忆" : "Checking saved memories";
+  if (n.startsWith("knowledge_")) return zh ? "查找知识库资料" : "Checking the knowledge base";
   if (n.includes("search") && !n.includes("grep")) {
     const q = field(input, "query", "q") ?? (input.startsWith("{") ? "" : input);
     const label = zh ? "联网搜索" : "Searching the web";
@@ -70,6 +92,7 @@ const RUN: Record<string, (h: string) => string> = {
   verdict: () => "Wrapping up",
   verify: () => "Reviewing the answer",
   chair: () => "Planning the parts",
+  plan: () => "Planning the parts",
 };
 
 const RUN_ZH: Record<string, string> = {
@@ -78,6 +101,7 @@ const RUN_ZH: Record<string, string> = {
   rework: "根据复核结果修正",
   verdict: "正在整理结论",
   verify: "正在复核结果",
+  plan: '正在安排步骤',
   chair: "正在划分子任务",
 };
 
@@ -89,6 +113,29 @@ const VERDICT_ZH: Record<string, string> = {
   overflow: "需要进一步拆分任务",
   handoff: "准备移交任务",
 };
+
+/** Live conversation progress excludes raw commands, arguments, reviewer diagnoses and trace ids. */
+export function visibleProgress(event:VEvent,language:ProgressLanguage):string|null {
+  const zh=language==='zh';
+  switch(event.kind){
+    case 'run':return event.phase==='start' ? stepOf(event,null,language)?.text??null : null;
+    case 'tool': {
+      if(event.phase!=='start')return null;
+      const name=event.name;
+      if(name==='paper_search')return zh?'正在查找文献':'Finding papers';
+      if(name==='web_search')return zh?'正在查找公开资料':'Searching public sources';
+      if(name==='fetch_content'||name==='ego_read')return zh?'正在阅读网页':'Reading a page';
+      if(name.startsWith('memory_')||name.startsWith('knowledge_'))return zh?'正在查阅已有资料':'Checking saved material';
+      if(name==='plugin_read')return zh?'正在使用已启用的工具或技能':'Using an enabled tool or skill';
+      if(['read','view','read_file'].includes(name))return zh?'正在阅读文件':'Reading files';
+      if(['edit','write','write_file'].includes(name))return zh?'正在更新文件':'Updating files';
+      return null;
+    }
+    case 'steer':return stepOf(event,null,language)?.text??null;
+    case 'check':return zh?'正在核对交付要求':'Checking the deliverables';
+    default:return null;
+  }
+}
 
 /** Turns one event into a visible step, or null for events the person does not need to see. */
 export function stepOf(ev: VEvent, runId: string | null = null, language: ProgressLanguage = "en"): Step | null {
@@ -121,11 +168,13 @@ export function stepOf(ev: VEvent, runId: string | null = null, language: Progre
     case "steer":
       return ev.phase === "read" ? { key: null, text: zh ? "已读取你的消息" : "Read your message", tone: "ok" } : ev.phase === "queued" ? { key: null, text: zh ? "下一轮会处理你的消息" : "Your message is queued for its next turn", tone: "info" } : null;
     case "notice":
+      if (ev.text.startsWith("knowledge-only run:")) return { key: null, text: zh ? "查找已保存的资料" : "Checking saved information", tone: "info" };
       if (zh && !/\p{Script=Han}/u.test(ev.text)) return null;
       return /^(approval|config): /.test(ev.text) ? null : { key: null, text: clip(ev.text, 140), tone: "info" };
     case "error":
       return { key: null, text: zh ? "执行遇到问题，可查看任务详情" : clip(ev.text, 140), tone: "bad" };
     case "limit":
+      if (ev.reason === "auth") return { key: null, text: zh ? "模型未能完成身份验证" : "Model authentication failed", tone: "bad" };
       return { key: null, text: zh ? "任务已达到执行限制" : `Hit the ${ev.reason} limit`, tone: "bad" };
     case "session":
       return ev.state === "lost" ? { key: null, text: zh ? "会话中断，正在从任务记录恢复" : "Session lost; continuing from its notes", tone: "bad" } : null;

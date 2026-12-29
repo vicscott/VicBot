@@ -1,0 +1,778 @@
+.thread-scroll {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.thread-scroll > .btn {
+  display: flex;
+  margin: 14px auto 0;
+}
+.thread {
+  display: flex;
+  flex-direction: column;
+  width: min(100%, 780px);
+  margin-inline: auto;
+}
+.msg {
+  position: relative;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.pause {
+  color: var(--ink-3);
+  font-size: 13px;
+  text-align: center;
+}
+.said {
+  white-space: pre-wrap;
+}
+.quote {
+  display: -webkit-box;
+  width: 100%;
+  margin: 0 0 6px;
+  padding: 0 0 0 10px;
+  overflow: hidden;
+  border-left: 2px solid var(--line-2);
+  color: var(--ink-2);
+  font-size: 0.9em;
+  text-align: left;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.quote:hover {
+  color: var(--ink);
+}
+.files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.file {
+  max-width: 100%;
+  padding: 2px 12px;
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: var(--pill);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file small {
+  margin-left: 8px;
+  color: var(--ink-2);
+}
+.msg-tools {
+  position: absolute;
+  right: 0;
+  bottom: -30px;
+  opacity: 0;
+  transition: opacity var(--quick);
+}
+.msg-tools .btn.icon-only {
+  width: 30px;
+  min-height: 30px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+}
+.msg-tools .btn.icon-only:hover {
+  color: var(--accent);
+}
+.msg-tools .btn .icon {
+  width: 16px;
+  height: 16px;
+}
+.msg:hover .msg-tools,
+.msg:focus-within .msg-tools {
+  opacity: 1;
+}
+/* Without a pointer an answer keeps its buttons in sight; your own words show them at a tap. */
+@media (hover: none) {
+  .vic .msg-tools {
+    opacity: 0.75;
+  }
+}
+.live {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  color: var(--ink-2);
+  font-size: 14px;
+}
+.live > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.live .btn {
+  margin-left: auto;
+}
+.delivery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  color: var(--ink-2);
+  font-size: 13px;
+}
+.delivery p {
+  flex-basis: 100%;
+}
+.delivery.pending > span,
+.delivery.uncertain > span {
+  color: var(--warn);
+}
+.delivery.rejected > span,
+.delivery.blocked > span {
+  color: var(--bad);
+}
+/* Most messages land at once; only a slow one needs to say it is on its way. */
+.delivery.sending {
+  animation: rise 300ms 1.2s both;
+}
+
+/* What was looked for, once it is found. */
+.msg.found {
+  animation: found 2.4s var(--ease);
+}
+@keyframes found {
+  0%,
+  60% {
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 12px var(--accent-soft);
+  }
+}
+/* It floats over the end of the list and takes no room in it. */
+.thread-end {
+  position: sticky;
+  bottom: 0;
+  display: grid;
+  justify-items: center;
+  height: 0;
+}
+.thread-end .btn {
+  position: absolute;
+  bottom: 14px;
+  border-color: var(--line-2);
+  background: var(--raised);
+  box-shadow: var(--lift-2);
+}
+
+/* ── long answers and what hangs on a message ─────────────────────────── */
+
+.more {
+  margin-top: 10px;
+}
+.more .icon {
+  transition: rotate var(--quick) var(--ease);
+}
+.more[aria-expanded="true"] .icon {
+  rotate: 180deg;
+}
+.glance {
+  display: grid;
+  gap: 8px;
+}
+.glance > small,
+.records small,
+.rests-on {
+  color: var(--ink-2);
+  font-size: 13px;
+}
+.glance ol,
+.records ol {
+  display: grid;
+  gap: 8px;
+  padding-left: 1.7em;
+  list-style: decimal;
+}
+.glance li::marker,
+.records li::marker {
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.glance strong {
+  display: block;
+  font-weight: 600;
+}
+.records {
+  display: grid;
+  gap: 10px;
+  max-height: 60vh;
+  overflow-y: auto;
+  white-space: pre-line;
+}
+.records small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.rests-on {
+  margin-top: 8px;
+}
+.jump {
+  padding: 0 4px;
+  color: var(--accent);
+  font-size: inherit;
+  text-decoration: underline 1px var(--line-2);
+  text-underline-offset: 0.2em;
+}
+.jump:hover {
+  text-decoration-color: currentColor;
+}
+.aside {
+  margin-top: 10px;
+  color: var(--ink-2);
+  font-size: 14px;
+}
+.aside summary {
+  width: max-content;
+  max-width: 100%;
+  cursor: pointer;
+}
+.aside[open] > :not(summary) {
+  margin-top: 8px;
+}
+.aside .recap {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+.aside .field {
+  max-width: 420px;
+}
+.word,
+.words span {
+  padding: 3px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--pill);
+  color: var(--ink-2);
+}
+.words {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.word[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.word:not([aria-pressed="true"]) {
+  text-decoration: line-through;
+}
+
+/* Talk: words on yellowed paper. Only yours sit in a bubble. */
+html[data-mode="talk"] .thread {
+  gap: 26px;
+  padding: 20px 28px 32px;
+}
+/* Without a pointer the copy button is always in sight, so it needs room above the next question. */
+@media (hover: none) {
+  html[data-mode="talk"] .thread {
+    gap: 40px;
+  }
+}
+html[data-mode="talk"] .who {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+html[data-mode="talk"] .me {
+  align-self: flex-end;
+  max-width: min(82%, 560px);
+}
+html[data-mode="talk"] .bubble {
+  width: fit-content;
+  margin-left: auto;
+  padding: 11px 18px;
+  border-radius: 26px 26px 10px 26px;
+  background: var(--me);
+}
+html[data-mode="talk"] .delivery {
+  justify-content: flex-end;
+}
+html[data-mode="talk"] .me > .aside {
+  padding: 0 18px;
+}
+html[data-mode="talk"] .vic,
+html[data-mode="talk"] .note,
+html[data-mode="talk"] .live {
+  padding-left: 30px;
+}
+html[data-mode="talk"] .live {
+  padding-left: 0;
+  gap: 14px;
+}
+/* The sun from the first page, half up: this is VicBot speaking. */
+html[data-mode="talk"] .vic::before {
+  content: "";
+  position: absolute;
+  top: 0.58em;
+  left: 0;
+  width: 18px;
+  height: 9px;
+  border-radius: 9px 9px 0 0;
+  background: var(--flame);
+}
+/* A run of replies is one voice, so only the first carries it. */
+html[data-mode="talk"] .vic + .vic::before {
+  display: none;
+}
+html[data-mode="talk"] .note {
+  color: var(--ink-2);
+  font-size: 0.92em;
+}
+html[data-mode="talk"] .waiting.fresh,
+html[data-mode="talk"] .vic.fresh,
+html[data-mode="talk"] .note.fresh {
+  animation: land var(--settle) var(--ease);
+}
+html[data-mode="talk"] .me {
+  transform-origin: 100% 100%;
+}
+/* Under the words it copies, not beside the next question. */
+html[data-mode="talk"] .vic .msg-tools {
+  right: auto;
+  left: 22px;
+}
+@keyframes land {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.98);
+  }
+}
+
+/* Task: a transcript. Every entry is ruled off, named and timed. */
+html[data-mode="task"] .thread {
+  width: 100%;
+}
+html[data-mode="task"] .msg {
+  padding: 10px 16px 14px;
+  border-bottom: 1px solid var(--line);
+}
+html[data-mode="task"] .who {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 2px;
+  color: var(--ink-3);
+  font: 12px/1.8 var(--mono);
+}
+html[data-mode="task"] .who span {
+  color: var(--ink);
+  font-weight: 600;
+}
+html[data-mode="task"] .me {
+  background: var(--me);
+}
+html[data-mode="task"] .note {
+  color: var(--ink-2);
+}
+html[data-mode="task"] .pause {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--well);
+  font: 12px/1.6 var(--mono);
+  text-align: left;
+}
+html[data-mode="task"] .live {
+  padding: 6px 16px;
+}
+html[data-mode="task"] .msg-tools {
+  right: 12px;
+  bottom: 4px;
+}
+html[data-mode="task"] .fresh {
+  animation: rule var(--settle) var(--ease);
+}
+@keyframes rule {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+
+/* ── composer ─────────────────────────────────────────────────────────── */
+
+.dock {
+  width: min(100%, 824px);
+  margin-inline: auto;
+  padding: 0 28px 22px;
+}
+.dock:empty {
+  display: none;
+}
+.composer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 28px;
+  background: var(--raised);
+  box-shadow: var(--lift);
+  cursor: text;
+  transition: border-color var(--quick) var(--ease), box-shadow var(--settle) var(--ease);
+}
+.composer textarea {
+  flex: 1;
+  min-width: 0;
+  max-height: 38vh;
+  padding: 7px 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  font-size: 16px;
+  line-height: 1.55;
+  resize: none;
+  field-sizing: content;
+}
+.composer:focus-within {
+  border-color: var(--accent);
+}
+html .composer.drop {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+html[data-mode] .composer > span .btn:not(:hover) {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-2);
+}
+/* What goes along with the words: a quote, files, a way of handling it, a voice. */
+.with {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 5px 0;
+}
+.with > :empty {
+  display: none;
+}
+.notes,
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.quoted {
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 0 0 0 9px;
+  color: var(--ink-2);
+  font-size: 14px;
+}
+.quoted .icon {
+  width: 16px;
+  height: 16px;
+}
+.quoted span,
+.chip span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(100%, 320px);
+  height: 34px;
+  padding: 0 3px 0 13px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--pill);
+  background: var(--well);
+  font-size: 13px;
+}
+.chip small {
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.chip.bad {
+  border-color: var(--bad);
+}
+.chip.bad small {
+  color: var(--bad);
+}
+/* Small to look at; the area a finger can hit is not. */
+html[data-mode] .composer :is(.chip, .quoted) .btn {
+  position: relative;
+  width: 28px;
+  min-height: 28px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-2);
+}
+.composer :is(.chip, .quoted) .btn::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+.voice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding-left: 9px;
+  color: var(--ink-2);
+  font-size: 14px;
+}
+.voice > span {
+  flex: 1;
+  padding-left: 4px;
+  font-variant-numeric: tabular-nums;
+}
+html[data-mode="talk"] .composer {
+  border-color: var(--line);
+}
+html[data-mode="talk"] .composer:focus-within {
+  border-color: var(--line-2);
+  box-shadow: var(--lift), 0 0 0 5px color-mix(in srgb, var(--flame) 16%, transparent);
+}
+html[data-mode="task"] .dock {
+  width: 100%;
+  padding: 0;
+  border-top: 1px solid var(--line-2);
+}
+html[data-mode="task"] .composer {
+  padding: 8px;
+  border: 0;
+  border-radius: 0;
+}
+html[data-mode="task"] .composer textarea {
+  font-size: 14px;
+}
+html[data-mode="task"] .composer:focus-within {
+  box-shadow: inset 0 2px 0 var(--ink);
+}
+
+.read-only {
+  padding: 12px 16px;
+  color: var(--ink-2);
+  font-size: 14px;
+  text-align: center;
+}
+
+/* ── cards ────────────────────────────────────────────────────────────── */
+
+.card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 18px 20px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r3);
+  background: var(--raised);
+}
+html[data-mode="talk"] .card.open {
+  border-color: transparent;
+  box-shadow: var(--lift);
+}
+html[data-mode="task"] .card {
+  padding: 14px 16px;
+}
+.card-ask {
+  font-weight: 600;
+}
+.card-body {
+  color: var(--ink-2);
+  font-size: 0.94em;
+  white-space: pre-wrap;
+}
+.card-answer {
+  color: var(--ink-2);
+  font-size: 0.94em;
+}
+.card:not(.open) {
+  background: transparent;
+  box-shadow: none;
+}
+.card-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.card-options:empty {
+  display: none;
+}
+.card-options .btn {
+  min-height: 40px;
+  padding: 8px 18px;
+  white-space: normal;
+}
+
+/* ── written answers ──────────────────────────────────────────────────── */
+
+.md > :first-child {
+  margin-top: 0;
+}
+.md > :last-child {
+  margin-bottom: 0;
+}
+.md :is(p, ul, ol, blockquote, .code-wrap, .md-table) {
+  margin: 0 0 0.8em;
+}
+.md :is(h1, h2, h3, h4) {
+  margin: 1.3em 0 0.4em;
+  font: 600 1.08em/1.5 var(--display);
+}
+.md h1 {
+  font-size: 1.24em;
+}
+.md h2 {
+  font-size: 1.15em;
+}
+.md :is(ul, ol) {
+  padding-left: 1.4em;
+  list-style: disc;
+}
+.md ol {
+  list-style: decimal;
+}
+.md li + li {
+  margin-top: 0.3em;
+}
+.md li::marker {
+  color: var(--accent);
+}
+.md blockquote {
+  padding: 0.6em 1em;
+  border-radius: var(--r2);
+  background: var(--well);
+  color: var(--ink-2);
+}
+.md hr {
+  margin: 1.4em 0;
+  border: 0;
+  border-top: 1px solid var(--line-2);
+}
+.md code {
+  padding: 0.12em 0.4em;
+  border-radius: 6px;
+  background: var(--well);
+}
+html[data-mode="task"] .md :not(pre) > code {
+  padding: 0 0.4em;
+  border: 1px solid var(--line-2);
+  border-radius: 0;
+  background: none;
+}
+.code-wrap {
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r2);
+  background: var(--well);
+}
+.code-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 6px 4px 14px;
+  color: var(--ink-3);
+  font: 12px var(--mono);
+}
+.code-head button {
+  padding: 4px 10px;
+  color: var(--accent);
+  font: 500 12px var(--font);
+}
+.code-wrap pre {
+  margin: 0;
+  padding: 4px 14px 14px;
+  overflow-x: auto;
+}
+.md .code-wrap code {
+  padding: 0;
+  background: none;
+}
+.md-table {
+  overflow-x: auto;
+}
+.md table {
+  border-collapse: collapse;
+  font-size: 0.94em;
+}
+.md :is(th, td) {
+  padding: 7px 14px 7px 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+.md th {
+  border-bottom-color: var(--line-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.md a.task-ref,
+.md .taskref {
+  cursor: pointer;
+}
+
+@media (max-width: 760px) {
+  html[data-mode="talk"] .thread {
+    padding: 14px 18px 24px;
+  }
+  html[data-mode="talk"] .me {
+    max-width: 86%;
+  }
+  .dock {
+    padding: 0 12px calc(12px + var(--safe-b));
+  }
+  html[data-mode="task"] .dock {
+    padding-bottom: var(--safe-b);
+    background: var(--raised);
+  }
+  /* 16px keeps iOS from zooming the page when the field takes focus. */
+  html[data-mode="task"] .composer textarea {
+    font-size: 16px;
+  }
+}
+
+.ptr {
+  cursor: pointer;
+}
+.tok-cm {
+  color: var(--ink-3);
+}
+.tok-kw {
+  color: var(--accent);
+}
+.tok-str {
+  color: var(--ok);
+}
+.tok-num {
+  color: var(--warn);
+}
+.math {
+  font-family: "STIX Two Math", "Cambria Math", "Times New Roman", serif;
+  white-space: nowrap;
+}
+.math-frac {
+  display: inline-flex;
+  flex-direction: column;
+  text-align: center;
+  vertical-align: middle;
+  line-height: 1.25;
+}
+.math-num {
+  border-bottom: 1px solid currentColor;
+}
+.math-sqrt {
+  border-top: 1px solid currentColor;
+}

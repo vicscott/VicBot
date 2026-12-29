@@ -1,15 +1,37 @@
 import { articleConversationLanguage, articleMemoryKey, renderArticleBrief } from "../article-brief";
-import { articleMemoryCandidate, saveArticleMemoryState, verifyArticleMemory } from "../article-memory";
-import { prepareArticleReading } from "../article-intake";
-import { failArticleUnderstanding, persistArticleUnderstanding } from "../article-understanding";
+import { saveArticleMemoryState } from "../article-memory";
+import { isWechatArticleUrl } from "../wechat-article";
+import { readingConnections } from "../reading-connections";
+import { articleImageStore, articleReadingContext, prepareArticleReading } from "../article-intake";
+import { failArticleUnderstanding, persistArticleUnderstanding, recordFromSource } from "../article-understanding";
+import { contentFocusPrompt, contentFollowUp, contentPlanFor, contentPrimaryOf, contentTagsOf, type ContentPlan } from "../content-plan";
 import { updateArticleSource } from "../library";
 import { db } from "../store";
 import { type ArticleMemoryStatus, type Task } from "../types";
 import { ARTICLE_EVIDENCE_CHARS } from "../article-store";
-import { articleReadingGoal, articleReadingMeta, articleReadingRequest, explicitlyRememberArticle } from "../article-reading";
+import { articleReadingGoal, articleReadingMeta, articleReadingRequest } from "../article-reading";
+import { readingKindOfTask, readingSourceKindOf, readingSourceLabel } from "../reading-source";
+import { clearReadingReaders } from "../reading-seam";
+import { articleDeliveryFailure, deliverArticleMemory, deliveryLevelDetail, markReadingDeliveryLevel, preserveReadingGrade, refreshDurableArticleBrief, runOptionalArticleStep, safeArticleDeliveryDiagnostic, sameArticleRequest, savedBriefResult, validateDurableArticleBrief } from "../article-delivery";
 import type { Capability, CapabilityCheck, CapabilityHost, CapabilitySay, CapabilityStep } from "./types";
 
 const FINAL_STATUSES = new Set(["done", "blocked", "failed", "cancelled"]);
+
+/** The semantic plan a reading stored; the lexical pass only serves a legacy task with no label. */
+function planFor(task: Task, source: NonNullable<ReturnType<typeof sourceFor>>): ContentPlan {
+  const record = recordFromSource(source);
+  const primary = contentPrimaryOf(task.meta.contentPrimary);
+  if (!primary) return contentPlanFor("general", [], false);
+  let tags: import("../content-plan").ContentPrimary[] = [];
+  try {
+    const raw = JSON.parse(task.meta.contentTags ?? "[]") as unknown;
+    tags = contentTagsOf(raw, primary);
+  } catch {}
+  const practical = primary === "resources" || primary === "tutorial" || primary === "notice"
+    || primary === "lifestyle" || primary === "travel" || primary === "opinion";
+  const academic = primary === "paper" || primary === "review" || tags.includes("paper") || tags.includes("review");
+  return contentPlanFor(primary, tags, task.meta.readingSearch === "1" || (!practical && academic));
+}
 
 function sourceFor(task: Task) {
   const id = task.meta.articleSourceId ?? task.meta.articleUnderstanding;
@@ -31,15 +53,25 @@ function steps(task: Task, checks: { id: string; ok: boolean; detail: string; at
   const understood = !!source?.articleUnderstanding && ["complete", "partial"].includes(source.articleUnderstanding.status);
   const notRequested = task.meta.articleDelivery !== "read-and-remember";
   const memory = check("article-memory");
-  const delivered = check("article-delivery")?.ok === true || (task.status === "done" && task.meta.articleDelivery === "save");
+  const deliverable = task.meta.readingDeliveryLevel !== "unavailable";
+  const delivered = deliverable && (check("article-delivery")?.ok === true || (task.status === "done" && task.meta.articleDelivery === "save"));
   const currentMemory = memoryStatus(task);
   const remembered = (notRequested && task.status === "done") ||
     (task.status === "done" && (currentMemory.status === "review" || currentMemory.status === "saved" || currentMemory.status === "verified" && memory?.ok === true));
   const failureReason = task.statusReason ?? checks.find((entry) => !entry.ok)?.detail ?? null;
+  const sourceKind = readingKindOfTask(task);
+  const readTitle = sourceKind === "xiaohongshu" ? (zh ? "读取笔记正文" : "Read the note")
+    : sourceKind === "x" ? (zh ? "读取帖子正文" : "Read the post")
+      : sourceKind === "pdf" ? (zh ? "读取 PDF" : "Read the PDF")
+        : sourceKind === "web" ? (zh ? "读取网页正文" : "Read the page")
+          : (zh ? "读取正文" : "Read the source");
+  const verifyTitle = sourceKind && sourceKind !== "wechat-article" && sourceKind !== "pdf"
+    ? (zh ? "核对来源与证据" : "Check the source and evidence")
+    : (zh ? "核对论文与数据" : "Check the paper and data");
   const stages: CapabilityStep[] = [
-    { key: "read", title: zh ? "读取正文" : "Read the source", done: prepared, reason: prepared ? null : failureReason },
+    { key: "read", title: readTitle, done: prepared, reason: prepared ? null : failureReason },
     {
-      key: "verify", title: zh ? "核对论文与数据" : "Check the paper and data", done: understood,
+      key: "verify", title: verifyTitle, done: understood,
       reason: understood ? null : check("article-evidence")?.ok === false ? check("article-evidence")!.detail : failureReason,
     },
     {
@@ -73,8 +105,11 @@ export const articleReadingCapability: Capability = {
   reset(_target, request) {
     return {
       articlePrepared: "0",
+      articleConnections: "",
       articleSourceId: "",
       articleUnderstanding: "",
+      readingDeliveryLevel: "",
+      readingImageNote: "",
       capabilityRequestId: request.meta.articleRequestId ?? "",
       capabilityPrepared: "0",
     };
@@ -82,6 +117,7 @@ export const articleReadingCapability: Capability = {
   recognize(text, language) {
     const request = articleReadingRequest(text, language === "zh" || language === "en" ? language : null);
     if (!request) return null;
+    const staged = isWechatArticleUrl(request.url) && request.delivery !== "save";
     return {
       id: "article-reading",
       version: "1",
@@ -92,13 +128,31 @@ export const articleReadingCapability: Capability = {
         effort: "standard" as const,
         web: true,
         shape: "single" as const,
-        meta: { ...articleReadingMeta(request), capability: "article-reading", capabilityLanguage: request.language },
+        meta: { ...articleReadingMeta(request), capability: "article-reading", capabilityLanguage: request.language,
+          readingSourceKind: readingSourceKindOf(request.url) ?? "", readingSourceUrl: request.url,
+          readingPhase: staged ? "preview" : "", readingSummary: "", readingAbstract: "", readingAbstractRequest: "", readingAbstractRow: "",
+          readingAbstractTitle: "", readingAbstractUrl: "", readingAbstractProvider: "", readingDoi: "",
+          ...(staged ? { capabilityInitialDeliverable: "公众号速览", capabilityDoneWhen: "先给出速览，按选择记忆或深入解读", capabilityScope: "先读公众号正文，选择深入解读后再查原文" } : {}),
+        },
       },
       permissions: this.permissions,
     };
   },
-  async prepare(task) {
-    const prepared = await prepareArticleReading(task);
+  restoreContext(task) {
+    const source = sourceFor(task);
+    if (!source) throw new Error("The prepared article is no longer available.");
+    const plan = planFor(task, source);
+    const focus = task.meta.readingPhase === "question"
+      ? "Answer the latest follow-up directly in the summary using only the saved evidence. Explicitly identify missing details. Do not reconstruct a list from its title. / 在摘要中直接回答用户最新追问，缺失的信息明确说明，禁止凭标题补全清单。" +
+        (task.meta.readingSourceKind === "xiaohongshu" ? " 来源为小红书笔记，不能称为公众号或论文。只使用已提供的摘录，不要搜索本地文件。" : "")
+      : ["deep", "analysis"].includes(task.meta.readingPhase ?? "") && plan.primary !== "paper" && plan.primary !== "review"
+      ? contentFocusPrompt(contentFollowUp(plan.primary, source.articleEvidence?.map((item) => item.text).join("\n").slice(0, 24_000) ?? ""), plan.primary, articleConversationLanguage(task))
+      : "";
+    const context = articleReadingContext(source, articleConversationLanguage(task), task.meta.articleDelivery ?? "read-and-remember", plan, focus, task.meta.readingImageNote ?? "");
+    return { ...context, chars: ARTICLE_EVIDENCE_CHARS, text: context.text.slice(0, ARTICLE_EVIDENCE_CHARS) };
+  },
+  async prepare(task, vision) {
+    const prepared = await prepareArticleReading(task, { vision, onImage: articleImageStore(task.id) });
     const context = prepared.context;
     return {
       task: prepared.task,
@@ -111,6 +165,10 @@ export const articleReadingCapability: Capability = {
     };
   },
   fail(task, reason) {
+    const latest = db().task(task.id) ?? task;
+    const safe = reason.replace(/xsec_token\s*=\s*[^\s&]+/giu, "xsec_token=[redacted]").slice(0, 300);
+    db().patchTask(task.id, { meta: { ...latest.meta, readingStage: "failed", readingError: safe, readingFinishedAt: String(Date.now()), readingUpdatedAt: String(Date.now()) } });
+    clearReadingReaders(task.id);
     const id = task.meta.articleUnderstanding ?? task.meta.articleSourceId;
     if (id && task.meta.articleUnderstanding) failArticleUnderstanding(id, task.id);
     if (!id) return;
@@ -130,54 +188,94 @@ export const articleReadingCapability: Capability = {
     });
   },
   deliver(task, result, host) {
-    const source = sourceFor(task);
-    if (!source) throw new Error("the article task has no saved source");
     const language = articleConversationLanguage(task);
-    const persisted = persistArticleUnderstanding(source.id, result, language);
-    const delivery = task.meta.articleDelivery === "save" ? "save" : task.meta.articleDelivery === "summarize" ? "summarize" : "read-and-remember";
-    const checks: CapabilityCheck[] = [];
-    let memory: ArticleMemoryStatus = { status: "not_requested", key: null, updatedAt: Date.now(), verifiedAt: null, queries: [], error: null };
-    if (delivery === "read-and-remember" && explicitlyRememberArticle(task.meta.articleRequest ?? "")) {
-      const current = db().savedSource(source.id)!;
-      const candidate = articleMemoryCandidate(current, persisted.understanding.language);
-      try {
-        const committed = host.commitMemory(task.id, [candidate], { origin: "plugin", sourceRef: `library:${source.id}`, requireDone: false });
-        if (!committed.length) throw new Error("the host did not commit the article memory candidate");
-        memory = verifyArticleMemory(source.id, persisted.understanding.language, candidate.key);
-      } catch (error) {
-        memory = saveArticleMemoryState(current, { status: "failed", key: candidate.key, updatedAt: Date.now(), verifiedAt: null, queries: [], error: (error as Error).message });
+    try {
+      if (!sameArticleRequest(task)) throw new Error("the article request was replaced before delivery");
+      const source = sourceFor(task);
+      if (!source) throw new Error("the article task has no saved source");
+      const plan = planFor(task, source);
+      // A deep pass over a tutorial, notice or other practical content keeps the structured brief;
+      // the paper-shaped guided report is reserved for paper and review readings.
+      const guided = task.meta.readingPhase === "analysis" && (plan.primary === "paper" || plan.primary === "review");
+      const persisted = persistArticleUnderstanding(source.id, result, language, guided);
+      // The library stores the older understanding shape; keep the validated grade labels beside it.
+      preserveReadingGrade(source.id, persisted.understanding, language);
+      // The model may revise the lexical first pass. The task, the next card and memory follow the
+      // reading's own classification, never a stale plan.
+      const revised = persisted.understanding.contentPrimary;
+      if (revised && sameArticleRequest(task)) {
+        const latest = db().task(task.id);
+        if (latest) db().patchTask(task.id, { meta: { ...latest.meta, contentPrimary: revised, contentTags: JSON.stringify(persisted.understanding.contentTags ?? []),
+          ...(!["paper", "review"].includes(revised) ? { contentFollowUp: contentFollowUp(revised, persisted.understanding.summary ?? "") } : {}) } });
       }
-      checks.push({
-        id: "article-memory", ok: memory.status === "verified",
-        kind: "article-brief", blocking: false,
-        detail: memory.status === "verified" ? `the authoritative brief was recalled by ${memory.queries.length} check queries: ${memory.queries.join(" · ")}` : `article memory was not verified: ${memory.error ?? "unknown memory error"}`,
+
+      // The brief is the deliverable. It must describe this request's saved evidence before any
+      // optional recall, indexing or memory work is allowed to run.
+      let durable = validateDurableArticleBrief(task, source.id);
+      if (!durable.ok && (durable.code === "missing-brief" || durable.code === "brief-mismatch")) {
+        durable = refreshDurableArticleBrief(task, source.id, language);
+      }
+      if (!durable.ok) throw new Error(durable.detail);
+      markReadingDeliveryLevel(task.id, durable.value.level, task.meta.articleRequestId);
+
+      const checks: CapabilityCheck[] = [];
+      // Recall is an inventory of related local material. It cannot alter the independent reading,
+      // block delivery, or leak notes into the chat.
+      const related = runOptionalArticleStep(() => {
+        const latest = db().task(task.id);
+        if (!latest || !sameArticleRequest(task)) return "";
+        const current = db().savedSource(source.id);
+        if (!current?.articleUnderstanding) throw new Error("the saved reading is unavailable");
+        const articleConnections = readingConnections(latest, current);
+        if ((latest.meta.articleRequestId ?? "") === (task.meta.articleRequestId ?? "")) {
+          db().patchTask(task.id, { meta: { ...latest.meta, articleConnections } });
+        }
+        return articleConnections;
       });
-    } else if (delivery === "read-and-remember") {
-      const current = db().savedSource(source.id)!;
-      const candidate = articleMemoryCandidate(current, persisted.understanding.language);
-      const [decision] = host.proposeMemory(task.id, [candidate], `library:${source.id}`);
-      saveArticleMemoryState(current, { ...memory, status: decision === "accept" ? "saved" : decision === "reject" ? "not_requested" : "review", key: decision === "reject" ? null : candidate.key });
-      checks.push({ id: "article-memory", ok: true, kind: "article-brief", detail: language === "zh" ? "已处理长期记忆建议。" : "Processed the suggested memory." });
-    } else {
-      saveArticleMemoryState(db().savedSource(source.id)!, memory, persisted.understanding.language);
-      checks.push({ id: "article-memory", ok: true, kind: "article-brief", detail: language === "zh" ? "本次未要求长期记忆；结构化速览已保存到知识库。" : "Long-term memory was not requested; the structured brief is saved in the Library." });
+      if (!related.ok) {
+        try {
+          db().event(task.id, null, { kind: "notice", text: language === "zh"
+            ? `暂时无法查找相关资料，已保留本次速览。${safeArticleDeliveryDiagnostic(new Error(related.detail))}`
+            : `Related sources could not be checked; the brief is unaffected. ${safeArticleDeliveryDiagnostic(new Error(related.detail))}` });
+        } catch {}
+        checks.push({
+          id: "article-connections", ok: false, kind: "article-brief", blocking: false,
+          detail: language === "zh" ? `相关来源查询未完成：${related.detail}` : `related-source lookup did not complete: ${related.detail}`,
+        });
+      }
+
+      // Memory is optional and is never allowed to turn a supported reading into an undelivered one.
+      const memory = deliverArticleMemory(task, host, durable.value.source, durable.value.level, language);
+      checks.push(...memory.checks);
+      // Memory updates go through the same library normalizer; restore the validated grade without
+      // adding any source text or auxiliary data to the reading.
+      preserveReadingGrade(source.id, durable.value.understanding, language);
+
+      // Memory state changes the brief's final line. Re-read the exact durable text; if that derived
+      // update failed, the already validated pre-memory brief remains a truthful deliverable.
+      let brief = durable.value;
+      const after = validateDurableArticleBrief(task, source.id);
+      if (after.ok) brief = after.value;
+      else {
+        const repaired = refreshDurableArticleBrief(task, source.id, language);
+        if (repaired.ok) brief = repaired.value;
+        else if (!memory.degraded || !db().savedSource(source.id)?.articleUnderstanding) throw new Error(after.detail);
+      }
+      markReadingDeliveryLevel(task.id, brief.level, task.meta.articleRequestId);
+
+      const delivery = task.meta.articleDelivery === "save" ? "save" : task.meta.articleDelivery === "summarize" ? "summarize" : "read-and-remember";
+      const final = delivery === "save" ? savedBriefResult(brief.source, language) : brief.brief;
+      checks.push({
+        id: "article-delivery", ok: true, kind: "article-brief",
+        detail: delivery === "save"
+          ? language === "zh" ? `结构化速览已保存到知识库（${brief.brief.length} 字符），可直接浏览。` : `The structured brief is saved in the Library (${brief.brief.length} characters) and ready to browse.`
+          : deliveryLevelDetail(brief.level, language, brief.brief.length),
+      });
+      return { result: final, checks };
+    } catch (error) {
+      markReadingDeliveryLevel(task.id, "unavailable", task.meta.articleRequestId);
+      throw new Error(articleDeliveryFailure(language, error));
     }
-    const saved = db().savedSource(source.id);
-    const delivered = saved?.articleUnderstanding?.briefText;
-    if (!delivered) {
-      checks.push({ id: "article-delivery", ok: false, kind: "article-brief", detail: "the structured article brief was not available for delivery" });
-      return { result, checks };
-    }
-    checks.push({
-      id: "article-delivery", ok: true, kind: "article-brief",
-      detail: delivery === "save"
-        ? language === "zh" ? `结构化速览已保存到知识库（${delivered.length} 字符），可直接浏览。` : `The structured brief is saved in the Library (${delivered.length} characters) and ready to browse.`
-        : language === "zh" ? `聊天回复与知识库使用同一份 ${delivered.length} 字符速览。` : `The chat reply and Library entry use the same ${delivered.length}-character brief.`,
-    });
-    const final = delivery === "save"
-      ? language === "zh" ? `已收藏并结构化保存「${saved!.articlePaper?.title ?? saved!.title ?? saved!.url}」。可在知识库中浏览；本次未要求长期记忆。` : `Saved “${saved!.articlePaper?.title ?? saved!.title ?? saved!.url}” with its structured reading. Browse it in the Library; long-term memory was not requested.`
-      : delivered;
-    return { result: final, checks };
   },
   steps,
   view(task) {
@@ -195,9 +293,15 @@ export const articleReadingCapability: Capability = {
   },
   start(task, harness) {
     const zh = articleConversationLanguage(task) === "zh";
+    if (task.meta.readingPhase === "preview") return `已收藏，正在整理${task.meta.readingSourceKind === "xiaohongshu" ? "小红书" : "公众号"}速览。#${task.id}`;
     const delivery = task.meta.articleDelivery === "save"
       ? zh ? "完成后保存到知识库" : "I’ll save it to the Library when finished"
       : zh ? "完成后会在聊天中发送速览" : "I’ll send the brief in chat when it’s ready";
+    const kind = readingKindOfTask(task);
+    if (kind && kind !== "wechat-article") {
+      const label = readingSourceLabel(kind, zh ? "zh" : "en");
+      return zh ? `已开始读取${label} #${task.id} · ${harness}。${delivery}。` : `Started reading the ${label} #${task.id} · ${harness}. ${delivery}.`;
+    }
     return zh ? `已开始阅读任务 #${task.id} · ${harness}。${delivery}。` : `Started reading task #${task.id} · ${harness}. ${delivery}.`;
   },
   status(task) {
@@ -222,7 +326,10 @@ export const articleReadingCapability: Capability = {
     const source = sourceFor(task);
     if (task.status === "done") {
       if (task.meta.articleDelivery === "save") return task.result || (language === "zh" ? "已收藏并结构化保存。" : "Saved with its structured reading.");
-      return source?.articleUnderstanding?.briefText ?? (source ? renderArticleBrief(source, language) : task.result) ?? "";
+      // The report is another publication path: never show an older request's reading here.
+      const durable = validateDurableArticleBrief(task);
+      if (durable.ok) return durable.value.brief;
+      return task.result ?? "";
     }
     const why = task.statusReason || (language === "zh" ? "阅读任务未完成；原始日志保留了具体原因。" : "The reading task did not finish; see the raw log for the reason.");
     return `${task.status === "blocked" ? (language === "zh" ? "已暂停" : "Blocked") : (language === "zh" ? "未完成" : "Not finished")}: #${task.id} ${task.title}\n${why}`;

@@ -42,6 +42,7 @@ export function planWikiMigration(): MigrationPlan {
   const pages = listPages();
   const items: MigrationItem[] = [];
   for (const note of notes) {
+    if (!note.recall) continue;
     const key = `note:${note.key}:${note.source || "none"}`;
     const slugTitle = note.subject || note.title || note.key;
     const kind: WikiKind = note.area === "life" ? "me" : "topics";

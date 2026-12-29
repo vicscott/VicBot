@@ -73,6 +73,20 @@ test("a callback state that was never issued is refused", async () => {
   await expect(handleXCallback("code", "forged-state")).rejects.toThrow(/expired/);
 });
 
+test("post images follow attachment order and exclude unrelated media", async () => {
+  const { xReadPost } = await import("../src/x");
+  const calls = stub({ "/tweets/1234567890123456789": () => Response.json({
+    data: { id:"1234567890123456789", author_id:"u-9", text:"", attachments:{media_keys:["2","1"]} },
+    includes: {users:[{id:"u-9",username:"vicbot"}], media:["1","2","3"].map(media_key => ({media_key,type:"photo",url:"https://pbs.twimg.com/media/" + media_key + ".jpg"}))}
+  }) });
+  await saveXClient({ clientId: "client-1234567" });
+  const offer = await startXScan();
+  await handleXCallback("code-1", new URL(offer.url).searchParams.get("state")!);
+  const post = await xReadPost("1234567890123456789");
+  expect(post.images).toEqual(["https://pbs.twimg.com/media/2.jpg", "https://pbs.twimg.com/media/1.jpg"]);
+  expect(calls.at(-1)?.url).toContain("attachments.media_keys");
+});
+
 test("posting and reading use the authorized account", async () => {
   const calls = stub();
   await saveXClient({ clientId: "client-1234567" });

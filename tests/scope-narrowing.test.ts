@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Store, useStore } from "../src/store";
 import { grantDigest, grantForTask, narrowGrant, permissionDigest } from "../src/context/scope";
 import { seedTemplates } from "../src/templates";
-import { strictResume } from "../src/engine/session";
+import { strictResume, sessionGrantKey } from "../src/engine/session";
 import { db } from "../src/store";
 import type { Installed } from "../src/harness/registry";
 import type { Task } from "../src/types";
@@ -126,7 +126,7 @@ test("the model the adapter reported is what makes the next session start fresh"
     lostReason: null,
     createdAt: Date.now(),
     usedAt: Date.now(),
-    grantKey: grantDigest(grantForTask(t), { harness: "pi", model: "claude-sonnet" }),
+    grantKey: sessionGrantKey(t,grantForTask(t), { harness: "pi", model: "claude-sonnet" }),
     permissionKey: permissionDigest(grantForTask(t)),
   });
   const same = strictResume(t, { manifest: { id: "pi", capabilities: { resume: "cursor" } } } as unknown as Installed, true);

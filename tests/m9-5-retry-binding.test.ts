@@ -82,7 +82,7 @@ function stage(id: string, label: "A" | "B"): string {
 }
 
 /** The review card as the engine draws it: its data carries the candidate it is about. */
-function reviewCard(id: string): string {
+function reviewCard(id: string, ordinary = false): string {
   db().transition(id, ["queued"], "blocked", {}, "review unavailable");
   const card = openCard({
     taskId: id,
@@ -91,7 +91,7 @@ function reviewCard(id: string): string {
     body: "Retry review of candidate A",
     options: [{ id: "retry", label: "Try again" }],
     allowText: false,
-    data: { retryPlanReview: "1", ...(candidateToken(candidateOf(db().task(id)!.meta)) ? { retryCandidate: candidateToken(candidateOf(db().task(id)!.meta))! } : {}) },
+    data: { ...(ordinary ? {retryCheckpoint:'verify'} : {retryPlanReview:'1'}), ...(candidateToken(candidateOf(db().task(id)!.meta)) ? { retryCandidate: candidateToken(candidateOf(db().task(id)!.meta))! } : {}) },
   });
   return card.id;
 }
@@ -101,6 +101,18 @@ const drain = async (id: string): Promise<void> => {
   await wake(id, batch);
   db().finishInbox(batch.map((event) => event.id));
 };
+
+test('ordinary review retry keeps the person and candidate binding even when a plan review was not requested', async () => {
+  const {id} = task('ordinary');
+  const attemptId = stage(id,'A');
+  const cardId = reviewCard(id,true);
+  answerCard(cardId,'retry',null,me);
+  const event = db().inbox(id).find(e=>e.kind==='verify')!;
+  expect(event.payload.initiator).toBe('person');
+  expect(parseCandidateToken(event.payload.candidate)?.attemptId).toBe(attemptId);
+  await drain(id);
+  expect(db().task(id)?.result).toBe('Candidate A for the local review');
+});
 
 test("a decision about candidate A, processed while A is still the candidate, publishes A", async () => {
   const { id } = task("same");

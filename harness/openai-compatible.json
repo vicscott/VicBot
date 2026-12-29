@@ -1,0 +1,44 @@
+{
+  "id": "openai-compatible",
+  "name": "OpenAI-compatible (New API)",
+  "protocol": "1.0",
+  "entry": {
+    "kind": "in-process",
+    "module": "openai-compatible",
+    "cmd": [
+      "openai-compatible"
+    ]
+  },
+  "probe": [],
+  "capabilities": {
+    "approvals": false,
+    "steering": false,
+    "resume": "none",
+    "effort": [
+      "low",
+      "medium",
+      "high"
+    ],
+    "sandbox": [],
+    "images": false,
+    "system": "append",
+    "web": true,
+    "usage": "per-request"
+  },
+  "routes": [
+    "explore",
+    "build",
+    "operate"
+  ],
+  "serves": [
+    {}
+  ],
+  "roles": [
+    "worker",
+    "verify",
+    "chair",
+    "tune"
+  ],
+  "rank": 20,
+  "cost": "api"
+}

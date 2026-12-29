@@ -1,5 +1,5 @@
 import { beforeEach, expect, test } from "bun:test";
-import { articleRecoveryQueries, needsArticleRecovery, recoverArticlePaper } from "../src/article-recovery";
+import { articleRecoveryQueries, needsArticleRecovery, recoverArticlePaper, wechatCitation } from "../src/article-recovery";
 import { emptyArticleRecord } from "../src/article-store";
 import { clearLookupCache } from "../src/lookup";
 import type { ArticleRecord } from "../src/types";
@@ -20,6 +20,24 @@ function record(title: string, text = ""): ArticleRecord {
   return value;
 }
 
+test("a WeChat lead plus an exact Crossref record identifies the paper without publisher HTML", async () => {
+  const title = "Ultra-rare coding variants implicate 41 genes in educational attainment";
+  const article = record("Cell丨遗传研究", `近日，Singh 团队在 Cell 期刊发表题为 ${title} （ 中文译名 ） 的文章。`);
+  const fallback = await wechatCitation(article);
+  expect(fallback).toMatchObject({ title, venue: "Cell", year: null, authors: [] });
+  article.paper = { ...fallback!, doi: "10.1234/test" };
+  article.paper.title = null;
+  const lookup = (name: string, doi = "10.1234/test") => ({ lookupHost, request: async () => Response.json({ message: {
+    DOI: doi, title: [name], author: [{ given: "Sophia", family: "Gunn" }, { given: "Tarjinder", family: "Singh" }],
+    "published-print": { "date-parts": [[2026, 12]] }, "container-title": ["Cell"], volume: "189", issue: "25", page: "8168-8183.e9",
+  } }) });
+  expect(await wechatCitation(article, lookup(title))).toMatchObject({ title, year: 2026, authors: ["Sophia Gunn", "Tarjinder Singh"], firstAuthor: "Sophia Gunn", correspondingAuthors: [], volume: "189" });
+  expect((await wechatCitation(article, lookup("A different paper")))?.authors).toEqual([]);
+  expect((await wechatCitation(article, lookup(title, "10.1234/other")))?.authors).toEqual([]);
+  article.evidence[0]!.text = "文章介绍多个研究。参考文献 " + title;
+  expect(await wechatCitation(article, lookup(title))).toBeNull();
+});
+
 function work(title: string, doi = "10.1234/test", authors = ["Ada Lovelace"]) {
   return {
     results: [{
@@ -34,6 +52,19 @@ function work(title: string, doi = "10.1234/test", authors = ["Ada Lovelace"]) {
     }],
   };
 }
+
+test("an authorized public title lookup avoids sending the forwarded text or references", async () => {
+  const value = record("公众号改写的标题");
+  const title = "Precision functional imaging in infants using multi-echo fMRI at 7T";
+  value.evidence = [{ id: "e1", section: "body", text: `团队发表了题为“${title}”的研究。私密备注。参考文献 10.1234/other`, sourceUrl: "https://mp.weixin.qq.com/s/reading" }];
+  const calls: string[] = [];
+  const recovery = await recoverArticlePaper(value, {
+    lookupHost, now: () => now, request: async url => { calls.push(url); return Response.json(work(title)); },
+  }, true, true);
+  expect(recovery.queries).toEqual([`title:${title}`]);
+  expect(calls).toHaveLength(1);
+  expect(recovery.selected?.doi).toBe("10.1234/test");
+});
 
 test("a strong title match resolves automatically and uses bounded catalog queries", async () => {
   const value = record("A strong title match for article recovery");

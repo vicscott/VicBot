@@ -1,0 +1,172 @@
+/*
+ * The parts list of a drawing: one ruled line per part, numbers set to the right. Rows are boxes of
+ * their own, because table cells painted side by side leave hairlines in a tinted row.
+ *
+ * No `:is()` here. The bundler also writes it as `:-webkit-any()`, which counts as a class, so the
+ * rule would beat the narrow layout below.
+ */
+.parts-list {
+  container-type: inline-size;
+}
+.parts-list table {
+  display: grid;
+  grid-template-columns: auto minmax(180px, 1fr) repeat(5, auto);
+  font-size: 13px;
+}
+.parts-list thead,
+.parts-list tbody,
+.parts-list tr {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+}
+.parts-list tr {
+  align-items: baseline;
+  padding: 0 15px;
+  border-bottom: 1px solid var(--line);
+}
+.parts-list th,
+.parts-list td {
+  min-width: 0;
+  padding: 9px;
+  text-align: left;
+  white-space: nowrap;
+}
+.parts-list thead {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  background: var(--well);
+}
+.parts-list thead tr {
+  border-color: var(--line-2);
+}
+.parts-list thead th {
+  padding-block: 7px;
+  color: var(--ink-2);
+  font: 500 12px/1.6 var(--mono);
+}
+.parts-list .num {
+  font-family: var(--mono);
+  text-align: right;
+}
+.parts-list .key code {
+  font-weight: 600;
+}
+.parts-list .name {
+  white-space: normal;
+}
+.parts-list .name button {
+  margin: -2px 0;
+  padding: 2px 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: left;
+}
+.parts-list .name p {
+  color: var(--ink-2);
+}
+.parts-list .name div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.parts-list .name code,
+.parts-list .after code {
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.parts-list .after code + code {
+  margin-left: 4px;
+}
+.parts-list .none {
+  color: var(--ink-3);
+}
+.parts-list tbody tr {
+  cursor: pointer;
+}
+.parts-list tbody tr:hover {
+  background: var(--well);
+}
+.parts-list tbody tr:has([aria-current]) {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--ink);
+}
+.parts-list tr:has([aria-current]) code {
+  border-color: var(--line-2);
+}
+
+/* Used against allowed, read off a rule with ten graduations. */
+.scales {
+  display: grid;
+  gap: 10px;
+  max-width: 620px;
+  padding: 22px 24px 32px;
+  font-size: 13px;
+}
+.scales > div {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+.scales dt {
+  color: var(--ink-2);
+}
+.scales dd {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 104px;
+  align-items: center;
+  gap: 14px;
+  font-family: var(--mono);
+}
+
+/* A narrow list has no room for heads, so each cell says what it is. */
+@container (max-width: 620px) {
+  .parts-list table {
+    display: block;
+  }
+  .parts-list thead {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+  .parts-list tbody {
+    display: block;
+  }
+  .parts-list tbody tr {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px 14px;
+    padding: 12px 16px 13px 44px;
+  }
+  .parts-list tbody th,
+  .parts-list tbody td {
+    padding: 0;
+  }
+  .parts-list tbody .key {
+    position: absolute;
+    left: 18px;
+    line-height: 21px;
+  }
+  .parts-list tbody .name {
+    flex: 1 0 0;
+    min-width: calc(100% - 100px);
+  }
+  .parts-list [data-label]:not(.none)::before {
+    content: attr(data-label);
+    margin-right: 6px;
+    color: var(--ink-3);
+  }
+  .parts-list [data-label]:has(.owner)::before,
+  .parts-list .none {
+    display: none;
+  }
+  .scales {
+    padding-inline: 18px 16px;
+  }
+}

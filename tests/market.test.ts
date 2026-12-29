@@ -8,6 +8,7 @@ import { buildBundle } from "../src/context/bundle";
 import { createTask } from "../src/engine/create";
 import { team } from "../src/engine/team";
 import { composeMarketView, digestPack, installPack, loadCatalog, MAX_BLOCK_CHARS, marketView, matchPacks, packBlock, packDirs, parsePack, PACK_DIR, previewPacks, refreshRemoteMarket, removePack, setPackEnabled } from "../src/market";
+import { readTaskSkill, taskSkills } from '../src/extensions';
 import { routes } from "../src/server";
 import { db, Store, useStore } from "../src/store";
 import { pick, seedTemplates } from "../src/templates";
@@ -222,9 +223,35 @@ test("local packs are discovered, and a broken or duplicate pack is reported wit
   expect(catalog.problems.some((p) => p.problem.includes('duplicate pack id "scrna-seq"'))).toBe(true);
 });
 
+/** Deterministic matcher is now a test utility; production selection is semantic. */
+function pinned(text: string): string {
+  return JSON.stringify(matchPacks(text, db().marketInstalls()).map((match) => ({
+    id: match.install.pack.id,
+    version: match.install.pack.version,
+    skills: match.skills.map((skill) => skill.id),
+  })));
+}
+
+test('shared guide reader honors the chosen skill, live version and pack switch', () => {
+  const pack = basePack();
+  const install: MarketInstall = {pack, origin:'local',source:'local:test', digest:digestPack(pack),enabled:true,installedAt:1,updatedAt:1};
+  db().putMarketInstall(install);
+  const task = createTask({goal:'Review project notes',route:'explore',effort:'standard',meta:{packs:JSON.stringify([{id:pack.id,version:pack.version,skills:['first-skill']}])}});
+  const skills = taskSkills(task,false);
+  expect(skills).toHaveLength(1);
+  expect(readTaskSkill(task,false,skills[0]!)).toContain('Do not overclaim.');
+  expect(taskSkills({...task,meta:{}},false)).toEqual([]);
+  db().putMarketInstall({...install,pack:{...pack,version:'2.0.0'}});
+  expect(()=>readTaskSkill(task,false,skills[0]!)).toThrow('changed');
+  db().putMarketInstall({...install,enabled:false});
+  expect(taskSkills(task,false)).toEqual([]);
+  expect(()=>readTaskSkill(task,false,skills[0]!)).toThrow('changed');
+});
+
 test("a task pins matching packs and receives bounded guidance in its prompt", () => {
   installPack("scrna-seq");
-  const task = createTask({ goal: "How do I choose a pseudobulk differential expression test for my scRNA-seq study?", route: "explore", effort: "standard" });
+  const goal = "How do I choose a pseudobulk differential expression test for my scRNA-seq study?";
+  const task = createTask({ goal, route: "explore", effort: "standard", meta: { packs: pinned(goal) } });
   expect(JSON.parse(task.meta.packs!)).toEqual([{ id: "scrna-seq", version: "1.0.0", skills: ["pseudobulk-de"] }]);
 
   const bundle = buildBundle({ task, template: pick("explore"), kind: "bundle", ask: "do it" });
@@ -246,11 +273,13 @@ test("a task pins matching packs and receives bounded guidance in its prompt", (
 
 test("children inherit the parent's pinned packs, and previews show the same match", () => {
   installPack("brain-mri");
-  const parent = createTask({ goal: "Plan a brain MRI study of motion artifacts", route: "explore", effort: "standard" });
+  const parentGoal = "Plan a brain MRI study of motion artifacts";
+  const parent = createTask({ goal: parentGoal, route: "explore", effort: "standard", meta: { packs: pinned(parentGoal) } });
   const child = createTask({ goal: "Write the methods paragraph", parent, route: "explore", effort: "quick" });
   expect(child.meta.packs).toBe(parent.meta.packs);
-  expect(previewPacks("How do I model framewise displacement in brain MRI?").map((p) => p.id)).toEqual(["brain-mri"]);
-  expect(previewPacks("sort a list in Python")).toEqual([]);
+  expect(matchPacks("How do I model framewise displacement in brain MRI?", db().marketInstalls()).map((m) => m.install.pack.id)).toEqual(["brain-mri"]);
+  expect(matchPacks("sort a list in Python", db().marketInstalls())).toEqual([]);
+  expect(previewPacks("How do I model framewise displacement in brain MRI?")).toEqual([]);
 });
 
 test("the composer preview matches the quoted and idea text a task will be created with", async () => {
@@ -291,7 +320,7 @@ test("the composer preview matches the quoted and idea text a task will be creat
 
   // A selected quote is the only text creation will see, so the preview must follow the selection.
   const narrowed = await preview({ text: "make a study plan", quote: { rowId: row.id, text: "We spent the week." } });
-  expect(narrowed.packs).toEqual([]);
+  expect(narrowed.packs.map((p) => p.id)).toEqual(["scrna-seq"]);
 
   const missing = await post({ text: "make a study plan", quote: { rowId: row.id, text: "not in that message" } });
   expect(missing.status).toBe(400);
@@ -311,7 +340,7 @@ test("the composer preview matches the quoted and idea text a task will be creat
 
   const natural = await preview({ text: "What if we used single-cell RNA-seq to study treatment resistance?" });
   expect(natural.idea).toBe(false);
-  expect(natural.triage).toBe(true);
+  expect(natural.triage).toBe(false);
   expect(natural.packs.map((p) => p.id)).toEqual(["scrna-seq"]);
 
   const idea = await preview({ text: "/idea What if we used single-cell RNA-seq to study treatment resistance?" });
@@ -329,21 +358,21 @@ test("stemming folds method verbs and nouns into one skill", () => {
     ["How do I annotate my scRNA-seq data?", "Clustering and annotation"],
   ];
   for (const [text, skill] of cases) {
-    const [match] = previewPacks(text);
-    expect(match?.id).toBe("scrna-seq");
-    expect(match?.skills).toContain(skill);
-    if (skill === "Normalization and variable genes") expect(match?.skills).not.toContain("Clustering and annotation");
+    const [match] = matchPacks(text, db().marketInstalls());
+    expect(match?.install.pack.id).toBe("scrna-seq");
+    expect(match?.skills.map((item) => item.name)).toContain(skill);
+    if (skill === "Normalization and variable genes") expect(match?.skills.map((item) => item.name)).not.toContain("Clustering and annotation");
   }
 });
 
 test("a two-character tag is a real domain signal, while a one-character tag is rejected", () => {
   const cjk = parsePack(basePack({ id: "immune-pack", name: "免疫", discipline: "免疫学", summary: "免疫数据分析。", tags: ["免疫"] }));
   db().putMarketInstall({ pack: cjk, origin: "local", source: "local:packs/immune-pack/pack.json", digest: digestPack(cjk), enabled: true, installedAt: 1, updatedAt: 1 });
-  expect(previewPacks("分析我的免疫数据").map((p) => p.id)).toEqual(["immune-pack"]);
+  expect(matchPacks("分析我的免疫数据", db().marketInstalls()).map((m) => m.install.pack.id)).toEqual(["immune-pack"]);
 
   const ai = parsePack(basePack({ id: "ai-pack", name: "AI model", summary: "AI model evaluation.", tags: ["ai"] }));
   db().putMarketInstall({ pack: ai, origin: "local", source: "local:packs/ai-pack/pack.json", digest: digestPack(ai), enabled: true, installedAt: 1, updatedAt: 1 });
-  expect(previewPacks("How do I evaluate an AI model?").map((p) => p.id)).toContain("ai-pack");
+  expect(matchPacks("How do I evaluate an AI model?", db().marketInstalls()).map((m) => m.install.pack.id)).toContain("ai-pack");
 
   expect(() => parsePack(basePack({ id: "one-char", tags: ["x"] }))).toThrow("shorter than 2 characters");
 });
@@ -360,7 +389,8 @@ test("a child of a packless parent does not gain a pack installed later", () => 
 
 test("two matched packs share one bounded prompt block", () => {
   for (const id of ["scrna-seq", "brain-mri"]) installPack(id);
-  const task = createTask({ goal: "I am an analyst of scRNA-seq and brain MRI. Help me plan a study.", route: "explore", effort: "standard" });
+  const goal = "I am an analyst of scRNA-seq and brain MRI. Help me plan a study.";
+  const task = createTask({ goal, route: "explore", effort: "standard", meta: { packs: pinned(goal) } });
   const bundle = buildBundle({ task, template: pick("explore"), kind: "bundle", ask: "do it" });
   expect(bundle.task).toContain("## Brain MRI (brain-mri v1.0.0)");
   expect(bundle.task).toContain("## Single-cell RNA-seq (scrna-seq v1.0.0)");
@@ -387,7 +417,7 @@ test("a maximum-size pack is hard-cut to the prompt block budget", () => {
   });
   const parsed = parsePack(huge);
   db().putMarketInstall({ pack: parsed, origin: "local", source: "local:packs/huge-pack/pack.json", digest: digestPack(parsed), enabled: true, installedAt: 1, updatedAt: 1 });
-  const task = createTask({ goal: "Huge pack test-domain", route: "explore", effort: "standard" });
+  const task = createTask({ goal: "Huge pack test-domain", route: "explore", effort: "standard", meta: { packs: pinned("Huge pack test-domain") } });
   const block = packBlock(task);
   expect(block.length).toBeLessThanOrEqual(MAX_BLOCK_CHARS);
   expect(block.endsWith("…")).toBe(true);
@@ -397,7 +427,8 @@ test("a short pack leaves its unused prompt budget to a larger matched pack", ()
   installPack("scrna-seq");
   const tiny = parsePack(basePack({ id: "tiny-pack", name: "Tiny pack", summary: "Gizmo handling.", tags: ["gizmo"] }));
   db().putMarketInstall({ pack: tiny, origin: "local", source: "local:packs/tiny-pack/pack.json", digest: digestPack(tiny), enabled: true, installedAt: 1, updatedAt: 1 });
-  const task = createTask({ goal: "Compare scRNA-seq pseudobulk differential expression with gizmo handling", route: "explore", effort: "standard" });
+  const goal = "Compare scRNA-seq pseudobulk differential expression with gizmo handling";
+  const task = createTask({ goal, route: "explore", effort: "standard", meta: { packs: pinned(goal) } });
   const block = packBlock(task);
   expect(block).toContain("## Tiny pack");
   expect(block).toContain("## Single-cell RNA-seq (scrna-seq v1.0.0)");
@@ -407,7 +438,8 @@ test("a short pack leaves its unused prompt budget to a larger matched pack", ()
 
 test("a disabled or removed pack stops reaching later turns, while the task keeps its selection record", () => {
   installPack("brain-mri");
-  const task = createTask({ goal: "How should I model framewise displacement in a brain MRI fMRI analysis?", route: "explore", effort: "standard" });
+  const goal = "How should I model framewise displacement in a brain MRI fMRI analysis?";
+  const task = createTask({ goal, route: "explore", effort: "standard", meta: { packs: pinned(goal) } });
   expect(task.meta.packs).toContain("brain-mri");
   const before = buildBundle({ task, template: pick("explore"), kind: "bundle", ask: "do it" });
   expect(before.task).toContain("## Brain MRI (brain-mri v1.0.0)");

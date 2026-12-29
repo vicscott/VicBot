@@ -1,6 +1,10 @@
-import { FINAL, type HandoffArtifact, type HandoffCheck, type HandoffDecision, type HandoffRemaining, type HandoffSheet, type Task } from "../types";
+import { FINAL, type HandoffArtifact, type HandoffCheck, type HandoffContextRef, type HandoffDecision, type HandoffRemaining, type HandoffSheet, type Task } from "../types";
+import { handoffArtifacts } from '../reviewer/handoff-record';
 import { db } from "../store";
 import { fileReceipt } from "./verify";
+import { resolveTalkFrame } from "../context/talk-frame";
+import { reportOutcomeLabel } from "./report-basis";
+import { workReportFor, workSummaryFor, workSummaryMarkdown, type WorkSummaryReport } from "./work-summary";
 
 const clip = (value: unknown, max = 240): string => {
   const text = typeof value === "string" ? value : JSON.stringify(value);
@@ -39,11 +43,12 @@ function nextStep(task: Task, remaining: HandoffRemaining[]): string {
   }
 }
 
-function markdown(sheet: Omit<HandoffSheet, "markdown">): string {
+function markdown(sheet: Omit<HandoffSheet, "markdown"> & { report: WorkSummaryReport }): string {
   const lines: string[] = [
     `# 交接单 · #${sheet.taskId} ${sheet.title}`,
     "",
     `- 状态：${sheet.status}${sheet.statusReason ? `（${sheet.statusReason}）` : ""}`,
+    `- 报告分类：${reportOutcomeLabel(sheet.report.outcome.outcome, true)}${sheet.report.outcome.reason ? `（${sheet.report.outcome.reason}）` : ""}`,
     `- 路由：${sheet.route ?? "未定"} · 强度：${sheet.effort} · 形态：${sheet.shape} · 权限：${sheet.trust}`,
     `- 工作目录：\`${sheet.cwd}\``,
     `- 更新时间：${time(sheet.updatedAt)}`,
@@ -66,12 +71,21 @@ function markdown(sheet: Omit<HandoffSheet, "markdown">): string {
   lines.push("", "## 未完成");
   if (!sheet.remaining.length) lines.push("- 没有未完成的计划分支。");
   for (const r of sheet.remaining) lines.push(`- ${r.key ? `${r.key} · ` : ""}#${r.id} ${r.title}（${r.status}）：${r.goal}`);
-  lines.push("", "## 下一步", sheet.next, "", "---", "由任务账本生成；没有调用模型。检查回执和文件哈希是记录，不是内容正确性的证明。");
+  lines.push("", "## 交接上下文");
+  if (!sheet.context) lines.push("- 本次任务不是由 Talk 会话转换来的，没有冻结的对话上下文。");
+  else {
+    lines.push(`- 来源会话：\`${sheet.context.sourceConversationId}\` · 冻结帧 ${sheet.context.frameId} · 目标修订 ${sheet.context.goalRevision}`);
+    lines.push(`- 状态：${sheet.context.valid ? "有效" : `不可用（${sheet.context.reason ?? "未记录原因"}）`} · ${sheet.context.items} 条消息 · ${sheet.context.sources} 个来源定位`);
+  }
+  lines.push("", "## 工作摘要", workSummaryMarkdown(sheet.summary, sheet.report), "", "## 下一步", sheet.next, "", "---", "由任务账本生成；没有调用模型。检查回执和文件哈希是记录，不是内容正确性的证明。");
   return lines.join("\n") + "\n";
 }
 
+/** A handoff page plus the validated report classification and provenance behind it. */
+export type HandoffSheetWithReport = HandoffSheet & { report: WorkSummaryReport };
+
 /** Build the one-page handoff from the durable task record. Never calls a model and never writes. */
-export function handoffSheet(taskId: string): HandoffSheet | null {
+export function handoffSheet(taskId: string): HandoffSheetWithReport | null {
   const store = db();
   const task = store.task(taskId);
   if (!task) return null;
@@ -82,7 +96,7 @@ export function handoffSheet(taskId: string): HandoffSheet | null {
     .map((child) => ({ id: child.id, key: child.planKey, title: child.title, goal: child.goal, status: child.status }));
 
   const ledger = store.ledgerRows(taskId, 300);
-  const wanted = new Set(["plan.amend", "plan.replan", "card.answer", "task.resume", "task.escalate", "run.reconcile", "proposal.create", "task.approve"]);
+  const wanted = new Set(["plan.amend", "plan.replan", "card.answer", "task.resume", "task.escalate", "run.reconcile", "proposal.create", "task.approve", "handoff.register", "acceptance.record"]);
   const decisions: HandoffDecision[] = ledger
     .filter((row) => wanted.has(row.action))
     .slice(-12)
@@ -103,7 +117,10 @@ export function handoffSheet(taskId: string): HandoffSheet | null {
   const checks = [...latest.values()].sort((a, b) => a.ts - b.ts).slice(-30);
 
   const paths = new Map<string, HandoffArtifact["source"]>();
-  for (const path of task.contract.artifacts) paths.set(path, "contract");
+  // A handed-off path is named as such even when the parent also declared it: the receipt came from
+  // the child, and the sheet is where a person checks who produced it.
+  for (const artifact of handoffArtifacts(store.db, taskId)) paths.set(artifact.path, "handoff");
+  for (const path of task.contract.artifacts) if (!paths.has(path)) paths.set(path, "contract");
   for (const check of store.checks(taskId)) {
     const path = check.receipt?.path;
     if (typeof path === "string" && path && !paths.has(path)) paths.set(path, "check");
@@ -138,5 +155,19 @@ export function handoffSheet(taskId: string): HandoffSheet | null {
     remaining,
     next: nextStep(task, remaining),
   };
-  return { ...base, markdown: markdown(base) };
+  const summary = workSummaryFor(task);
+  const report = workReportFor(task);
+  const frame = resolveTalkFrame(task.rootId || task.id);
+  const context: HandoffContextRef | null = frame.state === "not-applicable"
+    ? null
+    : {
+        frameId: frame.frame?.id ?? db().task(task.rootId || task.id)?.meta.talkFrameId ?? "unknown",
+        sourceConversationId: frame.frame?.sourceConversationId ?? db().task(task.rootId || task.id)?.meta.talkSourceConversationId ?? "unknown",
+        goalRevision: frame.frame?.goalRevision ?? db().task(task.rootId || task.id)?.meta.talkGoalRevision ?? "unknown",
+        valid: frame.state === "ok",
+        reason: frame.reason,
+        items: frame.frame?.items.length ?? 0,
+        sources: frame.frame?.sources.length ?? 0,
+      };
+  return { ...base, summary, context, report, markdown: markdown({ ...base, summary, context, report }) };
 }

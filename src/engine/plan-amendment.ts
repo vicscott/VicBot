@@ -398,7 +398,10 @@ function priorActionReceipts(parent: Task): string {
         .filter((value, index, all) => all.indexOf(value) === index)
         .slice(0, 8);
       const sourceCount = events.filter((row) => row.runId === run.id && row.event.kind === "source").length;
-      const final = run.final?.trim() ? receiptSummary(run.final, 400) : "";
+      // An interrupted run's text is not a result: it is dropped from the receipt while the completed
+      // tool actions and source counts above stay, because those are what the run actually did. This also
+      // covers rows written before the executor stopped storing the fragment.
+      const final = run.outcome === "stream-broken" ? "" : run.final?.trim() ? receiptSummary(run.final, 400) : "";
       if (!actions.length && !sourceCount && !final) continue;
       const bits = [
         actions.length ? `completed: ${actions.join("; ")}` : "",
@@ -625,7 +628,9 @@ export function schedulePlanAmendmentReplan(
       .map((item) => (item.noteId ? store.note(item.noteId)?.traceId ?? null : null))
       .filter((traceId): traceId is string => !!traceId)
       .at(-1) ?? null;
-    store.enqueue(now.id, "start", { chair: true, initiator: "person", evidence, amendmentIds: nowPending.map((item) => item.id) }, id, requestedBy);
+    // A management request. The Talk binding decides whether the Host or a branch Chair re-plans;
+    // an event carrying `chair: true` from an older release is read the same way by the loop.
+    store.enqueue(now.id, "start", { plan: true, initiator: "person", evidence, amendmentIds: nowPending.map((item) => item.id) }, id, requestedBy);
     cancelReservedAdmission(now.id);
     return {
       action: "scheduled" as const,

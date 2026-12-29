@@ -191,8 +191,8 @@ test("a temporary bot may not write the wiki, whatever it was asked to produce",
   const memory = submit(child.instanceId, { kind: "memory", ref: "conv:tparent01", body: "candidate: align the sample labels before rerunning" });
   expect(memory.accepted).toBe(true);
   const librarian = spawnEphemeral(parent(), spec({ role: "librarian", objective: "tidy the page" })).bot!;
-  expect(mayWriteWiki(librarian)).toBe(true);
-  // …and the librarian's child is still a child: it writes through the versioned service, not directly.
+  expect(mayWriteWiki(librarian)).toBe(false);
+  expect(librarian.grant.caps.write).toBe(false);
   expect(librarian.grant.role).toBe("librarian");
 });
 

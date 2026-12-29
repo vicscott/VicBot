@@ -623,7 +623,7 @@ test("voice notes without a configured endpoint and photos are refused clearly",
     message: { message_id: ++msgId, date: Date.now(), chat: { id: 42, type: "private" }, photo: [{}] },
   };
   await handleTelegramUpdate(cfg, state, photo, send);
-  expect(sent.at(-1)!.text).toContain("Photos are not supported");
+  expect(sent.at(-1)!.text).toContain("Photos are not readable");
   expect(db().tasks()).toEqual([]);
 });
 

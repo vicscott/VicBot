@@ -4,6 +4,8 @@ import { basename, dirname, join } from "node:path";
 import { bus } from "./bus";
 import { HOME, VERSION } from "./config";
 import { hostSay } from "./engine/host";
+import { chooseInstallerAsset } from "./release-asset";
+import { CHECKSUM_ASSET_NAME, MAX_CHECKSUM_MANIFEST_BYTES, normalizeSha256, parseChecksumManifest } from "./release-manifest";
 import { db } from "./store";
 import { checkForUpdate, requestRestart } from "./update";
 import type { UpdateStatus } from "./update";
@@ -31,9 +33,8 @@ import type { InstallKind, UpdateHostView, UpdateInstallState } from "./types";
 
 /** A download larger than this is not an installer for this program. */
 export const INSTALL_MAX_BYTES = 400 * 1024 * 1024;
-const SUMS_MAX_BYTES = 1024 * 1024;
+const SUMS_MAX_BYTES = MAX_CHECKSUM_MANIFEST_BYTES;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
-const SUMS_NAMES = /^sha256sums(\.txt)?$/i;
 
 let current: UpdateInstallState | null = null;
 let running: AbortController | null = null;
@@ -95,32 +96,7 @@ export function daemonAssetName(platform: string = process.platform, arch: strin
 }
 
 /** The installer for this platform, preferring the architecture-specific build. */
-export function chooseInstallerAsset(assets: readonly { name: string; url: string }[], platform: string, arch: string): { name: string; url: string } | null {
-  const score = (name: string): number => {
-    const lower = name.toLowerCase();
-    if (platform === "darwin") {
-      if (!lower.endsWith(".dmg")) return -1;
-      if (lower.includes("universal")) return 30;
-      if (arch === "arm64" && lower.includes("arm64")) return 40;
-      if (arch === "x64" && lower.includes("x64")) return 40;
-      return 10;
-    }
-    if (platform === "win32") {
-      if (lower.endsWith("-setup.exe")) return 40;
-      if (lower.endsWith(".msi")) return 30;
-      if (lower.endsWith(".exe")) return 20;
-      return -1;
-    }
-    if (lower.endsWith(".appimage")) return arch === "arm64" ? (lower.includes("arm64") || lower.includes("aarch64") ? 30 : 5) : 20;
-    return -1;
-  };
-  return (
-    [...assets]
-      .map((asset) => ({ asset, s: score(asset.name) }))
-      .filter((entry) => entry.s >= 0)
-      .sort((a, b) => b.s - a.s || a.asset.name.localeCompare(b.asset.name))[0]?.asset ?? null
-  );
-}
+export { chooseInstallerAsset };
 
 export interface InstallTarget {
   kind: InstallKind;
@@ -178,16 +154,7 @@ export function updateHostView(exec: string = process.execPath, platform: string
 }
 
 /** `<sha256>  <name>` lines, as `sha256sum` and `shasum -a 256` write them. */
-export function parseSums(text: string): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const line of text.split(/\r?\n/)) {
-    const match = /^([0-9a-f]{64})\s+\*?(.+)$/i.exec(line.trim());
-    if (!match) continue;
-    // `sha256sum` prefixes a path with `./` when it was given one; the asset name is what we match on.
-    out.set(basename(match[2]!.trim()), match[1]!.toLowerCase());
-  }
-  return out;
-}
+export { parseChecksumManifest as parseSums } from "./release-manifest";
 
 /**
  * https, or plain http to this machine.
@@ -206,7 +173,7 @@ export function isDownloadable(url: string): boolean {
   }
 }
 
-function assetByName(assets: readonly { name: string; url: string }[], name: string | null): { name: string; url: string } | null {
+function assetByName(assets: readonly { name: string; url: string; sha256?: string | null }[], name: string | null): { name: string; url: string; sha256?: string | null } | null {
   if (!name) return null;
   return assets.find((asset) => asset.name === name) ?? null;
 }
@@ -226,6 +193,8 @@ export interface InstallOptions {
   platform?: string;
   home?: string;
   restart?: (reason: string) => boolean;
+  /** Opens the verified installer; the OS shows its own confirmation. Tests supply a recorder. */
+  open?: (file: string, platform: string) => { ok: boolean; problem: string | null };
   signal?: AbortSignal;
   id?: string;
 }
@@ -312,16 +281,17 @@ export async function installUpdate(opts: InstallOptions = {}): Promise<UpdateIn
     }
 
     publish({ phase: "verifying", bytes: read.bytes });
-    const sumsAsset = assets.find((asset) => SUMS_NAMES.test(asset.name));
-    let verified: "sha256" | "none" = "none";
-    if (sumsAsset) {
-      let expected: string | undefined;
+    const sumsAsset = assets.find((asset) => CHECKSUM_ASSET_NAME.test(asset.name));
+    let expected: string | null = normalizeSha256(wanted.sha256);
+    if (!expected && sumsAsset) {
       try {
-        expected = parseSums(await fetchText(sumsAsset.url, doFetch, opts.signal)).get(basename(wanted.name));
+        expected = parseChecksumManifest(await fetchText(sumsAsset.url, doFetch, opts.signal)).get(basename(wanted.name)) ?? null;
       } catch (error) {
         return fail(`could not read the published checksums: ${(error as Error).message}`);
       }
-      if (!expected) return fail(`the published checksum file has no line for ${wanted.name}, so this download cannot be verified`);
+    }
+    let verified: "sha256" | "none" = "none";
+    if (expected) {
       if (expected !== read.sha256) {
         try {
           rmSync(dest, { force: true });
@@ -390,7 +360,7 @@ export async function installUpdate(opts: InstallOptions = {}): Promise<UpdateIn
     // An installer belongs to the OS. Downloading and opening it is the whole of what a daemon may do
     // with it, and saying so is better than a silent setup that may or may not have replaced anything.
     publish({ phase: "installing", message: `opening ${wanted.name}` });
-    const opened = openInstaller(dest, platform);
+    const opened = (opts.open ?? openInstaller)(dest, platform);
     db().ledger({
       taskId: null,
       runId: null,

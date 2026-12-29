@@ -1,6 +1,6 @@
 {
   "id": "pi",
-  "name": "pi (durable)",
+  "name": "pi (default)",
   "protocol": "1.0",
   "entry": {
     "kind": "in-process",
@@ -25,6 +25,7 @@
     "images": false,
     "system": "append",
     "web": false,
+    "model": true,
     "usage": "per-request"
   },
   "routes": [
@@ -34,18 +35,24 @@
   ],
   "serves": [
     {
-      "effort": "deep"
+      "role": "worker"
+    },
+    {
+      "role": "verify"
+    },
+    {
+      "role": "chair"
     },
     {
       "role": "tune"
-    },
-    {}
+    }
   ],
   "roles": [
     "worker",
     "verify",
+    "chair",
     "tune"
   ],
-  "rank": 2,
+  "rank": 1,
   "cost": "subscription"
 }

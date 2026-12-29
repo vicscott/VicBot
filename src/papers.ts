@@ -622,7 +622,7 @@ export function paperContract(): Contract {
         id: "review",
         kind: "judge",
         rubric:
-          "The briefing says what the paper is and what it contributes, names only records that appear in the supplied library and memory blocks (quoting them exactly), separates what those records say from the worker's own suggestions, and gives concrete follow-ups or inspiration that a researcher could act on. Do not fail on style.",
+          "The briefing identifies the paper and its contribution, distinguishes the supplied evidence from suggestions, and gives concrete follow-ups. Compare catalog quotations to supplied library records. Private memory is withheld from verification. Flag any unverifiable attribution without certifying it or seeking private records.",
       },
     ],
     constraints: [

@@ -1,7 +1,5 @@
 # Domain packs
 
-Packs add specialist guidance only: every core research workflow stays available when all optional packs and connectors are disabled.
-
 A domain pack is VicBot's installable expertise for a research field. It is **declarative**: a
 specialist persona, task-matched skills, curated reading and tool links. Installing a pack never runs
 code, makes a network request or changes a task's trust, budget, checks or verdict rules.
@@ -37,13 +35,14 @@ grant trust or move a task to a faster route.
 
 The Plugins tab also hosts optional capabilities that are installed independently of domain packs:
 
-- **WeChat connection** — official accounts, customer service and personal WeChat bridges.
+- **WeChat connection** — official accounts and WeChat customer service.
 - **Alarms & reminders** — one-time, daily and weekly scheduled tasks; see [alarms.md](alarms.md).
 - **Mailbox** — QQ, Gmail, 163/126, Outlook and custom IMAP accounts; see [mail.md](mail.md).
 - **Library import** — bulk import from Zotero or EndNote into the saved library.
 - **Telegram** — a bot bridge so the person can talk to VicBot from Telegram; see [connectors.md](connectors.md).
 - **Feishu** — an event subscription plus scan-bind, for talking to VicBot from Feishu; see [connectors.md](connectors.md).
 - **X** — OAuth 2.0 PKCE so a task can post to X and read the account's recent posts; see [connectors.md](connectors.md).
+- **小红书 · Rednote** — the independent browser reader for shared notes; see [xiaohongshu.md](xiaohongshu.md). Its automatic-reading choice and the other readers' choices are shown together under Settings → General → Content reading ([content-policy.md](content-policy.md)).
 
 The market is the only entry point before installation: an uninstalled plugin has no button, tab or
 panel anywhere else. Installing one reveals its own entry, and removing it hides that entry again
@@ -350,7 +349,7 @@ and an open Board.
 - `src/context/bundle.ts` — appends the pack block to the task section.
 - `src/engine/team.ts` — the Board's pack list.
 - `src/cli.ts` — `vic market`.
-- `ui/index.html`, `ui/app.ts`, `ui/style.css` — Market dialog, Board section, detail line and preview.
+- `ui/features/plugins/` — plugin catalogue and channel settings.
 - `packs/` — the bundled catalog.
 - `tests/market.test.ts` — catalog validity, matching and the domain-signal gate, install/update/remove,
   local pack discovery and problems, prompt bounding, disabled/removed behaviour, format limits and API

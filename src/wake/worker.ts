@@ -1,17 +1,22 @@
 import { LIMITS } from "../config";
 import { LEASE_MS } from "../engine/execute";
-import { charge } from "../engine/budget";
+import { charge, preflight } from "../engine/budget";
+import { planWorkHeadroom } from "../engine/plan-discussion";
 import { wake } from "../engine/loop";
 import { planAmendmentHeld } from "../engine/plan-amendment";
 import { canAutoResumePaused, resumePausedTask } from "../engine/pause";
-import { dailyCapReason, dailyCapSnapshot, releaseAdmissionsFor } from "../engine/spend";
+import { dailyCapReason, dailyCapSnapshot, releaseAdmissionsFor, reservedBudget } from "../engine/spend";
 import { db } from "../store";
 import { consumeShutdownAbort, resetScanGate } from "../engine/live";
 import { settle } from "../engine/settle";
 import { logEvent } from "../log";
-import type { Task, TaskPause } from "../types";
+import type { Run, Task, TaskPause } from "../types";
 import { setKicker } from "./kick";
 import { parallelPlanReader } from "./queue";
+import { sweep } from "../autonomy/reminders";
+import { afterRestart } from "../autonomy/recovery";
+import { resumePeers } from '../workspace/exchanges';
+import { pumpCommunication, recoverCommunication } from "../workspace/comm/waits";
 
 const WORKER = `w-${process.pid}`;
 export type Lane = "quick" | "heavy";
@@ -20,6 +25,8 @@ export interface LaneCounts {
   heavy: number;
 }
 
+// Claimed preparation jobs retain their cwd lease, but do not consume a model slot.
+const preparing = new Set<string>();
 const running = new Map<string, Lane>();
 let timer: Timer | null = null;
 let scheduled = false;
@@ -35,15 +42,15 @@ export function laneOf(task: Pick<Task, "effort" | "role" | "meta">): Lane {
   return task.effort === "quick" && userWork && task.meta.kind !== "self-review" ? "quick" : "heavy";
 }
 
-/** Heavy work leaves at least one slot for a future quick task whenever concurrency allows it. */
-export function canStartLane(counts: Readonly<LaneCounts>, lane: Lane, concurrency = LIMITS.concurrency): boolean {
+/** Background work reserves a quick slot. An interactive turn may fill the last slot after quick work. */
+export function canStartLane(counts: Readonly<LaneCounts>, lane: Lane, concurrency = LIMITS.concurrency, interactive = false): boolean {
   if (counts.quick + counts.heavy >= concurrency) return false;
-  return lane === "quick" || counts.heavy < Math.max(1, concurrency - 1);
+  return interactive || lane === "quick" || counts.heavy < Math.max(1, concurrency - 1);
 }
 
 function runningByLane(): LaneCounts {
   const counts: LaneCounts = { quick: 0, heavy: 0 };
-  for (const lane of running.values()) counts[lane]++;
+  for (const [id, lane] of running) if (!preparing.has(id)) counts[lane]++;
   return counts;
 }
 
@@ -100,10 +107,42 @@ function clearRecoveredCapPauses(store: ReturnType<typeof db>): void {
 export function tick(): void {
   scheduled = false;
   if (stopped) return;
+  // The optional KAG model pass rides the existing scheduler. It is a no-op when no endpoint is
+  // configured, and it never blocks a task turn: the promise is not awaited here.
+  if (process.env.VICBOT_KAG_LLM === "1") {
+    try {
+      const { pumpKnowledgeRelations } = require("../knowledge/relations") as typeof import("../knowledge/relations");
+      void pumpKnowledgeRelations().catch((err) => console.error("VicBot: knowledge relation extraction failed:", err instanceof Error ? err.message : String(err)));
+    } catch (err) {
+      console.error("VicBot: could not start knowledge relation extraction:", err instanceof Error ? err.message : String(err));
+    }
+  }
   const store = db();
   clearRecoveredCapPauses(store);
   resumePausedTasks(store);
+  // A parked step keeps its question visible: the sweep moves it to a newer input version and sends the
+  // one reminder the record allows. It is throttled inside and never starts work by itself. A failure
+  // here must not stop the scheduler from claiming work, so it is contained.
+  try {
+    sweep();
+  } catch (err) {
+    console.error("VicBot: could not sweep waiting steps:", err instanceof Error ? err.message : String(err));
+  }
+  // Answers, deadlines and recipients that left end a wait exactly once. The sweep only records and
+  // queues; starting the resumed work stays with the normal scheduler below.
+  try {
+    pumpCommunication();
+    resumePeers();
+  } catch (err) {
+    console.error("VicBot: could not settle waiting bot communications:", err instanceof Error ? err.message : String(err));
+  }
   if (deferredByDailyCap(store)) return;
+  try {
+    const {pumpObjectives}=require('./objectives') as typeof import('./objectives');
+    pumpObjectives();
+  } catch (err) {
+    logEvent('error','task.engine_error',{taskId:'objectives',error:String(err)});
+  }
   const pending: { task: Task; lane: Lane }[] = [];
   for (const taskId of store.pendingTasks()) {
     if (running.has(taskId)) continue;
@@ -114,15 +153,31 @@ export function tick(): void {
     }
     pending.push({ task, lane: laneOf(task) });
   }
-  const ordered = [...pending.filter((p) => p.lane === "quick"), ...pending.filter((p) => p.lane === "heavy")];
+  const priority = (item: typeof pending[number]) => item.task.meta.articleReading === "1" ? 2 : item.lane === "quick" ? 0 : 1;
+  const ordered = pending.sort((a, b) => priority(a) - priority(b));
   for (const { task, lane } of ordered) {
-    if (!canStartLane(runningByLane(), lane)) continue;
+    const article = task.meta.articleReading === "1" && !!task.meta.articleRequestId;
+    const acquisition = article && task.meta.articlePrepared !== "1" && task.meta.capabilityPrepared !== "1";
+    if (running.size >= LIMITS.concurrency) break;
+    // Reserve room for live chat while background reads wait for network, browser or model vision.
+    if (article && running.size >= Math.max(1, LIMITS.concurrency - 1)) continue;
+    // Background analysis keeps a quick slot free even for messages from interactive channels.
+    if (!canStartLane(runningByLane(), lane, LIMITS.concurrency, !article && !!task.meta.parallel && !task.parentId)) continue;
     const taskId = task.id;
     if (task.status === "queued" && task.planKey && task.parentId) {
       const parent = store.task(task.parentId);
       if (parent && planAmendmentHeld(parent) && !store.runs(taskId).length) continue;
     }
     const readerParentId = parallelPlanReader(task) ? task.parentId : null;
+    // A sibling can temporarily reserve the entire remainder. Leave the job in
+    // the inbox until settlement releases it, without consuming a retry or asking
+    // the person for more money. Genuine exhaustion still goes to admission.
+    if (readerParentId) {
+      const root = store.task(task.rootId || readerParentId);
+      const holdBack = planWorkHeadroom(task);
+      if (root && preflight(root, task.effort, { holdBack }).reserve &&
+          !preflight(root, task.effort, { holdBack, reserved: reservedBudget(root.id) }).reserve) continue;
+    }
     if (!store.claimJob(taskId, WORKER, LEASE_MS, task.cwd, { readerParentId })) continue;
     const batch = store.claimInbox(taskId);
     if (!batch.length) {
@@ -137,7 +192,10 @@ export function tick(): void {
         store.renewJob(taskId, LEASE_MS);
       } catch {}
     }, 30_000);
-    void wake(taskId, batch)
+    void wake(taskId, batch, acquisition ? () => {
+      preparing.add(taskId);
+      kickSoon();
+    } : undefined)
       .catch((err: Error) => {
         console.error(`task ${taskId}:`, err);
         logEvent("error", "task.engine_error", { taskId, error: err.message });
@@ -151,7 +209,11 @@ export function tick(): void {
         const shutdownAbort = consumeShutdownAbort(taskId);
         const current = store.task(taskId);
         const preserve = shutdownAbort && !!current && current.status !== "working" && current.status !== "verifying";
-        if (!preserve) store.finishInbox(batch.map((e) => e.id));
+        const yielded = preparing.delete(taskId);
+        if (yielded && current && current.meta.articleAwaitingModel === task.meta.articleRequestId &&
+            current.meta.articleRequestId === task.meta.articleRequestId && !["cancelled", "blocked", "failed", "done"].includes(current.status)) {
+          store.yieldInbox(taskId, batch.map(e => e.id));
+        } else if (!preserve) store.finishInbox(batch.map((e) => e.id));
         store.releaseJob(taskId);
         running.delete(taskId);
         kickSoon();
@@ -179,6 +241,12 @@ export function failOnEngineError(taskId: string, err: Error): void {
   releaseAdmissionsFor(taskId);
   const reason = `engine error: ${err.message}`;
   store.event(taskId, null, { kind: "error", text: reason });
+  // The turn that threw is over, whether or not the task can still be settled: `wake()` awaits every
+  // run it starts, so a rejection means this task's `running` rows belong to a turn that has already
+  // unwound. Left alone they stay `running` for ever, and `dailyCapState` counts a running row on
+  // every later day (its window has no date for one), so a single engine error used to hold the day's
+  // ceiling until the process restarted.
+  reconcileDeadRunsOfTask(taskId);
   const current = store.task(taskId);
   if (!current || !["working", "verifying", "queued"].includes(current.status)) return;
   settle(taskId, "failed", reason);
@@ -191,6 +259,62 @@ function kickSoon(): void {
 }
 
 /**
+ * One dead run, reconciled exactly once. This is the single rule boot and an engine failure share:
+ *
+ * - a row that already carries `billedAt` was charged; only its terminal state was lost;
+ * - otherwise the row ends as an orphan and its cost is charged to its root in the same transaction
+ *   that writes the marker, so a second pass cannot charge it again;
+ * - a fully reported cost is charged as reported (including a report above the ceiling, which is the
+ *   amount the provider said it spent); anything unknown or incomplete holds the greater of what it
+ *   reported and the ceiling it was admitted with, because "no report" is not "free".
+ *
+ * The caller decides *which* rows are dead. Nothing here re-queues, clears jobs, or touches another
+ * task's rows.
+ */
+function reconcileDeadRun(store: ReturnType<typeof db>, run: Run, now: number, via: Record<string, unknown> = {}): void {
+  if (run.billedAt) {
+    store.putRun({ ...run, status: "ended", outcome: "orphaned", endedAt: now });
+    return;
+  }
+  const task = store.task(run.taskId);
+  const rootId = task?.rootId ?? run.taskId;
+  const root = store.task(rootId) ?? task;
+  const minutes = Math.max(0, (now - run.startedAt) / 60_000);
+  const cost = run.usageReported === true && run.usageCostReported === true
+    ? run.usage.cost
+    : Math.max(run.usage.cost, run.reservedCostUsd ?? 0);
+  const ended = { ...run, status: "ended" as const, outcome: "orphaned", endedAt: now, billedAt: now };
+  store.tx(() => {
+    store.putRun(ended);
+    if (root) store.patchTask(root.id, { used: charge(root, { toolCalls: run.toolCalls, minutes, cost }) });
+  });
+  store.ledger({
+    taskId: run.taskId,
+    runId: run.id,
+    action: "run.reconcile",
+    initiator: "engine",
+    device: null,
+    detail: { ...via, outcome: "orphaned", toolCalls: run.toolCalls, minutes, cost, usageReported: run.usageReported === true, costReported: run.usageCostReported === true },
+  });
+}
+
+/**
+ * The rows of one task whose turn has thrown.
+ *
+ * Only this task's rows. A sibling task's turn can still be in flight in this process, and a running
+ * row from another process cannot exist while one daemon owns the data directory. Where a run's death
+ * cannot be proven this way nothing is guessed: the hold stays and the next boot's `settleOrphans`
+ * reconciles it.
+ */
+function reconcileDeadRunsOfTask(taskId: string): number {
+  const store = db();
+  const now = Date.now();
+  const rows = store.runsWhere("running").filter((run) => run.taskId === taskId);
+  for (const run of rows) reconcileDeadRun(store, run, now, { via: "engine-error" });
+  return rows.length;
+}
+
+/**
  * Boot settles what the last process left behind: its jobs are gone, its running runs ended as orphans,
  * and tasks that were mid-run get a recover event so they continue from the recovery block.
  */
@@ -199,41 +323,27 @@ export function settleOrphans(): number {
   store.clearJobs();
   store.requeueClaimed();
   const now = Date.now();
-  for (const run of store.runsWhere("running")) {
-    // A row that already carries the billed marker was charged; only its terminal state was lost.
-    if (run.billedAt) {
-      store.putRun({ ...run, status: "ended", outcome: "orphaned", endedAt: now });
-      continue;
-    }
-    // The process died before the normal end-of-run charge. Record the orphan and charge what it
-    // reported exactly once, in one transaction with the billed marker. An unreported cost holds
-    // its admitted ceiling instead of pretending the run was free.
-    const task = store.task(run.taskId);
-    const rootId = task?.rootId ?? run.taskId;
-    const root = store.task(rootId) ?? task;
-    const minutes = Math.max(0, (now - run.startedAt) / 60_000);
-    const cost = run.usageReported === true && run.usageCostReported === true
-      ? run.usage.cost
-      : Math.max(run.usage.cost, run.reservedCostUsd ?? 0);
-    const ended = { ...run, status: "ended" as const, outcome: "orphaned", endedAt: now, billedAt: now };
-    store.tx(() => {
-      store.putRun(ended);
-      if (root) store.patchTask(root.id, { used: charge(root, { toolCalls: run.toolCalls, minutes, cost }) });
-    });
-    store.ledger({
-      taskId: run.taskId,
-      runId: run.id,
-      action: "run.reconcile",
-      initiator: "engine",
-      device: null,
-      detail: { outcome: "orphaned", toolCalls: run.toolCalls, minutes, cost, usageReported: run.usageReported === true, costReported: run.usageCostReported === true },
-    });
-  }
+  for (const run of store.runsWhere("running")) reconcileDeadRun(store, run, now);
   const stuck = store.tasksIn(["working", "verifying"]);
   const boot = Date.now();
   for (const t of stuck) {
     store.transition(t.id, ["working", "verifying"], "queued", {}, "recovering after a restart");
     store.enqueue(t.id, "recover", {}, `recover:${t.id}:${boot}`);
+  }
+  // A step that was waiting on the person is not "mid-run", but its record outlived the process too.
+  // Reuse the question it already has, move it once if the input changed, and resume it once.
+  try {
+    afterRestart();
+  } catch (err) {
+    console.error("VicBot: could not restore a step that was waiting for the person:", err instanceof Error ? err.message : String(err));
+  }
+  // A message recorded before its file, or an answer recorded before its resume, is finished from the
+  // record: the same decision cannot produce a second business effect on the next boot either.
+  try {
+    recoverCommunication();
+    resumePeers();
+  } catch (err) {
+    console.error("VicBot: could not recover bot communications after a restart:", err instanceof Error ? err.message : String(err));
   }
   return stuck.length;
 }

@@ -1,10 +1,7 @@
 import type { RawElement } from "./browser";
 
 /**
- * The page capture shared by every browser engine.
- *
- * It runs inside a page, so it must not close over anything from this module: the Playwright adapter
- * hands the function to `frame.evaluate`, and the ego adapter ships `CAPTURE_SOURCE` into the page.
+ * The Ego-Lite adapter sends CAPTURE_SOURCE to the page. Keep it self-contained.
  * `doc` and `base` let one caller capture a main document plus same-origin frames with refs that stay
  * unique across all of them; the defaults keep a single-document capture unchanged.
  *

@@ -275,7 +275,8 @@ are the web client's snapshot controls.
 - `src/engine/live.ts`, `src/wake/worker.ts` — scan abort registration, shutdown inbox preservation
   and whole-job lease renewal.
 - `src/engine/create.ts`, `src/engine/tasks.ts` — the per-task flag, inheritance and toggle.
-- `src/server.ts`, `src/openapi.ts`, `src/cli.ts`, `ui/app.ts`, `ui/index.html` — surfaces.
+- `src/server.ts`, `src/openapi.ts`, `src/cli.ts` — snapshot inspection and restore.
+- `ui/features/thread/options.ts` — snapshot preference for a message.
 - `tests/snapshot.test.ts` — capture, exclusions, symlinks, modes, caps, special files, unreadable
   files, path validation, dedupe, change kinds, incomplete scans and truncation.
 - `tests/snapshot-flow.test.ts` — a real daemon and the null harness: opt-in, per-task and

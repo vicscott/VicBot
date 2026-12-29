@@ -1,0 +1,102 @@
+/* High on the page, so results grow downwards and the field never moves under the hand. */
+.sheet.search {
+  width: min(640px, calc(100vw - 32px));
+  margin-top: 9vh;
+  max-height: 80vh;
+  overflow: hidden;
+}
+.search .sheet-body {
+  grid-template-rows: auto auto auto minmax(0, 1fr);
+  max-height: inherit;
+  padding-bottom: 0;
+}
+.search .field {
+  font-size: 16px;
+}
+.search .hint:empty {
+  display: none;
+}
+.found {
+  display: grid;
+  align-content: start;
+  gap: 18px;
+  margin: 0 -14px;
+  padding-bottom: 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.found .group {
+  gap: 0;
+}
+.found .group h3 {
+  padding: 0 14px 4px;
+  color: var(--ink-3);
+  font: 500 13px/1.6 var(--font);
+}
+.hit {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 0 12px;
+  width: 100%;
+  padding: 9px 14px;
+  border-radius: var(--r2);
+  text-align: left;
+}
+.hit .icon {
+  width: 17px;
+  height: 17px;
+  align-self: center;
+  color: var(--ink-3);
+}
+.hit strong {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hit small {
+  max-width: 200px;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hit > span {
+  grid-column: 2 / -1;
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: 0.92em;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.hit > span:empty {
+  display: none;
+}
+.hit:hover,
+.hit:focus-visible {
+  background: var(--accent-soft);
+}
+.hit mark {
+  background: none;
+  color: var(--accent);
+  font-weight: 600;
+}
+@media (max-width: 760px) {
+  /* A sheet from the bottom would hide its results behind the keyboard. */
+  .sheet.search {
+    width: 100%;
+    height: var(--height, 100dvh);
+    max-height: none;
+    margin: 0;
+    padding-top: var(--safe-t);
+    border: 0;
+    border-radius: 0;
+  }
+  .search .sheet-body {
+    height: 100%;
+    padding-inline: 20px;
+  }
+}

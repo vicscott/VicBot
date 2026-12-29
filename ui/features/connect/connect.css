@@ -1,0 +1,14 @@
+.connect-ways {
+  display: grid;
+  gap: 16px;
+}
+.connect-ways video {
+  width: 100%;
+  max-height: 46vh;
+  border-radius: var(--r3);
+  background: #000;
+  object-fit: cover;
+}
+.connect-ways .tools {
+  margin: 12px 0;
+}

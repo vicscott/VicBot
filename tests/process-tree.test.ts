@@ -151,8 +151,9 @@ process.exit(0);
 `);
   const child = spawnTree([process.execPath, file], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
   await waitFile(pidFile);
-  const [pid, grandchildPid] = readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
+  // Creation can be observed before writeFileSync has published both PIDs.
   await child.exited;
+  const [pid, grandchildPid] = readFileSync(pidFile, "utf8").trim().split("\n").map(Number);
   try {
     expect(pid).toBe(child.pid);
     expect(child.exitCode).not.toBeNull();

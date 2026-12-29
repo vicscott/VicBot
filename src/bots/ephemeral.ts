@@ -98,7 +98,7 @@ export interface SpawnResult {
   problems: string[];
 }
 
-const MAX_CHILDREN = 4;
+export const MAX_CHILDREN = 4;
 const MAX_DEPTH = 2;
 
 /**
@@ -336,7 +336,7 @@ export function childCapabilities(bot: EphemeralBot): Capability[] {
 
 /** True when the child may not write organized knowledge, whoever asked. */
 export function mayWriteWiki(bot: EphemeralBot): boolean {
-  return allows(bot.grant, { knowledge: true }) && bot.grant.caps.write && bot.role === "librarian";
+  return allows(bot.grant, { knowledge: true }) && bot.grant.caps.write && bot.role === "coder" && bot.status==='running' && bot.expiresAt>Date.now();
 }
 
 /** The role of a task that is a child, for the audit trail. */

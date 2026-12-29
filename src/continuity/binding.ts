@@ -97,50 +97,15 @@ export function clearBinding(key: string): void {
   handle().query("DELETE FROM continuity_binding WHERE key = ?").run(key);
 }
 
-const SKIP = /^\s*(?:skip|跳过|算了|都不是|neither|none|cancel|取消)\s*[。.!！]?\s*$/i;
-const ORDINAL = /^\s*(?:第\s*)?([1-9]|one|two|three|一|二|三|第一个?|第二个?|第三个?)\s*(?:个|条|项)?\s*[。.!！]?\s*$/i;
+export type Alternative = { ordinal: number } | { topicId: string } | { skip: true };
 
-function ordinalIndex(text: string): number | null {
-  const match = ORDINAL.exec(text);
-  if (!match) return null;
-  const raw = match[1]!.toLowerCase();
-  const map: Record<string, number> = { one: 0, two: 1, three: 2, 一: 0, 二: 1, 三: 2, "第一个": 0, "第二个": 1, "第三个": 2, "第一": 0, "第二": 1, "第三": 2 };
-  if (raw in map) return map[raw]!;
-  const digit = Number(raw);
-  return Number.isFinite(digit) ? digit - 1 : null;
+/** The semantic layer resolves language. A choice is valid only within this binding. */
+export function chooseAlternative(binding: Binding, choice: Alternative): {topicId: string | null; skipped: boolean} {
+  if ("skip" in choice) return { topicId: null, skipped: true };
+  const id = "topicId" in choice ? choice.topicId : binding.alternatives[choice.ordinal - 1];
+  return { topicId: id && binding.alternatives.includes(id) ? id : null, skipped: false };
 }
 
-/**
- * Reads an answer to a clarification.
- *
- * Three ways to say which one: a number, a word from the title, or "skip". Anything else is not a
- * choice, and treating an unrelated message as a choice would attach a question to the wrong topic.
- */
-export function chooseAlternative(
-  binding: Binding,
-  text: string,
-  titles: readonly { topicId: string; title: string; aliases?: readonly string[] }[],
-): { topicId: string | null; skipped: boolean } {
-  if (SKIP.test(text)) return { topicId: null, skipped: true };
-  const index = ordinalIndex(text);
-  if (index !== null) {
-    const topicId = binding.alternatives[index] ?? null;
-    return { topicId, skipped: false };
-  }
-  const trimmed = text.trim().toLowerCase();
-  if (trimmed.length >= 2) {
-    for (const candidate of titles) {
-      if (!binding.alternatives.includes(candidate.topicId)) continue;
-      // A choice is a fragment of the title, not a sentence that happens to contain a word of it:
-      // "第二组" names a topic, while "上次标准化那件事的结论呢" is a new question that mentions one.
-      const words = [candidate.title, ...(candidate.aliases ?? [])].map((value) => value.toLowerCase());
-      if (words.some((value) => value.includes(trimmed))) return { topicId: candidate.topicId, skipped: false };
-    }
-  }
-  return { topicId: null, skipped: false };
-}
-
-/** How long the same request is treated as a retry rather than a new message. */
 export const ANSWER_TTL_MS = 120_000;
 
 /**

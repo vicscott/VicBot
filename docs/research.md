@@ -2,23 +2,28 @@
 
 An explicit deep-research or literature-review request runs one of three bounded, vetted plans and
 ends in one synthesized, citation-checked answer. The shape reuses the existing orchestrated flow:
-there is no new `Shape`, no new harness role, and no model call to decide the plan.
+there is no new `Shape`, no new harness role, and the plan is a structured semantic decision rather
+than a local phrase match.
 
 ## What counts as research
 
-The router recognizes explicit phrases only (`src/router.ts`):
+The semantic decision sets `execution.research = true` only for explicit in-depth evidence gathering,
+systematic reviews or multi-source reports (`src/semantics/pi-provider.ts`). The host has no phrase
+list, keyword table or language-specific rule and does not re-read the message (`src/router.ts` is a
+neutral envelope now):
 
 - `deep research`, `literature review`, `systematic review`, `evidence review`, `meta-analysis`,
   `research report`, `survey the literature`, `review the literature`
 - 深度研究, 文献综述, 系统综述, 研究综述, 证据综述
 
-A normal research question ("research the options for a message queue") stays a single task. Question
-punctuation and interrogative forms across scripts route it to `explore`, while a stronger build or
-operate action still wins. A designated turn (`@codex deep research …`) keeps its designated shape. A
-request about this repo or another local path is not research. Quoting or framing does not matter:
-the decision reads the task goal.
+These are examples of meaning the model recognizes, not a host list. A normal research question
+("research the options for a message queue") stays a single task. Question punctuation and
+interrogative forms across scripts still route to `explore` through the execution envelope, while a
+stronger build or operate action wins. A designated turn (`@codex deep research …`) keeps its
+designated shape. A request about this repo or another local path is not research. Quoting or framing
+does not matter: the decision reads the message's meaning.
 
-When the phrase matches:
+When the decision sets `research`:
 
 - Shape becomes `orchestrated`.
 - Route is forced to `explore`; work needs sources, not code edits.
@@ -29,19 +34,25 @@ When the phrase matches:
 
 ## Choosing a plan
 
-`researchTemplate` picks one of three vetted templates from the request text, with no model call
-(`src/engine/research.ts`):
+`understand` returns a structured `research` decision alongside the execution envelope: a plan key
+and the person's explicit sub-questions. The host validates both and stores them on the task; it never
+re-reads the request text to choose a template (`src/engine/research.ts`). The semantic decision is
+shown here; the real Pi prompt is the source of truth for the model's instructions:
 
-| Template | Key | Chosen when the question... | Parts |
+| Template | Key | The semantic decision selects it when... | Parts |
 |---|---|---|---|
-| general | `general` | has no stronger signal | `scope`, `evidence` (or `evidence-1..N`), `critique` |
-| source comparison | `comparison` | says compare/comparison/versus/vs, trade-off, alternatives or "which is better" (or 对比/比较/相比/优缺点) | `criteria`, `options`, `counter` |
-| dataset and statistics | `quantitative` | says dataset, statistics, indicator, metric, census, survey, rate or percentage (or 数据/统计/指标/样本/比例) | `definitions`, `data`, `checks` |
+| general | `general` | no comparative or measured-data shape applies | `scope`, `evidence` (or `evidence-1..N`), `critique` |
+| source comparison | `comparison` | the request asks for a comparative evaluation of named options | `criteria`, `options`, `counter` |
+| dataset and statistics | `quantitative` | the answer turns on measured data, statistics or official figures | `definitions`, `data`, `checks` |
 
-Comparison wins when both signals match. A bare "VS Code" is not a comparison signal. The chosen key
-is stored as `meta.researchPlan` when the task is created, so a renewal reproduces the same plan even
-if the wording or the heuristics later change. An unknown stored key, or a task created before the
-field existed, falls back to the same deterministic selection.
+There is no keyword table or language-specific rule in the host. The model decides the shape from the
+person's meaning, including Chinese, English, Japanese and mixed-language requests. The chosen key is
+stored as `meta.researchPlan` when the task is created, so a renewal reproduces the same plan even if
+the wording or the model changes. A stored valid key always wins over a later structured decision.
+
+If the decision has no `research` object, the stored key is absent or unknown, or a caller supplies no
+structured routing at all, the host uses the bounded `general` plan with no fan-out. That degradation
+keeps the task runnable without guessing from text; it is not a second natural-language classifier.
 
 Comparison and dataset plans have three independent parts; general has a scope, one or more
 evidence parts, and a critique:
@@ -61,7 +72,7 @@ evidence parts, and a critique:
 
 No part depends on another. Parts of one conversation currently share its working directory, and
 the job lock admits one run per directory, so they run in sequence; separate conversations can still
-run concurrently (up to `VICBOT_CONCURRENCY`, default 3). The Board shows each part's observed state.
+run concurrently (up to `VICBOT_CONCURRENCY`, default and maximum 5). The Board shows each part's observed state.
 The first part (`scope`, `criteria` or
 `definitions`) has no part-level contract; the evidence parts (`evidence`, `evidence-1..N`, `options`
 or `data`) and the critique/checks part must reach 60% citation coverage before they finish, so the
@@ -69,8 +80,9 @@ parent synthesis does not inherit an uncited pile. Every template leaves the fin
 and runs under the same research contract.
 
 Three vetted templates are deliberate: research stays bounded, repeatable and cheap to review.
-Selection is a heuristic, not a model decision, and it can choose the general plan for a question that
-would have benefited from another. There is no per-question plan invention.
+Selection is a model decision, so the host cannot silently invent a fourth shape. A model that is
+unavailable, times out, is cancelled or returns an invalid plan fails the message before a task is
+written; a valid decision without routing detail still runs the general plan.
 
 ## Sub-question fan-out
 
@@ -78,30 +90,25 @@ A general research request that names explicit sub-questions gets one evidence p
 instead of one broad evidence pass. This is extraction, not decomposition: VicBot never invents
 sub-questions from prose.
 
-The request is read once, when the task is created (`researchSubquestions` in
+The semantic decision copies the person's explicit list into `research.subquestions`, in their own
+language. The host validates it when the task is created (`researchSubquestions` in
 `src/engine/research.ts`):
 
-- **Numbered lines** work as-is: `1.`, `2.`, `1)`, `(1)`, `一、` and similar. Two or three items are
-  enough; each must be a substantive phrase of at most 300 characters, not a bare URL or a single
-  word.
-- **Bulleted lines** (`-`, `*`, `•`) fan out only when every item ends in `?` or `？`. An outline
-  bullet list is not a list of questions.
-- Fenced code, blockquotes, tables and source-only lines (a bare URL, a markdown link or an
-  angle-bracket URL) are skipped. A source line does not count as a sub-question. Extraction runs on
-  the request before any quoted message is appended, so a numbered list inside a quote cannot trigger
-  it.
-- A single item, four or more items, an over-long or one-word item, or any non-question bullet falls
-  back to the ordinary `scope`/`evidence`/`critique` plan. Four or more are **not** truncated, and a
-  list with one unparseable item is not fanned out with that item missing, because dropping part of
-  the question silently would misrepresent the request. A line that merely contains a URL is not
-  treated as source-only: it fails the item check and makes the list fall back.
+- Only a `general` plan fans out. A comparative or quantitative plan ignores sub-questions.
+- Exactly two or three substantive items at most 300 characters each fan out. A single item, four or
+  more, a bare word, an over-long phrase or a source URL leaves the ordinary single-evidence plan.
+- The host does not parse numbered or bulleted lines, fences, quotes or tables. The model reads the
+  request; the host only validates the structured result. A list inside a quoted message is therefore
+  not extracted unless the semantic decision names it.
+- Invalid or out-of-range detail degrades to `scope`/`evidence`/`critique`; it does not block the task
+  or silently drop one item from a larger list.
 
-When two or three sub-questions are extracted, the general plan becomes `scope`, `evidence-1`,
+When two or three sub-questions pass validation, the general plan becomes `scope`, `evidence-1`,
 `evidence-2` (and `evidence-3`), `critique` — at most five parts, within the plan-child cap. The scope
 part is given the same names so it does not invent a different scope. The sub-questions are stored as
-a JSON array in `meta.researchFanout`; a renewal uses that stored, validated list rather than
-re-running the heuristic. Missing, malformed or out-of-range metadata falls back to the
-single-evidence plan.
+a JSON array in `meta.researchFanout`; a renewal uses that stored, validated list rather than asking
+the model again or re-reading the request. Missing, malformed or out-of-range metadata falls back to
+the single-evidence plan.
 
 Each evidence child receives its sub-question and the original question, runs at `deep` effort with
 the same 60% citation gate, and is told to stay on its sub-question. The critique part and the parent
@@ -110,11 +117,10 @@ writes one cited, reviewed report. Sub-question text is part of the person's req
 trust level as the original goal; it is not fetched page text and is not elevated into system
 instructions.
 
-The extractor is a heuristic. A numbered outline ("1. Introduction and background, 2. Methods and
-data, 3. Results and discussion") can be mistaken for sub-questions; the plan is always visible in the
-notice and on the Board, so a bad split can be seen and the task stopped. Fan-out changes how the
-evidence work is divided, not whether it is cited or reviewed, and it makes no claim that more parts
-find better sources.
+The semantic decision can still mistake a numbered outline for sub-questions; the plan is always
+visible in the notice and on the Board, so a bad split can be seen and the task stopped. Fan-out changes
+how the evidence work is divided, not whether it is cited or reviewed, and it makes no claim that more
+parts find better sources.
 
 ## Synthesis
 
@@ -167,7 +173,7 @@ Sources remain observed-only or harness-reported as described in [evidence.md](e
 - **Three vetted templates, bounded parts.** Comparison and dataset have three fixed parts; general
   has three unless 2–3 explicit sub-questions split its evidence part, giving at most five. There is
   no dynamic search fan-out beyond that, no iteration until dry, and no model choosing or inventing a
-  plan. Both the selector and the sub-question extractor are heuristics and can misread a request;
+  fourth plan. The semantic decision can still misread a request or copy an outline as sub-questions;
   the plan and its parts are still visible and can be reviewed on the Board.
 - **The reviewer is a model.** It runs through the same harness policy as any judge check, with the same
   fallback and labeling rules.
@@ -176,12 +182,16 @@ Sources remain observed-only or harness-reported as described in [evidence.md](e
 
 ## Tests
 
-`tests/flow.test.ts` runs a general deep-research request, a fan-out request with two numbered
-sub-questions and a comparison request through the null harness: the parent is marked research with
+`tests/flow.test.ts` runs a general deep-research request through the null harness, and creates a
+stored fan-out request and a stored comparison request directly: the parent is marked research with
 the selected plan key, the children match the template (`scope`/`evidence`/`critique`,
 `scope`/`evidence-1`/`evidence-2`/`critique` or `criteria`/`options`/`counter`), the synthesis receives
 the part envelopes, the answer is citation-checked and reviewed, and the task ends `done`.
-`tests/units.test.ts` covers phrase detection, designation, local paths, the brief override,
-deterministic template selection (including "VS Code" and stored-key precedence), plan
-independence/bounds and plan validity, sub-question extraction (numbered, bulleted, Chinese, code,
-quotes, tables, URLs, single/4+ fallback), pinned metadata validation, and the fan-out plan shape.
+`tests/research-semantic.test.ts` runs the production `intakeMessage` path with a scripted semantic
+provider: English comparison, Chinese and Japanese fan-out, mixed-language input, a decision without
+routing detail degrading to general, an out-of-range sub-question list not fanning out, an unknown
+plan refused before any task, a provider failure left retryable, and the understand prompt's schema.
+`tests/units.test.ts` covers phrase detection, designation, local paths, the brief override, stored-key
+and structured-routing selection, plan independence/bounds and validity, structured fan-out
+validation (two/three items, single and four-plus fallback, URLs, bare words, Chinese/Japanese) and
+pinned metadata precedence.

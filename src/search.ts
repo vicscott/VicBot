@@ -256,11 +256,12 @@ export function threadPage(params: URLSearchParams): ThreadPageView {
   const anchor = pageInt(params.get("anchor"), 0, 0, Number.MAX_SAFE_INTEGER, "anchor");
   if (params.has("after") || params.has("afterId")) throw new SearchError(400, "after is not supported; anchor is the exclusive oldest loaded id");
   const conversationId = params.get("conversation") ?? params.get("task");
-  const taskIds = conversationId ? db().conversationTaskIds(conversationId) : null;
-  const older = db().threadBefore(anchor || Number.MAX_SAFE_INTEGER, taskIds, before);
+  const standalone = params.get("standalone") === "1";
+  if (standalone && conversationId) throw new SearchError(400, "standalone history cannot specify a conversation");
+  const older = db().threadBefore(anchor || Number.MAX_SAFE_INTEGER, null, before, standalone, conversationId);
   const ids = new Set<string>(conversationId ? [conversationId] : []);
   for (const row of older.rows) if (row.taskId) ids.add(row.taskId);
-  for (const task of db().tasksByIds([...ids])) if (task.rootId) ids.add(task.rootId);
+  for (const task of db().tasksByIds([...ids])) if (task.rootId && !task.planKey) ids.add(task.rootId);
   const tasks = db().tasksByIds([...ids]);
   // Message chips show the file's number in its conversation; the window carries it like the live feed.
   return { rows: indexRefs(older.rows), tasks, before, hasOlder: older.hasOlder, olderId: older.hasOlder ? older.rows[0]?.id ?? null : null, conversationId };
@@ -275,13 +276,12 @@ export function threadContext(q: string | undefined, beforeRaw?: string | null, 
   const before = intIn(beforeRaw ?? null, SEARCH_CONTEXT_BEFORE, 0, SEARCH_CONTEXT_MAX, "before");
   const after = intIn(afterRaw ?? null, SEARCH_CONTEXT_AFTER, 0, SEARCH_CONTEXT_MAX, "after");
   const conversationId = found.conversationId;
-  const taskIds = conversationId ? db().conversationTaskIds(conversationId) : null;
-  const window = db().threadWindow(id, taskIds, before, after);
+  const window = db().threadWindow(id, conversationId, before, after);
 
   const ids = new Set<string>();
   if (conversationId) ids.add(conversationId);
   for (const row of window.rows) if (row.taskId) ids.add(row.taskId);
-  for (const task of db().tasksByIds([...ids])) ids.add(task.rootId);
+  for (const task of db().tasksByIds([...ids])) if (!task.planKey) ids.add(task.rootId);
   const tasks: Task[] = db().tasksByIds([...ids]);
 
   return {

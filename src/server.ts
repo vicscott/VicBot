@@ -7,29 +7,57 @@ import { pairingOffer } from "./pairing";
 import { ATTACHMENTS, AttachmentError, attachmentPage, blobPath, indexRefs, previewAttachments, removeAttachment, searchAttachments, startupAttachments, taskAttachments, unclaimedView, uploadAttachment } from "./attachments";
 import { SearchError, searchView, threadContext, threadPage } from "./search";
 import { logTail, systemView, SystemLogError } from "./system";
+import { refreshReadingAccessCards } from "./reading-flow";
+import { academicStatus, clearAcademic, closeAcademic, probeAcademic } from "./academic-browser";
 import { browserView, closeBrowsers, grantFor, runBrowserAction, setTaskBrowser, BrowserError } from "./browser";
 import { mailGet, mailPost } from "./mailbox-http";
 import { mailboxInstalled } from "./mailbox";
 import { alarmPluginView, alarmsInstalled, createAlarm, listAlarms, pauseAlarm, removeAlarm, resumeAlarm, setAlarmsInstalled } from "./alarms";
 import { importBuffer, LIBRARY_IMPORT_MAX_BYTES, libraryImportInstalled, libraryImportView, LibraryImportError, setLibraryImportInstalled } from "./library-import";
+import { reconcileReceipt } from './receipt-delivery';
+import {clearTalkViews} from './workspace/talk-view';
+import { adoptUnboundBranches } from './workspace/binding';
+import { attachTurn, createConversation, destination, deviceConversationPage, readConversationRows } from './conversations';
 import { bus, deferBus } from "./bus";
 import { BOUNDS, dailyCapUsd, HOST, LIMITS, PORT, ROUTE_THRESHOLD, SNAPSHOT, VERSION } from "./config";
 import { acquireLock } from "./daemon/lock";
+import { workflows, manageWorkflow, capabilities as workflowChoices } from './workflows';
+import { objectives, objectiveHistory, changeObjective } from './objectives';
+import { reviewedRequirements } from './engine/reviewed-requirements';
+import { exploreIdea, ideaReports } from './ideas';
+import {localExtensions,manageExtension} from './extensions';
+import { followupView, updatePreferences } from './followups';
+import { piActions, piWebEntry } from './pi-ecosystem';
 import { watchDaemonControl } from "./daemon/control";
 import { RELAY_HEADER, relayConfig, startRelay } from "./daemon/relay";
 import { directConnectionInfo, loginDirect, setDirectLogin } from "./direct-login";
+import { startProjectIndexer } from './knowledge/background-index';
 import { installLifecycle, restartDaemon, shutdown, shutdownSignal, stopping } from "./daemon/lifecycle";
 import { analyzeFrame, conversationOf } from "./engine/frame";
 import { applyOutboundProxy } from "./outbound";
-import { markPainted, markVisible, messageDigest, traceById, traceView } from "./trace";
+import { markPainted, markVisible, messageDigest, recordRefusedIntake, traceByClientMessage, traceById, traceView } from "./trace";
+import { checkConversationTarget, traceReplayAllowed } from "./semantics/intake";
 import { conversationName } from "./conversation-name";
-import { controlMemory, correctMemory, memoryRevisions, reviewMemoryCandidate } from "./memory-commit";
+import { controlMemory, setMemoryDeleted, correctMemory, memoryRevisions, reviewMemoryCandidate } from "./memory-commit";
 import { openCard, withQuote } from "./engine/host";
 import { citationsFor } from "./citations";
 import { addDecision, decideManual, decisionsView, dismissManual, moveDecision, setDecisionImportant } from "./engine/decisions";
 import { annotateSaved, checkSource, exportLibrary, libraryView, removeSource, saveSource, updateSource } from "./library";
+import { legacyReadingView, reprocessSavedReadings } from "./reading-reprocess";
+import { contentPolicyView, parseContentPolicyPatch, setContentPolicy } from "./content-policy";
+import { libraryCard, startLibraryCardBackfill, stopLibraryCardBackfill, pauseLibraryCardBackfill, resumeLibraryCardBackfill, libraryCardBackfillState, setLibraryCardOverride } from "./library-card";
+import { backfillKnowledge } from "./knowledge/backfill";
+import { backfillKnowledgeGraph, forgetKnowledgeSource, knowledgeSourceState } from "./knowledge/extract";
+import { backfillKnowledgeRelations, extractKnowledgeRelations, knowledgeRelationQueueState } from "./knowledge/relations";
+import { ingestKnowledgeGraph } from "./knowledge/ingest";
+import { CONCEPT_KINDS } from "./knowledge/concepts";
+import { addKnowledgeAlias, knowledgeCandidates, reviewKnowledgeCandidate, knowledgeMerges, knowledgeQuery, mergeKnowledgeNodes, splitKnowledgeNode } from "./knowledge/graph";
+import { grantForContext } from "./context/scope";
 import { answerProposal, backfillKeywordOffers, kgDetail, kgList, kgRebuild, kgUpdate } from "./kg";
+import { startWikiMaintenance, wikiMaintenanceConflicts } from './wiki-maintenance-scheduler';
 import { drainWikiQueue } from "./wiki";
+import { permanentForget, previewForget, type ForgetTargetKind } from "./governance/forget";
+import { rebuildDerivedKnowledge } from "./governance/rebuild";
 import { sweepOrphans } from "./bots/ephemeral";
 import { sweepAttempts } from "./engine/attempt";
 import { lookupPapers, parseLookupQuery } from "./lookup";
@@ -39,7 +67,7 @@ import { wechatConfigured } from "./wechat-config";
 import { safeWecomError, wecomKfConfigured } from "./wecom-kf-config";
 import { activeWecomKfConfig, offerWecomKfPairing, unbindWecomKf, wecomKfBinding } from "./wecom-kf";
 import { wechatPluginInstalled, wechatPluginRuntime, wechatPluginView } from "./wechat-plugin";
-import { weixinBotConfigured } from "./weixin-bot-config";
+import { ReadingHandoffError, createReadingHandoff, readingHandoffAllows, readingHandoffAllowsConversation, readingHandoffsFor, redeemReadingHandoff, revokeReadingHandoff } from "./reading-handoff";
 import { TRANSCRIPTION, TranscriptionError, transcribeRequest, transcriptionConfig } from "./transcribe";
 import { evidenceBibTeX, evidenceRIS } from "./bibliography";
 import { catalogEntry, installPack, marketView, previewPacks, refreshRemoteMarket, removePack, setPackEnabled } from "./market";
@@ -52,7 +80,10 @@ import { canAutoResumePaused } from "./engine/pause";
 import { logEvent } from "./log";
 import { markRoute, openApiDocument } from "./openapi";
 import { pwaRoutes } from "./pwa";
-import { answerCard, assignRoute, cancel, editContract, grantTrust, intake, reframe, repairParkedTriage, resolveQuote, setSnapshot, terminate, withdraw, type Actor, type IntakeOptions } from "./engine/tasks";
+import { answerCard, assignRoute, cancel, editContract, grantTrust, intake, reframe, repairParkedTriage, resolveQuote, setSnapshot, terminate, withdraw, type Actor, type IntakeOptions, type IntakeResult } from "./engine/tasks";
+import { activateDeliveredRemoval } from './answer/removal-delivery';
+import { abandonIntakeTask, confirmationIntake, confirmationTokenOf, newCommandBody, planMessage, previewMessageSemantic, registerDeliveredHostAction } from "./engine/intake";
+import { SemanticIntakeError, type SemanticPlan } from "./semantics/intake";
 import { snapshotDetail, SnapshotError } from "./engine/snapshot";
 import { previewRestore, RestoreBusyError } from "./engine/restore";
 import { team } from "./engine/team";
@@ -65,6 +96,11 @@ import { replayThenFollow, trackStream } from "./streams";
 import { restartTelegram, startTelegram, stopTelegram } from "./telegram";
 import { telegramReady } from "./telegram-config";
 import { disconnectTelegramChat, connectTelegramBot, startTelegramBind, telegramInstalled, telegramViewWithBot, setTelegramInstalled, setTelegramRestart } from "./telegram-plugin";
+import { addTelegramSource, addTelegramUserDialog, listTelegramSources, persistTelegramUserRead, refreshTelegramSource, removeTelegramSource, telegramSourceView, TELEGRAM_PUBLIC_ORIGIN, type RefreshResult } from "./telegram-source";
+import { readAuthorizedUserSource, userReadAvailability } from "./telegram-user-read";
+import { cancelUserLogin, disconnectUserAccount, listUserDialogs, pollUserLogin, saveUserAppCredentials, startUserLogin, submitUserPassword, userAccountView } from "./telegram-user-client";
+import { compareTelegramItems, createSourceWatch, listSourceWatches, pauseSourceWatch, removeSourceWatch, removeSourceWatchesForSource, resumeSourceWatch, setSourceWatchThreshold } from "./telegram-source-watch";
+import { botQueriesEnabled, telegramBotTargets } from "./telegram-bot-query";
 import {
   bindFeishuByCode,
   feishuInstalled,
@@ -80,16 +116,22 @@ import {
   unbindFeishuUser,
   FeishuError,
 } from "./feishu";
-import { disconnectX, handleXCallback, saveXClient, saveXPublicUrl, setXInstalled, startXScan, xInstalled, xPost, xTimeline, xView, XError } from "./x";
+import { disconnectX, handleXCallback, saveXClient, saveXPublicUrl, setXInstalled, startXScan, xInstalled, xPost, xReadPost, xTimeline, xView, XError } from "./x";
 import { pollScanLink, cancelScanLink } from "./link-session";
+import { setXhsPlugin, xhsPluginView } from "./social/xhs-plugin";
+import { collectShared, handleXhsShareText, planReply, saveXPost, sendPlannedReply } from "./social";
+import { sharesIn, type ShareKind } from "./share-intake";
+import { handleIncomingMessage } from "./message-intake";
 import { seedTemplates } from "./templates";
 import { usageRequests, usageView } from "./usage";
 import { EFFORTS, ROUTES, TRUSTS, type BusMessage, type Effort, type Route, type Scope, type Trust } from "./types";
 import { runKeeper } from "./wake/keeper";
 import { deferWake } from "./wake/kick";
-import { deferMemoryEffects, ensureMemory, instructionsBody, memorySearchView, memoryView, runPendingMemoryEffects, setInstructions } from "./wake/memory";
+import { longNotes, deferMemoryEffects, ensureMemory, instructionsBody, memorySearchView, memoryView, runPendingMemoryEffects, setInstructions } from "./wake/memory";
+import { listProposals, pendingProposalDetail, reviewProposal } from "./knowledge/proposals";
 import { startTimers } from "./wake/timers";
 import { harnessSettings, setDisabled, setHarnessPreference, setHarnessRolePreference, validHarnessId, type HarnessSettings } from "./harness/state";
+import { ModelStateError, modelSettingsView, normalizeModelReference, setModelPreference, type ModelStateScope } from "./bots/models";
 import type { ServeRole } from "./harness/types";
 import { submitFeedback } from "./feedback";
 import { applyUpdate, blockedReason, checkForUpdate, lastUpdateStatus, offerUpdate, scheduleStartupUpdateCheck, setRestart, updateCheckEnabled } from "./update";
@@ -106,6 +148,7 @@ class HttpError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly deliveryCode?: "intake_timeout" | "intake_unavailable",
   ) {
     super(message);
   }
@@ -216,10 +259,11 @@ function api(fn: Handler, opts: { scope?: Scope; open?: boolean } = {}) {
       return withCors(req, result instanceof Response ? result : Response.json(result));
     } catch (err) {
       const status =
-        err instanceof HttpError || err instanceof AttachmentError || err instanceof SearchError || err instanceof SystemLogError || err instanceof TranscriptionError || err instanceof LibraryImportError || err instanceof FeishuError || err instanceof XError
+        err instanceof HttpError || err instanceof ReadingHandoffError || err instanceof AttachmentError || err instanceof SearchError || err instanceof SystemLogError || err instanceof TranscriptionError || err instanceof LibraryImportError || err instanceof FeishuError || err instanceof XError
           ? err.status
           : 400;
-      return withCors(req, Response.json({ error: (err as Error).message }, { status }));
+      const code = err instanceof HttpError ? err.deliveryCode : undefined;
+      return withCors(req, Response.json({ error: (err as Error).message, ...(code && { code }) }, { status }));
     }
   };
   // The OpenAPI document reads this metadata, so the contract cannot disagree with the served scope.
@@ -259,6 +303,13 @@ function clientMsOf(body: Record<string, unknown> | null): number | null {
 function str(v: unknown, field: string): string {
   if (typeof v !== "string" || !v) throw new Error(`missing ${field}`);
   return v;
+}
+
+/** An explicit model is optional; when present it must be a non-empty, valid reference. */
+function explicitModel(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "string" || !v.trim()) throw new Error("model must be a non-empty string");
+  return normalizeModelReference(v);
 }
 
 /** Option labels for a manual decision; ids are assigned by the engine. */
@@ -438,7 +489,7 @@ function meta(actor: Actor) {
     harnesses: view,
     mapping: harnessMapping(),
     bounds: BOUNDS,
-    limits: { handoffHops: LIMITS.handoffHops, renewals: LIMITS.renewals, planChildren: LIMITS.planChildren },
+    limits: { handoffHops: LIMITS.handoffHops, renewals: LIMITS.renewals, planChildren: LIMITS.planChildren, concurrency: LIMITS.concurrency },
     threshold: ROUTE_THRESHOLD,
     capabilities: {
       attachments: {
@@ -448,8 +499,10 @@ function meta(actor: Actor) {
         maxFileBytes: ATTACHMENTS.maxFileBytes,
         accepted: [".pdf", ".md", ".markdown", ".txt", ".csv", ".json", ".zip"],
       },
+      conversationReads: actor.scope !== 'notify',
       usage: true,
       decisions: true,
+      models: true,
       search: true,
       snapshots: { enabled: SNAPSHOT.enabled },
       library: true,
@@ -478,11 +531,11 @@ function meta(actor: Actor) {
       telegram: telegramInstalled(),
       feishu: feishuInstalled(),
       x: xInstalled(),
+      xhs: xhsPluginView().installed,
     },
     telegram: telegramReady(),
     wechat: wechatInstalled && wechatConfigured(),
     wecomKf: wechatInstalled && wecomKfConfigured(),
-    weixinBot: wechatInstalled && weixinBotConfigured(),
     market: (() => {
       const installs = db().marketInstalls();
       return { installed: installs.length, enabled: installs.filter((i) => i.enabled).length };
@@ -502,6 +555,7 @@ function taskDetail(id: string) {
     /** Spend by runs still in flight; `task.used` and `task.cost` cover ended runs only. */
     live: liveUsage(runs),
     events: store.events(id),
+    reviewedRequirements: reviewedRequirements(task),
     checks: store.checks(id),
     notes: store.notes(id),
     cards,
@@ -531,11 +585,199 @@ function taskDetail(id: string) {
  * worker wakeups raised by that write are released only after the commit. An interrupt is excluded
  * because it can stop a live run, which a transaction cannot undo.
  */
-export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
+/** The options one `say` carries. Shared by the synchronous handler and its semantic preflight. */
+export function sayOptions(b: Record<string, unknown>, actor: Actor): IntakeOptions {
+  if(b.project!==undefined)throw new HttpError(400,'Choose a project when starting a Talk.');
+  const id = typeof b.id === "string" && b.id ? `${actor.device}:${b.id.slice(0, 80)}` : null;
+  const c = typeof b.conversationId==='string' ? destination(b.conversationId,actor) : null;
+  if(!c && actor.scope!=='full' && [b.taskId,b.context].some(id=>typeof id==='string' && db().task(id)?.meta.projectBound==='1'))
+    throw new HttpError(403,'full scope required for a project Talk');
+  const readingWritable = (taskId: string | undefined) => {
+    const task = taskId ? db().task(taskId) : null;
+    if (!task || task.meta.articleReading !== '1' || actor.device === 'local') return true;
+    const own = task.meta.readingOwner === actor.device
+      && (task.meta.readingChannel !== 'app' || task.meta.readingConversationId === actor.device);
+    return own || readingHandoffAllows(task.id, actor.device);
+  };
+  if (!readingWritable(typeof b.taskId === 'string' ? b.taskId : undefined) ||
+      (!c && !readingWritable(typeof b.context === 'string' ? b.context : undefined)))
+    throw new HttpError(403, 'reading belongs to another device or channel');
+  if (c && (!id || b.taskId || b.context || b.fresh || b.interrupt || b.cwd || (c.cwd && actor.scope!=='full'))) throw new HttpError(400,'use conversationId and id without routing overrides');
+  if (c?.executionId) {
+    const task = db().task(c.executionId);
+    if (task?.meta.articleReading === '1') {
+      const ownDevice = task.meta.readingOwner === actor.device
+        && task.meta.readingChannel === 'app'
+        && task.meta.readingConversationId === actor.device;
+      // A redeemed handoff is this device's only way into another device's reading. The original
+      // owner keeps its own access; an unredeemed code grants nothing.
+      if (!ownDevice && !readingHandoffAllows(task.id, actor.device) && !readingHandoffAllowsConversation(c.id, actor.device))
+        throw new HttpError(403, 'reading belongs to another device or channel');
+    }
+  }
+  if (c && b.quote && db().threadRow(Number((b.quote as {rowId:number}).rowId))?.conversationId!==c.id) throw new HttpError(403,'quote outside conversation');
+  return {
+    parallel: "client",
+    taskId: typeof b.taskId === "string" && b.taskId ? b.taskId : undefined,
+    context: typeof b.context === "string" && b.context ? b.context : undefined,
+    fresh: b.fresh === true,
+    quote: quoteOf(b.quote),
+    route: opt<Route>(b.route, ROUTES, "route"),
+    effort: opt<Effort>(b.effort, EFFORTS, "effort"),
+    cwd: typeof b.cwd === "string" && b.cwd.trim() ? b.cwd.trim() : undefined,
+    mode: b.mode === "unattended" ? "unattended" : "interactive",
+    interrupt: b.interrupt === true,
+    attachments: attachmentIdsOf(b.attachments),
+    // The client's own id for this message. It is the trace identity and the dedupe key: the HTTP
+    // idempotency id when the client sends one, otherwise a value the client minted for the message.
+    clientMsgId: typeof b.clientMsgId === "string" && b.clientMsgId ? b.clientMsgId : id ?? undefined,
+    browser: b.browser === true,
+    browserMode: b.browserMode === "headful" ? "headful" : b.browserMode === "headless" ? "headless" : undefined,
+    snapshot: typeof b.snapshot === "boolean" ? b.snapshot : undefined,
+    model: explicitModel(b.model),
+    ...(c ? {conversationId:c.id,context:c.executionId??undefined,fresh:!c.executionId,cwd:c.cwd??undefined} : {}),
+  };
+}
+
+/** One in-flight decision per delivery identity. The second request waits for the first result. */
+const semanticInflight = new Map<string, { digest: string; work: Promise<unknown> }>();
+
+/**
+ * The message path every client uses: decide first, then run the same transactional intake.
+ *
+ * A replay and an explicit slash command never spend a model request. A failed decision writes
+ * nothing and answers 503, so the same delivery id can be retried instead of being remembered as
+ * an answer that never existed. Two concurrent copies of one delivery share one decision and one
+ * intake; the same id with a different digest is a conflict, not a merge.
+ */
+export async function applyEventWithSemantics(b: Record<string, unknown>, actor: Actor): Promise<unknown> {
+  if (b.type !== "say" || actor.scope === "notify" || typeof b.text !== "string" || !b.text.trim()) {
+    return applyEvent(b, actor);
+  }
+  // `/new <text>` is an explicit new conversation, not a reason to skip the semantic decision.
+  const newBody = newCommandBody(b.text);
+  const request = newBody ? { ...b, text: newBody, fresh: true, taskId: undefined, context: undefined } : b;
+  if (!newBody && /^\s*\//.test(b.text)) {
+    // A confirmation command is exact: `/confirm <token>` or the bare usage form. A lookalike such
+    // as `/confirm-bogus` is an unknown command, not a natural-language message.
+    if (/^\s*\/confirm/i.test(b.text) && confirmationTokenOf(b.text) === null) {
+      throw new HttpError(400, "unknown command");
+    }
+    // Explicit commands keep their protocol path; an unknown slash command is not natural language
+    // and must not fall through to the old continuity/triage rules.
+    if (!/^\s*\/(?:read|paper|status|help|id|source|askbot|idea|library|save|start|reset|unbind|disconnect|ping|confirm)\b/i.test(b.text)) {
+      throw new HttpError(400, "unknown command");
+    }
+    return applyEvent(request, actor);
+  }
+  const text = String(request.text);
+  const options = sayOptions(request, actor);
+  const id = typeof b.id === "string" && b.id ? `${actor.device}:${b.id.slice(0, 80)}` : null;
+  const digest = messageDigest(text, options);
+  // One logical message keeps one decision across delivery ids: a retry under a fresh HTTP id but
+  // the same clientMsgId is replayed, and different content is a conflict before any model spend.
+  const client = options.clientMsgId?.trim() || null;
+  if (client) {
+    const prior = traceByClientMessage(client);
+    if (prior) {
+      if (prior.digest && prior.digest !== digest) {
+        // The admitted message keeps its trace. This attempt is refused under the same request
+        // reference, so the rejection is measurable without making the retry a replay.
+        recordRefusedIntake(null, { requestRef: client, digest, taskId: prior.taskId, originTrace: prior.traceId, status: "conflict" });
+        throw new HttpError(409, DELIVERY_CONFLICT);
+      }
+      if (!traceReplayAllowed(prior.taskId, actor)) {
+        recordRefusedIntake(null, { requestRef: client, digest, taskId: prior.taskId, originTrace: prior.traceId, status: "rejected" });
+        throw new HttpError(409, DELIVERY_CONFLICT);
+      }
+      return applyEvent(request, actor);
+    }
+  }
+  if (id) {
+    const seen = db().delivery(id, digest);
+    if (seen.state !== "new") return applyEvent(request, actor);
+  }
+  // Either identity may arrive first. Both name one message: a delivery id and the client's own id
+  // across a fresh delivery id. A different digest under either is a conflict before any model call.
+  const keys = [id, client ? `${actor.device}\u0000${client}` : null].filter((key): key is string => !!key);
+  for (const key of keys) {
+    const running = semanticInflight.get(key);
+    if (running) {
+      if (running.digest !== digest) throw new HttpError(409, DELIVERY_CONFLICT);
+      return running.work;
+    }
+  }
+  const work = (async (): Promise<unknown> => {
+    let prepared: SemanticPlan;
+    try {
+      prepared = await planMessage(text, options, actor);
+    } catch (error) {
+      // Only this pre-commit path can positively report that the message was never accepted.
+      if (error instanceof SemanticIntakeError) throw new HttpError(503, error.message,
+        error.reason === "timeout" ? "intake_timeout" : "intake_unavailable");
+      throw error;
+    }
+    try {
+      if (typeof request.conversationId==='string') {
+        const now=destination(request.conversationId,actor);
+        if((options.context??null)!==now.executionId) throw new HttpError(409,'conversation changed during planning');
+      }
+      const result = applyEvent(request, actor, prepared);
+      // The token becomes confirmable only after the answer row and delivery record are durable.
+      // Registration is an in-process cache update, never part of the message's write transaction.
+      try {
+        registerDeliveredHostAction(prepared, result as IntakeResult, options, actor);
+        activateDeliveredRemoval(prepared, (result as IntakeResult).answer, options, actor);
+      } catch {
+        // A delivered answer stays delivered; at worst its preview is not confirmable.
+      }
+      // A replayed delivery never uses the envelope; a promoted one no longer has the marker.
+      abandonIntakeTask(prepared.ownerTaskId);
+      return result;
+    } catch (error) {
+      // The decision envelope never became a conversation, and the message was refused before any
+      // task of its own existed. Drop it so a retry starts from a clean record.
+      abandonIntakeTask(prepared.ownerTaskId);
+      throw error;
+    }
+  })();
+  if (!keys.length) return work;
+  for (const key of keys) semanticInflight.set(key, { digest, work });
+  try {
+    return await work;
+  } finally {
+    for (const key of keys) if (semanticInflight.get(key)?.work === work) semanticInflight.delete(key);
+  }
+}
+
+export function applyEvent(b: Record<string, unknown>, actor: Actor, prepared?: SemanticPlan): unknown {
   const id = typeof b.id === "string" && b.id ? `${actor.device}:${b.id.slice(0, 80)}` : null;
   // A message is looked up by its delivery id *and* by what it was. Every other event type is what its
   // id says it is; a say is only the same say if the text and the options that change the work match,
   // and that digest is computed inside the case, where those options exist.
+  if (['talk.create','task.create','talk.convert','talk.context.revoke','branch.pause','branch.resume','review.catchup','receipt.resolve'].includes(String(b.type))) {
+    if ((b.type==='receipt.resolve' || b.knowledgeProject!==undefined || b.outputs!==undefined || b.project!==undefined || b.web!==undefined || b.cwd) && actor.scope!=='full') throw new HttpError(403,'full scope required');
+    if (actor.scope==='notify') throw new HttpError(403,'read only');
+    if(actor.scope!=='full' && typeof b.conversationId==='string' && db().db.query('SELECT 1 FROM conversation_project WHERE conversation_id=?').get(b.conversationId))
+      throw new HttpError(403,'full scope required for a project Talk');
+    if (!id || String(b.id).length>80) throw new HttpError(400,'delivery id required');
+    if (b.citationSupport !== undefined && (typeof b.citationSupport !== 'boolean' || (b.type !== 'task.create' && b.type !== 'talk.convert'))) throw new HttpError(400,'Invalid citation support option');
+    if (b.memoryScope !== undefined && (b.type !== 'talk.convert' || b.memoryScope !== 'conversation')) throw new HttpError(400,'Invalid conversion memory scope');
+    const customized = b.choices!==undefined || b.effort!==undefined || b.strategy!==undefined || b.criteria!==undefined;
+    if(customized && b.type!=='task.create' && b.type!=='talk.convert') throw new HttpError(400,'Task options require a task');
+    if(b.effort==='deep' && actor.scope!=='full') throw new HttpError(403,'full scope required');
+    const digest=messageDigest(JSON.stringify(b.type==='receipt.resolve' ? [b.type,b.conversationId,b.answerId,b.expectedAttempts,b.outcome,b.evidenceRef] : b.type==='talk.context.revoke' ? [b.type,b.conversationId,b.reason] : [b.type,b.conversationId,b.expectedRevision,b.goal,b.cwd,b.knowledgeProject,...(b.citationSupport === true ? [{citationSupport:true}] : []),...(b.memoryScope === undefined ? [] : [{memoryScope:b.memoryScope}]),...(b.outputs===undefined&&b.project===undefined&&b.web===undefined?[]:[b.outputs,b.project,b.web]),...(customized?[{effort:b.effort,strategy:b.strategy,criteria:b.criteria,choices:b.choices}]:[])]));
+    return deferBus(()=>deferWake(()=>deferMemoryEffects(()=>db().db.transaction(()=>{
+      const seen=db().delivery(id,digest);
+      if(seen.state==='conflict') throw new HttpError(409,DELIVERY_CONFLICT);
+      if(seen.state==='replay') return seen.response;
+      if (process.env.VICBOT_TALK_TASK_DRAIN==='1' && ['talk.create','task.create','talk.convert'].includes(String(b.type)))
+        throw new HttpError(503,'new conversations and promotions paused during drain');
+      const result=b.type==='receipt.resolve' ? reconcileReceipt(b,actor) : createConversation(b,actor);
+      db().remember(id,result,digest);
+      return result;
+    }).immediate())));
+  }
   if (id && b.type !== "say") {
     const prior = db().idempotent(id);
     if (prior !== undefined) return prior;
@@ -550,35 +792,29 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
     case "say": {
       needWrite();
       const text = str(b.text, "text");
-      const options: IntakeOptions = {
-        taskId: typeof b.taskId === "string" && b.taskId ? b.taskId : undefined,
-        context: typeof b.context === "string" && b.context ? b.context : undefined,
-        fresh: b.fresh === true,
-        quote: quoteOf(b.quote),
-        route: opt<Route>(b.route, ROUTES, "route"),
-        effort: opt<Effort>(b.effort, EFFORTS, "effort"),
-        cwd: typeof b.cwd === "string" && b.cwd.trim() ? b.cwd.trim() : undefined,
-        mode: b.mode === "unattended" ? "unattended" : "interactive",
-        interrupt: b.interrupt === true,
-        attachments: attachmentIdsOf(b.attachments),
-        // The client's own id for this message. It is the trace identity and the dedupe key: the HTTP
-        // idempotency id when the client sends one, otherwise a value the client minted for the message.
-        clientMsgId: typeof b.clientMsgId === "string" && b.clientMsgId ? b.clientMsgId : id ?? undefined,
-        browser: b.browser === true,
-        browserMode: b.browserMode === "headful" ? "headful" : b.browserMode === "headless" ? "headless" : undefined,
-        snapshot: typeof b.snapshot === "boolean" ? b.snapshot : undefined,
-      };
+      const options: IntakeOptions = { ...sayOptions(b, actor), ...(prepared ? { semantic: prepared } : {}) };
       // One name, one request: the delivery id says which delivery this is, and the digest says which
       // message. A client that reused the id for different text, or for the same text with snapshot
       // turned on, meets a conflict instead of the first message's stored answer.
       const digest = messageDigest(text, options);
+      // An explicit /confirm is a protocol command, not a semantic message: execute it inside the
+      // same say transaction so replay/conflict handling and persisted delivery are identical.
+      // Protocol-only messages bypass semantic planning and use the current execution.
+      const execute = () => {
+        const addressed = !prepared && options.conversationId && options.context
+          ? {...options,taskId:options.context,context:undefined} : options;
+        return confirmationTokenOf(text) !== null ? confirmationIntake(text, addressed, actor) : intake(text, addressed, actor);
+      };
       if (id) {
         // A delivery id is a name for one message. Reused for different words or for an option that changes
         // the work, it is a conflict — not a replay, and not a new task under a new client id, which is what
         // falling through to `intake` used to do before `remember` replaced the first message's record.
         const seen = db().delivery(id, digest);
         if (seen.state === "replay") return seen.response;
-        if (seen.state === "conflict") throw new HttpError(409, DELIVERY_CONFLICT);
+        if (seen.state === "conflict") {
+          recordRefusedIntake(null, { requestRef: options.clientMsgId ?? null, digest, status: "conflict" });
+          throw new HttpError(409, DELIVERY_CONFLICT);
+        }
       }
       if (id && b.interrupt !== true) {
         result = deferBus(() =>
@@ -593,9 +829,23 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
                 const seen = store.delivery(id, digest);
                 if (seen.state === "replay") return seen.response;
                 if (seen.state === "conflict") throw new HttpError(409, DELIVERY_CONFLICT);
-                const out = intake(text, options, actor);
+                if (options.conversationId && prepared?.targetTaskId) checkConversationTarget(options, actor, prepared.targetTaskId);
+                const out = execute();
                 // A refused identity is not a stored outcome: remembering it would make the conflict
                 // permanent for a delivery id that was never executed.
+                if (typeof b.conversationId === 'string' && !out.conflict && !out.replayed) {
+                  attachTurn(b.conversationId, out, actor);
+                  // A typed URL can start a reading through the capability path, bypassing the
+                  // share adapter. Bind it in this transaction so its own retries pass sayOptions.
+                  const task = out.row?.taskId ? store.task(out.row.taskId) : null;
+                  if (task?.meta.articleReading === '1' && task.meta.actorDevice === actor.device &&
+                      !task.meta.readingOwner && !task.meta.readingChannel && !task.meta.readingConversationId) {
+                    const updated = store.patchTask(task.id, { meta: { ...task.meta, readingOwner: actor.device,
+                      readingConversationId: actor.device, readingChannel: 'app' } });
+                    if (!updated) throw new HttpError(409, 'reading disappeared during intake');
+                    if (out.task?.id === updated.id) out.task = updated;
+                  }
+                }
                 if (!out.conflict) store.remember(id, out, digest);
                 return out;
               }),
@@ -604,7 +854,7 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
         );
         recorded = true;
       } else {
-        result = intake(text, options, actor);
+        result = execute();
       }
       break;
     }
@@ -737,9 +987,107 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor): unknown {
   return result;
 }
 
+/** The composer preview: semantic routing and packs, but no message, execution or memory. */
+async function previewEvent(b: Record<string, unknown>, actor: Actor): Promise<unknown> {
+  if (actor.scope === "notify") throw new HttpError(403, "a notify device can only answer cards");
+  const text = str(b.text, "text");
+  const opts = sayOptions(b, actor);
+  const quote = opts.quote ? resolveQuote(opts.quote) : null;
+  const attachments = opts.attachments?.length ? previewAttachments(opts.attachments, actor) : null;
+  const body = newCommandBody(text);
+  const preview = await previewMessageSemantic(body ?? text, body ? { ...opts, context: undefined, taskId: undefined, fresh: true } : opts, actor);
+  if (!preview) throw new HttpError(503, "Semantic preview unavailable. Retry the preview.");
+  const { plan } = preview;
+  const designated = /^\s*@([a-z0-9][a-z0-9-]{0,31})\b/i.exec(body ?? text)?.[1]?.toLowerCase() ?? null;
+  const web = plan.execution.web || !!(quote?.taskId && conversationOf(quote.taskId)?.web);
+  const harness = selectHarness({ route: plan.execution.route, effort: plan.execution.effort, role: "worker", designated, web })?.manifest.id ?? null;
+  const packs = preview.packs.flatMap((selection) => {
+    const install = db().marketInstall(selection.id);
+    if (!install) return [];
+    return [{
+      id: selection.id,
+      name: install.pack.name,
+      version: install.pack.version,
+      skills: selection.skills.map((id) => install.pack.skills.find((skill) => skill.id === id)?.name).filter((name): name is string => !!name),
+    }];
+  });
+  const frame = plan.action === "followup" && plan.targetTaskId
+    ? { decision: "continue", taskId: plan.targetTaskId, reason: "followup", confidence: 1, alt: null, noteId: null }
+    : { decision: "new", taskId: plan.answerTaskId ?? "", reason: "new", confidence: 1, alt: null, noteId: null };
+  return {
+    text, designated, attachments,
+    idea: /^\s*\/idea\s+\S/i.test(text),
+    confidence: plan.understanding.intents[0]?.confidence ?? 0,
+    reason: plan.reason,
+    shape: plan.execution.shape,
+    related: preview.relatedIds.flatMap(id => {
+      const task = db().task(id);
+      return task ? [{ id: task.id, title: conversationName(task), status: task.status, touched: task.updatedAt, score: 1, reason: "similar" }] : [];
+    }),
+    route: plan.execution.route,
+    effort: plan.execution.effort,
+    web,
+    triage: false,
+    harness,
+    frame,
+    packs,
+    semantic: {
+      action: plan.action,
+      relation: plan.understanding.relation,
+      language: plan.language,
+      capabilityIds: plan.capabilityIds,
+    },
+  };
+}
+
 /** The one write endpoint. An idempotency id makes retries from flaky networks safe. */
 async function postEvent(req: Request, actor: Actor): Promise<unknown> {
-  return applyEvent(await body(req), actor);
+  const b = await body(req);
+  // A mobile or desktop share-sheet item is an explicit bookmark choice. It goes through the same
+  // message intake as WeCom and Telegram instead of becoming a new task. Older clients that only
+  // minted a `share-…` id are recognised too, so an upgraded daemon does not change their meaning.
+  const explicitShare = b.type === "say" && actor.scope !== "notify" &&
+    (b.share === true || b.source === "share" || (typeof b.id === "string" && b.id.startsWith("share-")));
+  const attachments = Array.isArray(b.attachments) ? b.attachments.length : 0;
+  if (explicitShare && typeof b.text === "string" && b.text.trim() && !attachments) {
+    const pinned=typeof b.conversationId==='string'?destination(b.conversationId,actor):null;
+    if(pinned && (!b.id || b.taskId || b.context || b.fresh || pinned.kind==='branch')) throw new HttpError(400,'invalid share destination');
+    const taskId = typeof b.taskId === "string" && b.taskId ? b.taskId : undefined;
+    const context = typeof b.context === "string" && b.context ? b.context : undefined;
+    const deliveryId = typeof b.id === "string" && b.id ? `${actor.device}:${b.id.slice(0, 80)}` : null;
+    // A share has its own replay key. A client that retries an item first sent before this intake
+    // existed still finds its old `applyEvent` response untouched; the new key files it once.
+    const shareKey = deliveryId ? `share:${deliveryId}` : null;
+    const digest = messageDigest(b.text, { conversationId:pinned?.id, taskId, context, fresh: b.fresh === true, source: "share", ...(pinned&&b.read===true?{route:'read'}:{}) });
+    if (pinned && process.env.VICBOT_TALK_TASK_DRAIN==='1' && (!shareKey || db().delivery(shareKey,digest).state==='new'))
+      throw new HttpError(503,'new conversation shares paused during drain');
+    if (shareKey && db().delivery(shareKey, digest).state === "conflict") throw new HttpError(409, DELIVERY_CONFLICT);
+    const outcome = await handleIncomingMessage(
+      {
+        channel: "app",
+        conversationId: actor.device,
+        messageId: deliveryId,
+        sender: actor.device,
+        text: b.text,
+        source: "app-share",
+      },
+      {
+        actor,
+        pinnedConversationId:pinned?.id,
+        conversation: pinned?.executionId ?? taskId ?? context ?? null,
+        read: { article: !!pinned && b.read===true, xhs: false },
+        language: /[\u3400-\u9fff]/u.test(b.text) ? "zh" : "en",
+        deliveryId: shareKey,
+        digest,
+      },
+    );
+    if (outcome.handled) {
+      if(pinned && !outcome.duplicate) db().tx(()=>attachTurn(pinned.id,{row:outcome.row??undefined,answer:outcome.answer??undefined},actor));
+      return outcome;
+    }
+  }
+  if (b.type === "preview") return previewEvent(b, actor);
+  return applyEventWithSemantics(b, actor);
 }
 
 /** SSE. A cursor replays the thread rows the client missed, then the live bus follows. */
@@ -821,6 +1169,12 @@ function packId(raw: string): string {
   return raw;
 }
 
+function checkNoteVersion(id: string, expected: unknown): void {
+  if (expected === undefined) return;
+  if (!Number.isSafeInteger(expected) || Number(expected) < 1) throw new HttpError(400, "invalid expectedVersion");
+  if (longNotes().find(note => note.id === id)?.version !== expected) throw new HttpError(409, "memory changed, reload the current version");
+}
+
 export function routes(setWechatInstalled?: (installed: boolean) => void): Record<string, unknown> {
   return {
     ...pwaRoutes(),
@@ -866,6 +1220,33 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         const view = harnessView();
         return { reloadedAt: Date.now(), harness: view, harnesses: view, mapping: harnessMapping() };
       }, { scope: "full" }),
+    },
+    /** Provider/model choices per bot and per model profile. Paired devices read; full scope writes. */
+    "/v1/models": {
+      GET: api(() => {
+        try {
+          return modelSettingsView();
+        } catch (err) {
+          throw new HttpError(500, `could not read model settings: ${(err as Error).message}`);
+        }
+      }),
+      PUT: api(
+        async (req) => {
+          const b = await body(req);
+          if (b.scope !== "bot" && b.scope !== "profile") throw new Error("scope must be bot or profile");
+          if (typeof b.id !== "string" || !b.id) throw new Error("missing id");
+          if (!Object.hasOwn(b, "model")) throw new Error("missing model");
+          if (b.model !== null && typeof b.model !== "string") throw new Error("model must be a string or null");
+          try {
+            setModelPreference(b.scope as ModelStateScope, b.id, b.model === null || b.model.trim() === "" ? null : b.model);
+            return modelSettingsView();
+          } catch (err) {
+            if (err instanceof ModelStateError) throw new HttpError(500, `could not update model settings: ${err.message}`);
+            throw err;
+          }
+        },
+        { scope: "full" },
+      ),
     },
     "/v1/harness/settings": {
       GET: api(() => harnessSettingsView()),
@@ -971,6 +1352,10 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
     },
     "/v1/stream": markRoute(stream, "paired"),
     "/v1/thread": api((req) => indexRefs(db().thread(Number(new URL(req.url).searchParams.get("after") ?? 0) || 0, 300))),
+    "/v1/conversations": api((req,actor)=>deviceConversationPage(new URL(req.url).searchParams,actor)),
+    "/v1/conversations/read": {
+      POST: api(async (req,actor)=>readConversationRows(await body(req),actor),{scope:'standard'}),
+    },
     "/v1/thread/page": api((req) => threadPage(new URL(req.url).searchParams)),
     /**
      * Local search over conversations and messages, plus a bounded window around one message.
@@ -1185,7 +1570,121 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       }),
     },
     "/v1/kg/rebuild": {
-      POST: api(() => kgRebuild(), { scope: "standard" }),
+      POST: api(() => {
+        const legacy = kgRebuild();
+        // The same user action also re-derives the note index and drops answer/brief copies. Both
+        // are derived; neither can restore a permission or a permanently forgotten object.
+        return { ...legacy, memory: rebuildDerivedKnowledge() };
+      }, { scope: "standard" }),
+    },
+    /**
+     * The graph's own management surface. Queries carry a task context so the same grant checks used
+     * by retrieval apply; merges and splits are identity decisions, not ordinary edits.
+     */
+    "/v1/knowledge/query": {
+      GET: api((req, actor) => {
+        const params = new URL(req.url).searchParams;
+        const query = (params.get("q") ?? "").trim();
+        if (!query) throw new HttpError(400, "q is required");
+        const grant = grantForContext(params.get("taskId") || null, actor.scope);
+        const result = knowledgeQuery({ query, grant, includeStarts: true, limit: Math.max(1, Math.min(Number(params.get("limit") ?? 8), 20)) });
+        return { available: result.available, starts: result.starts, paths: result.paths, incomplete: result.incomplete };
+      }),
+    },
+    "/v1/knowledge/candidates": {
+      GET: api((req, actor) => knowledgeCandidates(grantForContext(new URL(req.url).searchParams.get("taskId") || null, actor.scope)), { scope: "full" }),
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        if ((b.kind !== "node" && b.kind !== "edge") || typeof b.accept !== "boolean" || typeof b.version !== "number" || !Number.isSafeInteger(b.version)) throw new HttpError(400, "kind, version and accept are required");
+        const grant = grantForContext(typeof b.taskId === "string" ? b.taskId : null, actor.scope);
+        const result = reviewKnowledgeCandidate(b.kind, str(b.id, "id"), b.version, b.accept, grant, {device: actor.device, scope: "full"});
+        if (!result) throw new HttpError(409, "candidate changed or no longer available");
+        return result;
+      }, { scope: "full" }),
+    },
+    "/v1/knowledge/merges": {
+      GET: api((req, actor) => {
+        const params = new URL(req.url).searchParams;
+        const grant = grantForContext(params.get("taskId") || null, actor.scope);
+        return knowledgeMerges(params.get("nodeId") || undefined)
+          .filter((merge) => merge.ownerId === grant.userId && grant.scopes.includes(merge.scope));
+      }),
+    },
+    "/v1/knowledge/merge": {
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        return mergeKnowledgeNodes({
+          sourceId: str(b.sourceId, "sourceId"),
+          targetId: str(b.targetId, "targetId"),
+          confirm: true,
+          reason: typeof b.reason === "string" ? b.reason.slice(0, 200) : undefined,
+          actor: { device: actor.device, scope: actor.scope === "full" ? "full" : "notify" },
+        });
+      }, { scope: "standard" }),
+    },
+    "/v1/knowledge/split": {
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        return splitKnowledgeNode(str(b.mergeId, "mergeId"), { actor: { device: actor.device, scope: actor.scope === "full" ? "full" : "notify" } });
+      }, { scope: "standard" }),
+    },
+    "/v1/knowledge/backfill": {
+      POST: api(async (req) => {
+        const b = await optionalBody(req);
+        const limit = typeof b?.limit === "number" ? b.limit : undefined;
+        const graph = backfillKnowledgeGraph(limit === undefined ? {} : { limit });
+        const materials = ingestKnowledgeGraph();
+        return { ...graph, materials };
+      }, { scope: "standard" }),
+    },
+    "/v1/knowledge/source": {
+      GET: api((req) => {
+        const params = new URL(req.url).searchParams;
+        const kind = str(params.get("kind"), "kind");
+        const id = str(params.get("id"), "id");
+        if (!["message", "task", "note", "source"].includes(kind)) throw new HttpError(400, "unknown source kind");
+        const state = knowledgeSourceState(kind as "message" | "task" | "note" | "source", id) ?? { sourceKind: kind, sourceId: id, indexed: false };
+        return { ...state, relations: knowledgeRelationQueueState(kind, id) };
+      }),
+    },
+    /**
+     * Explicit route into the optional model extractor. One source runs now; a limit-only body
+     * queues a bounded backfill of already-indexed sources for the background pump. The model can
+     * only write proposed candidates; this route cannot review them.
+     */
+    "/v1/knowledge/extract": {
+      POST: api(async (req) => {
+        const b = await optionalBody(req);
+        const kind = typeof b?.kind === "string" ? b.kind : undefined;
+        const id = typeof b?.id === "string" ? b.id : undefined;
+        if (kind || id) {
+          if (!kind || !id) throw new HttpError(400, "kind and id are both required for one source");
+          if (!["message", "note", "source"].includes(kind)) throw new HttpError(400, "unknown source kind");
+          return extractKnowledgeRelations(kind, id);
+        }
+        const limit = typeof b?.limit === "number" ? b.limit : undefined;
+        return backfillKnowledgeRelations({
+          ...(limit === undefined ? {} : { limit }),
+          ...(b?.force === true ? { force: true } : {}),
+        });
+      }, { scope: "full" }),
+    },
+    "/v1/knowledge/forget": {
+      POST: api(async (req) => {
+        const b = await body(req);
+        const kind = str(b.kind, "kind");
+        if (!["message", "task", "note", "source"].includes(kind)) throw new HttpError(400, "unknown source kind");
+        return { purged: forgetKnowledgeSource(kind as "message" | "task" | "note" | "source", str(b.id, "id"), { permanent: b.permanent === true }) };
+      }, { scope: "standard" }),
+    },
+    "/v1/knowledge/alias": {
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        return addKnowledgeAlias(str(b.nodeId, "nodeId"), {
+          alias: str(b.alias, "alias"),
+          actor: { device: actor.device, scope: actor.scope === "full" ? "full" : "notify" },
+        });
+      }, { scope: "standard" }),
     },
     "/v1/kg/proposal/:id": {
       POST: api(
@@ -1215,7 +1714,8 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       POST: api(
         async (req) => {
           const b = await body(req);
-          const kind = ["topic", "method", "dataset", "tool", "person", "venue", "field"].includes(String(b.kind ?? "")) ? (String(b.kind) as Parameters<typeof kgUpdate>[1]["kind"]) : undefined;
+          const requestedKind = String(b.kind ?? "");
+          const kind = (CONCEPT_KINDS as readonly string[]).includes(requestedKind) ? (requestedKind as Parameters<typeof kgUpdate>[1]["kind"]) : undefined;
           const node = kgUpdate(str(req.params.id, "id"), {
             label: typeof b.label === "string" ? b.label : undefined,
             pinned: typeof b.pinned === "boolean" ? b.pinned : undefined,
@@ -1232,7 +1732,14 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
     "/v1/library": {
       GET: api((req) => {
         const params = new URL(req.url).searchParams;
-        return libraryView(params.get("q") ?? "", params.get("tag") ?? "");
+        const view = libraryView(params.get("q") ?? "", params.get("tag") ?? "");
+        const language = params.get("cards");
+        if (language !== "zh" && language !== "en") return view;
+        const cards = Object.fromEntries(view.items.slice(0, 200).map(item => {
+          const { topics, kind, summary } = libraryCard(item, language);
+          return [item.id, { topics, kind, summary }];
+        }));
+        return { ...view, cards };
       }),
       POST: api(
         async (req, actor) => {
@@ -1333,12 +1840,28 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         },
       });
     }),
+    "/v1/library/cards": {
+      GET: api(() => libraryCardBackfillState(), { scope: "standard" }),
+      POST: api(async req => {
+        const { action } = await body(req);
+        if (action === "pause") return pauseLibraryCardBackfill();
+        if (action !== "resume" && action !== "retry") throw new HttpError(400, "invalid card action");
+        void resumeLibraryCardBackfill({ retryFailed: action === "retry" });
+        return libraryCardBackfillState();
+      }, { scope: "full" }),
+    },
     "/v1/library/:id/update": {
       POST: api(
         async (req, actor) => {
           const id = savedSourceId(req.params.id!);
           const b = await body(req);
-          return updateSource(id, { title: b.title, note: b.note, tags: b.tags, authors: b.authors, year: b.year, venue: b.venue, doi: b.doi }, actor);
+          const topics = b.topics;
+          if (topics !== undefined && (!Array.isArray(topics) || topics.length > 8 || topics.some(t => typeof t !== "string" || !t.trim() || t.length > 100))) throw new HttpError(400, "invalid topics");
+          return db().tx(() => {
+            const item = updateSource(id, { title: b.title, note: b.note, tags: b.tags, authors: b.authors, year: b.year, venue: b.venue, doi: b.doi }, actor);
+            if (topics === undefined) return item;
+            return setLibraryCardOverride(id, { topics: topics.length ? topics : undefined }) ?? item;
+          });
         },
         { scope: "standard" },
       ),
@@ -1360,6 +1883,52 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
     },
     "/v1/library/:id/article": {
       GET: api((req) => articleDetail(savedSourceId(req.params.id!))),
+    },
+    /**
+     * The selectable reprocess list for saved links from before the unified reading task.
+     *
+     * Reading is a GET-free view: the list only classifies stored rows. Posting ids starts the same
+     * durable task a share starts, and a repeated post joins or reports the task already there.
+     */
+    "/v1/library/reprocess": {
+      GET: api((_req, actor) => legacyReadingView(actor)),
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        const result = reprocessSavedReadings(b.ids, actor);
+        db().ledger({
+          taskId: null,
+          runId: null,
+          action: "reading.reprocess",
+          initiator: "person",
+          device: actor.device,
+          detail: {
+            requested: result.requested,
+            started: result.started,
+            retried: result.retried,
+            reused: result.reused,
+            skipped: result.skipped,
+            sources: result.items.map((item) => ({ id: item.sourceId, state: item.state })),
+          },
+        });
+        return result;
+      }, { scope: "standard" }),
+    },
+    /** One content-reading policy for every door, with per-reader overrides. */
+    "/v1/content/policy": {
+      GET: api(() => contentPolicyView()),
+      PUT: api(async (req, actor) => {
+        const patch = parseContentPolicyPatch(await body(req));
+        const view = setContentPolicy(patch);
+        db().ledger({
+          taskId: null,
+          runId: null,
+          action: "content.policy",
+          initiator: "person",
+          device: actor.device,
+          detail: { mode: view.mode, readers: patch.readers ?? {} },
+        });
+        return view;
+      }, { scope: "full" }),
     },
     "/v1/library/:id/article/understand": {
       POST: api(
@@ -1472,6 +2041,137 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         throw new Error(`unknown Telegram action: ${type}`);
       }, { scope: "full" }),
     },
+    /**
+     * Public Telegram channel sources. Reading is the anonymous preview page, so a refresh never uses
+     * the bot token, an account session or a private chat. Add/remove/refresh need a full-scope device.
+     */
+    "/v1/market/telegram/sources": {
+      GET: api((_req, actor) => {
+        const full = actor.scope === "full";
+        return {
+          sources: listTelegramSources({ includePersonal: full }),
+          // Personal account state and selected sources are full-scope data. A standard or notify
+          // device sees only the public channel list and a neutral unavailable note.
+          userRead: full
+            ? userReadAvailability()
+            : { available: false, dependency: "personal Telegram account sources require a full-scope device", client: "full-scope device only" },
+          botQuery: { enabled: botQueriesEnabled(), targets: telegramBotTargets() },
+          publicOrigin: TELEGRAM_PUBLIC_ORIGIN,
+        };
+      }),
+      POST: api(
+        async (req, actor) => {
+          const input = await body(req);
+          const type = String(input.type ?? "");
+          if (type === "add") {
+            const added = addTelegramSource(str(input.url, "url"));
+            let refreshed: RefreshResult | null = null;
+            let refreshError: string | null = null;
+            if (input.refresh !== false) {
+              try {
+                refreshed = await refreshTelegramSource(added.source.id);
+              } catch (error) {
+                refreshError = (error as Error).message;
+              }
+            }
+            db().ledger({ taskId: null, runId: null, action: added.created ? "source.add" : "source.add_existing", initiator: "person", device: actor.device, detail: { source: added.source.id, channel: added.source.handle } });
+            return { source: refreshed?.source ?? added.source, created: added.created, refresh: refreshed ? { addedPosts: refreshed.addedPosts, skippedPosts: refreshed.skippedPosts, recordedPrices: refreshed.recordedPrices } : null, refreshError };
+          }
+          if (type === "refresh") {
+            const result = await refreshTelegramSource(str(input.id, "id"));
+            db().ledger({ taskId: null, runId: null, action: "source.refresh", initiator: "person", device: actor.device, detail: { source: result.source.id, addedPosts: result.addedPosts } });
+            return { source: result.source, refresh: { addedPosts: result.addedPosts, skippedPosts: result.skippedPosts, recordedPrices: result.recordedPrices }, refreshError: null };
+          }
+          if (type === "remove") {
+            const id = str(input.id, "id");
+            const removed = removeTelegramSource(id);
+            if (removed) removeSourceWatchesForSource(id, actor);
+            db().ledger({ taskId: null, runId: null, action: "source.remove", initiator: "person", device: actor.device, detail: { source: id, removed } });
+            return { removed, sources: listTelegramSources({ includePersonal: true }) };
+          }
+          throw new Error(`unknown Telegram source action: ${type}`);
+        },
+        { scope: "full" },
+      ),
+    },
+    "/v1/market/telegram/user": {
+      GET: api(() => ({ account: userAccountView(), availability: userReadAvailability() }), { scope: "full" }),
+      POST: api(
+        async (req, actor) => {
+          const input = await body(req);
+          const type = String(input.type ?? "");
+          if (type === "save-app") {
+            const view = saveUserAppCredentials(input.apiId, input.apiHash);
+            db().ledger({ taskId: null, runId: null, action: "source.user_app", initiator: "person", device: actor.device, detail: { configured: view.configured } });
+            return { account: view, availability: userReadAvailability() };
+          }
+          if (type === "login-start") return { login: await startUserLogin() };
+          if (type === "login-status") return { login: pollUserLogin(str(input.id, "id")) };
+          if (type === "login-password") return { login: submitUserPassword(str(input.id, "id"), str(input.password, "password")) };
+          if (type === "login-cancel") {
+            await cancelUserLogin();
+            return { account: userAccountView(), availability: userReadAvailability() };
+          }
+          if (type === "dialogs") return { dialogs: await listUserDialogs() };
+          if (type === "select") {
+            const dialogs = await listUserDialogs();
+            const peerId = str(input.peerId, "peerId");
+            const dialog = dialogs.dialogs.find((entry) => entry.id === peerId);
+            if (!dialog) throw new Error("that channel or group is not in your account's dialog list");
+            const added = addTelegramUserDialog({ peerId: dialog.id, title: dialog.title, username: dialog.username });
+            db().ledger({ taskId: null, runId: null, action: "source.user_select", initiator: "person", device: actor.device, detail: { source: added.source.id, peerId: dialog.id } });
+            return { source: added.source, created: added.created, dialogs };
+          }
+          if (type === "read") {
+            const sourceId = str(input.id, "id");
+            const read = await readAuthorizedUserSource(sourceId);
+            const result = persistTelegramUserRead(sourceId, read);
+            db().ledger({ taskId: null, runId: null, action: "source.user_read", initiator: "person", device: actor.device, detail: { source: sourceId, addedPosts: result.addedPosts, recordedPrices: result.recordedPrices } });
+            return { source: result.source, refresh: { addedPosts: result.addedPosts, skippedPosts: result.skippedPosts, recordedPrices: result.recordedPrices } };
+          }
+          if (type === "disconnect") {
+            const userSourceIds = new Set(listTelegramSources({ includePersonal: true }).filter((source) => source.kind === "user-read").map((source) => source.id));
+            for (const watch of listSourceWatches()) if (userSourceIds.has(watch.sourceId)) removeSourceWatch(watch.id, actor);
+            const account = await disconnectUserAccount();
+            db().ledger({ taskId: null, runId: null, action: "source.user_disconnect", initiator: "person", device: actor.device, detail: { account: account.authorized } });
+            return { account, availability: userReadAvailability(), sources: listTelegramSources({ includePersonal: true }) };
+          }
+          throw new Error(`unknown Telegram user action: ${type}`);
+        },
+        { scope: "full" },
+      ),
+    },
+    "/v1/market/telegram/source-watches": {
+      GET: api((_req, actor) => ({ watches: listSourceWatches({ includePersonal: actor.scope === "full" }) })),
+      POST: api(
+        async (req, actor) => {
+          const input = await body(req);
+          const type = String(input.type ?? "");
+          if (type === "create") {
+            const cadence = str(input.cadence, "cadence");
+            if (cadence !== "daily" && cadence !== "weekly") throw new Error("cadence must be daily or weekly");
+            const result = createSourceWatch({
+              sourceId: str(input.sourceId, "sourceId"),
+              cadence,
+              at: str(input.at, "at"),
+              weekday: input.weekday,
+              dropPercent: input.dropPercent,
+              delivery: input.delivery,
+            }, actor);
+            return { watch: result.watch, created: result.created };
+          }
+          if (type === "threshold") return { watch: setSourceWatchThreshold(Number(input.id), input.percent, actor) };
+          if (type === "pause") return { watch: pauseSourceWatch(Number(input.id), actor) };
+          if (type === "resume") return { watch: resumeSourceWatch(Number(input.id), actor) };
+          if (type === "remove") return { removed: removeSourceWatch(Number(input.id), actor) };
+          if (type === "compare") {
+            return compareTelegramItems(String(input.query ?? ""), { includePersonal: true });
+          }
+          throw new Error(`unknown Telegram source-watch action: ${type}`);
+        },
+        { scope: "full" },
+      ),
+    },
     "/v1/market/feishu": {
       GET: api(() => feishuView()),
       PUT: api(async (req, actor) => {
@@ -1526,9 +2226,12 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         }
         return xView();
       }, { scope: "full" }),
-      POST: api(async (req) => {
+      POST: api(async (req, actor) => {
         const input = await body(req);
         const type = String(input.type ?? "");
+        const ref = String(input.ref ?? input.url ?? "").trim();
+        const side = (value: unknown): string | undefined => (typeof value === "string" && value.trim() ? value.trim() : undefined);
+        const list = (value: unknown): string[] | undefined => (Array.isArray(value) ? value.map((item) => String(item)).filter(Boolean) : undefined);
         if (type === "save-client") {
           await saveXClient({ clientId: String(input.clientId ?? ""), clientSecret: typeof input.clientSecret === "string" ? input.clientSecret : undefined });
           return { view: xView() };
@@ -1547,8 +2250,78 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         }
         if (type === "post") return xPost(String(input.text ?? ""));
         if (type === "timeline") return { posts: await xTimeline(Number(input.limit ?? 10) || 10) };
+        // Reading one post is the first half of saving it: the author and the address come from X,
+        // not from whatever the sharer's link said. `save` is that read plus one library row.
+        if (type === "read") {
+          if (!ref) throw new XError("a post link or status id is required", 400);
+          return { post: await xReadPost(ref) };
+        }
+        if (type === "save") {
+          if (!ref) throw new XError("a post link or status id is required", 400);
+          const post = await xReadPost(ref);
+          const saved = saveXPost(post, { note: side(input.note), tags: list(input.tags), ...(typeof input.taskId === "string" ? { taskId: input.taskId } : {}), actor });
+          return { item: saved.item, created: saved.created, mergedBy: saved.mergedBy, target: { id: post.id, url: post.url, author: post.author } };
+        }
+        // A reply is planned and confirmed, never composed and sent in one call.
+        if (type === "reply-plan") {
+          if (!ref) throw new XError("a post link or status id is required", 400);
+          return planReply(ref, String(input.text ?? ""));
+        }
+        if (type === "reply") {
+          if (!ref) throw new XError("a post link or status id is required", 400);
+          return sendPlannedReply({ ref, text: String(input.text ?? ""), confirm: String(input.confirm ?? "") });
+        }
         throw new Error(`unknown X action: ${type}`);
       }, { scope: "full" }),
+    },
+    /**
+     * The one bookmark method for a forwarded social post.
+     *
+     * A channel hands over exactly the message the person sent: the paste is parsed by the shared
+     * `share-intake` vocabulary, X posts are read with the connected account and saved with the
+     * author and canonical address X reports, and Xiaohongshu notes are saved from the shared link
+     * and text without ever opening the page. Re-sharing the same post lands on the same row.
+     *
+     * Reading an X post is network egress, so a paste that carries one needs a full-scope device;
+     * a Xiaohongshu-only paste saves locally at standard scope.
+     */
+    "/v1/social": {
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        const text = str(b.text, "text");
+        const action = typeof b.action === "string" ? b.action : "save";
+        if (action !== "save" && action !== "read") throw new HttpError(400, "action must be save or read");
+        const tags = Array.isArray(b.tags) ? b.tags.map((tag) => String(tag)) : undefined;
+        // `read` is the one explicit Xiaohongshu reader door. It saves the bookmark first and may
+        // then open the page through the independent reader; it never starts a model triage turn.
+        if (action === "read") {
+          return handleXhsShareText(text, {
+            mode: "read",
+            tags,
+            note: typeof b.note === "string" ? b.note : undefined,
+            title: typeof b.title === "string" ? b.title : undefined,
+            titleSource: typeof b.title === "string" && b.title.trim() ? "person" : "share",
+            taskId: typeof b.taskId === "string" ? b.taskId : undefined,
+            actor,
+          });
+        }
+        const kinds = Array.isArray(b.kinds) ? (b.kinds.map((kind) => String(kind)) as ShareKind[]) : undefined;
+        const readsX = (!kinds || kinds.includes("x")) && sharesIn(text).some((share) => share.kind === "x");
+        if (readsX && actor.scope !== "full") {
+          throw new HttpError(403, "reading an X post is network egress and needs a full-scope device; a Xiaohongshu link is saved locally");
+        }
+        const only = Array.isArray(b.only) ? b.only.map((value) => Number(value)) : undefined;
+        const outcome = await collectShared(text, {
+          only,
+          kinds,
+          tags,
+          note: typeof b.note === "string" ? b.note : undefined,
+          title: typeof b.title === "string" ? b.title : undefined,
+          taskId: typeof b.taskId === "string" ? b.taskId : undefined,
+          actor,
+        });
+        return outcome;
+      }, { scope: "standard" }),
     },
     /**
      * Feishu's event webhook.
@@ -1606,6 +2379,16 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
           db().ledger({ taskId: null, runId: null, action: installed ? "plugin.install" : "plugin.remove", initiator: "person", device: actor.device, detail: { plugin: "alarms" } });
         }
         return alarmPluginView();
+      }, { scope: "full" }),
+    },
+    "/v1/market/xhs": {
+      GET: api(() => xhsPluginView()),
+      PUT: api(async (req, actor) => {
+        const { installed, autoRead } = await body(req);
+        if ((installed === undefined && autoRead === undefined) || (installed !== undefined && typeof installed !== "boolean") || (autoRead !== undefined && typeof autoRead !== "boolean")) throw new HttpError(400, "expected installed or autoRead boolean");
+        const view = setXhsPlugin({ installed, autoRead });
+        db().ledger({ taskId: null, runId: null, action: "plugin.configure", initiator: "person", device: actor.device, detail: { plugin: "xhs", installed, autoRead } });
+        return view;
       }, { scope: "full" }),
     },
     "/v1/market/library-import": {
@@ -1690,6 +2473,38 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       if (!q.trim()) throw new HttpError(400, "q is required");
       return memorySearchView(q, 5);
     }),
+    /** Preview and execute the one operation that removes rather than hides. */
+    "/v1/memory/forget": {
+      GET: api((req, actor) => {
+        void actor;
+        const params = new URL(req.url).searchParams;
+        const kind = opt(params.get("kind") ?? undefined, ["note", "knowledge-node", "knowledge-edge", "source", "wiki", "conversation"] as const, "kind");
+        const id = str(params.get("id") ?? undefined, "id");
+        if (!kind) throw new HttpError(400, "kind is required");
+        try {
+          return previewForget({ kind, id });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new HttpError(message.startsWith("no such") || message.startsWith("unknown forget target") ? 404 : 400, message);
+        }
+      }, { scope: "full" }),
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        const kind = opt(b.kind, ["note", "knowledge-node", "knowledge-edge", "source", "wiki", "conversation"] as const, "kind");
+        const id = str(b.id, "id");
+        const digest = str(b.digest, "digest");
+        if (!kind) throw new HttpError(400, "kind is required");
+        if (b.confirm !== true) throw new HttpError(400, "permanent delete needs confirm: true");
+        try {
+          return permanentForget({ target: { kind: kind as ForgetTargetKind, id }, digest, confirm: true }, actor);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (message.includes("scope changed")) throw new HttpError(409, message);
+          if (message.includes("full access")) throw new HttpError(403, message);
+          throw new HttpError(400, message);
+        }
+      }, { scope: "full" }),
+    },
     "/v1/memory/inbox/:id": {
       POST: api(async (req, actor) => {
         const id = str(req.params.id, "id");
@@ -1710,6 +2525,7 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         const b = await body(req);
         const id = str(req.params.id, "id");
         if (!/^[a-z0-9_-]+$/i.test(id)) throw new HttpError(400, "invalid memory id");
+        checkNoteVersion(id, b.expectedVersion);
         correctMemory(id, str(b.text, "text"), actor);
         return memoryView();
       }, { scope: "standard" }),
@@ -1719,6 +2535,13 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         const b = await body(req);
         const id = str(req.params.id, "id");
         if (!/^[a-z0-9_-]+$/i.test(id)) throw new HttpError(400, "invalid memory id");
+        checkNoteVersion(id, b.expectedVersion);
+        if (b.deleted !== undefined) {
+          if (actor.scope !== "full") throw new HttpError(403, "full access required");
+          if (typeof b.deleted !== "boolean" || b.expectedVersion === undefined || Object.keys(b).some(k => !["deleted", "expectedVersion"].includes(k))) throw new HttpError(400, "send deleted and expectedVersion together without other changes");
+          setMemoryDeleted(id, b.deleted, actor);
+          return memoryView();
+        }
         controlMemory(id, {
           recall: typeof b.recall === "boolean" ? b.recall : undefined,
           visibility: b.visibility === "global" || b.visibility === "project" ? b.visibility : undefined,
@@ -1732,7 +2555,63 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       if (!/^[a-z0-9_-]+$/i.test(id)) throw new HttpError(400, "invalid memory id");
       return { revisions: memoryRevisions(id) };
     }),
-    /** Standing research. Read-only is open to paired devices; changing a watch needs full scope. */
+    "/v1/memory/proposals": api((req, actor) => {
+      const status = new URL(req.url).searchParams.get("status");
+      const wanted = status === "pending" || status === "approved" || status === "rejected" ? status : undefined;
+      return { proposals: listProposals({ ...(wanted ? { status: wanted } : {}), limit: 100 }),
+        ...(actor.scope === 'full' && wanted === 'pending' ? {conflicts:wikiMaintenanceConflicts()} : {}) };
+    }),
+    "/v1/memory/proposals/:id/review": {
+      GET: api((req) => {
+        const detail = pendingProposalDetail(str(req.params.id, 'id'));
+        if (!detail) throw new HttpError(404, 'No pending proposal');
+        return detail;
+      }, { scope: 'full' }),
+      POST: api(async (req, actor) => {
+        const id = str(req.params.id, "id");
+        if (!/^ap_[0-9a-f]{24}$/.test(id)) throw new HttpError(400, "invalid proposal id");
+        const b = await body(req);
+        const action = opt(b.action, ["accept", "reject"] as const, "action");
+        if (!action) throw new HttpError(400, "action is required");
+        const note = b.note === undefined ? undefined : str(b.note, "note");
+        return reviewProposal(id, action, actor, note);
+      }, { scope: "standard" }),
+    },
+    '/v1/objectives': {
+      GET:api((req,actor)=>{
+        if(actor.device!=='local')throw new HttpError(403,'Use the local VicBot host');
+        const id=new URL(req.url).searchParams.get('history');
+        return id?{history:objectiveHistory(id)}:{objectives:objectives()};
+      },{scope:'full'}),
+      POST:api(async(req,actor)=>{
+        const origin=req.headers.get('origin');
+        if(actor.device!=='local'||(origin&&origin!==new URL(req.url).origin))throw new HttpError(403,'Use the local VicBot host');
+        return changeObjective(await body(req));
+      },{scope:'full'}),
+    },
+    '/v1/workflows': {
+      GET:api(()=>({workflows:workflows(),choices:workflowChoices()}),{scope:'full'}),
+      POST:api(async req=>manageWorkflow(await body(req)),{scope:'full'}),
+    },
+    '/v1/ideas': {
+      GET:api(()=>({reports:ideaReports()}),{scope:'full'}),
+      POST:api(async(req,actor)=>({idea:await exploreIdea(await body(req),actor.device)}),{scope:'full'}),
+    },
+    '/v1/extensions': {
+      GET:api((_req,actor)=>({...localExtensions(),local:actor.device==='local'}),{scope:'full'}),
+      POST:api(async(req,actor)=>{
+        const origin=req.headers.get('origin');
+        if(actor.device!=='local'||(origin&&origin!==new URL(req.url).origin))throw new HttpError(403,'Use the local VicBot host');
+        return manageExtension(await body(req),actor.device);
+      },{scope:'full'}),
+    },
+    '/v1/followups': {
+      GET: api(() => ({...followupView(),piWeb:!!piWebEntry(),piTools:piActions().map(a=>a.id)}), {scope:'full'}),
+      PUT: api(async (req,actor) => {
+        updatePreferences(await body(req),actor.device);
+        return followupView();
+      }, {scope:'full'}),
+    },
     "/v1/watches": {
       GET: api(() => listWatches()),
       POST: api(
@@ -1772,6 +2651,16 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       }, { scope: "full" }),
     },
     /** Browser sessions held by the daemon. Read-only; the token-bearing action surface is below. */
+    "/v1/academic-access": {
+      GET: api(() => probeAcademic(), { scope: "full" }),
+      DELETE: api(async (_req, actor) => {
+        try { await clearAcademic(); }
+        catch { throw new HttpError(409, "无法撤销本机机构访问授权，请稍后重试。"); }
+        refreshReadingAccessCards();
+        db().ledger({ taskId: null, runId: null, action: "academic.clear", initiator: "person", device: actor.device, detail: {} });
+        return academicStatus();
+      }, { scope: "full" }),
+    },
     "/v1/browser": api(() => browserView()),
     "/v1/browser/:action": { POST: markRoute(browserAction, "paired") },
     /** Enable or disable the browser for one task. This is the person's switch; trust still decides act vs read. */
@@ -1829,6 +2718,28 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       }, { open: true }),
     },
     "/v1/devices/:id/revoke": { POST: api((req, actor) => revokeDevice(req.params.id!, actor), { scope: "full" }) },
+    /**
+     * Explicit cross-device continuation for one reading. Offer needs the owning device; redeem
+     * needs a different paired device and its own token; revocation works from either side.
+     */
+    "/v1/readings/handoffs": api((_req, actor) => ({ handoffs: readingHandoffsFor(actor) }), { scope: "standard" }),
+    "/v1/readings/handoff": {
+      POST: api(async (req, actor) => {
+        const b = await body(req);
+        return createReadingHandoff(str(b.taskId, "taskId"), actor, {
+          expiresInMs: typeof b.expiresInMs === "number" ? b.expiresInMs : undefined,
+        });
+      }, { scope: "standard" }),
+    },
+    "/v1/readings/handoff/redeem": {
+      POST: api(async (req, actor) => redeemReadingHandoff(str((await body(req)).code, "code"), actor), { scope: "standard" }),
+    },
+    "/v1/readings/handoff/:id/revoke": {
+      POST: api(async (req, actor) => {
+        const b = await optionalBody(req);
+        return revokeReadingHandoff(req.params.id!, actor, typeof b?.reason === "string" ? b.reason : "withdrawn");
+      }, { scope: "standard" }),
+    },
   };
 }
 
@@ -1870,6 +2781,7 @@ function servedRoutes(setWechatInstalled: (installed: boolean) => void): Record<
   return out;
 }
 
+import { startHostPublisher } from './engine/host-publisher';
 export async function serve() {
   // Before any outbound request: a host behind a local proxy cannot reach the network without this,
   // and every connector would fail with a certificate error that names no cause.
@@ -1892,13 +2804,16 @@ export async function serve() {
   const wechat = wechatPluginRuntime(relaySettings);
   let relay: { stop(): void } | null = null;
   let stopUpdateCheck: (() => void) | null = null;
+  let stopProjectIndexer: (() => void) | undefined;
+  let stopHostPublisher:(()=>void)|undefined;
+  let stopWikiMaintenance: (() => void) | undefined;
   // Handlers go in before the first await: harness probes are third-party commands and can hang, and a
   // stop during startup must still release the lock and exit 0.
   let closeControl: (() => void) | undefined;
   const lifecycle = {
     server: { stop: (force?: boolean) => server?.stop(force) },
     lock: { path: lock.path, release: () => { try { closeControl?.(); } finally { lock.release(); } } },
-    services: [() => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), wechat.stop, feishuPlugin.stop, () => relay?.stop(), () => closeBrowsers()],
+    services: [() => stopHostPublisher?.(), () => stopWikiMaintenance?.(), () => stopProjectIndexer?.(), () => stopLibraryCardBackfill(), () => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), wechat.stop, feishuPlugin.stop, () => relay?.stop(), () => closeAcademic(), () => closeBrowsers()],
   };
   installLifecycle(lifecycle);
   try {
@@ -1921,19 +2836,34 @@ export async function serve() {
       console.error("VicBot: memory effect replay failed; memory files may lag accepted messages:", err instanceof Error ? err.message : err);
     }
     for (const w of seedTemplates()) console.warn(`template: ${w}`);
+    stopHostPublisher=startHostPublisher();
+    clearTalkViews();
+    const {adopted} = adoptUnboundBranches();
+    if (adopted) logEvent('info','workspace.chairs.adopted',{count:adopted});
     const attachments = startupAttachments();
     if (attachments.failed || attachments.removed || attachments.temp || attachments.orphans) {
       console.log(
         `Attachments: ${attachments.removed} interrupted upload(s) discarded, ${attachments.failed} marked failed, ${attachments.temp} temporary file(s) and ${attachments.orphans} unreferenced blob(s) removed.`,
       );
     }
+    void startLibraryCardBackfill({ pollMs: 60_000 });
     const found = await loadHarnesses();
     const orphans = settleOrphans();
+    refreshReadingAccessCards();
     // Answers given while the offer was missing from some branches are already on screen and cannot be
     // asked again. Bounded and insert-once, so a restart is not a new set of pickers every time.
     try {
       const caught = backfillKeywordOffers();
+      const indexed = backfillKnowledge();
+      if (indexed.reports || indexed.articles) console.log(`Indexed automatic keywords: ${indexed.reports} from reports, ${indexed.articles} from articles.`);
       if (caught) console.log(`Keyword offers: ${caught} earlier answer(s) caught up.`);
+      // Bounded and versioned: an unchanged source is skipped and an edited one is rebuilt from its
+      // current evidence. This is the only place history is caught up automatically.
+      const graph = backfillKnowledgeGraph({ limit: 100 });
+      const material = ingestKnowledgeGraph();
+      if (graph.indexed || material.nodes || material.edges) {
+        console.log(`Knowledge graph: ${graph.indexed} source(s) indexed; materials ${material.nodes} node(s), ${material.edges} edge(s), ${material.evidence} evidence row(s).`);
+      }
     } catch (err) {
       console.warn("VicBot: could not catch up earlier keyword offers:", err instanceof Error ? err.message : err);
     }
@@ -1979,6 +2909,8 @@ export async function serve() {
       development: process.env.VICBOT_DEV === "1" ? { hmr: true } : false,
     });
     startWorker();
+    stopProjectIndexer = startProjectIndexer();
+    stopWikiMaintenance = startWikiMaintenance();
     startTimers();
     startHarnessWatch();
     relay = startRelay(relaySettings);

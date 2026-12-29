@@ -265,7 +265,7 @@ test("an answer from the record is zero model, zero run and zero retrieval, on t
   const { refreshTopic } = await import("../src/recent-topic");
   refreshTopic(task.id, { eventId: "seed" });
 
-  const result = intake("昨天那个标准化的问题怎么样了？", {}, me);
+  const result = intake("昨天那个标准化的问题怎么样了？", {}, me, {kind:"recall", language:"zh", subject:"标准化", question:true, anaphoric:true, action:false});
   expect(result.answer).toBeDefined();
   const view = traceView(result.traceId!)!;
   expect(view.answerAt).not.toBeNull();

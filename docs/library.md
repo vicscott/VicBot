@@ -10,6 +10,22 @@ reachable — nothing about what the page says.
 To save a paper from a forwarded social post, with related saved records and memory notes recalled
 automatically, use the paper inbox ([papers.md](papers.md)); it writes the same library rows.
 
+## Ask about your own reading
+
+On Home, ask “Have I read any psychiatry papers?” or “我看过精神病学相关论文吗？” to search
+personal records. The answer distinguishes saved material, conversations and evidence that you
+read a work. Saving a commentary or asking VicBot to summarize it cannot establish that you read
+the paper it describes. With no relevant evidence, the answer says what could be checked.
+
+Ask “What have I saved recently?” for an overview. To narrow it down, try “我收藏过哪些
+Illustrator 教程？” or select a topic in the Library. Ask “第二篇讲了什么？” to reopen an item
+from a recent list. VicBot can refer to up to four recent result sets. The lookup checks that the source is still available to your device. Use
+“What is worth revisiting?” for suggestions based on saved notes, findings and excerpts.
+
+Version 2 cards use explicit topic overrides, source tags and existing reading metadata. Older dictionary-derived cards are invalidated. A source without classification evidence can remain unclassified.
+Descriptions can retain the language of the original material. A link with no descriptive text
+may have no useful summary until you add a note or use the existing article reader.
+
 ## One box: find a paper
 
 The Library has one input. Paste what you have and choose **Find paper**; the daemon parses it
@@ -60,7 +76,7 @@ guess.
 | `articleUrl` | Optional canonical WeChat article URL that led to this paper. `chksm`, `scene` and other share parameters are removed; this lets a later `/read` upgrade the same card row. |
 | `title`, `note`, `tags` | Yours. Tags are lowercase, at most 8, each at most 32 characters. Notes are at most 4,000 characters. |
 | `origin` | `manual`, `observed`, `reported` or `cited`. A lookup save is `manual` with an origin detail naming the catalog. |
-| `originDetail` | A short free-text explanation, for example “Found via OpenAlex lookup” or “reported by omp; via web_search”. |
+| `originDetail` | A short free-text explanation, for example “Found via OpenAlex lookup”, “reported by omp; via web_search”, or `Sent to Telegram chat 4210 — 随访复核口诀` for a share filed from a chat. |
 | `taskId`, `rootId` | The conversation that supplied the source, copied at save time. A provenance pointer, not a live join. |
 | `authors`, `year`, `venue`, `doi` | Optional catalog metadata. Absent on older and manually saved rows. `doi` is canonical, lowercased and used for exact dedupe. |
 | `metadataSource` | `openalex`, `pubmed` or `crossref`, or `null` when the row has no catalog metadata. It labels where the metadata came from; it is not evidence for a claim. |
@@ -155,6 +171,20 @@ library does not read for meaning, does not score entailment, and does not chang
 or evidence. Catalog metadata is also not support: a DOI and a title do not show that a paper backs a
 sentence.
 
+## Processing saved links from before the unified reading
+
+A saved row is not automatically a read page. Old bookmarks may have only a title, a note and a link. The Library page's **Process old saved links** section lists those rows, oldest first, and lets you tick the ones to read.
+
+The list is a view: loading it opens no page and starts no task. **Read selected** posts the ids to `POST /v1/library/reprocess`, which calls the same durable reading task as a shared link. The entry is idempotent:
+
+- a row with saved evidence is reported `read` and is not fetched again;
+- an active task is joined rather than duplicated;
+- a failed or blocked task is retried in place;
+- a finished task without readable evidence is reported `incomplete` rather than cloned;
+- a reader disabled by the [content reading policy](content-policy.md) is blocked before any network call.
+
+At most 50 ids are accepted per request and duplicate ids are collapsed. The view returns at most 200 rows. Source ids, states and counts go to the ledger; signed addresses and page bodies do not.
+
 ## Ownership boundary
 
 The conversation ledger, citations view and evidence bundle are records of what happened in a task.
@@ -180,6 +210,8 @@ GET  /v1/library/export?format=bibtex|ris    attachment; the whole library
 POST /v1/library/:id/update                 { title?, note?, tags?, authors?, year?, venue?, doi? }
 POST /v1/library/:id/delete
 POST /v1/library/:id/check                  full scope; stores outcome, not the page
+GET  /v1/library/reprocess                  saved links that still need reading
+POST /v1/library/reprocess { ids: [...] }   standard; same durable reading task, idempotent
 ```
 
 `POST /v1/library/lookup` returns a `PaperLookupResult`:
@@ -295,7 +327,7 @@ EndNote** section. Removing the plugin hides that section and leaves every saved
 - `src/store.ts` — the `library` table (`id`, `url` unique, JSON `data`, timestamps).
 - `src/server.ts` — `/v1/library` routes and scope rules.
 - `src/cli.ts` — `vic library`.
-- `ui/index.html`, `ui/app.ts`, `ui/style.css` — Library one-box flow, candidate cards and edit panel.
+- `ui/features/library/` — source search, candidate cards and editing.
 - `tests/lookup.test.ts` — parsing, DOI exactness, provider fallback, sanitization, ranking, cache.
 - `tests/library.test.ts` — URL refusal, merge, DOI dedupe, metadata, search and edits, reachability
   statuses with no body persistence, exports and API scope.

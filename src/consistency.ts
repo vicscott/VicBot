@@ -10,7 +10,7 @@
  * input, so a decided 44 and a decided 87 are read the same way.
  */
 import { hashAnswer } from "./delivery-check";
-import { topicForRoot } from "./recent-topic";
+import { topicForRoot, type TopicDecision } from "./recent-topic";
 import { db } from "./store";
 
 export interface DecisionFact {
@@ -20,6 +20,12 @@ export interface DecisionFact {
   value: string;
   /** The message this decision cites, when the snapshot says. Never a prompt substring. */
   ref?: string;
+}
+
+export interface DecisionSnapshot {
+  rootId: string;
+  revision: number;
+  facts: readonly DecisionFact[];
 }
 
 /** Every page the turn could offer, and what became of it in the final prompt. */
@@ -93,16 +99,36 @@ export function decisionsOfTopic(
   prompt: string,
 ): DecisionFact[] {
   const facts: DecisionFact[] = [];
-  for (const decision of topic?.decisions ?? []) {
+  // A newer decision that says what it replaces takes the older one out of the "current" set. The block
+  // shows both lines, but only one of them is the decision of record — the same rule `decisionsForRender`
+  // applies on the ref-based path. Reading them newest-first is what makes "is this one already replaced"
+  // answerable without needing the refs this signature does not carry.
+  const replaced = new Set<string>();
+  const norm = (text: string) => text.replace(/\s+/g, " ").trim();
+  const present = (topic?.decisions ?? []).flatMap((decision) => {
     const text = String(decision.text ?? "").trim();
-    if (!text) continue;
+    if (!text) return [];
     const probe = text.slice(0, Math.min(40, text.length));
-    if (probe && !prompt.includes(probe)) continue;
-    const current = factOf(text, "current");
-    if (current) facts.push(current);
-    const old = decision.supersedes ? factOf(String(decision.supersedes), "superseded") : null;
-    if (old && old.value !== current?.value) facts.push(old);
-  }
+    if (probe && !prompt.includes(probe)) return [];
+    return [{ text, supersedes: decision.supersedes ? String(decision.supersedes).trim() : "" }];
+  });
+  // Follow the chain backwards. A later return to a previous value is a new decision.
+  const active = present.slice().reverse().filter(decision => {
+    const current = !replaced.has(norm(decision.text));
+    if (decision.supersedes) replaced.add(norm(decision.supersedes));
+    return current;
+  }).reverse();
+  const push = (fact: DecisionFact | null) => {
+    if (!fact) return;
+    if (facts.some((seen) => seen.state === fact.state && seen.value === fact.value && seen.subject === fact.subject)) return;
+    facts.push(fact);
+  };
+  // Current first, and only for the decisions nothing else replaced.
+  for (const decision of active) push(factOf(decision.text, "current"));
+  // Then every value the chain says it replaced, including the ones a replaced decision itself named: a
+  // three-step chain (44 → 46 → 48) has to hand the check all three, or the oldest one reads as a figure
+  // that is neither current nor replaced and a correct "先前 44，后改 46，现 48" is called a conflict.
+  for (const decision of present) if (decision.supersedes) push(factOf(decision.supersedes, "superseded"));
   return facts;
 }
 
@@ -130,13 +156,25 @@ export interface Observation {
   basis: string;
 }
 
-const FIGURE = /\d+(?:\.\d+)?/g;
+// A digit run attached to an identifier stays in the subject. Match the
+// whole run or none of it, including when an identifier has several digits.
+const FIGURE = /(?<![A-Za-z0-9_])(?<!\d\.)\d+(?:\.\d+)?/g;
 const PAPER = /论文|原文|该文|文中|第\s*\d+\s*页|page\s*\d+|\bpaper\b|\barticle\b|published|作者/i;
 // The host writes "(replaces …)" itself, so an answer that repeats the record's own notation is
 // describing history, not asserting the old figure.
-const HISTORY = /最初|原先|原来|此前|之前|曾经|早先|一开始|原结论|已更正|取代|改为|originally|previously|earlier|used to|superseded|replaces?/i;
+const HISTORY = /最初|原先|原来|先前|起初|此前|之前|曾经|早先|一开始|原结论|已更正|取代|上一版|前一版|上一轮|原版|原值|originally|previously|earlier|used to|superseded|replaces?/i;
+/**
+ * Words that describe one value coming after another.
+ *
+ * Read at the sentence, not the clause: the clause split cuts "先前定为 n=44，后更正为 n=46" in half, and
+ * the second half then has no way to know it is describing a change rather than asserting a state. Used
+ * together with "the sentence carries at least two figures this turn's decisions know about", so an
+ * ordinary sentence that happens to mention a year beside a figure is not read as a history.
+ */
+const SUCCESSION = /先前|原先|原来|此前|之前|早先|最初|起初|一开始|后改|后来|之后|现为|现在|目前|现按|最终|更正|修正|取代|替换|改为|改用|上一版|前一版|上一轮|旧版|原版|相比|对比|compared (?:with|to)|versus|originally|previously|formerly|earlier|now\b|updated|changed|superseded|replaces?/i;
 const NEGATED = /不是|并非|而非|而不是|\bnot\b|\bno longer\b/i;
-const CLAIMS_SAMPLE = /样本量|例数|n\s*=|sample size|N\s*=/i;
+const CLAIMS_SAMPLE = /样本量|例数|n\s*=|sample size|(?:共纳入|共入组|共招募)\s*\d+\s*(?:例|人|名)/i;
+const CURRENT_CLAUSE = /现为|现按|现在|目前|当前|最终|\b(?:now|currently|finally)\b/iu;
 
 /** Two-digit figures, or anything written as n=… — a year or a page number is not a sample size. */
 function figuresIn(text: string): string[] {
@@ -233,13 +271,18 @@ export function decisionsForRender(rootId: string, renderedRefs: readonly string
   } catch {
     return [];
   }
+  return decisionFactsForSelection(topic?.decisions ?? [], renderedRefs);
+}
+
+/** Capture only the facts selected by this turn, before the context budget is applied. */
+export function decisionFactsForSelection(decisions: readonly TopicDecision[], renderedRefs: readonly string[]): DecisionFact[] {
   const wanted = new Set(renderedRefs);
   const facts: DecisionFact[] = [];
   // A newer decision that says what it replaces takes the older one out of the "current" set: the
   // block shows both lines, but only one of them is the decision of record.
   const replaced = new Set<string>();
   const norm = (text: string) => text.replace(/\s+/g, " ").trim();
-  for (const decision of [...(topic?.decisions ?? [])].reverse()) {
+  for (const decision of [...decisions].reverse()) {
     const ref = decision.refs.find((item) => item.kind === "message");
     if (!ref || !wanted.has(String(ref.id))) continue;
     const text = String(decision.text ?? "");
@@ -266,7 +309,11 @@ export function decisionsForRender(rootId: string, renderedRefs: readonly string
 export function digestFromBundle(input: {
   rootId: string;
   ask: string;
-  obtained: { decisions: readonly string[]; notes: readonly string[] };
+  obtained: {
+    decisions: readonly string[];
+    notes: readonly string[];
+    decisionSnapshot?: DecisionSnapshot;
+  };
   provided: InputDigest["provided"];
   pages?: PageFact[];
   gaps?: string[];
@@ -275,9 +322,16 @@ export function digestFromBundle(input: {
     const [id, version] = String(ref).split("@v");
     return id && version ? [{ id, version }] : [];
   });
+  const snapshot = input.obtained.decisionSnapshot;
+  // Older callers only supplied refs. Never replace an existing snapshot with a later revision.
+  let decisions: DecisionFact[] = [];
+  if (!snapshot) decisions = decisionsForRender(input.rootId, input.obtained.decisions);
+  else if (snapshot.rootId === input.rootId) {
+    decisions = snapshot.facts.filter((fact) => fact.ref && input.obtained.decisions.includes(fact.ref));
+  }
   return digestFor({
     ask: input.ask,
-    decisions: decisionsForRender(input.rootId, input.obtained.decisions),
+    decisions,
     pages: input.pages ?? [],
     notes,
     provided: input.provided,
@@ -330,9 +384,21 @@ export function observe(answer: string, digest: InputDigest): Observation {
       findings.push({ kind: "negated", detail: "a negation turns the current figure into the one being denied", quote: quoteOf(sentence) });
       continue;
     }
+    // A sentence that names more than one of *this turn's* figures and says how they came one after
+    // another is describing a chain, not asserting that the oldest one is current: "先前定为 n=44，后更正
+    // 为 n=46，现为 n=48" is the correct answer to "最初定的是多少", and reading it as a conflict would
+    // mark a correct report as contradicting the decision. Restricted to figures the decisions actually
+    // carry, so a year or a page number beside a figure cannot turn a claim into a history.
+    const known = new Set([...current, ...superseded].map((fact) => fact.value));
+    const narrative = inSentence.filter((value) => known.has(value)).length >= 2 && SUCCESSION.test(sentence);
     // Clauses are judged one at a time: "论文第 4 页 n=31，我们的方案 n=52" is not one claim, and a
     // sentence that mentions the paper must not hide a wrong statement about our own decision.
-    for (const clause of sentence.split(/[，,；;]|但|而|however|whereas|while/i)) {
+    const clauses = sentence.split(/[，,；;]|但|而|however|whereas|while/i);
+    // An intermediate change can be historical only when the current value follows it.
+    // Reversing the final two values must not make an obsolete decision valid again.
+    const currentIndex = narrative ? clauses.findLastIndex(part =>
+      !PAPER.test(part) && figuresIn(part).some(value => current.some(fact => fact.value === value))) : -1;
+    for (const [index, clause] of clauses.entries()) {
       const figures = figuresIn(clause);
       if (!figures.length) continue;
       const quote = quoteOf(clause);
@@ -343,14 +409,13 @@ export function observe(answer: string, digest: InputDigest): Observation {
       const currentHit = figures.find((value) => current.some((fact) => fact.value === value));
       const staleHit = figures.find((value) => superseded.some((fact) => fact.value === value));
       const subject = current.find((fact) => sharesSubject(clause, fact)) ?? superseded.find((fact) => sharesSubject(clause, fact));
-      const history = HISTORY.test(clause);
+      const history = HISTORY.test(clause) || (index < currentIndex && !CURRENT_CLAUSE.test(clause));
       const claims = CLAIMS_SAMPLE.test(clause) || !!subject;
-      if (currentHit && !history && !staleHit) {
-        findings.push({ kind: "supports-current", detail: "the current figure is stated as such", quote });
-        continue;
-      }
-      if (currentHit && history && staleHit) {
-        findings.push({ kind: "supports-current", detail: "both figures are stated, the old one as history", quote });
+      // The current figure is stated here, whatever else the clause says about it: a clause that also
+      // mentions the old one in the course of a narrative supports the decision rather than contradicting
+      // it, and the old-figure branch below is what catches the case where only the old one appears.
+      if (currentHit) {
+        findings.push({ kind: "supports-current", detail: history ? "both figures are stated, the old one as history" : "the current figure is stated as such", quote });
         continue;
       }
       if (staleHit) {

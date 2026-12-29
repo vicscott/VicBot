@@ -60,10 +60,14 @@ afterEach(() => {
 });
 
 test("ego drives one task Space through the CLI and reads its answer", async () => {
-  const driver = await createEgoDriver({ profileDir: join(dir, "profiles", "t123"), headful: false });
+  const driver = await createEgoDriver({ taskId: "t123" }, async host => {
+    expect(host).toBe('example.com');
+    return [{address:'93.184.216.34'}];
+  });
+  expect(readFileSync(log, "utf8")).toContain('createTaskSpace("vicbot-t123-');
   await driver.goto("https://example.com/");
   const script = readFileSync(log, "utf8");
-  expect(script).toContain('taskSpace("vicbot-t123")');
+  expect(script).toContain('useTaskSpace("vicbot-t123-');
   expect(script).toContain('page.goto("https://example.com/"');
 
   const snapshot = await driver.snapshot();
@@ -79,10 +83,23 @@ test("ego drives one task Space through the CLI and reads its answer", async () 
 
   const status = await driver.status();
   expect(status.pages[0]?.url).toBe("https://example.com/");
+  await driver.handOff?.();
+  expect(readFileSync(log, "utf8")).toContain("task.handOff()");
+  await driver.resume?.();
+  expect(readFileSync(log, "utf8")).toContain("takeOverTaskSpace");
+  await driver.close();
+  expect(readFileSync(log, "utf8")).toContain("task.finish");
+});
+
+test('a mixed public and private DNS response stops navigation before the CLI', async () => {
+  const driver = await createEgoDriver({taskId:'mixed'}, async () => [{address:'93.184.216.34'},{address:'192.168.1.3'}]);
+  const before = readFileSync(log, 'utf8');
+  await expect(driver.goto('https://example.com/')).rejects.toThrow('resolves to a private address');
+  expect(readFileSync(log, 'utf8')).toBe(before);
   await driver.close();
 });
 
 test("an ego failure is a BrowserError a task can report", async () => {
   process.env.STUB_FAIL = "1";
-  await expect(createEgoDriver({ profileDir: join(dir, "profiles", "t9"), headful: false })).rejects.toBeInstanceOf(BrowserError);
+  await expect(createEgoDriver({ taskId: "t9" })).rejects.toBeInstanceOf(BrowserError);
 });

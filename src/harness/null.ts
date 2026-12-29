@@ -42,7 +42,8 @@ export function create(manifest: Manifest): Adapter {
         await Bun.sleep(Number(process.env.VICBOT_NULL_DELAY_MS ?? 30));
         if (killed) return void (yield { kind: "exit", code: null });
         const isVerify = /^ROLE: verify$/m.test(text);
-        const isChair = /^ROLE: chair$/m.test(text);
+        // The management roles: a branch Chair and the Host planning template share this shape.
+        const isChair = /^ROLE: (?:chair|plan)$/m.test(text);
         const isTriage = /^ROLE: triage$/m.test(text);
         const personBlocks = [...text.matchAll(/<external source="person"[^>]*>([\s\S]*?)<\/external>/g)].map((m) => m[1]!).join("\n");
         const triageText = personBlocks || text;
@@ -146,7 +147,10 @@ export function create(manifest: Manifest): Adapter {
           }
           // A long-scope proposal, for acceptance runs that need the candidate path a person reviews. The
           // text is the marker's argument so a test can name the claim it is proposing.
-          const longRemember = /#null:remember-long=([^\n<#]+)/.exec(controlText)?.[1];
+          // A fixed proposal keeps its number out of the follow-up message being tested.
+          const longRemember = /#null:sample-note\b/.test(controlText)
+            ? "队列甲主分析样本量 n=44，伪影样本保留在分析集内。"
+            : /#null:remember-long=([^\n<#]+)/.exec(controlText)?.[1];
           if (longRemember && !decision) {
             verdict = { ...verdict, remember: [{ key: "null-long", text: longRemember.trim(), scope: "long" }] };
           }
@@ -162,6 +166,9 @@ export function create(manifest: Manifest): Adapter {
         const analysis = process.env.VICBOT_NULL_ANALYSIS || [...text.matchAll(/#null:analysis=([^\s<]+)/g)].at(-1)?.[1];
         const arm = [...text.matchAll(/#null:arm=([a-z]+)/g)].at(-1)?.[1];
         const analysisText = (arm ? armReply(arm) : null) ?? (analysis && analysis !== "none" ? analysisReply(analysis, text) : null);
+        // Only when the environment asked for a measurement reply: unset means every branch below
+        // behaves exactly as it did before this existed.
+        const xlong = xlongReply();
         const reply =
           isTriage && /#null:triage=(?:empty|ack|status|dispatch:)/.test(triageText)
             ? ""
@@ -169,8 +176,10 @@ export function create(manifest: Manifest): Adapter {
               ? "null idea reaction."
               : analysisText && !isVerify && !isChair
                 ? analysisText
-                : /#null:long/.test(text) && !isVerify && !isChair
-                ? LONG
+                : xlong && !isVerify && !isChair
+                  ? xlong
+                  : /#null:long/.test(text) && !isVerify && !isChair
+                    ? LONG
                 : /#null:cite\b/.test(text) && !isVerify && !isChair
                   ? CITED
                   : settled && /#null:cited-rework\b/.test(text) && !isVerify && !isChair
@@ -368,3 +377,155 @@ const CITED = [
   "## Sources",
   "[2] Review — https://example.com/review",
 ].join("\n");
+
+/**
+ * Two fixed, very long replies, for measurement runs and nothing else.
+ *
+ * Off unless `VICBOT_NULL_XLONG` is exactly `a` or `b`. The body is one literal of fixed length and
+ * the only difference between the two is the closing paragraph, so a run can hand the engine two
+ * answers that share a prefix and differ at the end — without either of them coming from the person's
+ * words, and without the default reply changing for anyone who has not set the variable.
+ *
+ * This is a fixture, not an answer: it says nothing about the task it is attached to.
+ */
+const XLONG_LINES = [
+  "**结论：**本轮为超长回复测量，内容固定，与任务无关；以下小节的编号、口径与措辞均为预置文本。",
+  "",
+  "## 一、范围",
+  "- 这份文本由测试用的固定回复产生，不含任何来自用户输入的内容。",
+  "- 每一节都只描述同一件事：一个长度固定的字符串，被完整地保存、截断、取回。",
+  "- 小节之间没有依赖关系，任何一段被截掉都不影响其余段落的含义。",
+  "",
+  "## 二、口径",
+  "- 长度以字符计，包含标点与换行，不含围栏标记。",
+  "- 摘要以完整正文计算；展示截断不改变摘要。",
+  "- 行与行的顺序固定，重复运行得到逐字相同的文本。",
+  "",
+  "## 三、检查项",
+  "- 检查项 A：正文完整时，长度等于正文自身的字符数。",
+  "- 检查项 B：正文被截断时，长度等于截断后的字符数，摘要仍是完整正文的摘要。",
+  "- 检查项 C：重启之后，长度与摘要都不应变化。",
+  "- 检查项 D：两次运行共用同一段前缀，只在结尾处不同。",
+  "- 检查项 E：结尾不同意味着摘要不同，但前缀相同意味着肉眼很难分辨。",
+  "- 检查项 F：展示层只保留开头的一小段，其余以省略号收束。",
+  "- 检查项 G：展示层不参与摘要计算，也不改变运行记录。",
+  "- 检查项 H：任何一处失败都不应让这份正文变成另一份正文。",
+  "",
+  "## 四、记录",
+  "- 记录 01：这份正文只用于测量，不进入任何长期知识。",
+  "- 记录 02：这条运行结束后，正文仍按运行编号保存。",
+  "- 记录 03：任务结果保存的是去掉判决块之后的正文。",
+  "- 记录 04：判决块本身很短，但它让原始文本与任务结果长度不同。",
+  "- 记录 05：两次运行的前缀完全一致，结尾段落不同。",
+  "- 记录 06：结尾段落同样不来自用户输入。",
+  "- 记录 07：每次运行只写一行报告，报告是正文的截断展示。",
+  "- 记录 08：报告行的长度由展示上限决定，与正文长度无关。",
+  "",
+  "## 五、复述",
+  "- 复述 01：长度、摘要、编号三者互不替代。",
+  "- 复述 02：长度告诉你多大，摘要告诉你是不是同一份。",
+  "- 复述 03：编号告诉你去哪里把它整份取回。",
+  "- 复述 04：展示只回答「我看到了什么」，不回答「原文有多长」。",
+  "- 复述 05：把这四件事混为一谈，就会出现「看起来一样、其实不同」的判断。",
+  "- 复述 06：反过来，也会出现「长度一样、内容不同」的误认。",
+  "",
+  "## 六、边角",
+  "- 边角 01：标点按全角计一个字符。",
+  "- 边角 02：换行计一个字符。",
+  "- 边角 03：段落之间保留一个空行。",
+  "- 边角 04：正文末尾不加多余空白。",
+  "- 边角 05：结尾段落之前保留一个空行。",
+  "",
+  "## 七、说明",
+  "- 本节的每一行都可以被删除而不影响其余小节，这正是长度可调的原因。",
+  "- 预置文本的存在只为让「超过某个上限」成为一个可重复的事实。",
+  "- 它不代表产品的任何判断，也不构成对任何结论的支持。",
+  "- 它不包含数字形式的结论，因此不会被当作对某项决定的陈述。",
+  "- 它不引用任何来源，因此不会被当作对某条证据的引用。",
+  "",
+  "## 八、补充甲",
+  "- 补充 01：这一节只为增加长度，内容与前七节同质。",
+  "- 补充 02：同一件事换一种说法，长度增加，含义不变。",
+  "- 补充 03：把这一段单独拿出来看，它不指向任何具体任务。",
+  "- 补充 04：把它放回全文，它只贡献了几十个字符。",
+  "- 补充 05：长度是可数的，含义不是。",
+  "- 补充 06：因此这里的每一行都只服务于长度这一个目的。",
+  "",
+  "## 九、补充乙",
+  "- 补充 07：这一段同样不引用任何来源，也不陈述任何数字结论。",
+  "- 补充 08：它与上下文无关，删掉不会让别的段落失去意义。",
+  "- 补充 09：保留它是为了让正文越过某个上限，仅此而已。",
+  "- 补充 10：越过上限之后，展示层只会留下开头的一小段。",
+  "- 补充 11：那一小段与全文共享同一个开头，因此看起来一样。",
+  "- 补充 12：结尾不同则摘要不同，这一点不会因为展示而改变。",
+  "",
+  "## 十、补充丙",
+  "- 补充 13：这一段继续重复同一种结构：一句陈述，一句限定。",
+  "- 补充 14：陈述部分固定，限定部分也固定，因此可重复。",
+  "- 补充 15：重复运行不会产生新的字符，也不会少一个字符。",
+  "- 补充 16：这正是它可以被用来测量长度的原因。",
+  "- 补充 17：如果它每次都不同，长度就不再是一个可比的量。",
+  "- 补充 18：如果它总是相同，摘要也就失去了区分能力。",
+  "",
+  "## 十一、补充丁",
+  "- 补充 19：所以这份正文刻意做成两段：前缀一致，结尾不同。",
+  "- 补充 20：前缀负责让两份看起来一样，结尾负责让摘要不同。",
+  "- 补充 21：两者都不来自用户输入，也不随任务变化。",
+  "- 补充 22：它们唯一的区别就是最后那几行预置文字。",
+  "- 补充 23：这几行文字的长度接近，因此两份正文的长度也接近。",
+  "- 补充 24：长度接近而摘要不同，正是需要被区分的场景。",
+  "",
+  "## 十二、补充戊",
+  "- 补充 25：这一段之后还有一段，用来把正文推过上限。",
+  "- 补充 26：上限是多少并不重要，重要的是正文确实越过了它。",
+  "- 补充 27：越过之后，整份正文仍然按运行编号保存。",
+  "- 补充 28：展示层截断它，记录层保留它，两者互不影响。",
+  "- 补充 29：把这两层混为一谈，就会得出错误的结论。",
+  "- 补充 30：这一段到此为止，下一段仍然同质。",
+  "",
+  "## 十三、补充己",
+  "- 补充 31：最后一段补充，内容与前面保持一致。",
+  "- 补充 32：它不引入新的名词，也不引入新的判断。",
+  "- 补充 33：它的存在只为让长度落在预期的区间内。",
+  "- 补充 34：区间是约数，不是精确值，这一点已经说明过。",
+  "- 补充 35：在这之后就是结尾段落，两者之间留一行空行。",
+  "- 补充 36：结尾段落决定这一份与另一份的区别。",
+  "",
+  "## 十四、补充庚",
+  "- 补充 37：这一段把正文的长度推到预期的量级。",
+  "- 补充 38：量级是约数，具体到个位没有意义。",
+  "- 补充 39：重要的是它确实越过了展示上限。",
+  "- 补充 40：也确实越过了长期知识的单页正文上限。",
+  "- 补充 41：前者决定人看到多少，后者决定沉淀多少。",
+  "- 补充 42：两者都不是这份正文能决定的。",
+  "- 补充 43：它只提供长度，其余由产品决定。",
+  "- 补充 44：产品的决定可以被测量，正文本身不能。",
+  "- 补充 45：所以测的是产品的处理，而不是这段文字。",
+  "- 补充 46：这句话同样不指向任何具体任务。",
+  "- 补充 47：它也不构成对任何结论的支持或反对。",
+  "- 补充 48：这一段之后只剩结尾，两者之间一个空行。",
+  "- 补充 49：结尾段落很短，但它决定了摘要。",
+  "",
+  "## 十五、补充辛",
+  "- 补充 50：最后一节，用来把长度补到约数上。",
+  "- 补充 51：补到之后不再增加，以免越过预期的量级。",
+  "- 补充 52：这一段与前面所有段落保持相同的语气。",
+  "- 补充 53：它同样不引用、不判断、不指向任何任务。",
+  "- 补充 54：它的每一行都可以被删除而不改变含义。",
+  "- 补充 55：正因为如此，它才适合用来测量长度。",
+  "- 补充 56：到这里，正文的长度已经落在约三千字符的量级上。",
+  "- 补充 57：再增加会让它偏离这个量级，因此到此为止。",
+];
+const XLONG_ENDS: Record<string, string> = {
+  a: "## 结尾 A\n- 这是预置的结尾 A：它只说明这份正文到此结束，不涉及任务内容。\n- 结尾 A 与结尾 B 的差别仅在措辞，长度接近。",
+  b: "## 结尾 B\n- 这是预置的结尾 B：它同样只说明正文到此结束，不涉及任务内容。\n- 结尾 B 的措辞与结尾 A 不同，因此两份正文的摘要不同，而前缀相同。",
+};
+const XLONG_BODY = XLONG_LINES.join("\n");
+
+/** The long reply the environment asked for, or null when it asked for none. */
+function xlongReply(): string | null {
+  const which = process.env.VICBOT_NULL_XLONG;
+  if (!which) return null;
+  const end = XLONG_ENDS[which];
+  return end ? `${XLONG_BODY}\n\n${end}` : null;
+}

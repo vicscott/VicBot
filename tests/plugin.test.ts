@@ -87,7 +87,7 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
     if (event.kind === "text") texts.push(event.text);
   }
 
-  expect(texts).toContain("protocol 1.3");
+  expect(texts).toContain("protocol 1.4");
   expect(sources).toHaveLength(3);
   expect(sources[0]).toEqual({
     kind: "source",

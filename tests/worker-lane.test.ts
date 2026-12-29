@@ -25,6 +25,14 @@ test("a saturated heavy lane leaves a quick slot available", () => {
   expect(canStartLane(counts(1, 2), "heavy", 3)).toBe(false);
 });
 
+test("a fifth conversation can answer while four heavy tasks run, a sixth waits", () => {
+  expect(canStartLane(counts(0, 4), "quick", 5)).toBe(true);
+  expect(canStartLane(counts(0, 4), "heavy", 5, true)).toBe(true);
+  expect(canStartLane(counts(0, 5), "heavy", 5, true)).toBe(false);
+  expect(canStartLane(counts(1, 4), "quick", 5)).toBe(false);
+  expect(canStartLane(counts(5, 0), "heavy", 5)).toBe(false);
+});
+
 test("the quick reservation and total cap adapt to concurrency", () => {
   expect(canStartLane(counts(0, 0), "heavy", 1)).toBe(true);
   expect(canStartLane(counts(1, 0), "quick", 1)).toBe(false);

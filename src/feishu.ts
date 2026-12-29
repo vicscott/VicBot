@@ -3,7 +3,8 @@ import { join } from "node:path";
 import { bus } from "./bus";
 import { connectorDir, connectorInstalled, ensureConnectorDir, readJson, secretBox, setConnectorInstalled, writeJson } from "./connector-store";
 import { publicBaseUrl, publicUrlView, setPublicUrl } from "./public-url";
-import { intake, type Actor } from "./engine/tasks";
+import type { Actor } from "./engine/tasks";
+import { intakeMessage } from "./engine/intake";
 import { settleScanLink, startScanLink, type LinkOffer } from "./link-session";
 import { db } from "./store";
 
@@ -433,7 +434,7 @@ export async function handleFeishuMessage(inbound: FeishuInbound, send: (openId:
     return;
   }
   try {
-    const result = intake(text, {}, actorFor(inbound.openId));
+    const result = await intakeMessage(text, {}, actorFor(inbound.openId));
     if (!result.task) {
       await send(inbound.openId, "That message did not start a task.");
       return;

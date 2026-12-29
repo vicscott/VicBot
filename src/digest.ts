@@ -1,3 +1,5 @@
+import { sanitizeDeliveredText } from "./answer/presentation";
+
 /**
  * A long answer read at a glance: its conclusion, how many parts it has, and the leading sentence of
  * each part. Built from the markdown alone, with no model call, so it works for every harness.
@@ -31,7 +33,7 @@ const LABEL = /^\s*(?:\*\*|__)?\s*(conclusion|bottom line|tl;?dr|in short|short 
 const HEADING_CONCLUSION = /^(conclusions?|summaries?|summary|tl;?dr|bottom line|in short|short answers?|answers?|结论|总结|小结|简短回答)(?=$|[\s:：,.，。—-])/i;
 const CLOSER = /^(so,|overall|in summary|in short|to sum up|all in all|总之|综上|因此|所以|总的来说)/i;
 
-const stripTags = (s: string) => s.replace(/<verdict>[\s\S]*?<\/verdict>/g, "").replace(/\r/g, "").trim();
+const stripTags = (s: string) => sanitizeDeliveredText(s, { preserveCode: true }).replace(/\r/g, "").trim();
 
 /** Inline markdown that would read oddly when cut out of its block. */
 function plainInline(s: string): string {

@@ -1,10 +1,18 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { db } from "./store";
+import { hashAnswer, observationForReport } from "./delivery-check";
+import { flag } from "./flags";
+import { sampleReplaced } from "./sample-correction";
+import { sourceRefForgotten, wikiForgotten } from "./governance/tombstones";
 import type { Grant } from "./context/scope";
-import { allows } from "./context/scope";
+import { talkAllowsRoot } from './context/talk-history';
+import { sourceVisibleByGrant } from './knowledge/source-service';
+import { matchesSelectedProject, noteScope } from './knowledge/note-scope';
+import { longNotes } from './wake/memory';
+import { allows, grantForTask } from "./context/scope";
 
 /**
  * The long-term wiki: what we currently think, with the evidence that says so.
@@ -19,9 +27,9 @@ import { allows } from "./context/scope";
 export type WikiKind = "me" | "projects" | "topics" | "papers" | "ideas";
 
 export interface WikiSource {
-  /** A stable id: task, thread row, saved source, concept. */
+  /** A stable id: task, thread row, saved source, concept, note, person or another page. */
   id: string;
-  kind: "task" | "message" | "source" | "concept" | "person";
+  kind: "task" | "message" | "source" | "concept" | "person" | "note" | "wiki";
   version: string;
 }
 
@@ -52,6 +60,8 @@ export interface WikiJob {
   createdAt: number;
   updatedAt: number;
   problem: string | null;
+  /** The memory revision when this job was queued; a later revision makes the payload stale. */
+  epoch: number;
 }
 
 const SCHEMA = `
@@ -68,7 +78,7 @@ CREATE TABLE IF NOT EXISTS wiki_revision (
 CREATE TABLE IF NOT EXISTS wiki_job (
   id TEXT PRIMARY KEY, page_id TEXT NOT NULL, reason TEXT NOT NULL, payload TEXT NOT NULL,
   status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL, problem TEXT
+  updated_at INTEGER NOT NULL, problem TEXT, epoch INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS wiki_job_queue ON wiki_job(status, created_at);
 `;
@@ -79,6 +89,8 @@ function handle() {
   const h = db().db;
   if (ensured !== h) {
     h.exec(SCHEMA);
+    const columns = new Set((h.query("PRAGMA table_info(wiki_job)").all() as { name: string }[]).map((column) => column.name));
+    if (!columns.has("epoch")) h.exec("ALTER TABLE wiki_job ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0");
     ensured = h;
   }
   return h;
@@ -179,6 +191,48 @@ export function readPage(kind: WikiKind, slug: string): WikiPage | null {
   return parsePage(readFileSync(path, "utf8"), { id: pageId(kind, slug), kind, slug });
 }
 
+/** A page by its stable id (`wiki:<kind>:<slug>`), as used by retrieval and the read ledger. */
+export function pageById(id: string): WikiPage | null {
+  const match = /^wiki:(me|projects|topics|papers|ideas):(.+)$/u.exec(id);
+  if (!match) return null;
+  return readPage(match[1] as WikiKind, match[2]!);
+}
+
+/**
+ * Permanent removal of one page: file, live row, every revision body and any queued job.
+ *
+ * Its tombstone is written by the governance service rather than here, so a caller cannot delete a
+ * page through this helper and accidentally leave a generated rebuild free to recreate it.
+ */
+export function deleteWikiPage(id: string): WikiPage | null {
+  const page = pageById(id);
+  const row = handle().query("SELECT * FROM wiki_page WHERE id = ?").get(id) as Record<string, unknown> | null;
+  if (!page && !row) return null;
+  if (page) {
+    try {
+      rmSync(pagePath(page), { force: true });
+    } catch {}
+  }
+  handle().query("DELETE FROM wiki_revision WHERE page_id = ?").run(id);
+  handle().query("DELETE FROM wiki_job WHERE page_id = ?").run(id);
+  handle().query("DELETE FROM wiki_page WHERE id = ?").run(id);
+  if (page) return page;
+  return {
+    id,
+    kind: row!.kind as WikiKind,
+    slug: String(row!.slug),
+    title: String(row!.title),
+    scope: String(row!.scope),
+    project: String(row!.project ?? ""),
+    version: Number(row!.version ?? 1),
+    updated: Number(row!.updated ?? Date.now()),
+    edited: row!.edited === 1,
+    partial: row!.partial === 1,
+    sources: (() => { try { return JSON.parse(String(row!.sources)) as WikiSource[]; } catch { return []; } })(),
+    body: String(row!.body ?? ""),
+  };
+}
+
 export function listPages(): WikiPage[] {
   const root = wikiDir();
   if (!existsSync(root)) return [];
@@ -236,6 +290,12 @@ export function writePage(request: WriteRequest): { page: WikiPage | null; probl
   if (!request.sources.length) return { page: null, problem: "no sources: a page without evidence is a rumour" };
   const project = (request.project ?? "").trim();
   const slug = slugFor(request.title, project);
+  const id = pageId(request.kind, slug);
+  if (request.origin !== "person") {
+    if (wikiForgotten(id)) return { page: null, problem: "the page was permanently forgotten; only a person can write it again" };
+    const stale = request.sources.find((source) => sourceRefForgotten(source.kind, source.id));
+    if (stale) return { page: null, problem: `a source this page cites (${stale.kind}:${stale.id}) was permanently forgotten` };
+  }
   const existing = readPage(request.kind, slug);
   if (existing?.edited && request.origin !== "person") return { page: null, problem: "the page was edited by hand; read it and merge" };
   const version = (existing?.version ?? 0) + 1;
@@ -261,6 +321,12 @@ export function writePage(request: WriteRequest): { page: WikiPage | null; probl
   handle()
     .query("INSERT OR REPLACE INTO wiki_revision (page_id, version, at, source, body, sources) VALUES (?, ?, ?, ?, ?, ?)")
     .run(page.id, page.version, page.updated, request.origin, page.body, JSON.stringify(page.sources));
+  // A page is a material whose title and citations are graph relations. Index after the page and its
+  // revision are durable; a failure here is a derived-index failure, not a failed page write.
+  try {
+    const { ingestKnowledgeGraph } = require("./knowledge/ingest") as typeof import("./knowledge/ingest");
+    ingestKnowledgeGraph({ now: page.updated, source: { kind: "wiki", id: page.id } });
+  } catch {}
   return { page, problem: null };
 }
 
@@ -299,12 +365,21 @@ export function revert(pageIdValue: string, version: number, now = Date.now()): 
   return restored;
 }
 
+function memoryEpochNow(): number {
+  try {
+    return (require("./knowledge/graph") as typeof import("./knowledge/graph")).memoryEpoch();
+  } catch {
+    return 0;
+  }
+}
+
 /** The queue: writes happen off the answer path, once, and with a bounded number of attempts. */
 export function enqueueWikiJob(input: { pageId: string; reason: WikiJob["reason"]; payload: string }, now = Date.now()): WikiJob {
-  const job: WikiJob = { id: `wj_${createHash("sha256").update(`${input.pageId}:${input.reason}:${input.payload}`).digest("hex").slice(0, 12)}`, pageId: input.pageId, reason: input.reason, payload: input.payload, status: "queued", attempts: 0, createdAt: now, updatedAt: now, problem: null };
+  const epoch = memoryEpochNow();
+  const job: WikiJob = { id: `wj_${createHash("sha256").update(`${input.pageId}:${input.reason}:${input.payload}`).digest("hex").slice(0, 12)}`, pageId: input.pageId, reason: input.reason, payload: input.payload, status: "queued", attempts: 0, createdAt: now, updatedAt: now, problem: null, epoch };
   handle()
-    .query("INSERT OR IGNORE INTO wiki_job (id, page_id, reason, payload, status, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', 0, ?, ?)")
-    .run(job.id, job.pageId, job.reason, job.payload, now, now);
+    .query("INSERT OR IGNORE INTO wiki_job (id, page_id, reason, payload, status, attempts, created_at, updated_at, epoch) VALUES (?, ?, ?, ?, 'queued', 0, ?, ?, ?)")
+    .run(job.id, job.pageId, job.reason, job.payload, now, now, epoch);
   return job;
 }
 
@@ -323,6 +398,7 @@ function toJob(row: Record<string, unknown>): WikiJob {
     createdAt: row.created_at as number,
     updatedAt: row.updated_at as number,
     problem: (row.problem as string | null) ?? null,
+    epoch: Number(row.epoch ?? 0),
   };
 }
 
@@ -370,18 +446,112 @@ export interface DrainReport {
   remaining: number;
 }
 
+/** The delivered report a queued page says it came from. */
+export interface ReportBinding {
+  taskId: string;
+  threadId: number;
+}
+
+export function reportPageBody(title: string, body: string, binding: ReportBinding): string {
+  return `## ${title}\n\n${body.slice(0, 2400)}\n\n_Report from task ${binding.taskId}, message #${binding.threadId}._`;
+}
+
+/** The report row a generated page says it came from, read from the page's own footer. */
+export function reportBindingFromBody(body: string): ReportBinding | null {
+  const match = /\n_Report from task ([^,\s]+), message #(\d+)\._$/u.exec(body);
+  if (!match) return null;
+  const threadId = Number(match[2]);
+  return Number.isInteger(threadId) && threadId > 0 ? { taskId: match[1]!, threadId } : null;
+}
+
+/**
+ * Why a queued report may not become a page, or null when it may.
+ *
+ * A page says "this is what we currently think", so the answer it rests on has to be the one this
+ * task delivered: the same row, the same task, the same words. And the check on that answer has to
+ * have compared it with the record and found it consistent. Everything else is a claim with no
+ * owner — a row of another task, a row the person never saw, a body that does not carry the words
+ * that were delivered, or a delivery the check could not attribute to one run. Each is refused with
+ * its own reason rather than assumed fine: "I could not check this" is not "this is consistent".
+ *
+ * The check is read here, not frozen into the payload when the page was queued. A record can be
+ * corrected between the delivery and the drain, and the queue is drained after the person already has
+ * their answer — the moment a candidate becomes a page is the moment to look.
+ */
+export function reportProblem(binding: unknown, body: string, page?: Suggestion): string | null {
+  if (!binding || typeof binding !== "object") return "the page names no report row";
+  const value = binding as Record<string, unknown>;
+  const taskId = typeof value.taskId === "string" ? value.taskId.trim() : "";
+  const threadId = Number(value.threadId);
+  if (!taskId || !Number.isInteger(threadId) || threadId <= 0) return "the page names no report row";
+  const task = db().task(taskId);
+  if (!task || task.status !== "done") return "the report task is missing or no longer done";
+  const grant = grantForTask(task);
+  if (!grant.knowledge) return "the report task no longer has knowledge access";
+  if (page) {
+    const scope = grant.scopes.find((s) => s.startsWith("proj:")) ?? grant.scopes.find((s) => s.startsWith("personal:")) ?? "conv:" + taskId;
+    if (page.scope !== scope || page.project !== (task.meta.project ?? "").trim() || page.kind !== "topics" ||
+        page.title !== (task.title || task.goal).trim().slice(0, 80)) return "the report page no longer matches the task scope or title";
+  }
+  const row = db().threadRow(threadId);
+  if (!row) return "report row #" + threadId + " does not exist";
+  if (row.taskId !== taskId) return "report row #" + threadId + " belongs to another task";
+  if (row.author !== "host" || row.kind !== "report") return "row #" + threadId + " is not a report";
+  if (row.delivery !== "sent" || db().withdrawnBeforeDelivery([row]).has(threadId)) return "report #" + threadId + " was not delivered to the person";
+  if (!flag("wiki.write")) return "wiki.write is off";
+  const words = row.text.trim();
+  if (words.length < 80) return "report #" + threadId + " is too short to be a page";
+  if (page && (page.sources.length !== 1 || page.sources[0]?.kind !== "task" || page.sources[0].id !== taskId)) return "the report source does not match its task";
+  const expected = page ? reportPageBody(page.title, words, { taskId, threadId }) : words;
+  if (body !== expected) return "the page body does not match the delivered report";
+  const observation = observationForReport(taskId, threadId);
+  if (!observation) return "report #" + threadId + " has no delivered-answer check";
+  if (observation.verdict === "conflict") {
+    const figures = observation.current || observation.stated ? ` (record ${observation.current ?? "?"}, answer ${observation.stated ?? "?"})` : "";
+    return "the delivered answer conflicts with the record" + figures;
+  }
+  if (observation.verdict !== "consistent") return "the delivered answer could not be compared with the record";
+  // Standard completion reports add one heading. A shortened or rewritten result cannot inherit
+  // the check on the full answer, even if both came from the same run.
+  const header = words.startsWith("Done: #" + taskId + " " + task.title + "\n") ? words.indexOf("\n") : -1;
+  if (hashAnswer(words) !== observation.answerHash &&
+      (header < 0 || hashAnswer(words.slice(header + 1)) !== observation.answerHash)) {
+    return "the delivered text differs from the checked answer";
+  }
+  if (sampleReplaced(taskId, threadId, words)) return "the person corrected the sample size after this report";
+  return null;
+}
+
 /** Applies queued jobs. Every path ends by recording why, so a stuck page can be explained. */
 export function drainWikiQueue(limit = 10, now = Date.now()): DrainReport {
   const jobs = queuedJobs(limit);
   const report: DrainReport = { applied: 0, conflicts: 0, skipped: 0, failed: 0, remaining: 0 };
   for (const job of jobs) {
     try {
+      const currentEpoch = memoryEpochNow();
+      if (job.epoch > 0 && currentEpoch > 0 && job.epoch !== currentEpoch) {
+        finish(job, "skipped", "memory changed after this page was queued; read the current record and propose again", now);
+        report.skipped += 1;
+        continue;
+      }
       const parsed = JSON.parse(job.payload) as unknown;
       const result = validateSuggestion(parsed);
       if (!result.suggestion) {
         finish(job, "skipped", result.problem, now);
         report.skipped += 1;
         continue;
+      }
+      // Removing a report binding must not turn an existing task job into a manual suggestion.
+      const binding = (parsed as Record<string, unknown>).report;
+      if (job.reason === "task-done" || binding !== undefined) {
+        const problem = reportProblem(binding, result.suggestion.body, result.suggestion);
+        if (problem) {
+          const status = problem.startsWith("the delivered answer conflicts") ? "conflict" : "skipped";
+          finish(job, status, problem, now);
+          if (status === "conflict") report.conflicts += 1;
+          else report.skipped += 1;
+          continue;
+        }
       }
       const written = writePage({ ...result.suggestion, origin: job.reason, now });
       if (written.problem) {
@@ -406,25 +576,154 @@ function finish(job: WikiJob, status: WikiJob["status"], problem: string | null,
   handle().query("UPDATE wiki_job SET status = ?, attempts = attempts + 1, updated_at = ?, problem = ? WHERE id = ?").run(status, now, problem, job.id);
 }
 
-/** A withdrawn source removes its support immediately, and says so on the page. */
-export function forgetSource(sourceId: string, now = Date.now()): number {
-  const pages = listPages();
+/**
+ * Removes the sources that match a dependency and marks the page partial.
+ *
+ * A page is a claim about evidence. When the evidence is corrected or withdrawn the page is not
+ * rewritten behind the person's back — it keeps its body, loses the source, and says so. The next
+ * reviewed write can rebuild it. `match` sees the page and each of its sources, so an old migrated
+ * page can be recognised by its revision origin as well as by the source it cites.
+ */
+export function retirePageEvidence(
+  match: (page: WikiPage, source: WikiSource) => boolean,
+  now = Date.now(),
+  reason = "invalid-source",
+): number {
   let touched = 0;
-  for (const page of pages) {
-    if (!page.sources.some((source) => source.id === sourceId)) continue;
-    const next: WikiPage = { ...page, version: page.version + 1, updated: now, partial: true, sources: page.sources.filter((source) => source.id !== sourceId) };
+  for (const page of listPages()) {
+    const kept = page.sources.filter((source) => !match(page, source));
+    if (kept.length === page.sources.length) continue;
+    const next: WikiPage = { ...page, version: page.version + 1, updated: now, partial: true, sources: kept };
     writeFile(next);
     dbPage(next);
-    handle().query("INSERT OR REPLACE INTO wiki_revision (page_id, version, at, source, body, sources) VALUES (?, ?, ?, ?, ?, ?)").run(next.id, next.version, now, "forget-source", next.body, JSON.stringify(next.sources));
+    handle()
+      .query("INSERT OR REPLACE INTO wiki_revision (page_id, version, at, source, body, sources) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(next.id, next.version, now, reason, next.body, JSON.stringify(next.sources));
     touched += 1;
   }
   return touched;
 }
 
+/** A withdrawn source removes its support immediately, and says so on the page. */
+export function forgetSource(sourceId: string, now = Date.now()): number {
+  return retirePageEvidence((_page, source) => source.id === sourceId, now, "forget-source");
+}
+
+/** Which process wrote a page revision: a migration, a person, a report or an invalidation. */
+export function revisionOrigin(pageIdValue: string, version: number): string | null {
+  const row = handle()
+    .query("SELECT source FROM wiki_revision WHERE page_id = ? AND version = ?")
+    .get(pageIdValue, version) as { source?: string } | null;
+  return row?.source ?? null;
+}
+
 /** Pages this grant may read. A page is visible only inside the scope it was written for. */
-export function readablePages(grant: Grant): WikiPage[] {
+/** The same live check gates Wiki text, graph traversal and reuse of an old vector hit. */
+export function reviewedReportState(page: WikiPage): 'current' | 'superseded' | 'unavailable' {
+  if (revisionOrigin(page.id, page.version) !== 'reviewed-report') return 'current';
+  const ref = reportBindingFromBody(page.body);
+  if (!ref || page.partial || wikiForgotten(page.id) || sourceRefForgotten('task',ref.taskId)) return 'unavailable';
+  const {taskId,threadId} = ref;
+  const source = db().task(taskId);
+  const row = db().threadRow(threadId);
+  if (!source || source.meta.mergedInto || source.status !== 'done' || source.meta.actorScope === 'notify' ||
+      source.resultInvalid || source.meta.deliveryInvalid === '1' || !grantForTask(source).knowledge ||
+      `proj:${source.meta.project}` !== page.scope || !row || row.taskId !== taskId || row.kind !== 'report' ||
+      row.author !== 'host' || row.delivery !== 'sent' || db().withdrawnBeforeDelivery([row]).has(threadId) ||
+      reportPageBody(page.title,row.text.trim(),ref) !== page.body) return 'unavailable';
+  const newer = handle().query("SELECT 1 FROM thread WHERE task_id=? AND kind='report' AND author='host' AND delivery='sent' AND id>? LIMIT 1").get(taskId,threadId);
+  if (newer || !page.sources.some(s => s.kind === 'task' && s.id === taskId && s.version === String(source.updatedAt)) ||
+      sampleReplaced(taskId,threadId,row.text)) return 'superseded';
+  return 'current';
+}
+
+/** A generated report can outlive the short-term topic. Keep its file and revisions intact.
+ * The scope filter precedes all source checks. No correction text crosses into a page's scope. */
+export function readablePages(grant: Grant, history = false): (WikiPage & { superseded?: boolean })[] {
   if (!allows(grant, { knowledge: true })) return [];
-  return listPages().filter((page) => grant.scopes.includes(page.scope));
+  const visible: (WikiPage & { superseded?: boolean })[] = [];
+  const taskProjects = new Map<string, string | null>();
+  const currentProject = (id: string) => {
+    if (!taskProjects.has(id)) {
+      const task = db().task(id);
+      const root = task && task.rootId && task.rootId !== task.id ? db().task(task.rootId) : task;
+      taskProjects.set(id, root ? `proj:${(root.meta.project ?? "").trim()}` : null);
+    }
+    return taskProjects.get(id);
+  };
+  for (const page of listPages()) {
+    if (!grant.scopes.includes(page.scope)) continue;
+    if (grant.talkRecall !== undefined && page.sources.some(source => {
+      if (source.kind !== 'task' && source.kind !== 'message') return false;
+      const row = source.kind==='message' ? db().threadRow(Number(source.id)) : null;
+      if (row && (row.delivery!=='sent' || db().withdrawnBeforeDelivery([row]).has(row.id))) return true;
+      const id = source.kind==='task' ? source.id : row?.taskId;
+      const task = id && db().task(id);
+      return !task || !talkAllowsRoot(grant,task.rootId || task.id);
+    })) continue;
+    // A stale copy may still be inspected by its owner in the revision UI, never by recall.
+    if (page.partial && revisionOrigin(page.id, page.version)?.startsWith("knowledge.")) continue;
+    // A generated project summary must not outlive its tasks' project membership.
+    // Check the current root too: a child task may still carry the old project label.
+    if (!page.edited && page.kind === "topics" && page.scope.startsWith("proj:")) {
+      const stale = page.sources.some(source => source.kind === "task" && currentProject(source.id) !== page.scope);
+      // A migration copied a scoped note, sometimes from an earlier installation with no task DB.
+      // Its project belongs to the note. Only the exact migrated revision has that provenance.
+      if (stale && !handle().query(`SELECT 1 FROM wiki_revision WHERE page_id = ? AND version = ?
+        AND source = 'migrate' AND body = ?`).get(page.id, page.version, page.body)) continue;
+    }
+    const state = reviewedReportState(page);
+    if (state !== 'current') {
+      if (history && state === 'superseded') visible.push({...page,superseded:true});
+      continue;
+    }
+    const ref = !page.edited && page.kind === "topics" ? reportBindingFromBody(page.body) : null;
+    if (ref && page.sources.some(s => s.kind === "task" && s.id === ref.taskId)) {
+      const taskId = ref.taskId;
+      const threadId = ref.threadId;
+      const row = db().threadRow(threadId);
+      if (!row || row.taskId !== taskId || row.kind !== "report" || row.author !== "host" || row.delivery !== "sent") continue;
+      if (db().withdrawnBeforeDelivery([row]).has(threadId)) continue;
+      if (sampleReplaced(taskId, threadId, row.text)) {
+        if (history) visible.push({ ...page, superseded: true });
+        continue;
+      }
+    }
+    visible.push(page);
+  }
+  // Project, library and Talk recall share the same dependency checks.
+  // A derived page may cite a page that failed the checks above. Follow only
+  // in-scope, current revisions. A missing dependency or a cycle fails closed.
+  const pages = new Map(visible.map(page => [page.id, page]));
+  const allowed = new Map<string,boolean>();
+  let notes:ReturnType<typeof longNotes> | undefined;
+  function supported(page:WikiPage, depth=0):boolean {
+    if(depth>=128 || (depth>0 && page.partial))return false;
+    if (allowed.has(page.id)) return allowed.get(page.id)!;
+    allowed.set(page.id, false);
+    const ok = page.sources.every(source => {
+      if (source.kind==='wiki') {
+        const parent=pages.get(source.id);
+        return !!parent && String(parent.version)===source.version && supported(parent,depth+1);
+      }
+      if (source.kind==='note') {
+        const note=(notes ??= longNotes()).find(n=>n.id===source.id);
+        return !!note && !note.deleted && note.recall && String(note.version)===source.version &&
+          matchesSelectedProject(note,grant) && grant.scopes.includes(noteScope(note,grant.userId));
+      }
+      if (source.kind==='source') {
+        const material=db().savedSource(source.id);
+        return !!material && String(material.updatedAt)===source.version && sourceVisibleByGrant(material,grant);
+      }
+      return ['task','message','person','concept'].includes(source.kind);
+    });
+    allowed.set(page.id,ok);
+    return ok;
+  }
+  // Keep a withdrawn page discoverable as an incomplete catalogue entry.
+  // No claim text or derivation can be recovered from the old body here.
+  return visible.filter(page=>supported(page)).map(page=>page.partial
+    ? {...page,body:`# ${page.title}\n\n部分来源已撤回，原文暂不可用。`} : page);
 }
 
 export const WIKI_KINDS: readonly WikiKind[] = ["me", "projects", "topics", "papers", "ideas"];

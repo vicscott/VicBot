@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { clientPlatform, clientReleaseAsset, hostInstallAsset, releaseNoteLines } from "../ui/update-asset";
+import { clientPlatform, clientReleaseAsset, hostClientPlatform, hostDownloadAsset, hostInstallAsset, releaseNoteLines } from "../ui/update-asset";
 
 const assets = [
   { name: "VicBot-1.5.0-macOS-arm64.dmg", url: "https://example.test/mac-arm.dmg" },
@@ -129,6 +129,30 @@ test("an installer host looks for its own kind of installer, not another platfor
   const linux = { ...mac, platform: "linux" };
   expect(hostInstallAsset(assets, linux)).toBeNull();
   expect(hostInstallAsset([{ name: "VicBot-1.5.0-x86_64.AppImage", url: "u" }], linux)).toBe("VicBot-1.5.0-x86_64.AppImage");
+});
+
+test("a host with a known CPU is offered the exact installer, and never the other CPU's", () => {
+  const arm = { kind: "installer" as const, platform: "darwin", binaryAsset: null, arch: "arm64" };
+  const intel = { ...arm, arch: "x64" };
+  expect(hostInstallAsset(assets, arm)).toBe("VicBot-1.5.0-macOS-arm64.dmg");
+  expect(hostInstallAsset(assets, intel)).toBe("VicBot-1.5.0-macOS-x64.dmg");
+  // The direct download URL is the same file the daemon will verify and open, not the release page.
+  expect(hostDownloadAsset(assets, intel)?.url).toBe("https://example.test/mac-x64.dmg");
+  // A release with only the other architecture has nothing this host can run.
+  expect(hostInstallAsset(assets.filter((a) => a.name.includes("arm64")), intel)).toBeNull();
+  expect(hostInstallAsset(assets.filter((a) => a.name.includes("x64") && !a.name.includes("Windows")), arm)).toBeNull();
+  // A universal image runs on either CPU, and is used when no exact image is published.
+  const universal = { name: "VicBot-universal.dmg", url: "https://example.test/universal.dmg" };
+  expect(hostInstallAsset([universal], intel)).toBe("VicBot-universal.dmg");
+  // The exact CPU image wins over a universal one: it is the smaller, native build.
+  expect(hostInstallAsset([universal, ...assets], intel)).toBe("VicBot-1.5.0-macOS-x64.dmg");
+});
+
+test("host platforms map to the client platform the banner chooses downloads for", () => {
+  expect(hostClientPlatform("darwin")).toBe("macos");
+  expect(hostClientPlatform("win32")).toBe("windows");
+  expect(hostClientPlatform("linux")).toBe("linux");
+  expect(hostClientPlatform("freebsd")).toBe("unknown");
 });
 
 

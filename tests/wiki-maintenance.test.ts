@@ -84,7 +84,7 @@ test("B then C then back to B: the history keeps both reasons and both sources",
 });
 
 test("the queue applies what it can and records why it could not", () => {
-  enqueueWikiJob({ pageId: "wiki:topics:x", reason: "task-done", payload: JSON.stringify({ kind: "topics", title: "队列页", body: "由队列写入的一页内容。", sources: [{ id: "t1", kind: "task", version: "1" }], scope: "personal:local" }) });
+  enqueueWikiJob({ pageId: "wiki:topics:x", reason: "remember", payload: JSON.stringify({ kind: "topics", title: "队列页", body: "由队列写入的一页内容。", sources: [{ id: "t1", kind: "task", version: "1" }], scope: "personal:local" }) });
   enqueueWikiJob({ pageId: "wiki:topics:y", reason: "task-done", payload: JSON.stringify({ kind: "topics", title: "无来源", body: "这段话没有任何来源支撑。", sources: [], scope: "personal:local" }) });
   enqueueWikiJob({ pageId: "wiki:topics:z", reason: "task-done", payload: "not json" });
   const report = drainWikiQueue();
@@ -113,7 +113,7 @@ test("a model's suggestion is only a suggestion, and a secret is not a claim", (
   expect(valid.problem).toBeNull();
   const noSource = validateSuggestion({ kind: "topics", title: "建议页", body: "没有来源的建议内容。", sources: [] });
   expect(noSource.problem).toContain("sources");
-  const secret = validateSuggestion({ kind: "topics", title: "凭据", body: "api_key = sk-1234567890", sources: [{ id: "t1", kind: "task", version: "1" }] });
+  const secret = validateSuggestion({ kind: "topics", title: "凭据", body: "api_key = <test>", sources: [{ id: "t1", kind: "task", version: "1" }] });
   expect(secret.problem).toContain("secret");
 });
 

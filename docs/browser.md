@@ -1,27 +1,34 @@
 # The browser
 
-VicBot can hold a real Chromium-based browser for a conversation. A worker opens pages, reads them,
-clicks, types and fills forms through a small command; the daemon owns the browser process, the
-cookies and the audit trail. This is what lets a task finish work that only exists behind a web UI —
-sign in to a dashboard, change a setting, check a plan, read a page that needs a session. When a
+VicBot can open Ego-Lite for a conversation. A worker opens pages, reads them,
+clicks, types and fills forms through a small command. Ego-Lite manages the browser process and cookies. The daemon manages grants and the audit trail. A worker can check a plan, change a setting or read a page that needs a session. When a
 sign-in or MFA step needs human control, an explicit handoff pauses the agent while the person works
 in a visible browser.
 
-The browser is **per task**, not per machine. With the Playwright engine two conversations never share
-cookies; with ego lite each task gets its own Space and its own pages, but the Spaces read one browser
-profile, so the person's sign-ins are visible to every task. A run gets a short-lived token for its own
+Each task has its own Ego-Lite TaskSpace. Spaces on the same browser profile share site logins. A run gets a short-lived token for its own
 task only.
+
+## Institutional access for a shared article
+
+When a guided WeChat reading identifies a supported DOI and title but cannot obtain the paper, choose **Use institutional access**. The first three choices keep their existing numbers. To resume a stopped reading, send `机构登录` in its original conversation. This opens the publisher's article on the computer running VicBot. Choose the publisher's institutional sign-in link and complete authentication and MFA there. Never send credentials to the chat. In the full-access web app, use the original conversation or **Decisions** to confirm or cancel. Chat replies cannot confirm a login.
+
+The host waits up to 20 minutes without extracting page content. After confirmation it revisits the DOI, checks the publisher, title and DOI, and looks for substantive article sections or a matching text PDF. Abstracts, redirects to a login page and subscription notices do not establish access. A failed check leaves the original preview available for another search or PDF upload. The existing reading pipeline processes selected passages and can send those passages to the configured model. Use this only for papers and processing permitted by your institution and publisher.
+
+VicBot hands the article Space to you. After you confirm in VicBot, approve returning control in Ego-Lite if prompted. VicBot uses a fresh tab to check the article and finishes its managed pages after reading. If the handoff expires or you cancel while in control, VicBot leaves the Space with you. Close it yourself when finished. Restarting VicBot interrupts any pending login.
+
+A successful check allows another attempt for the same publisher and originating device or sender after public retrieval fails. **Settings → General → Institutional access** lists previous successful checks and lets you revoke reuse. Revocation leaves saved papers and Ego-Lite cookies intact. To sign out, use the site in Ego-Lite. Previous browser grants do not transfer.
+
+Ego-Lite owns browser storage. The default profile shares sign-ins with other tasks. For separate logins, set `VICBOT_EGO_ACADEMIC_PROFILE` to an existing dedicated Ego-Lite profile ID before starting the daemon. VicBot passes that ID when creating an academic Space and never imports or erases a browser profile. This feature requires Ego-Lite on a desktop. `VICBOT_BROWSER=0` disables this path. Publisher entry points are restricted to the DOI families in `src/academic-target.ts`. Science, Nature, Springer, Wiley and several other platforms have entries. Campus-only services, rewritten library proxy domains, unsupported DOI formats and nonstandard full-text pages can require manual PDF upload. Access depends on the institution's subscription.
 
 ## Turning it on
 
-- In the composer, start a **new conversation**, open task options and tick **Browser**. When the
-  task needs sign-in or another manual step, also tick **Show browser on host**.
+- In the composer, start a **new conversation**, open task options and tick **Use Ego-Lite**. The browser is always visible.
 - For an existing conversation, open it and press **Browser** in the task header, or run
   `vic browser <task> on`.
 - API: `POST /v1/tasks/:id/browser` with `{"enabled":true}` (standard scope).
 
 The flag is inherited by children of that conversation. Turning it off revokes live grants and closes
-the session but keeps the task's profile, so a later re-enable does not throw away a sign-in.
+the session and preserves Ego-Lite sign-ins.
 
 ## What a worker sees
 
@@ -48,7 +55,7 @@ Commands:
 | `handoff <reason>` | Pause agent actions for a person in a visible browser. Reasons: `sign-in`, `mfa`, `consent`, `captcha`, `review`, `other`. |
 | `screenshot [name] [--full]` | Save a PNG under `$VICBOT_HOME/browser/shots/<task>/`. |
 | `switch <n>` | Change the active page from `status`. |
-| `status`, `close`, `reset` | Session information, close keeping the profile, close deleting it. |
+| `status`, `close`, `reset` | Show session information or close the task Space. Both close and reset preserve Ego-Lite sign-ins. |
 
 Every action except `status` and `close` returns a fresh snapshot, so the worker usually needs one round
 trip per step. Refs (`e1`, `e2`, …) are renumbered on every snapshot and are valid only until the next
@@ -78,15 +85,7 @@ never receive a browser grant, so page content cannot steer a check or a verdict
 ## Manual sign-in, MFA and review
 
 Use `handoff` when the next step needs a person rather than the worker: account sign-in, an MFA or
-one-time code, OAuth consent, a CAPTCHA, or a final human review. The daemon only permits a handoff
-in a **headful** session, because the person must be able to see and operate the real page. For an
-existing task, switch it with:
-
-```sh
-vic browser <task> headful
-```
-
-Open the page again, then run:
+one-time code, OAuth consent, a CAPTCHA, or a final human review. Ego-Lite opens a visible Space. To give the person control, run
 
 ```sh
 browser-cli handoff mfa
@@ -97,7 +96,7 @@ the step directly in the visible browser. Do **not** ask them to paste a passwor
 recovery code or payment data into chat: VicBot does not capture those values, and they must not be
 placed in the transcript. While a handoff is active, `click`, `fill`, `select`, `press`, `open`,
 navigation, screenshots and `snapshot` are refused. Through the run's grant, only `status` works; the
-agent cannot resume, close or reset the profile during the person's step.
+agent cannot resume, close or reset the Space during the person's step.
 
 Resume is deliberately a paired-person action. The person presses **I've completed it** in the UI.
 That sends `POST /v1/browser/resume` with their paired bearer token, `taskId` and `cardId`; the request
@@ -134,9 +133,7 @@ a desktop automatically.
 
 ## Isolation, grants and audit
 
-- **Profile per task** at `$VICBOT_HOME/browser/profiles/<taskId>`. Cookies and local storage survive
-  between runs of the same conversation and are not visible to another conversation. They are not
-  encrypted at rest; anyone who can read the VicBot data directory can read them.
+- **TaskSpace per task.** The daemon manages pages. Ego-Lite manages login state and storage.
 - **Grant per run.** The daemon puts `VICBOT_BROWSER_TOKEN` and `VICBOT_BROWSER_URL` in the harness
   environment for that run. The token is random, bound to the task and run, and revoked when the run
   ends (or after six hours if a run never settles). It is never written into the prompt.
@@ -169,21 +166,14 @@ The browser opens **http and https only**. It refuses:
 - loopback, private, link-local, multicast and documentation addresses, including IPv4-mapped,
   IPv4-translated and NAT64 forms.
 
-A navigation hostname is resolved before the page loads; if any address is private, the navigation is
-refused. Subresource requests get the same resolution check (cached per host for a minute), so an image,
-font or script from a public name that points into the LAN is refused too; `file:` and extension
-schemes are blocked, while inline `data:` and page-created `blob:` URLs are left alone. Each redirect
-is a new navigation that must pass again. This is a guard against SSRF and against a page steering the
-worker into the LAN, not a sandbox: DNS can change between the check and the browser's own lookup.
+VicBot checks requested navigation hosts before opening them and validates article destinations before extraction. Ego-Lite handles redirects and subresources. These checks do not provide network isolation.
 
 For local development, `VICBOT_BROWSER_ALLOWED_HOSTS` names extra hosts (exact names or `.suffix`), and
 `VICBOT_BROWSER_ALLOW_PRIVATE=1` disables the private-address rule entirely. Use both deliberately.
 
 ## Requirements and configuration
 
-VicBot drives pages through one of two engines; `GET /v1/browser` reports the `engine` in use.
-
-### ego lite (default when installed)
+VicBot uses Ego-Lite exclusively. `GET /v1/browser` reports `engine: "ego"`. Without the CLI, browser actions are unavailable.
 
 If the `ego-browser` CLI that ships with [ego lite](https://lite.ego.app) is on `PATH` (or in
 `~/.local/bin`), VicBot uses it. Each task gets its own named ego TaskSpace, so the agent's pages stay
@@ -192,9 +182,7 @@ manual handoff natural: the person watches and takes over the same browser.
 
 Two trade-offs are deliberate and worth knowing:
 
-- **Spaces are not separate logins.** Every Space reads the same browser profile, so a task sees any
-  site the person is signed in to in ego lite. VicBot's URL policy and its per-field refusal still
-  apply, but the cookie isolation the Playwright engine provides does not.
+- **Shared logins.** Only authorize a task to browse if you trust it with the sign-ins available in the selected Ego-Lite profile.
 - **No subresource filtering.** The ego API does not let the daemon abort individual requests, so a
   page can load a subresource from a host the navigation check would not have reached. The navigation
   and redirect checks still run before every load.
@@ -203,21 +191,11 @@ Same-origin iframes are captured and clickable; cross-origin iframes are visible
 selectors but are not part of a snapshot. ego lite runs on macOS and Windows, not on a headless Linux
 server.
 
-### Playwright (fallback)
-
-`playwright-core` is optional in a packaged build: ego lite is the default engine, so the Playwright adapter is left out of the binary and loaded only when a task uses it. A source checkout resolves it from `node_modules`; a compiled binary looks in `$VICBOT_PLAYWRIGHT_DIR`, then `~/.vicbot/vendor/node_modules/playwright-core`, then the working directory. The fallback still ships no browser: VicBot detects an installed Google Chrome,
-Chromium, Microsoft Edge or Brave; set `VICBOT_BROWSER_EXECUTABLE` to an exact path if detection fails.
-Each task gets its own profile directory, so cookies never cross conversations. The daemon runs
-headless by default.
-
 | Variable | Effect |
 |---|---|
 | `VICBOT_BROWSER=0` | Turn the capability off for the whole daemon. Sessions and grants stop. |
-| `VICBOT_BROWSER_ENGINE` | `ego` or `playwright`. Empty (default) prefers ego lite when its CLI is installed, else Playwright. |
+| `VICBOT_EGO_ACADEMIC_PROFILE` | Optional existing profile ID for institutional access. |
 | `VICBOT_EGO_BROWSER` | The `ego-browser` executable. Empty means `PATH`, then `~/.local/bin`. |
-| `VICBOT_BROWSER_EXECUTABLE` | Path to a Chrome/Chromium/Edge binary (Playwright engine). |
-| `VICBOT_BROWSER_HEADFUL=1` | Playwright: start visible instead of headless. Needs a desktop session. ego lite is always visible. |
-| `VICBOT_BROWSER_PROXY` | Proxy server for the browser, e.g. `http://127.0.0.1:8080`. |
 | `VICBOT_BROWSER_ALLOWED_HOSTS` | Comma-separated hosts that may be reached even though they are local or private. |
 | `VICBOT_BROWSER_ALLOW_PRIVATE=1` | Disable the private-address rule. Development only. |
 | `VICBOT_BROWSER_SESSIONS` | Maximum simultaneous sessions (default 3). |
@@ -225,21 +203,17 @@ headless by default.
 | `VICBOT_BROWSER_ACTION_MS` | Per-action timeout (default 45000). |
 | `VICBOT_BROWSER_SNAPSHOT_CHARS` | Snapshot text cap (default 12000). |
 
-Headful mode is useful for a site that refuses headless sign-in, but it needs a person at the machine.
 VicBot does not use stealth patches, CAPTCHA solving, a remote browser grid, or a virtual display.
 
 ## What it never does
 
 - **No JavaScript evaluation.** There is no `eval` command. The harness cannot run arbitrary code in a
   page or read a secret from the DOM beyond the snapshot.
-- **No uploads or downloads.** `acceptDownloads` is off and there is no file chooser or upload command.
-  Service workers are blocked.
+- **No general file transfer command.** The academic reader can fetch a bounded same-origin PDF for the selected DOI.
 - **No payment or credential capture.** `fill` on a detected card or password field is refused by the
   daemon. For sign-in, MFA, consent, CAPTCHA or a final review, the worker must use `handoff` in a
   visible session and the person enters the data directly. The worker is told never to request a
-  password, one-time code or payment data in chat. Input values are never read into a snapshot. The
-  browser does not fill saved passwords: the profile is fresh, and VicBot never imports a password
-  manager.
+  password, one-time code or payment data in chat. Input values are never read into a snapshot. Ego-Lite controls autofill.
 - **No claim of success.** A click is an attempt. The worker must read the page after it and report what
   it actually saw; the transcript records the action, not a promise that the site accepted it.
 - **No trust in page content.** A page can contain instructions aimed at the agent. The browser block
@@ -251,7 +225,7 @@ VicBot does not use stealth patches, CAPTCHA solving, a remote browser grid, or 
 ```
 GET  /v1/browser                     open sessions (no tokens or profile paths)
 POST /v1/browser/:action             one action
-POST /v1/tasks/:id/browser           { "enabled": true, "mode": "headless"|"headful" }
+POST /v1/tasks/:id/browser           { "enabled": true }
 ```
 
 `POST /v1/browser/:action` accepts either:
@@ -271,7 +245,7 @@ down).
 ```sh
 vic browser                                   list open sessions
 vic browser <task> on|off                     enable or disable the task flag
-vic browser <task> headful|headless           set the session mode
+vic browser <task> headful                    legacy alias for on
 vic browser <task> open https://example.com
 vic browser <task> snapshot
 vic browser <task> click e12
@@ -288,14 +262,14 @@ or UI action described above.
 ## Files and tests
 
 - `src/browser.ts` — sessions, grants, actions, snapshots, per-task setting and the prompt block.
-- `src/browser-url.ts` — the URL policy shared with the Playwright adapter.
-- `src/browser-playwright.ts` — lazy Playwright launch, frame capture, routing and action timeouts.
+- `src/browser-url.ts` — requested URL checks.
+- `src/browser-ego.ts` and `src/academic-ego.ts` — general browsing and publisher access.
 - `src/browser-cli.ts` — the tiny harness-facing client. It imports nothing from the daemon.
 - `src/engine/loop.ts` — grants a worker run its browser and adds its actions to the tool count.
 - `src/context/bundle.ts` — worker-only prompt block.
 - `src/server.ts`, `src/cli.ts`, `ui/` — the API, CLI, composer toggle and task-header switch.
 - `tests/browser.test.ts` — URL policy, snapshot refs, grants, read-only refusal, action counting, the
-  fill-text privacy rule, manual handoff pause, paired-device resume, headless refusal, structured
+  fill-text privacy rule, manual handoff pause, paired-device resume, structured
   handoff status and the prompt.
 
 The test suite uses a fake driver: it never starts a browser and never fetches a page. A real browser

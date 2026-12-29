@@ -1,8 +1,11 @@
+import { chooseInstallerAsset } from "../src/release-asset";
 import type { UpdateHostView } from "../src/types";
 
 export interface UpdateAsset {
   name: string;
   url: string;
+  /** The release's published SHA-256, when the feed names one. */
+  sha256?: string | null;
 }
 
 export type ClientPlatform = "android" | "ios" | "windows" | "macos" | "linux" | "unknown";
@@ -52,9 +55,8 @@ export function clientReleaseAsset(assets: readonly UpdateAsset[], target = clie
 /**
  * Whether a name is a system installer for a host platform.
  *
- * This is the daemon's own predicate, repeated here only so a button is never shown for a release
- * that publishes nothing to install. It stays a yes/no question: which installer is best is the
- * daemon's ranking to make, not the browser's.
+ * Only used for a host view old enough to omit its CPU. A current daemon reports `arch`, and the
+ * shared ranking used by both sides decides which installer is the right one.
  */
 function installerFor(name: string, platform: string): boolean {
   const lower = name.toLowerCase();
@@ -63,22 +65,44 @@ function installerFor(name: string, platform: string): boolean {
   return lower.endsWith(".appimage");
 }
 
+/** A host view from a daemon old enough to omit `arch` is still usable; it just cannot rank by CPU. */
+export type HostInstallView = Pick<UpdateHostView, "kind" | "platform" | "binaryAsset"> & { arch?: string | null };
+
 /**
  * The release asset this host would install, or null when the release publishes none.
  *
  * A self-install replaces a program, so the button must not be offered on the strength of a version
- * number alone: a release can be newer and still have no file for this machine. Asking here costs a
- * name comparison; asking the daemon costs a round trip that ends in an error.
+ * number alone: a release can be newer and still have no file for this machine. The daemon ranks the
+ * same asset list by the host's CPU, so the page can name the exact file before the download starts.
  */
-export function hostInstallAsset(
+export function hostDownloadAsset(
   assets: readonly UpdateAsset[],
-  host: Pick<UpdateHostView, "kind" | "platform" | "binaryAsset"> | null | undefined,
-): string | null {
+  host: HostInstallView | null | undefined,
+): UpdateAsset | null {
   if (!host) return null;
   // A compiled install fetches one exact file name, which the release workflow publishes verbatim.
-  if (host.kind === "binary") return host.binaryAsset && assets.some((asset) => asset.name === host.binaryAsset) ? host.binaryAsset : null;
+  if (host.kind === "binary") return assets.find((asset) => asset.name === host.binaryAsset) ?? null;
   if (host.kind !== "installer") return null;
-  return assets.find((asset) => installerFor(asset.name, host.platform))?.name ?? null;
+  if (host.arch) return chooseInstallerAsset(assets, host.platform, host.arch);
+  // A daemon from before the host view carried its CPU still names the platform; choose the first
+  // installer of that kind rather than showing no button at all.
+  return assets.find((asset) => installerFor(asset.name, host.platform)) ?? null;
+}
+
+/** The name of the asset above, for callers that only need to know whether one exists. */
+export function hostInstallAsset(
+  assets: readonly UpdateAsset[],
+  host: HostInstallView | null | undefined,
+): string | null {
+  return hostDownloadAsset(assets, host)?.name ?? null;
+}
+
+/** The browser platform a node `process.platform` value corresponds to. */
+export function hostClientPlatform(platform: string): ClientPlatform {
+  if (platform === "darwin") return "macos";
+  if (platform === "win32") return "windows";
+  if (platform === "linux") return "linux";
+  return "unknown";
 }
 
 const INLINE_MARKDOWN: [RegExp, string][] = [

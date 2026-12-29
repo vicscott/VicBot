@@ -288,6 +288,21 @@ test("history pages scope to one conversation and resolve child task roots", () 
   expect(page.conversationId).toBe(root.id);
 });
 
+test("Home history finds durable direct answers outside the latest 300 rows and pages without tasks", () => {
+  const q = say("泛基因组相关的有哪些文章", null);
+  const a = db().addThread({ author: "host", kind: "say", text: "一篇论文", taskId: null, cardId: null, pointer: "topic:reading-list", delivery: "sent" });
+  const root = task("Other conversation");
+  for (let i=0; i<301; i++) say("other", root);
+  say("hidden", null, "suppressed");
+  const page = threadPage(new URLSearchParams({ standalone: "1", before: "1" }));
+  expect(page.rows.map(r => r.id)).toEqual([a.id]);
+  expect(page.hasOlder).toBeTrue();
+  const older = threadPage(new URLSearchParams({ standalone: "1", anchor: String(page.olderId) }));
+  expect(older.rows.map(r => r.id)).toEqual([q.id]);
+  expect(older.hasOlder).toBeFalse();
+  expect(() => threadPage(new URLSearchParams({ standalone: "1", conversation: root.id }))).toThrow();
+});
+
 test("history page validation rejects malformed and unbounded cursors", () => {
   for (const params of [
     { before: "-1" }, { before: "0" }, { before: "1.5" }, { before: "201" }, { before: "abc" },

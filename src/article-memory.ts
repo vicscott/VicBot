@@ -7,7 +7,7 @@ import { terms } from "./semantic";
 
 function contentQuery(source: SavedSource): string | null {
   const reading = source.articleUnderstanding;
-  const values = [...(reading?.conclusions ?? []), ...(reading?.findings ?? [])].map((claim) => claim.text.replace(/[。.!?！？]+$/u, "").trim());
+  const values = [reading?.summary ?? "", ...(reading?.conclusions ?? []).map((claim) => claim.text), ...(reading?.findings ?? []).map((claim) => claim.text)].map((claim) => claim.replace(/[。.!?！？]+$/u, "").trim());
   const value = values.find((text) => text.length >= 8) ?? reading?.data?.find((item) => item.sample)?.sample ?? reading?.researchQuestion;
   if (!value) return null;
   const cjk = value.match(/[\p{Script=Han}]{4,48}/u)?.[0];
@@ -29,6 +29,7 @@ function articleDetailQueries(source: SavedSource): string[] {
     ...(reading?.data ?? []).flatMap((item) => [item.sample, item.name, item.source, ...(item.variables ?? [])]),
     ...(reading?.findings ?? []).map((claim) => claim.text),
     ...(reading?.conclusions ?? []).map((claim) => claim.text),
+    ...(reading?.entities ?? []).map((entity) => entity.name),
   ].filter((value): value is string => !!value?.trim());
   return [...new Set(values.map((value) => value.trim()))].slice(0, 4);
 }
@@ -69,7 +70,7 @@ export function articleMemoryCandidate(source: SavedSource, language?: ArticleLa
     text: articleMemoryText(source, language ?? source.articleUnderstanding.language),
     scope: "long",
     visibility: "project",
-    area: "research",
+    area: source.articleUnderstanding.contentPrimary && !["paper", "review"].includes(source.articleUnderstanding.contentPrimary) ? "general" : "research",
     origin: "plugin",
     sourceRef: `library:${source.id}`,
     recall: true,

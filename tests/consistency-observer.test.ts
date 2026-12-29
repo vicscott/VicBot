@@ -33,6 +33,23 @@ describe("decisionsOfTopic", () => {
     ]);
   });
 
+  test('digits inside record identifiers stay with their subject and cannot supply a decision value',()=>{
+    for(const [label,count] of [['D72','116'],['K91-B','138'],['A19Q8','157'],['R51','141'],['N48','179']] as const){
+      const text=`项目 ${label} 收回数改为 ${count}，其他保持。`;
+      const facts=decisionsOfTopic({decisions:[{text}]},text);
+      expect(facts).toHaveLength(1);
+      expect(facts[0]!.value).toBe(count);
+      expect(facts[0]!.subject).toContain(label);
+      const digest=digestFor({ask:'现在是多少？',decisions:facts,pages:[]});
+      expect(observe(`项目 ${label} 收回 ${count} 份。`,digest).verdict).toBe('consistent');
+      expect(observe(`项目 ${label}`,digest).findings).toEqual([]);
+      expect(parseDecisions(`DECISIONS: ${text}`)).toEqual(facts);
+    }
+    expect(parseDecisions('本次队列 Q33 使用原有口径')).toEqual([]);
+    expect(parseDecisions('主分析样本量64人')[0]?.value).toBe('64');
+    expect(parseDecisions('组别 R88，n=7')[0]?.value).toBe('7');
+  });
+
   test("another topic's decision in the same prompt never stands in", () => {
     const other = { decisions: [{ text: "乙项目改用 n=87，按批次分层" }] };
     const both = `${rendered}\nTOPIC: 乙项目主分析\nDECISIONS: 乙项目改用 n=87，按批次分层`;

@@ -1,5 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { piFamilyParser, systemFile } from "./pi";
+import { externalIsolation } from "./isolation";
 import { drive, spawnJsonl } from "./proc";
 import type { Adapter, HarnessRun, Manifest, RunSpec } from "./types";
 
@@ -23,7 +24,14 @@ export function create(manifest: Manifest): Adapter {
     spawn(spec): HarnessRun {
       let session: string | null = spec.resume;
       mkdirSync(spec.sessionDir, { recursive: true });
-      const proc = spawnJsonl(ompArgv(manifest.entry.cmd, spec, systemFile(spec)), { cwd: spec.cwd, env: spec.env });
+      const file = systemFile(spec);
+      // The launcher's own session store and prompt file are explicitly granted: both live in
+      // VicBot's home, which the external-runtime profile otherwise keeps read-only.
+      const proc = spawnJsonl(ompArgv(manifest.entry.cmd, spec, file), {
+        cwd: spec.cwd,
+        env: spec.env,
+        isolation: externalIsolation(spec, { writable: [spec.sessionDir], readable: file ? [file] : [] }),
+      });
       return {
         events: drive(proc, piFamilyParser((id) => (session = id))),
         sessionId: () => session,

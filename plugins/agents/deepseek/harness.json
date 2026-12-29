@@ -1,0 +1,24 @@
+{
+  "id": "deepseek",
+  "name": "DeepSeek Harness (optional plugin)",
+  "protocol": "1.3",
+  "entry": { "kind": "stdio", "cmd": ["bun", "run", "./main.ts"] },
+  "probe": ["--version"],
+  "capabilities": {
+    "approvals": false,
+    "steering": false,
+    "resume": "cursor",
+    "effort": ["low", "medium", "high"],
+    "sandbox": ["read-only", "workspace-write", "danger-full-access"],
+    "images": false,
+    "system": "preamble",
+    "web": true,
+    "usage": "per-request",
+    "hostTools": true
+  },
+  "routes": ["explore", "build", "operate"],
+  "serves": [{ "route": "explore" }],
+  "roles": ["worker", "verify", "chair"],
+  "rank": 9,
+  "cost": "subscription"
+}

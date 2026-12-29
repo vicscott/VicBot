@@ -1,11 +1,10 @@
 import { beforeEach, expect, test } from "bun:test";
 import { hasOwnSubject, recallCandidates } from "../src/continuity/recall";
 import { needed } from "../src/knowledge/retrieve";
-import { bindingKey } from "../src/continuity/host";
+import { bindingKey, decideContinuity } from "../src/continuity/host";
 import { continuityRecords, resetContinuityRecords } from "../src/continuity/metrics";
 import { boundTopic } from "../src/continuity/binding";
 import { ownerId, personalScope, recentTopics, refreshTopic, type RecentTopic } from "../src/recent-topic";
-import { intake } from "../src/engine/tasks";
 import { loadHarnesses } from "../src/harness/registry";
 import { db, Store, useStore } from "../src/store";
 import { seedTemplates } from "../src/templates";
@@ -99,12 +98,9 @@ function seedDone(root: string, title: string, conclusion: string): void {
   refreshTopic(root, { eventId: `seed:${root}` });
 }
 
-test("a message made only of asking frame names nothing", () => {
-  expect(hasOwnSubject("为什么会这样？")).toBe(false);
-  expect(hasOwnSubject("What did we conclude about it yesterday?")).toBe(false);
-  expect(hasOwnSubject("再具体一点说呢？")).toBe(true);
-  expect(hasOwnSubject("这一步有什么风险？")).toBe(true);
-  expect(hasOwnSubject("Recap the release rhythm for me.")).toBe(true);
+test("an empty semantic subject never selects an unrelated topic", () => {
+  expect(hasOwnSubject("")).toBe(false);
+  expect(hasOwnSubject("release rhythm")).toBe(true);
 });
 
 test("the asking frame is not a subject: a shared 昨天/结论 is not a match", () => {
@@ -115,17 +111,17 @@ test("the asking frame is not a subject: a shared 昨天/结论 is not a match",
     title: "明天的天气安排",
     pending: ["昨天问了组里，结论是过两天再看，怎么样还不知道"],
   });
-  const set = recallCandidates("昨天那个结论怎么样了？", { topics: [weather], now: Date.now() });
+  const set = recallCandidates("", { topics: [weather], now: Date.now() });
   expect(set.candidates).toHaveLength(0);
   expect(set.reason).toMatch(/no recent topic/);
 });
 
 test("a name has to be a word: 的发 inside 的·发票 is not a mention of 发布", () => {
   const invoices = topic({ topicId: "tp_tinvoices", title: "把这个月的发票按日期排一下", aliases: ["发票"], objective: "按日期排好这个月的发票" });
-  const set = recallCandidates("我们之前定的发布节奏是怎么说的？", { topics: [invoices], now: Date.now() });
+  const set = recallCandidates("发布节奏", { topics: [invoices], now: Date.now() });
   expect(set.candidates).toHaveLength(0);
   // The same topic is still findable by its own name.
-  expect(recallCandidates("发票那件事现在什么情况？", { topics: [invoices], now: Date.now() }).candidates).toHaveLength(1);
+  expect(recallCandidates("发票", { topics: [invoices], now: Date.now() }).candidates).toHaveLength(1);
 });
 
 test("two topics with one name are one subject, so no question offers it twice", () => {
@@ -156,33 +152,60 @@ test("a turn dispatched by the continuity path does not become a subject of its 
 
 test("a follow-up with no subject of its own continues the bound topic instead of asking or searching", () => {
   seedDone("tdataset01", "数据集更换复盘", "上一版用 2019 年的划分，这一版换成 2021 年的。");
-  const first = intake("昨天那个数据集更换复盘的事怎么样了？", {}, me);
-  expect(first.answer?.text).toContain("2021");
+  const first = decideContinuity({
+    text: "昨天那个数据集更换复盘的事怎么样了？",
+    intent: { kind: "recall", language: "zh", question: true, anaphoric: false, action: false },
+    contextTaskId: null,
+    language: "zh",
+  }, "full");
+  expect(first.path).toBe("L0");
+  if (first.path === "L0") expect(first.text).toContain("2021");
   const bound = boundTopic(bindingKey(null), Date.now());
   expect(bound?.topicId).toBe("tp_tdataset01");
   // The same phrase already exists as a message in the record: without the subject guard the
   // retrieval would answer it with a quotation of itself.
   db().addThread({ author: "person", kind: "say", text: "为什么会这样？", taskId: "tdataset01", cardId: null, pointer: "task:tdataset01", delivery: "sent" });
-  const follow = intake("为什么会这样？", {}, me);
-  expect(follow.answer).toBeUndefined();
-  expect(follow.task?.meta.continuityPath).toBe("L1");
+  const follow = decideContinuity({
+    text: "为什么会这样？",
+    intent: { kind: "followup", language: "zh", question: true, anaphoric: true, action: false },
+    contextTaskId: null,
+    language: "zh",
+  }, "full");
+  expect(follow.path).toBe("L1");
 });
 
 test("a request for work is not answered from the record, however close the quotation is", () => {
   seedDone("tdataset02", "数据集更换复盘", "上一版用 2019 年的划分，这一版换成 2021 年的。");
-  intake("昨天那个数据集更换复盘的事怎么样了？", {}, me);
+  const recalled = decideContinuity({
+    text: "昨天那个数据集更换复盘的事怎么样了？",
+    intent: { kind: "recall", language: "zh", question: true, anaphoric: false, action: false },
+    contextTaskId: null,
+    language: "zh",
+  }, "full");
+  expect(recalled.path).toBe("L0");
   db().addThread({ author: "person", kind: "say", text: "照这个方案重跑一遍", taskId: "tdataset02", cardId: null, pointer: "task:tdataset02", delivery: "sent" });
-  const work = intake("照这个方案重跑一遍", {}, me);
-  expect(work.answer).toBeUndefined();
-  expect(work.note).toBeDefined();
+  const work = decideContinuity({
+    text: "照这个方案重跑一遍",
+    intent: { kind: "execute", language: "zh", question: false, anaphoric: false, action: true },
+    contextTaskId: null,
+    language: "zh",
+  }, "full");
+  expect(work.path).toBe("continue");
 });
 
 test("a replayed recollection is recorded as a recollection", () => {
   seedDone("tdataset03", "数据集更换复盘", "上一版用 2019 年的划分，这一版换成 2021 年的。");
-  const first = intake("昨天那个数据集更换复盘的事怎么样了？", {}, me);
-  expect(first.answer?.text).toContain("2021");
+  const intent = { kind: "recall" as const, language: "zh" as const, question: true, anaphoric: false, action: false };
+  const first = decideContinuity({ text: "昨天那个数据集更换复盘的事怎么样了？", intent, contextTaskId: null, language: "zh" }, "full");
+  expect(first.path).toBe("L0");
+  if (first.path === "L0") first.span.setPath("L0");
+  first.span.markAnswer();
+  first.span.finish("ok");
   expect(continuityRecords().at(-1)!.path).toBe("L0");
-  const second = intake("昨天那个数据集更换复盘的事怎么样了？", {}, me);
-  expect(second.answer?.text).toContain("2021");
+  const second = decideContinuity({ text: "昨天那个数据集更换复盘的事怎么样了？", intent, contextTaskId: null, language: "zh" }, "full");
+  expect(second.path).toBe("L0");
+  if (second.path === "L0") second.span.setPath("L0");
+  second.span.markAnswer();
+  second.span.finish("ok");
   expect(continuityRecords().at(-1)!.path).toBe("L0");
 });

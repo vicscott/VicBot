@@ -1,0 +1,109 @@
+/* What only the plugin pages need. Lines, groups, forms and buttons come from the kit. */
+.plug-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.plug-name {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+}
+.plug-facts {
+  display: block;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+.hint.plug-warn,
+.line .plug-warn {
+  color: var(--warn);
+}
+
+/* Under a line, across its whole width: what belongs to it but does not fit beside its buttons. */
+.line > .plug-more {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 100%;
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.line > .plug-more:empty {
+  display: none;
+}
+.line > .plug-switch {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+.plug-fold > summary {
+  width: max-content;
+  max-width: 100%;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.plug-fold[open] > summary {
+  margin-bottom: 12px;
+}
+.plug-fold .plug-fold > .plug-stack {
+  padding-left: 18px;
+}
+.plug-fold h4 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.plug-list {
+  display: grid;
+  gap: 4px;
+  padding-left: 20px;
+}
+ul.plug-list {
+  list-style: disc;
+}
+ol.plug-list {
+  list-style: decimal;
+}
+
+.plug-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.plug-tag {
+  min-height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--pill);
+  color: var(--ink-2);
+  font-size: 13px;
+}
+.plug-tag:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+/* A phone zooms into any field whose letters are smaller than 16px. */
+.plug-search .field {
+  flex: 1 1 220px;
+  width: auto;
+  font-size: 16px;
+}
+.plug-search select.field {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+.line .plug-percent {
+  width: 88px;
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: 16px;
+}
+
+/* Beside a code to scan, or alone when there is none. */
+.plug-side {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+}

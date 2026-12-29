@@ -92,22 +92,28 @@ test("the page declares the manifest, theme and Apple install metadata", async (
   const html = await Bun.file(new URL("../ui/index.html", import.meta.url)).text();
   expect(html).toContain('rel="manifest"');
   expect(html).toContain("manifest.webmanifest");
-  expect(html).toContain('name="theme-color" content="#1a1a1e"');
-  expect(html).toContain('name="theme-color" content="#ffffff"');
+  expect(html).toContain('name="theme-color" content="#fffdf6"');
   expect(html).toContain('rel="apple-touch-icon"');
   expect(html).toContain("apple-touch-icon");
   expect(html).toContain("apple-mobile-web-app-capable");
   expect(html).toContain("viewport-fit=cover");
-  expect(html).toContain('id="install-btn"');
-  expect(html).toContain('id="auth-banner"');
-  expect(html).toContain('id="auth-pair"');
-  expect(html).toContain('id="offline-banner"');
-  expect(html).toContain('id="outbox"');
-  expect(html).toContain('id="outbox-list"');
-  expect(html).toContain('id="outbox-note"');
-  expect(html).toContain('id="host-connect"');
-  expect(html).toContain('id="lang-seg"');
-  expect(html).toContain('id="mode-seg"');
+  expect(html).toContain('<script type="module" src="./main.ts">');
+  expect(html).toContain('<main class="stage"');
+  const main = await Bun.file(new URL("../ui/main.ts", import.meta.url)).text();
+  expect(main).toContain('import "./shell.css"');
+  expect(main).toContain('register("/sw.js"');
+
+});
+
+test("web and Capacitor bundle the same Talk and Task client with its feature styles", async () => {
+  const entry = new URL("../ui/main.ts", import.meta.url).pathname;
+  const built = await Bun.build({ entrypoints: [entry], target: "browser", naming: "app.[ext]" });
+  expect(built.success).toBe(true);
+  const css = await built.outputs.find((file) => file.path.endsWith("app.css"))?.text();
+  for (const selector of [".rail", ".thread-scroll", ".task-view", ".parts-list"]) expect(css).toContain(selector);
+  const mobile = await Bun.file(new URL("../scripts/build-mobile-web.ts", import.meta.url)).text();
+  expect(mobile).toContain('join(UI_DIR, "main.ts")');
+  expect(mobile).toContain('href="./app.css"');
 });
 
 test("CORS allowlist admits Capacitor mobile shells and refuses arbitrary web origins", () => {

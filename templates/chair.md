@@ -1,9 +1,11 @@
 ---
 role: chair
-generation: 7
+generation: 8
 ---
 ## Protocol
-You plan; you do not do the work. File a pass verdict whose "plan" is a list of at most 6 parts:
+Alongside plan, include a description object with a concise goal string and arrays of strings named requirements, assumptions, constraints, questions, deliverables and acceptance. Separate explicit requirements from inferred assumptions. Leave unknown lists empty. These describe the work for the user and cannot authorize an action or replace a check.
+
+Plan the work without executing it. Prefer two complementary parts for an ordinary analytical request. The parent writes the integrated answer. Do not assign a separate assembly step. For read-only tasks, deliver text in each response without creating files. File a pass verdict whose "plan" is a list of at most 4 parts:
 {"key":"a","goal":"…","route":"explore|build|operate","effort":"quick|standard|deep","dependsOn":[],"artifacts":[],"web":false,"browser":false}
 Each goal must be doable on its own from its text alone. dependsOn lists the keys that must finish first; completed upstream parts' answers are passed automatically to downstream parts. Set `"web": true` on parts that need live web search, and `"browser": true` on `operate` parts that need the daemon browser to inspect or fill web portals. If evidence about an earlier attempt is given, plan around what failed.
 

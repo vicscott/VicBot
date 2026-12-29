@@ -1,5 +1,9 @@
 import { beforeEach, expect, test } from "bun:test";
+import { contentPlanFor } from "../src/content-plan";
 import { articleEvidenceCheck, articleEvidenceContext, parseArticleUnderstanding, persistArticleUnderstanding, recordFromSource, startArticleUnderstanding } from "../src/article-understanding";
+import { createTask } from "../src/engine/create";
+import { readingConnections } from "../src/reading-connections";
+import { contentCoverage } from "../src/content-coverage";
 import { saveSource, updateArticleSource } from "../src/library";
 import { db, Store, useStore } from "../src/store";
 import type { ArticleEvidence, SavedSource } from "../src/types";
@@ -45,6 +49,36 @@ test("a structured reading with valid evidence is complete and persisted", () =>
   expect(saved.understandingTaskId).toBeNull();
 });
 
+test("shared author roles never become publisher metadata and mixed findings remain labeled", () => {
+  const item = saveSource({ url: "https://mp.weixin.qq.com/s/test", articleEvidence: evidence,
+    articlePaper: { doi: "10.1234/attribution", title: "Source paper" } }).item;
+  const result = persistArticleUnderstanding(item.id, answer({ firstAffiliation: "Unverified Unit", authorEvidenceIds: ["e1"] }), "zh");
+  expect(result.understanding.status).toBe("partial");
+  expect(result.understanding.briefText).toContain("公众号转述或混合引用");
+  expect(result.understanding.briefText).not.toContain("Unverified Unit");
+  expect(db().savedSource(item.id)!.articlePaper?.firstAffiliation).toBeNull();
+});
+
+test("a forged paper section cannot upgrade WeChat coverage", () => {
+  const item = saveSource({ url: "https://mp.weixin.qq.com/s/forged", articleEvidence: [
+    { ...evidence[0]!, id: "paper-p1", section: "paper:Results" },
+  ] }).item;
+  expect(contentCoverage(item, "zh").level).toBe("source");
+});
+
+test("local related records stay out of notify-only, project-only and other workspace reads", () => {
+  const source = saveSource({ url: "https://example.org/article", articleEvidence: evidence }).item;
+  const u = parseArticleUnderstanding(answer({ data: [{ name: "UK Biobank", variables: ["BMI"], evidenceIds: ["e2"] }] }), evidence);
+  const target = { ...source, articleUnderstanding: u };
+  const task = createTask({ goal: "阅读文章", route: "explore", effort: "standard", meta: { actorScope: "standard" } });
+  const other = saveSource({ url: "https://example.org/other", title: "UK Biobank", articleEvidence: evidence, articleUnderstanding: u }).item;
+  expect(readingConnections(task, target)).toContain(other.id);
+  expect(readingConnections({ ...task, meta: { actorScope: "notify" } }, target)).toBe("");
+  expect(readingConnections({ ...task, meta: { actorScope: "standard", project: "private" } }, target)).not.toContain(other.id);
+  useStore(new Store(":memory:"));
+  expect(readingConnections(task, target)).not.toContain(other.id);
+});
+
 test("unknown evidence ids and unsupported claims are rejected", () => {
   expect(() => parseArticleUnderstanding(answer({ conclusions: [{ text: "无出处结论", evidenceIds: ["e99"] }] }), evidence)).toThrow("unknown evidence id");
   expect(() => parseArticleUnderstanding(answer({ methods: [{ text: "没有引用", evidenceIds: [] }] }), evidence)).toThrow("no evidence id");
@@ -54,9 +88,18 @@ test("unknown evidence ids and unsupported claims are rejected", () => {
 
 test("a completed reading must inspect every saved evidence excerpt", () => {
   const item = saveSource({ url: "https://mp.weixin.qq.com/s/coverage", articleEvidence: evidence }).item;
-  expect(() => persistArticleUnderstanding(item.id, answer({ evidenceIds: ["e1"] }))).toThrow("every saved evidence excerpt");
-  const result = persistArticleUnderstanding(item.id, answer());
-  expect(result.understanding.evidenceIds).toHaveLength(evidence.length);
+  // The declared list may lag behind the fields; the persisted ids are the merged set.
+  const result = persistArticleUnderstanding(item.id, answer({ evidenceIds: ["e1"] }));
+  expect(result.understanding.evidenceIds).toEqual(["e1", "e4", "e2", "e3", "e5"]);
+  expect(db().savedSource(item.id)!.articleUnderstanding?.evidenceIds).toEqual(result.understanding.evidenceIds);
+
+  // An excerpt cited by no validated field or top-level entry is still rejected before a write.
+  const missing = saveSource({ url: "https://mp.weixin.qq.com/s/coverage-missing", articleEvidence: [
+    ...evidence,
+    { id: "e6", section: "附注", text: "这段摘录没有被任何字段引用。", sourceUrl: "https://mp.weixin.qq.com/s/coverage-missing" },
+  ] }).item;
+  expect(() => persistArticleUnderstanding(missing.id, answer({ evidenceIds: ["e1"] }))).toThrow("every saved evidence excerpt");
+  expect(db().savedSource(missing.id)!.articleUnderstanding ?? null).toBeNull();
 });
 
 test("public library writes require evidence ids from the same saved article", () => {
@@ -149,4 +192,72 @@ test("an active reading is reused and cannot be force-started twice", () => {
   expect(db().tasks()).toHaveLength(1);
   expect(() => startArticleUnderstanding(linked, actor, { force: true })).toThrow("already running");
   expect(db().tasks()).toHaveLength(1);
+});
+
+function practicalAnswer(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    contentPrimary: "tutorial",
+    contentTags: ["resources", "tutorial"],
+    summary: "文章给出安装 Bun 并配置项目的步骤。",
+    summaryEvidenceIds: ["e2"],
+    entities: [{ name: "Bun", kind: "product", evidenceIds: ["e2"] }],
+    researchQuestion: null,
+    researchQuestionEvidenceIds: [],
+    conclusions: [{ text: "先安装 Bun，再配置项目。", evidenceIds: ["e2"] }],
+    methods: [{ text: "步骤一：安装；步骤二：配置。", evidenceIds: ["e2"] }],
+    data: [], findings: [], limitations: [], wechatCommentary: [], vicbotCommentary: [],
+    firstAuthor: null, correspondingAuthors: [], affiliations: [], firstAffiliation: null, authorEvidenceIds: [],
+    keywords: ["Bun"], gaps: [], evidenceIds: evidence.map((item) => item.id), language: "zh",
+    ...overrides,
+  });
+}
+
+test("a declared practical content type does not have to pretend to be a paper", () => {
+  const value = parseArticleUnderstanding(practicalAnswer(), evidence);
+  expect(value.status).toBe("complete");
+  expect(value.contentPrimary).toBe("tutorial");
+  expect(value.contentTags).toEqual(["resources"]);
+  expect(value.summary).toContain("安装 Bun");
+  expect(value.summaryEvidenceIds).toEqual(["e2"]);
+  expect(value.entities).toEqual([{ name: "Bun", kind: "product", evidenceIds: ["e2"] }]);
+  expect(value.researchQuestion).toBeNull();
+  expect(value.data).toEqual([]);
+});
+
+test("summary and entity claims cannot name evidence that was not supplied", () => {
+  expect(() => parseArticleUnderstanding(practicalAnswer({ summaryEvidenceIds: [] }), evidence)).toThrow("summary has no evidence id");
+  expect(() => parseArticleUnderstanding(practicalAnswer({ summaryEvidenceIds: ["e99"] }), evidence)).toThrow("unknown evidence id");
+  expect(() => parseArticleUnderstanding(practicalAnswer({ entities: [{ name: "Bun", kind: "product", evidenceIds: ["e99"] }] }), evidence)).toThrow("unknown evidence id");
+  expect(() => parseArticleUnderstanding(practicalAnswer({ entities: [{ name: "Bun", kind: "product", evidenceIds: [] }] }), evidence)).toThrow("entity has no evidence id");
+  expect(() => parseArticleUnderstanding(practicalAnswer({ entities: [{ name: "Bun", kind: "machine", evidenceIds: ["e2"] }] }), evidence)).toThrow("invalid kind");
+});
+
+test("practical classifications survive library validation and render their own form", () => {
+  const item = saveSource({ url: "https://mp.weixin.qq.com/s/practical", articleEvidence: evidence, articleMetadata: { title: "Bun 安装教程", articleType: "post", source: "page" } }).item;
+  const result = persistArticleUnderstanding(item.id, practicalAnswer());
+  const saved = db().savedSource(item.id)!;
+  expect(saved.articleUnderstanding?.contentPrimary).toBe("tutorial");
+  expect(saved.articleUnderstanding?.contentTags).toEqual(["resources"]);
+  expect(saved.articleUnderstanding?.summary).toContain("安装 Bun");
+  expect(saved.articleUnderstanding?.entities?.[0]?.name).toBe("Bun");
+  expect(result.understanding.briefText).toContain("内容类型");
+  expect(result.understanding.briefText).toContain("教程");
+  expect(result.understanding.briefText).toContain("内容摘要");
+  expect(result.understanding.briefText).toContain("实体");
+  expect(result.understanding.briefText).toContain("Bun");
+});
+
+test("the model context carries the first-pass type and the unified summary and entity shape", () => {
+  const item = saveSource({
+    url: "https://mp.weixin.qq.com/s/tutorial-context",
+    title: "Bun 安装教程",
+    articleEvidence: [{ id: "e1", section: "body", sourceUrl: "https://mp.weixin.qq.com/s/tutorial-context", text: "步骤一：安装 Bun。步骤二：配置项目。适合 Bun 1.2，详见官方文档。" }],
+  }).item;
+  const context = articleEvidenceContext(recordFromSource(item), "zh", contentPlanFor("tutorial", [], false));
+  expect(context).toContain("Content type: tutorial");
+  expect(context).toContain("summaryEvidenceIds");
+  expect(context).toContain("entities");
+  expect(context).toContain("tutorial /");
+  expect(context).toContain("包含安装、步骤或使用说明的教程");
+  expect(context).toContain("记录工具或产品版本");
 });

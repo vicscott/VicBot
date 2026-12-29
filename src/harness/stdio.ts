@@ -1,8 +1,9 @@
 import type { VEvent } from "../types";
+import { externalIsolation } from "./isolation";
 import { spawnJsonl, summarize } from "./proc";
 import type { Adapter, HarnessRun, Manifest } from "./types";
 
-const PROTOCOL = "1.3";
+const PROTOCOL = "1.4";
 
 const clip = (s: string, n: number): string => (s.length > n ? s.slice(0, n) : s);
 const field = (v: unknown, max: number): string | undefined => {
@@ -27,7 +28,7 @@ export function create(manifest: Manifest): Adapter {
     manifest,
     spawn(spec): HarnessRun {
       let session: string | null = spec.resume;
-      const proc = spawnJsonl(manifest.entry.cmd, { cwd: spec.cwd, keepStdin: true, env: spec.env });
+      const proc = spawnJsonl(manifest.entry.cmd, { cwd: spec.cwd, keepStdin: true, env: spec.env, isolation: externalIsolation(spec) });
       proc.write(JSON.stringify({ t: "hello", protocol: PROTOCOL, caps: {}, resume: spec.resume }));
       async function* events(): AsyncGenerator<VEvent> {
         let sentTurn = false;
@@ -43,8 +44,19 @@ export function create(manifest: Manifest): Adapter {
               if (!sentTurn) {
                 sentTurn = true;
                 const prompt = spec.system ? `${spec.system}\n\n${spec.prompt}` : spec.prompt;
-                const policy = spec.policy.tools === "none" ? { ...spec.policy, tools: "read" as const } : spec.policy;
-                proc.write(JSON.stringify({ t: "turn", prompt, tools: [], policy }));
+                // No-widening rule: a run that was authorised with no tools is sent as no tools.
+                // The only tools advertised are the host bridge's own names; a plugin cannot add one.
+                const tools = spec.policy.tools === "none" ? [] : (spec.hostTools?.names ?? []);
+                proc.write(JSON.stringify({ t: "turn", prompt, tools, policy: spec.policy, ...(spec.model ? { model: spec.model } : {}) }));
+              }
+              break;
+            case "session":
+              // A plugin may learn its native cursor only after starting the work (Codex's
+              // thread.started, DSH's session event). A later update is how the host records the
+              // cursor it can actually resume, without inventing one during the handshake.
+              if (typeof m.session === "string" && m.session && m.session !== session) {
+                session = m.session;
+                yield { kind: "session", id: m.session, state: "live" };
               }
               break;
             case "text":
@@ -56,6 +68,33 @@ export function create(manifest: Manifest): Adapter {
             case "tool":
               yield { kind: "tool", id: String(m.id), name: String(m.name), input: summarize(m.input), phase: m.phase === "end" ? "end" : "start", ok: m.ok !== false };
               break;
+            case "tool_request": {
+              const id = typeof m.id === "string" && m.id.length <= 64 ? m.id : "";
+              const name = typeof m.name === "string" && m.name.length <= 80 ? m.name : "";
+              const input = m.input && typeof m.input === "object" && !Array.isArray(m.input) ? m.input : {};
+              if (!id || !name) {
+                proc.write(JSON.stringify({ t: "tool_result", id, ok: false, error: "invalid tool request" }));
+                break;
+              }
+              const allowed = spec.policy.tools !== "none" && !!spec.hostTools && spec.hostTools.names.includes(name);
+              yield { kind: "tool", id, name, input: summarize(input), phase: "start" };
+              if (!allowed) {
+                yield { kind: "tool", id, name, input: "", phase: "end", ok: false, error: `${name} is not available for this run` };
+                proc.write(JSON.stringify({ t: "tool_result", id, ok: false, error: `${name} is not available for this run` }));
+                break;
+              }
+              try {
+                const result = String(await spec.hostTools!.call(name, input) ?? "");
+                const bounded = result.length > 64 * 1024 ? `${result.slice(0, 64 * 1024 - 1)}…` : result;
+                yield { kind: "tool", id, name, input: "", phase: "end", ok: true };
+                proc.write(JSON.stringify({ t: "tool_result", id, ok: true, result: bounded }));
+              } catch (err) {
+                const error = ((err as Error).message || String(err)).slice(0, 2000);
+                yield { kind: "tool", id, name, input: "", phase: "end", ok: false, error };
+                proc.write(JSON.stringify({ t: "tool_result", id, ok: false, error }));
+              }
+              break;
+            }
             case "source": {
               const url = typeof m.url === "string" ? m.url.trim() : "";
               if (!url || url.length > 2000) break;

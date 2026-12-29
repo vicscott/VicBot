@@ -30,25 +30,41 @@ export function policyFor(effort: Effort, trust: Trust, reserve: Reserve, web = 
   const toolMode = tools ?? TOOLS[trust];
   return {
     trust,
-    sandbox: SANDBOX[trust],
+    // A knowledge question is read-only even when the task carries a higher trust: it has no
+    // filesystem tools and no shell, so a broader sandbox would only describe access it cannot use.
+    sandbox: toolMode === "knowledge" ? "read-only" : SANDBOX[trust],
     tools: toolMode,
     approvals: "never",
     thinking: THINKING[effort],
-    network: toolMode !== "none" && trust !== "read",
-    web: toolMode !== "none" && web,
+    network: toolMode !== "none" && toolMode !== "knowledge" && trust !== "read",
+    web: toolMode !== "none" && toolMode !== "knowledge" && web,
     maxToolCalls: toolMode === "none" ? 0 : reserve.toolCalls,
     maxMinutes: reserve.minutes,
     maxCost: reserve.cost,
   };
 }
 
+/**
+ * The roles that can serve a request.
+ *
+ * Host planning is its own serve role. A manifest that declares `plan` is asked for it directly. An
+ * older manifest never heard of the role; it declared `chair` for the same no-tools planning turn,
+ * and that is the adapter it already promised, so it may serve a plan request instead of failing. A
+ * manifest declaring neither has no planning adapter and cannot be given one.
+ */
+function serveRoles(role: ServeRole): ServeRole[] {
+  return role === "plan" ? ["plan", "chair"] : [role];
+}
+
 /** The roughest eligibility test used by selection, and by explanations of why nothing was picked. */
 function eligible(h: Installed, opts: { route: Route; effort: Effort; role: ServeRole }): boolean {
-  return h.manifest.roles.includes(opts.role) && h.manifest.routes.includes(opts.route);
+  return serveRoles(opts.role).some((role) => h.manifest.roles.includes(role)) && h.manifest.routes.includes(opts.route);
 }
 
 function matches(h: Installed, route: Route, effort: Effort, role: ServeRole): boolean {
-  return h.manifest.serves.some((rule) => (rule.role ?? "worker") === role && (!rule.route || rule.route === route) && (!rule.effort || rule.effort === effort));
+  return serveRoles(role).some((served) =>
+    h.manifest.serves.some((rule) => (rule.role ?? "worker") === served && (!rule.route || rule.route === route) && (!rule.effort || rule.effort === effort)),
+  );
 }
 
 /** A broken state file must not stop routing; the settings endpoint surfaces that error separately. */
@@ -79,14 +95,18 @@ export function selectHarness(opts: { route: Route; effort: Effort; role: ServeR
   const exclude = new Set(opts.exclude ?? []);
   if (opts.designated) return pool.find((h) => h.manifest.id === opts.designated && (!opts.strictExclude || !exclude.has(h.manifest.id))) ?? null;
   const ranked = pool.filter((h) => eligible(h, opts));
-  const preferred = ranked.filter((h) => !exclude.has(h.manifest.id));
+  // A declared `plan` adapter outranks a legacy chair adapter for a planning request: the fallback is
+  // for manifests that cannot know the role, not a preference over one that can.
+  const declared = opts.role === "plan" ? ranked.filter((h) => h.manifest.roles.includes("plan")) : ranked;
+  const candidates = declared.length ? declared : ranked;
+  const preferred = candidates.filter((h) => !exclude.has(h.manifest.id));
   const id = opts.role === "worker" ? preferredId(opts.route, opts.effort) ?? preferredRoleId(opts.role) : preferredRoleId(opts.role);
   if (id) {
     const pick = id ? pool.find((h) => h.manifest.id === id) : null;
     if (pick && eligible(pick, opts) && !exclude.has(pick.manifest.id) && (!opts.web || pick.manifest.capabilities.web)) return pick;
   }
   const tiers = opts.web ? [preferred.filter((h) => h.manifest.capabilities.web), preferred] : [preferred];
-  if (!opts.strictExclude) tiers.push(ranked);
+  if (!opts.strictExclude) tiers.push(candidates);
   for (const tier of tiers) {
     const pick = tier.find((h) => matches(h, opts.route, opts.effort, opts.role)) ?? tier[0];
     if (pick) return pick;

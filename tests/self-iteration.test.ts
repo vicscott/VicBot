@@ -13,7 +13,7 @@ import { db, Store, useStore } from "../src/store";
 import { seedTemplates } from "../src/templates";
 import type { Task } from "../src/types";
 import { runKeeper } from "../src/wake/keeper";
-import { ensureMemory, longNotes } from "../src/wake/memory";
+import { ensureMemory, longNotes, remember } from "../src/wake/memory";
 import { timerTick } from "../src/wake/timers";
 import { failOnEngineError } from "../src/wake/worker";
 
@@ -108,6 +108,16 @@ const PROPOSAL = [
   "EFFORT: standard",
   "WHY: #t_f1 and #t_f3 failed with missing-report reasons.",
 ].join("\n");
+
+test("Keeper keeps equal subjects in distinct project scopes separate and uses stable note IDs", () => {
+  for (const project of ["alpha", "beta"]) remember(project, { scope: "long", visibility: "project", origin: "person", area: "research", project, key: "dataset", subject: "Dataset", text: `Using the ${project} sample` });
+  expect(runKeeper().contradictions).toEqual([]);
+  remember("alpha", { scope: "long", visibility: "project", origin: "person", area: "research", project: "alpha", key: "revision", subject: "Dataset", text: "Use only the revised sample" });
+  runKeeper();
+  const card = db().cards({ open: true }).find(c => c.kind === "contradiction");
+  expect(card?.body).not.toContain("beta sample");
+  expect(card?.options.map(o => o.id).sort()).toEqual(longNotes().filter(n => n.projectLabel === "alpha").map(n => n.id).sort());
+});
 
 test("a proposal answer is reduced to one bounded brief", () => {
   const p = parseProposal(PROPOSAL)!;

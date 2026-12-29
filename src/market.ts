@@ -606,9 +606,13 @@ export function matchPacks(text: string, installs: MarketInstall[]): { install: 
     .map((x) => ({ ...x, skills: matchSkills(text, x.install.pack) }));
 }
 
-/** The selection pinned on a new task. Only enabled, installed packs are eligible. */
-export function pinPacks(text: string): MarketSelection[] {
-  return matchPacks(text, db().marketInstalls()).map((m) => ({ id: m.install.pack.id, version: m.install.pack.version, skills: m.skills.map((s) => s.id) }));
+/**
+ * A legacy task has no semantic pack decision. It gets no automatic pack instead of a keyword guess:
+ * production tasks receive `meta.packs` from `selectPacksSemantic`. This function remains only so
+ * older callers and tests can name the retirement explicitly.
+ */
+export function pinPacks(_text: string): MarketSelection[] {
+  return [];
 }
 
 function selectionsOf(task: Task): MarketSelection[] {
@@ -618,13 +622,13 @@ function selectionsOf(task: Task): MarketSelection[] {
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed
-      .filter((x): x is MarketSelection => !!x && typeof x === "object" && typeof (x as MarketSelection).id === "string")
+      .filter((x): x is MarketSelection & {digest?:string} => !!x && typeof x === 'object' && typeof (x as MarketSelection).id === 'string')
+      .slice(0, task.meta.readChoices===undefined?MAX_PACKS:parsed.length)
       .map((x) => ({
-        id: x.id,
+        id: x.id, ...(typeof x.digest==='string'?{digest:x.digest}:{}),
         version: typeof x.version === "string" ? x.version : "",
         skills: Array.isArray(x.skills) ? x.skills.filter((s): s is string => typeof s === "string") : [],
-      }))
-      .slice(0, MAX_PACKS);
+      }));
   } catch {
     return [];
   }
@@ -641,8 +645,11 @@ export function activePacks(task: Task): ActivePack[] {
   for (const sel of selectionsOf(task)) {
     const install = db().marketInstall(sel.id);
     if (!install || !install.enabled) continue;
+    if(task.meta.readChoices!==undefined && (!('digest' in sel)||sel.digest!==digestPack(install.pack)))continue;
     const chosen = sel.skills.map((id) => install.pack.skills.find((s) => s.id === id)).filter((s): s is MarketSkill => !!s);
-    out.push({ install, skills: chosen.length ? chosen : matchSkills(task.goal, install.pack) });
+    // A semantic selection with no matching skill stays empty. Falling back to keyword matching here
+    // would let the old matcher override the decision after it was made.
+    out.push({ install, skills: chosen });
   }
   return out;
 }
@@ -727,12 +734,10 @@ export function packBlock(task: Task): string {
   return cut([intro, ...active.map((a, i) => packSection(a, budgets[i]!))].join("\n\n"), MAX_BLOCK_CHARS);
 }
 
-/** Preview for the composer: which packs a message would use, without pinning anything. */
-export function previewPacks(text: string): { id: string; name: string; version: string; skills: string[] }[] {
-  return matchPacks(text, db().marketInstalls()).map((m) => ({
-    id: m.install.pack.id,
-    name: m.install.pack.name,
-    version: m.install.pack.version,
-    skills: m.skills.map((s) => s.name),
-  }));
+/**
+ * The composer no longer previews a keyword-selected pack. The semantic decision happens when the
+ * message is sent, where the task exists and the selection can be authorized and charged.
+ */
+export function previewPacks(_text: string): { id: string; name: string; version: string; skills: string[] }[] {
+  return [];
 }

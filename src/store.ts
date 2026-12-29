@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { bus } from "./bus";
+import { bus, deferBus } from "./bus";
 import { currentTrace } from "./trace";
 import { DB_PATH } from "./config";
 import { humanizeSourcePaths, presentTask, presentThreadRow } from "./references";
@@ -19,6 +19,9 @@ import type {
   InboxEvent,
   InboxKind,
   LedgerRow,
+  LibraryCard,
+  LibraryCardJob,
+  LibraryCardOverride,
   MarketInstall,
   MemoryCandidate,
   MemoryChunk,
@@ -50,12 +53,19 @@ CREATE INDEX IF NOT EXISTS runs_task ON runs(task_id);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, harness TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS sessions_task ON sessions(task_id, harness);
 CREATE TABLE IF NOT EXISTS jobs (task_id TEXT PRIMARY KEY, worker TEXT NOT NULL, lease_until INTEGER NOT NULL, cwd TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'exclusive', reader_parent_id TEXT);
+CREATE TABLE IF NOT EXISTS long_note_control (singleton INTEGER PRIMARY KEY CHECK(singleton=1), root TEXT NOT NULL, backend TEXT NOT NULL CHECK(backend IN ('files','sqlite')), changed_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS long_note_revision (id TEXT NOT NULL, version INTEGER NOT NULL, raw TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, operation TEXT UNIQUE, digest TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(id,version));
+CREATE TABLE IF NOT EXISTS long_note_head (id TEXT PRIMARY KEY, identity TEXT NOT NULL UNIQUE, version INTEGER NOT NULL, mirror_hash TEXT, FOREIGN KEY(id,version) REFERENCES long_note_revision(id,version));
+CREATE TABLE IF NOT EXISTS long_note_erasure (id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS pending_talk_edit (operation TEXT PRIMARY KEY, digest TEXT NOT NULL, task_id TEXT NOT NULL, base TEXT NOT NULL, project TEXT NOT NULL, labels TEXT NOT NULL, reason TEXT NOT NULL, device TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS pending_talk_edit_owner ON pending_talk_edit(task_id,project);
 CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, dedupe TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, trace_id TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS inbox_dedupe ON inbox(dedupe) WHERE dedupe IS NOT NULL;
 CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(status, task_id);
 CREATE TABLE IF NOT EXISTS timers (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT NOT NULL, due_at INTEGER NOT NULL, every_minutes INTEGER, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'armed');
 CREATE TABLE IF NOT EXISTS library (id TEXT PRIMARY KEY, url TEXT NOT NULL UNIQUE, data TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS library_updated ON library(updated_at DESC);
+CREATE TABLE IF NOT EXISTS xhs_reader_refs (source_id TEXT PRIMARY KEY REFERENCES library(id) ON DELETE CASCADE, address TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS market (id TEXT PRIMARY KEY, data TEXT NOT NULL, installed_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS watches (id INTEGER PRIMARY KEY AUTOINCREMENT, goal TEXT NOT NULL, cadence TEXT NOT NULL, at_minute INTEGER NOT NULL, weekday INTEGER, status TEXT NOT NULL DEFAULT 'armed', delivery TEXT NOT NULL DEFAULT 'none', next_at INTEGER NOT NULL, last_run_at INTEGER, last_task_id TEXT, last_note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS watches_due ON watches(status, next_at);
@@ -63,6 +73,10 @@ CREATE TABLE IF NOT EXISTS alarms (id INTEGER PRIMARY KEY AUTOINCREMENT, title T
 CREATE INDEX IF NOT EXISTS alarms_due ON alarms(status, next_at);
 CREATE TABLE IF NOT EXISTS watch_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, watch_id INTEGER NOT NULL, task_id TEXT NOT NULL, chat_id TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, last_error TEXT, created_at INTEGER NOT NULL, sent_at INTEGER, UNIQUE(task_id, chat_id));
 CREATE INDEX IF NOT EXISTS watch_deliveries_due ON watch_deliveries(status, next_at);
+CREATE TABLE IF NOT EXISTS article_message (
+  row_id INTEGER PRIMARY KEY REFERENCES thread(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL, source_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS thread (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, author TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, task_id TEXT, card_id TEXT, pointer TEXT, delivery TEXT NOT NULL, quote TEXT, frame TEXT, attachments TEXT, trace_id TEXT);
 CREATE INDEX IF NOT EXISTS thread_task ON thread(task_id, id);
 CREATE TABLE IF NOT EXISTS cards (id TEXT PRIMARY KEY, task_id TEXT, status TEXT NOT NULL, data TEXT NOT NULL);
@@ -86,6 +100,13 @@ CREATE INDEX IF NOT EXISTS kg_mention_ref ON kg_mention(source, ref);
 CREATE INDEX IF NOT EXISTS kg_mention_ts ON kg_mention(node_id, ts);
 CREATE TABLE IF NOT EXISTS kg_proposal (id TEXT PRIMARY KEY, thread_id INTEGER, task_id TEXT NOT NULL, created_at INTEGER NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS kg_proposal_thread ON kg_proposal(thread_id);
+CREATE TABLE IF NOT EXISTS kg_default_keyword (
+  task_id TEXT NOT NULL, thread_id INTEGER NOT NULL, node_id TEXT NOT NULL, norm TEXT NOT NULL,
+  label TEXT NOT NULL, weight REAL NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(task_id,node_id));
+CREATE INDEX IF NOT EXISTS kg_default_keyword_node ON kg_default_keyword(node_id);
+CREATE INDEX IF NOT EXISTS article_message_source ON article_message(source_id,task_id);
+CREATE TABLE IF NOT EXISTS kg_article_index (
+  thread_id INTEGER PRIMARY KEY, source_id TEXT NOT NULL, version INTEGER NOT NULL, preview_id INTEGER, abstract_id INTEGER);
 CREATE TABLE IF NOT EXISTS kg_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS memory_candidates (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, data TEXT, decision TEXT);
 CREATE INDEX IF NOT EXISTS memory_candidates_pending ON memory_candidates(created_at DESC) WHERE data IS NOT NULL;
@@ -189,6 +210,7 @@ function toDecision(r: Row): DecisionRow {
 function toAttachment(r: Row): Attachment {
   return {
     id: r.id as string,
+    seq: r.seq as number,
     name: r.name as string,
     mime: r.mime as string,
     bytes: r.bytes as number,
@@ -217,8 +239,13 @@ function toLedger(r: Row): LedgerRow {
   };
 }
 
+import {migrateActivity,review} from './activity';
+import {migrateBriefs} from './engine/brief-versions';
+import { ensureWorkspaceSchema } from './workspace/schema';
+import { migrateConversations } from './conversation-schema';
 function toThread(r: Row): ThreadRow {
   return presentThreadRow({
+    ...(typeof r.conversation_id === 'string' ? { conversationId: r.conversation_id } : {}),
     id: r.id as number,
     ts: r.ts as number,
     author: r.author as ThreadRow["author"],
@@ -291,7 +318,46 @@ export class Store {
     this.db = new Database(path, { create: true, strict: true });
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
     this.db.exec(SCHEMA);
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS host_tree (
+        owner TEXT PRIMARY KEY, root TEXT NOT NULL, parent TEXT, summary TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS host_tree_by_root ON host_tree(root,owner);
+      CREATE TABLE IF NOT EXISTS chair_changes (
+        owner TEXT NOT NULL, revision INTEGER NOT NULL, changes TEXT NOT NULL,
+        PRIMARY KEY(owner,revision));
+      CREATE TABLE IF NOT EXISTS host_state (
+        owner TEXT PRIMARY KEY, revision INTEGER NOT NULL, basis TEXT NOT NULL, document TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS host_changes (
+        owner TEXT, revision INTEGER, basis TEXT NOT NULL, previous TEXT, ts INTEGER, reason TEXT,
+        PRIMARY KEY(owner,revision));
+      CREATE TABLE IF NOT EXISTS host_subscriptions (
+        owner TEXT, consumer TEXT, required INTEGER NOT NULL, loaded INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(owner,consumer));
+      CREATE TABLE IF NOT EXISTS host_proposals (
+        owner TEXT, run TEXT, base INTEGER, source INTEGER, disposition TEXT, ts INTEGER,
+        PRIMARY KEY(owner,run));
+    `);
     this.migrate();
+    migrateConversations(this.db);
+    // Legacy internal steps share their root's transcript. A plan branch and
+    // a promoted Talk keep their own address, including earlier executions.
+    this.db.exec(`CREATE TEMP VIEW visible_thread AS
+      SELECT h.*,json_extract(owner.data,'$.title') conv_title,owner.status conv_status FROM (
+        SELECT th.*,CASE WHEN t.parent_id=t.root_id AND th.conversation_id=t.id AND c.kind='main'
+          THEN root.conversation_id ELSE coalesce(th.conversation_id,th.task_id) END conv_id
+        FROM thread th LEFT JOIN tasks t ON t.id=th.task_id
+        LEFT JOIN conversations c ON c.id=th.conversation_id
+        LEFT JOIN conversation_execution root ON root.task_id=t.root_id
+        WHERE th.delivery<>'suppressed' AND json_extract(t.data,'$.meta.mergedInto') IS NULL
+          AND coalesce(json_extract(t.data,'$.meta.kind'),'') NOT IN ('semantic-intake','semantic-preview')
+      ) h LEFT JOIN conversations target ON target.id=h.conv_id
+        LEFT JOIN tasks owner ON owner.id=target.execution_id
+      WHERE (h.conv_id IS NULL OR (target.owner_scope='workspace' AND (target.execution_id IS NULL OR owner.id IS NOT NULL)))
+        AND json_extract(owner.data,'$.meta.mergedInto') IS NULL
+        AND coalesce(json_extract(owner.data,'$.meta.kind'),'') NOT IN ('semantic-intake','semantic-preview')`);
+    ensureWorkspaceSchema(this.db);
+    migrateBriefs(this.db);
+    migrateActivity(this.db);
     this.db.exec(LATE_SCHEMA);
     this.backfillThreadIndex();
   }
@@ -637,7 +703,7 @@ export class Store {
     return (
       this.db
         .query(
-          "SELECT i.task_id, MIN(i.id) AS first FROM inbox i JOIN tasks t ON t.id = i.task_id WHERE i.status = 'pending' AND (t.status NOT IN ('done','blocked','failed','cancelled') OR i.kind NOT IN ('start','recover')) GROUP BY i.task_id ORDER BY first",
+          "SELECT i.task_id, MIN(i.id) AS first FROM inbox i JOIN tasks t ON t.id = i.task_id WHERE i.status = 'pending' AND NOT EXISTS(SELECT 1 FROM branch_holds WHERE task_id=i.task_id) AND (t.status NOT IN ('done','blocked','failed','cancelled') OR i.kind NOT IN ('start','recover')) GROUP BY i.task_id ORDER BY first",
         )
         .all() as Row[]
     ).map((r) => r.task_id as string);
@@ -646,6 +712,7 @@ export class Store {
   /** Claims every pending event for a task as one batch. */
   claimInbox(taskId: string): InboxEvent[] {
     return this.tx(() => {
+      if(this.db.query('SELECT 1 FROM branch_holds WHERE task_id=?').get(taskId)) return [];
       const rows = this.db.query("SELECT * FROM inbox WHERE task_id = ? AND status = 'pending' ORDER BY id").all(taskId) as Row[];
       this.db.query("UPDATE inbox SET status = 'claimed' WHERE task_id = ? AND status = 'pending'").run(taskId);
       return rows.map(toInbox);
@@ -660,6 +727,12 @@ export class Store {
    *  must not be restarted by an event it never consumed, but the history of what arrived stays. */
   finishInboxFor(taskId: string): number {
     return this.db.query("UPDATE inbox SET status = 'done' WHERE task_id = ? AND status IN ('pending','claimed')").run(taskId).changes;
+  }
+
+  /** Yield only this job's claims. Explicitly finished or cancelled events stay terminal. */
+  yieldInbox(taskId: string, ids: number[]): void {
+    const release = this.db.query("UPDATE inbox SET status = 'pending' WHERE task_id = ? AND id = ? AND status = 'claimed'");
+    this.tx(() => { for (const id of ids) release.run(taskId, id); });
   }
 
   requeueClaimed(): number {
@@ -869,6 +942,34 @@ export class Store {
     return this.db.query("DELETE FROM library WHERE id = ?").run(id).changes === 1;
   }
 
+  /**
+   * Store a derived card and its local job state without making the saved source look edited.
+   * `updatedAt` in both the row JSON and the indexed column stays exactly as it was, so a background
+   * backfill cannot reorder the Library, and `note`, `tags`, `title` and provenance are untouched.
+   * Person edits go through `putLibraryCardOverride` instead.
+   */
+  patchLibraryCard(id: string, card: LibraryCard | null, job: LibraryCardJob | null | undefined = undefined): SavedSource | null {
+    const existing = this.savedSource(id);
+    if (!existing) return null;
+    const item: SavedSource = { ...existing, libraryCard: card };
+    if (job !== undefined) item.libraryCardJob = job;
+    this.db
+      .query("UPDATE library SET data = $data, updated_at = $updated WHERE id = $id")
+      .run({ id, data: JSON.stringify(item), updated: existing.updatedAt });
+    return item;
+  }
+
+  /** A person-authored card correction; unlike backfill, this is a real edit to the saved row. */
+  putLibraryCardOverride(id: string, override: LibraryCardOverride | null): SavedSource | null {
+    const existing = this.savedSource(id);
+    if (!existing) return null;
+    const item: SavedSource = { ...existing, libraryCardOverride: override, updatedAt: Date.now() };
+    this.db
+      .query("UPDATE library SET data = $data, updated_at = $updated WHERE id = $id")
+      .run({ id, data: JSON.stringify(item), updated: item.updatedAt });
+    return item;
+  }
+
   // ── domain packs: installed snapshots, separate from the catalog ──────
 
   marketInstall(id: string): MarketInstall | null {
@@ -894,7 +995,22 @@ export class Store {
 
   // ── thread (the host's outbox) ─────────────────────────────────────────
 
-  addThread(row: Omit<ThreadRow, "id" | "ts">): ThreadRow {
+  /** Retain the original article even after the same task is reused for a different reading.
+   * Keep the locator on source removal so a stale report cannot become a free-standing article. */
+  articleBinding(rowId: number): { taskId: string; sourceId: string } | null {
+    return this.db.query("SELECT task_id AS taskId, source_id AS sourceId FROM article_message WHERE row_id = ?")
+      .get(rowId) as { taskId: string; sourceId: string } | null;
+  }
+
+  addThread(row: Omit<ThreadRow, "id" | "ts">, articleSourceId?: string): ThreadRow {
+    if (articleSourceId && row.taskId) {
+      return deferBus(() => this.tx(() => {
+        const full = this.addThread(row);
+        this.db.query("INSERT INTO article_message(row_id, task_id, source_id) VALUES (?, ?, ?)")
+          .run(full.id, row.taskId, articleSourceId);
+        return full;
+      }));
+    }
     const ts = Date.now();
     // The row records the request that produced it. A client binds "this answer is visible" to this id,
     // so it never has to guess which of a conversation's answers belongs to its own send.
@@ -902,7 +1018,8 @@ export class Store {
     const res = this.db
       .query("INSERT INTO thread (ts, author, kind, text, task_id, card_id, pointer, delivery, quote, frame, attachments, trace_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
       .run(ts, row.author, row.kind, row.text, row.taskId, row.cardId, row.pointer, row.delivery, row.quote ? JSON.stringify(row.quote) : null, row.frame ? JSON.stringify(row.frame) : null, row.attachments ? JSON.stringify(row.attachments) : null, traceId);
-    const full: ThreadRow = { ...row, quote: row.quote ?? null, frame: row.frame ?? null, attachments: row.attachments ?? null, ...(traceId ? { traceId } : {}), id: Number(res.lastInsertRowid), ts };
+    const binding = row.taskId && this.db.query('SELECT conversation_id FROM conversation_execution WHERE task_id=?').get(row.taskId) as {conversation_id:string}|null;
+    const full: ThreadRow = { ...row, ...(binding ? {conversationId:binding.conversation_id}:{}), quote: row.quote ?? null, frame: row.frame ?? null, attachments: row.attachments ?? null, ...(traceId ? { traceId } : {}), id: Number(res.lastInsertRowid), ts };
     bus.emit({ type: "thread", row: this.withFileNumbers(full) });
     return full;
   }
@@ -925,13 +1042,50 @@ export class Store {
   reframeRow(id: number, taskId: string, frame: ThreadRow["frame"], attachments?: AttachmentRef[] | null): ThreadRow | null {
     this.db.query("UPDATE thread SET task_id = ?, pointer = ?, frame = ?, attachments = COALESCE(?, attachments) WHERE id = ?").run(taskId, `task:${taskId}`, frame ? JSON.stringify(frame) : null, attachments ? JSON.stringify(attachments) : null, id);
     const row = this.threadRow(id);
-    if (row) bus.emit({ type: "thread", row: this.withFileNumbers(row) });
+    if (row) bus.emit({ type: "thread", row: this.withFileNumbers(row), updated: true });
     return row;
   }
 
   threadRow(id: number): ThreadRow | null {
     const r = this.db.query("SELECT * FROM thread WHERE id = ?").get(id) as Row | null;
     return r ? toThread(r) : null;
+  }
+
+  conversationRows(id:string,after:number,limit=200):ThreadRow[]{
+    const rows=this.db.query("SELECT * FROM thread WHERE conversation_id=? AND id>? AND delivery<>'suppressed' ORDER BY id LIMIT ?").all(id,after,limit) as Row[];
+    return rows.map(toThread);
+  }
+
+  /** Progress and unanswered cards do not consume a handoff's history window. */
+  handoffRows(conversationId: string): ThreadRow[] {
+    const eligible = `conversation_id=? AND delivery='sent' AND
+      ((kind IN ('say','report') AND length(trim(text))>0) OR
+       (kind='card' AND EXISTS (SELECT 1 FROM cards c WHERE c.id=thread.card_id
+         AND c.task_id=thread.task_id AND c.status='answered')))`;
+    const rows = this.db.query(`WITH eligible AS (SELECT id,author FROM thread WHERE ${eligible}),
+      first AS (SELECT id FROM eligible ORDER BY id LIMIT 400),
+      last AS (SELECT id FROM eligible ORDER BY id DESC LIMIT 400),
+      person AS (SELECT id FROM eligible WHERE author='person' ORDER BY id DESC LIMIT 24)
+      SELECT * FROM thread WHERE id IN (SELECT id FROM first UNION SELECT id FROM last UNION SELECT id FROM person)
+      ORDER BY id`).all(conversationId) as Row[];
+    return rows.map(toThread);
+  }
+
+  /** Candidate inputs only. Sort by when an answer was given, not when its question was asked.
+   * The caller checks live ownership, withdrawal and card kind before counting an input. */
+  *personInputCandidates(taskId: string): Generator<ThreadRow> {
+    const query = this.db.query(`SELECT th.* FROM thread th
+      LEFT JOIN cards c ON th.kind='card' AND c.id=th.card_id AND c.task_id=th.task_id
+      WHERE th.task_id=? AND th.delivery='sent' AND
+        ((th.author='person' AND th.kind='say') OR
+         (th.author='host' AND th.kind='card' AND c.status='answered'))
+      ORDER BY COALESCE(json_extract(c.data,'$.answeredAt'),th.ts) DESC, th.id DESC LIMIT 64 OFFSET ?`);
+    // Materialize each page so an early return cannot leave a cached SQLite cursor active.
+    for (let offset=0; ; offset+=64) {
+      const page = query.all(taskId,offset) as Row[];
+      for (const row of page) yield toThread(row);
+      if (page.length < 64) break;
+    }
   }
 
   /** The newest rows about any of these tasks, newest last. */
@@ -941,22 +1095,38 @@ export class Store {
     return (this.db.query(`SELECT * FROM thread WHERE task_id IN (${marks}) ORDER BY id DESC LIMIT ?`).all(...taskIds, limit) as Row[]).reverse().map(toThread);
   }
 
+  /**
+   * Every message row that carried attachments, oldest first. A conversation holds at most the
+   * attachment cap, so this is bounded by files rather than by transcript length; image grouping
+   * must not mistake an old attachment row for an unlinked file because it fell outside a window.
+   */
+  threadWithAttachments(taskIds: string[]): ThreadRow[] {
+    if (!taskIds.length) return [];
+    const marks = taskIds.map(() => "?").join(", ");
+    return (this.db.query(`SELECT * FROM thread WHERE task_id IN (${marks}) AND attachments IS NOT NULL ORDER BY id ASC`).all(...taskIds) as Row[]).map(toThread);
+  }
+
   /** Apply the limit after excluding recall echoes, even for the one-row watermark check. */
   /**
-   * The rows whose message never reached a turn because it was withdrawn first.
+   * The rows unavailable as evidence because the change never reached a turn.
+   * A pending scope or conversion request is distinct from a withdrawn note.
    *
    * `withdraw` only moves a *queued* note to `withdrawn`, so the status alone means "never delivered".
    * The link is the note id in the row's own frame, and the note has to belong to the same task: two
    * messages with the same words are two notes, and a row handed to another conversation carries its
    * own. Nothing here looks at the text, deletes a row or hides it from the transcript.
    *
-   * Returns row id → note id, so a caller can also key a cache on the exact set.
+   * Returns row id → note id or a tagged unaccepted change, including in cache keys.
    */
   withdrawnBeforeDelivery(rows: readonly ThreadRow[]): Map<number, string> {
     const out = new Map<number, string>();
     const seen = new Map<string, Note | null>();
     for (const row of rows) {
       if (row.author !== "person") continue;
+      if (row.frame?.unappliedChange && !row.frame.noteId && row.frame.taskId===row.taskId) {
+        out.set(row.id, `unapplied:${row.frame.unappliedChange}:${row.id}`);
+        continue;
+      }
       const noteId = row.frame?.noteId ?? null;
       if (!noteId) continue;
       if (!seen.has(noteId)) seen.set(noteId, this.note(noteId));
@@ -966,6 +1136,30 @@ export class Store {
       out.set(row.id, noteId);
     }
     return out;
+  }
+
+  /**
+   * The conversation's own sample-size statements, filtered *before* they are bounded.
+   *
+   * `substantiveThread` takes a row count and leaves the filtering to the caller, so a conversation with many
+   * unrelated messages spends the whole budget before reaching its sample statements. The filter belongs in
+   * the query; the caller asks for one row more than it needs so "exactly at the limit" and "over it" are
+   * different answers.
+   */
+  sampleThread(rootId: string, limit: number): ThreadRow[] {
+    // The SQL is a *candidate* filter, not the final test: it is a superset of "states a sample size" so that a
+    // spacing variant ("n = 44") is not missed, and the caller re-verifies each row with the same predicate the
+    // rest of the snapshot uses. It also keeps `substantiveThread`'s constraint that a topic pointer row is an
+    // answer rather than something the person said.
+    const rows = this.db.query(
+      `SELECT * FROM thread WHERE task_id = ? AND author = 'person' AND kind = 'say' AND delivery = 'sent'
+         AND (pointer IS NULL OR pointer NOT GLOB 'topic:*')
+         AND (text LIKE '%样本量%' OR text LIKE '%例数%'
+              OR text LIKE '%n=%' OR text LIKE '%n =%' OR text LIKE '%n= %' OR text LIKE '%n = %'
+              OR text LIKE '%N=%' OR text LIKE '%N =%' OR text LIKE '%N= %' OR text LIKE '%N = %')
+       ORDER BY id DESC LIMIT ?`,
+    ).all(rootId, limit) as Row[];
+    return rows.reverse().map(toThread);
   }
 
   substantiveThread(rootId: string, limit: number): ThreadRow[] {
@@ -993,15 +1187,9 @@ export class Store {
   searchThreadFts(match: string, limit: number): ThreadHitRow[] {
     const rows = this.db
       .query(
-        `SELECT th.*, snippet(thread_fts, 0, ?, ?, '…', 12) AS snippet_raw, bm25(thread_fts) AS rank,
-                COALESCE(t.root_id, th.task_id) AS conv_id,
-                COALESCE(json_extract(rt.data, '$.title'), json_extract(t.data, '$.title')) AS conv_title,
-                COALESCE(rt.status, t.status) AS conv_status
-         FROM thread_fts
-         JOIN thread th ON th.id = thread_fts.rowid
-         LEFT JOIN tasks t ON t.id = th.task_id
-         LEFT JOIN tasks rt ON rt.id = t.root_id
-         WHERE thread_fts MATCH ? AND th.delivery <> 'suppressed'
+        `SELECT th.*, snippet(thread_fts, 0, ?, ?, '…', 12) AS snippet_raw, bm25(thread_fts) AS rank
+         FROM thread_fts JOIN visible_thread th ON th.id = thread_fts.rowid
+         WHERE thread_fts MATCH ?
          ORDER BY rank, th.id DESC
          LIMIT ?`,
       )
@@ -1013,14 +1201,8 @@ export class Store {
     const where = patterns.map(() => "th.text LIKE ? ESCAPE '\\'").join(" AND ");
     const rows = this.db
       .query(
-        `SELECT th.*, '' AS snippet_raw, 0 AS rank,
-                COALESCE(t.root_id, th.task_id) AS conv_id,
-                COALESCE(json_extract(rt.data, '$.title'), json_extract(t.data, '$.title')) AS conv_title,
-                COALESCE(rt.status, t.status) AS conv_status
-         FROM thread th
-         LEFT JOIN tasks t ON t.id = th.task_id
-         LEFT JOIN tasks rt ON rt.id = t.root_id
-         WHERE th.delivery <> 'suppressed' AND ${where}
+        `SELECT th.*, '' AS snippet_raw, 0 AS rank
+         FROM visible_thread th WHERE ${where}
          ORDER BY th.id DESC
          LIMIT ?`,
       )
@@ -1031,11 +1213,13 @@ export class Store {
   searchTaskFts(match: string, limit: number): TaskHitRow[] {
     const rows = this.db
       .query(
-        `SELECT t.id AS task_id, t.status, t.updated_at, json_extract(t.data, '$.title') AS title, json_extract(t.data, '$.goal') AS goal,
+        `SELECT c.id AS task_id, t.status, t.updated_at, json_extract(t.data, '$.title') AS title, json_extract(t.data, '$.goal') AS goal,
                 snippet(task_fts, 1, ?, ?, '…', 16) AS snippet_raw, bm25(task_fts, 10.0, 1.0) AS rank
          FROM task_fts
          JOIN tasks t ON t.rowid = task_fts.rowid
+         JOIN conversations c ON c.execution_id=t.id AND c.owner_scope='workspace'
          WHERE task_fts MATCH ? AND t.parent_id IS NULL AND json_extract(t.data, '$.meta.mergedInto') IS NULL
+           AND coalesce(json_extract(t.data,'$.meta.kind'),'') NOT IN ('semantic-intake','semantic-preview')
          ORDER BY rank, t.updated_at DESC
          LIMIT ?`,
       )
@@ -1048,10 +1232,11 @@ export class Store {
     const args = patterns.flatMap((p) => [p, p]);
     const rows = this.db
       .query(
-        `SELECT t.id AS task_id, t.status, t.updated_at, json_extract(t.data, '$.title') AS title, json_extract(t.data, '$.goal') AS goal,
+        `SELECT c.id AS task_id, t.status, t.updated_at, json_extract(t.data, '$.title') AS title, json_extract(t.data, '$.goal') AS goal,
                 '' AS snippet_raw, 0 AS rank
-         FROM tasks t
+         FROM tasks t JOIN conversations c ON c.execution_id=t.id AND c.owner_scope='workspace'
          WHERE t.parent_id IS NULL AND json_extract(t.data, '$.meta.mergedInto') IS NULL AND ${where}
+           AND coalesce(json_extract(t.data,'$.meta.kind'),'') NOT IN ('semantic-intake','semantic-preview')
          ORDER BY t.updated_at DESC
          LIMIT ?`,
       )
@@ -1063,11 +1248,7 @@ export class Store {
   threadContextOf(id: number): { row: ThreadRow; conversationId: string | null; conversationTitle: string | null } | null {
     const r = this.db
       .query(
-        `SELECT th.*, COALESCE(t.root_id, th.task_id) AS conv_id, COALESCE(json_extract(rt.data, '$.title'), json_extract(t.data, '$.title')) AS conv_title
-         FROM thread th
-         LEFT JOIN tasks t ON t.id = th.task_id
-         LEFT JOIN tasks rt ON rt.id = t.root_id
-         WHERE th.id = ?`,
+        `SELECT * FROM visible_thread WHERE id = ?`,
       )
       .get(id) as Row | null;
     if (!r) return null;
@@ -1083,20 +1264,18 @@ export class Store {
 
   /**
    * A bounded window around one message, oldest first. The anchor is always included; `hasOlder`
-   * and `hasNewer` say whether the conversation continues beyond the window. A null `taskIds`
-   * means the row has no conversation (Home), so the window is over the host-wide feed.
+   * and `hasNewer` say whether the conversation continues beyond the window.
+   * Home context is limited to unbound messages.
    */
   threadWindow(
     anchorId: number,
-    taskIds: string[] | null,
+    conversationId: string | null,
     before: number,
     after: number,
   ): { rows: ThreadRow[]; hasOlder: boolean; hasNewer: boolean; olderId: number | null; newerId: number | null } {
-    const filter = taskIds && taskIds.length ? ` AND task_id IN (${taskIds.map(() => "?").join(", ")})` : "";
-    const args = taskIds && taskIds.length ? taskIds : [];
-    const older = this.db.query(`SELECT * FROM thread WHERE delivery <> 'suppressed' AND id < ?${filter} ORDER BY id DESC LIMIT ?`).all(anchorId, ...args, before + 1) as Row[];
-    const newer = this.db.query(`SELECT * FROM thread WHERE delivery <> 'suppressed' AND id > ?${filter} ORDER BY id ASC LIMIT ?`).all(anchorId, ...args, after + 1) as Row[];
-    const anchor = this.db.query("SELECT * FROM thread WHERE id = ?").get(anchorId) as Row | null;
+    const older = this.db.query(`SELECT * FROM visible_thread WHERE conv_id IS ? AND id < ? ORDER BY id DESC LIMIT ?`).all(conversationId,anchorId,before+1) as Row[];
+    const newer = this.db.query(`SELECT * FROM visible_thread WHERE conv_id IS ? AND id > ? ORDER BY id LIMIT ?`).all(conversationId,anchorId,after+1) as Row[];
+    const anchor = this.db.query('SELECT * FROM visible_thread WHERE id=? AND conv_id IS ?').get(anchorId,conversationId) as Row | null;
     const rows = [...older.slice(0, before).reverse(), ...(anchor ? [anchor] : []), ...newer.slice(0, after)].map(toThread);
     return {
       rows,
@@ -1116,10 +1295,10 @@ export class Store {
   }
 
   /** Public thread rows immediately older than a cursor, oldest first, in one query. */
-  threadBefore(anchor: number, taskIds: string[] | null, limit: number): { rows: ThreadRow[]; hasOlder: boolean; olderId: number | null } {
-    const filter = taskIds && taskIds.length ? ` AND task_id IN (${taskIds.map(() => "?").join(", ")})` : "";
-    const args = taskIds && taskIds.length ? taskIds : [];
-    const rows = this.db.query(`SELECT * FROM thread WHERE delivery <> 'suppressed' AND id < ?${filter} ORDER BY id DESC LIMIT ?`).all(anchor, ...args, limit + 1) as Row[];
+  threadBefore(anchor: number, taskIds: string[] | null, limit: number, standalone = false, conversationId?: string | null): { rows: ThreadRow[]; hasOlder: boolean; olderId: number | null } {
+    const filter = standalone ? ' AND conv_id IS NULL' : conversationId ? ' AND conv_id=?' : taskIds?.length ? ` AND task_id IN (${taskIds.map(() => '?').join(', ')})` : '';
+    const args = standalone ? [] : conversationId ? [conversationId] : taskIds ?? [];
+    const rows = this.db.query(`SELECT * FROM visible_thread WHERE id < ?${filter} ORDER BY id DESC LIMIT ?`).all(anchor, ...args, limit + 1) as Row[];
     return {
       rows: rows.slice(0, limit).reverse().map(toThread),
       hasOlder: rows.length > limit,
@@ -1131,10 +1310,9 @@ export class Store {
   latestThreadId(conversationId: string): number | null {
     const row = this.db
       .query(
-        `SELECT MAX(th.id) AS id FROM thread th JOIN tasks t ON t.id = th.task_id
-         WHERE (t.root_id = ? OR t.id = ?) AND th.delivery <> 'suppressed'`,
+        `SELECT MAX(id) AS id FROM visible_thread WHERE conv_id=?`,
       )
-      .get(conversationId, conversationId) as Row | null;
+      .get(conversationId) as Row | null;
     return (row?.id as number | null) ?? null;
   }
 
@@ -1185,13 +1363,15 @@ export class Store {
     return (this.db.query(sql).all(...args) as Row[]).map((r) => parse<Card>(r)!);
   }
 
-  answerCard(id: string, answer: NonNullable<Card["answer"]>): Card | null {
+  answerCard(id: string, answer: NonNullable<Card["answer"]>, traceId: string | null = currentTrace()): Card | null {
     return this.tx(() => {
       const card = this.card(id);
       if (!card || card.status !== "open") return null;
       card.status = "answered";
       card.answer = answer;
       card.answeredAt = Date.now();
+      // The card keeps the request its answer became, so a later read of the card can still name it.
+      if (traceId) card.traceId = traceId;
       return this.putCard(card);
     });
   }
@@ -1514,9 +1694,16 @@ export class Store {
 
   event(taskId: string, runId: string | null, event: VEvent): StoredEvent {
     const ts = Date.now();
+    if (event.kind==='thinking') event={kind:'thinking',text:''};
     const res = this.db.query("INSERT INTO events (task_id, run_id, ts, data) VALUES (?, ?, ?, ?)").run(taskId, runId, ts, JSON.stringify(event));
     const stored: StoredEvent = { seq: Number(res.lastInsertRowid), taskId, runId, ts, event };
     bus.emit({ type: "event", taskId, event: stored });
+    if (event.kind==='error'||event.kind==='verdict'||(event.kind==='status' && ['done','failed','blocked','cancelled'].includes(event.to))) queueMicrotask(()=>{
+      try {
+        const row=this.db.query('SELECT conversation_id id FROM conversation_execution WHERE task_id=?').get(taskId) as {id:string}|null;
+        if(row) review(this.db,row.id);
+      } catch { /* The durable cursor is unchanged. A later stage or catch-up can retry. */ }
+    });
     return stored;
   }
 

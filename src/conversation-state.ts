@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { effectiveConversation } from './context/talk-frame';
 import { conversationName } from "./conversation-name";
 import { libraryView } from "./library";
 import { db } from "./store";
@@ -37,18 +38,29 @@ export function conversationState(task: Task, history?: ThreadRow[]): Conversati
   // not the newest message id — so the exact set has to be part of the freshness check, or a warm
   // snapshot keeps quoting a message that was taken back.
   const withdrawnKey = [...withdrawn.values()].sort().join(",");
+  // A card can change while the task timestamp and newest thread id remain identical.
+  // Keep its text out of the file. Rebuild the authorized view even on a cache hit.
+  const live = (base: ConversationState): ConversationState => {
+    if (history || task.meta.articleReading || task.meta.actorScope === 'notify' || task.status === 'cancelled' || task.meta.mergedInto) return base;
+    const inputs = effectiveConversation(task)?.rows.slice(-6) ?? [];
+    const recentRequests = inputs.map(row => clean(row.text,500));
+    return {...base, recentRequests, recentRequestIds:inputs.map(row => row.id),
+      currentFocus:recentRequests.at(-1) ?? clean(task.goal,500)};
+  };
   const prior = readConversationState(task.id);
   const currentFacts = facts(task.id).trim();
   const currentProgress = progress(task.id).trim();
   const currentTold = toldFor(task.id).trim();
   const pending = db().notes(task.id, "queued").map((note) => clean(note.text, 500)).filter(Boolean);
   if (
-    prior && prior.taskUpdatedAt === task.updatedAt && prior.lastMessageId === (rows.at(-1)?.id ?? 0) &&
+    prior?.recentRequestIds && prior.taskUpdatedAt === task.updatedAt && prior.lastMessageId === (rows.at(-1)?.id ?? 0) &&
     prior.withdrawn === withdrawnKey &&
     prior.facts === currentFacts && prior.progress === currentProgress && prior.told === currentTold &&
     JSON.stringify(prior.pending) === JSON.stringify(pending)
-  ) return prior;
-  const recent = lived.filter((row) => row.author === "person" && row.kind !== "card").slice(-6).map((row) => clean(row.text, 500)).filter(Boolean);
+  ) return live(prior);
+  const requests = lived.filter((row) => row.author === "person" && row.kind !== "card").slice(-6)
+    .map((row) => ({ id: row.id, text: clean(row.text, 500) })).filter((row) => row.text);
+  const recent = requests.map((row) => row.text);
   const latest = recent.at(-1) ?? clean(task.goal, 500);
   const state: ConversationState = {
     version: 1,
@@ -61,6 +73,7 @@ export function conversationState(task: Task, history?: ThreadRow[]): Conversati
     objective: clean(task.goal),
     currentFocus: clean(latest),
     recentRequests: recent,
+    recentRequestIds: requests.map((row) => row.id),
     pending,
     deliverable: task.result?.trim().slice(0, 2400) || null,
     facts: currentFacts,
@@ -73,7 +86,7 @@ export function conversationState(task: Task, history?: ThreadRow[]): Conversati
     lastMessageId: rows.at(-1)?.id ?? 0,
   };
   writeConversationState(state);
-  return state;
+  return live(state);
 }
 
 export function writeConversationState(state: ConversationState): void {
@@ -97,13 +110,17 @@ export function readConversationState(taskId: string): ConversationState | null 
   }
 }
 
-export function conversationStateText(state: ConversationState): string {
+export function conversationStateText(state: ConversationState, superseded?: ReadonlySet<string>): string {
+  const recent = state.recentRequests.map((text, i) => {
+    const id = state.recentRequestIds?.[i];
+    return id && superseded?.has(String(id)) ? `[superseded #${id}] ${text}` : text;
+  });
   const lines = [
     `Objective: ${state.objective || state.goal}`,
     `Current focus: ${state.currentFocus || "not recorded"}`,
     state.deliverable ? `Latest deliverable: ${state.deliverable}` : "",
     state.pending.length ? `Waiting or queued: ${state.pending.join("; ")}` : "",
-    state.recentRequests.length > 1 ? `Recent requests: ${state.recentRequests.join(" | ")}` : "",
+    state.recentRequests.length > 1 ? `Recent requests: ${recent.join(" | ")}` : "",
     state.facts ? `Agreed facts: ${state.facts}` : "",
     state.progress ? `Progress: ${state.progress}` : "",
     state.told ? `Already told the person: ${state.told}` : "",

@@ -232,6 +232,21 @@ test("the citations check is deterministic and fails closed when nothing can be 
   expect(bare!.detail).toContain("names and cites");
 });
 
+test('research rejects a 25-claim report with only a bibliography before judge review', async () => {
+  const { researchContract } = await import('../src/engine/research');
+  const { verify } = await import('../src/engine/verify');
+  const report = (withCitations: boolean) => Array.from({length:25}, (_,i) =>
+    `Station ${i+1} recorded a peak of ${30+i} degrees${withCitations ? ' [source](https://example.org/weather)' : ''}.`).join(' ')
+    + '\n\n## Sources\n\n- [Weather records](https://example.org/weather)';
+  const contract = researchContract();
+  const result = await verify(task({result:report(false),contract}), async () => { throw Error('judge must not run'); });
+  expect(result.outcomes[0]).toMatchObject({ok:false});
+  expect(result.outcomes[0]!.detail).toContain('0/25');
+  const cited = await runDeterministic(task({result:report(true),contract}),contract.acceptance[0]!);
+  expect(cited?.ok).toBeTrue();
+  expect(cited?.detail).toContain('25/25');
+});
+
 test("contracts validate the citation threshold strictly", () => {
   const d = validateContract({ acceptance: [{ id: "cite", kind: "citations" }] });
   expect(d.acceptance[0]).toEqual({ id: "cite", kind: "citations", minCoverage: 0.8 });

@@ -107,10 +107,12 @@ describe("which asset a host installs from", () => {
 
   test("an installer is chosen for the platform and the architecture", () => {
     const assets = [
-      { name: "VicBot-1.4.2-macOS-arm64.dmg", url: "https://example.test/arm64.dmg" },
+      { name: "VicBot-1.4.2-macOS-arm64.dmg", url: "https://example.test/arm64.dmg", sha256: "d".repeat(64) },
       { name: "VicBot-1.4.2-macOS-x64.dmg", url: "https://example.test/x64.dmg" },
     ];
     expect(chooseInstallerAsset(assets, "darwin", "arm64")?.name).toBe("VicBot-1.4.2-macOS-arm64.dmg");
+    // The chosen installer carries its manifest digest through to the download check.
+    expect(chooseInstallerAsset(assets, "darwin", "arm64")?.sha256).toBe("d".repeat(64));
     expect(chooseInstallerAsset(assets, "darwin", "x64")?.name).toBe("VicBot-1.4.2-macOS-x64.dmg");
     const windows = [
       { name: "VicBot-1.4.2-Windows-x64.zip", url: "https://example.test/win.zip" },
@@ -119,6 +121,16 @@ describe("which asset a host installs from", () => {
     expect(chooseInstallerAsset(windows, "win32", "x64")?.name).toContain("Setup.exe");
     // A phone's package is not an installer for a desktop host.
     expect(chooseInstallerAsset([{ name: "VicBot-1.4.2-Android.apk", url: "https://example.test/a.apk" }], "darwin", "arm64")).toBeNull();
+  });
+
+  test("a macOS host never falls back to the other CPU's disk image", () => {
+    const armOnly = [{ name: "VicBot-1.4.2-macOS-arm64.dmg", url: "https://example.test/arm64.dmg" }];
+    const intelOnly = [{ name: "VicBot-1.4.2-macOS-x64.dmg", url: "https://example.test/x64.dmg" }];
+    expect(chooseInstallerAsset(armOnly, "darwin", "x64")).toBeNull();
+    expect(chooseInstallerAsset(intelOnly, "darwin", "arm64")).toBeNull();
+    // A name that does not state a CPU is still a candidate, and a universal image serves both.
+    expect(chooseInstallerAsset([{ name: "VicBot-1.4.2-macOS.dmg", url: "https://example.test/mac.dmg" }], "darwin", "x64")?.name).toBe("VicBot-1.4.2-macOS.dmg");
+    expect(chooseInstallerAsset([{ name: "VicBot-1.4.2-universal.dmg", url: "https://example.test/u.dmg" }], "darwin", "arm64")?.name).toBe("VicBot-1.4.2-universal.dmg");
   });
 });
 
@@ -195,6 +207,18 @@ describe("installing a release", () => {
     expect(readFileSync(`${at}.before-${VERSION}`, "utf8")).toContain(VERSION);
     // Nothing staged is left behind in the install directory.
     expect(existsSync(join(at, "..", ".vicbot.new-1.4.2"))).toBe(false);
+  });
+
+  test("a feed digest verifies the download without fetching SHA256SUMS again", async () => {
+    const at = installedProgram(join(dir(), "vicbot"), VERSION);
+    const feed = releaseFeed({ sums: null });
+    // The release feed already names the digest, which is what a phone or a daemon should use before
+    // spending a second request on the checksum manifest.
+    feed.status.assets = [{ name: feed.name, url: `https://github.com/vicscott/VicBot/releases/download/v1.4.2/${feed.name}`, sha256: feed.digest }];
+    const final = await installUpdate({ status: feed.status, fetch: feed.fetch, exec: at, platform: "darwin", home: dir(), restart: () => true });
+    expect(final.phase).toBe("restarting");
+    expect(final.verified).toBe("sha256");
+    expect(feed.calls.some((url) => url.endsWith("SHA256SUMS"))).toBe(false);
   });
 
   test("a wrong checksum deletes the download and touches nothing", async () => {
@@ -308,6 +332,88 @@ describe("installing a release", () => {
   });
 });
 
+describe("opening an installer after verifying it", () => {
+  /** A release whose installer bytes are arbitrary: the OS installer, not the daemon, runs them. */
+  function installerFeed(name: string, body: string, extra: { name: string; url: string }[] = []) {
+    const feed = releaseFeed({ assetName: name, assetBody: body, status: { current: "v1.5.0", latest: "v1.5.1" } });
+    for (const asset of extra) feed.status.assets?.push(asset);
+    return feed;
+  }
+
+  test("macOS downloads the exact .dmg, verifies it, and opens it for the person to confirm", async () => {
+    const home = dir();
+    const macos = join(home, "VicBot.app", "Contents", "MacOS");
+    mkdirSync(macos, { recursive: true });
+    const at = installedProgram(join(macos, "vic"), VERSION);
+    const feed = installerFeed("VicBot-1.5.1-macOS-arm64.dmg", "dmg-bytes");
+    const opened: { file: string; platform: string }[] = [];
+    const final = await installUpdate({
+      status: feed.status,
+      fetch: feed.fetch,
+      exec: at,
+      platform: "darwin",
+      home,
+      open: (file, platform) => {
+        opened.push({ file, platform });
+        return { ok: true, problem: null };
+      },
+    });
+    expect(final.phase).toBe("staged");
+    expect(final.kind).toBe("installer");
+    expect(final.verified).toBe("sha256");
+    // The version page and the checksum manifest were the only network calls: no release page.
+    expect(feed.calls).toEqual([
+      `https://github.com/vicscott/VicBot/releases/download/v1.4.2/${feed.name}`,
+      "https://github.com/vicscott/VicBot/releases/download/v1.4.2/SHA256SUMS",
+    ]);
+    expect(opened).toEqual([{ file: join(home, "updates", "1.5.1", feed.name), platform: "darwin" }]);
+    expect(readFileSync(opened[0]!.file, "utf8")).toBe("dmg-bytes");
+  });
+
+  test("Windows downloads the Setup.exe, ignores the portable zip, verifies it, and opens it", async () => {
+    const home = dir();
+    mkdirSync(join(home, "VicBot"), { recursive: true });
+    const at = installedProgram(join(home, "VicBot", "vic.exe"), VERSION);
+    const feed = installerFeed("VicBot-1.5.1-Windows-x64-Setup.exe", "setup-bytes", [
+      { name: "VicBot-1.5.1-Windows-x64.zip", url: "https://github.com/vicscott/VicBot/releases/download/v1.4.2/VicBot-1.5.1-Windows-x64.zip" },
+    ]);
+    const opened: { file: string; platform: string }[] = [];
+    const final = await installUpdate({
+      status: feed.status,
+      fetch: feed.fetch,
+      exec: at,
+      platform: "win32",
+      home,
+      open: (file, platform) => {
+        opened.push({ file, platform });
+        return { ok: true, problem: null };
+      },
+    });
+    expect(final.phase).toBe("staged");
+    expect(final.kind).toBe("installer");
+    expect(final.asset).toBe("VicBot-1.5.1-Windows-x64-Setup.exe");
+    expect(final.verified).toBe("sha256");
+    expect(feed.calls).not.toContain("https://github.com/vicscott/VicBot/releases/download/v1.4.2/VicBot-1.5.1-Windows-x64.zip");
+    expect(feed.calls).toEqual([
+      `https://github.com/vicscott/VicBot/releases/download/v1.4.2/${feed.name}`,
+      "https://github.com/vicscott/VicBot/releases/download/v1.4.2/SHA256SUMS",
+    ]);
+    expect(opened).toEqual([{ file: join(home, "updates", "1.5.1", feed.name), platform: "win32" }]);
+    expect(readFileSync(opened[0]!.file, "utf8")).toBe("setup-bytes");
+  });
+
+  test("the Windows setup stops the daemon before it tries to replace the running vic.exe", () => {
+    const script = readFileSync(join(import.meta.dir, "..", "packaging", "windows", "vicbot.nsi"), "utf8");
+    const section = script.slice(script.indexOf('Section "VicBot Core"'), script.indexOf("SectionEnd"));
+    expect(script).not.toContain('taskkill /IM vic.exe');
+    expect(script).toContain('$$_.Path -eq $$env:VICBOT_INSTALL_TARGET');
+    const stop = section.indexOf('!insertmacro StopInstalledVicBot');
+    expect(stop).toBeGreaterThan(-1);
+    // The kill has to happen before the first File write, or Windows refuses the running image.
+    expect(stop).toBeLessThan(section.indexOf('File "${STAGE_DIR}\\vic.exe"'));
+  });
+});
+
 describe("swapping the executable", () => {
   test("a failure puts the original back", () => {
     const at = installedProgram(join(dir(), "vicbot"), "1.4.1");
@@ -336,7 +442,7 @@ describe("what the banner promises before a download starts", () => {
     for (const set of sets) {
       const names = set.map((asset) => asset.name);
       for (const platform of ["darwin", "win32", "linux"]) {
-        const offered = Boolean(hostInstallAsset(set, { kind: "installer", platform, binaryAsset: null }));
+        const offered = Boolean(hostInstallAsset(set, { kind: "installer", platform, binaryAsset: null, arch: "arm64" }));
         expect({ names, platform, offered }).toEqual({ names, platform, offered: Boolean(chooseInstallerAsset(set, platform, "arm64")) });
       }
     }

@@ -2,11 +2,15 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { LIMITS, MEMORY_DIR } from "../config";
 import { contentHash } from "../hash";
+import { cleanKnowledgeText } from "../knowledge/text";
 import { redactCredentials } from "../log";
 import { conversationName } from "../conversation-name";
 import { stem, terms } from "../semantic";
+import { noteForgotten } from "../governance/tombstones";
+import { sampleNoteReplaced } from "../sample-correction";
 import { db, newId } from "../store";
 import type { MemoryArea, MemoryChunk, MemoryEffectRow, MemoryHitView, MemoryIndexView, MemoryOrigin, MemorySearchView, MemoryView, MemoryWrite, ShortMemoryView, Task } from "../types";
+import { selectLongNoteBackend, selectedLongNoteBackend, sqliteLongNote, sqliteLongNotes, publishLongNote, type LongNoteBackend } from "./long-note-sqlite";
 
 const dir = () => process.env.VICBOT_MEMORY_DIR ?? MEMORY_DIR;
 const shortDir = (taskId: string) => join(dir(), "short", safe(taskId));
@@ -58,7 +62,10 @@ export function namedProject(text: string): string | null {
   const clean = oneLine(text, 400);
   if (!clean) return null;
   const candidates: string[] = [];
-  for (const m of clean.matchAll(/(?:^|[^\p{L}\p{N}])([\p{Script=Han}]{2,8})(?:课题组|项目组|项目|课题|预实验)/gu)) {
+  // A Chinese project name is not always preceded by a separator: “请记住我的某某项目” and
+  // “我的某某项目” both name the same project. Capture the Han run before the label and strip the
+  // request words below, rather than requiring punctuation the sentence does not have.
+  for (const m of clean.matchAll(/([\p{Script=Han}]{2,8})(?:课题组|项目组|项目|课题|预实验)/gu)) {
     if (m[1]) candidates.push(m[1]);
   }
   for (const m of clean.matchAll(/\b(?:project|study)\s+([A-Za-z][A-Za-z0-9_-]{1,23})\b/giu)) {
@@ -72,7 +79,7 @@ export function namedProject(text: string): string | null {
     // A capture can start with the request verb because Chinese has no spaces: "请记住青梧"
     // and "关于白杨" name 青梧 and 白杨. Strip one leading phrase at a time, then re-check.
     for (let i = 0; i < 4; i++) {
-      const next = label.replace(/^(请记住|记住|请|帮我|帮忙|我想|我们要|我需要|关于|针对|在|把|为|给|新开|另开|新建|开一个|一个|这个|该|本)/u, "").trim();
+      const next = label.replace(/^(请记住|记住|长期|永久|务必|一定要|千万|我的|你的|我们的|我想|我们要|我需要|请|帮我|帮忙|关于|针对|在|把|为|给|新开|另开|新建|开一个|一个|这个|该|本)/u, "").trim();
       if (next === label) break;
       label = next;
     }
@@ -236,6 +243,8 @@ function enqueue(effect: NewMemoryEffect): void {
  * complete. A write whose file changed since intake is skipped, never overwritten.
  */
 function applyEffect(row: MemoryEffectRow): EffectOutcome {
+  if ((noteTarget(row.target) || row.target.startsWith('long/history/')) && selectedLongNoteBackend(dir())==='sqlite')
+    return {applied:false,reason:'the old note writer is retired'};
   const resolved = effectPath(row.target, row.root, row.rootReal);
   if ("refusal" in resolved) return { applied: false, reason: resolved.refusal };
   const path = resolved.path;
@@ -363,7 +372,15 @@ export function deferMemoryEffects<T>(work: () => T): T {
   }
   collecting = null;
   try {
-    applyEffects(ids);
+    const report = applyEffects(ids);
+    if (report.applied) {
+      try {
+        const { flushKnowledgeDirty } = require("../knowledge/ingest") as typeof import("../knowledge/ingest");
+        flushKnowledgeDirty();
+      } catch {
+        // The next ingest or startup pass retries a deferred graph update.
+      }
+    }
   } catch (err) {
     console.error("VicBot: memory effect materialization failed:", err instanceof Error ? err.message : err);
   }
@@ -384,7 +401,16 @@ export function runPendingMemoryEffects(limit = 100): MemoryEffectReport {
     console.error("VicBot: memory effect replay failed:", message);
     return { applied: 0, pending: 0, skipped: 0, lastError: message, remaining: null };
   }
-  return applyEffects(rows.map((row) => row.id));
+  const report = applyEffects(rows.map((row) => row.id));
+  if (report.applied) {
+    try {
+      const { flushKnowledgeDirty } = require("../knowledge/ingest") as typeof import("../knowledge/ingest");
+      flushKnowledgeDirty();
+    } catch {
+      // The material is authoritative; a deferred graph update is retried by the next ingest.
+    }
+  }
+  return report;
 }
 
 export function ensureMemory(): void {
@@ -455,6 +481,7 @@ export interface LongNote {
   origin: MemoryOrigin;
   sourceRef: string | null;
   recall: boolean;
+  deleted?: boolean;
   corrects: string | null;
   version: number;
   /** An older flat file that predates stable ids and project metadata. */
@@ -471,7 +498,7 @@ function identifier(value: string, max = 120): string {
   return /^[\x00-\x7f]*$/.test(clean) ? safe(clean) : clean;
 }
 
-function parseNote(fileId: string, raw: string): LongNote {
+export function parseNote(fileId: string, raw: string): LongNote {
   const fm = /^---\n([\s\S]*?)\n---\n?/.exec(raw);
   const meta: Record<string, string> = {};
   for (const line of (fm?.[1] ?? "").split("\n")) {
@@ -499,7 +526,8 @@ function parseNote(fileId: string, raw: string): LongNote {
     area,
     origin,
     sourceRef: meta.sourceRef || null,
-    recall: meta.recall !== "false",
+    recall: meta.recall !== "false" && meta.deleted !== "true",
+    ...(meta.deleted === "true" ? { deleted: true } : {}),
     corrects: meta.corrects || null,
     version,
     legacy: !meta.id || !meta.project || meta.visibility === undefined,
@@ -564,7 +592,27 @@ function scanNotes(): LongNote[] {
   return notes;
 }
 
+export function setLongNoteBackend(backend: LongNoteBackend): void {
+  if(collecting || snapshotActive)throw Error('Cannot switch during intake or a note snapshot');
+  selectLongNoteBackend(backend,dir());
+}
+
+/** One note by its stable id, without parsing the whole note store. */
+export function longNote(id: string): LongNote | null {
+  if (selectedLongNoteBackend(dir()) === "sqlite") return sqliteLongNote(id);
+  if (!id || id === "." || id === ".." || /[\\/]/u.test(id)) return null;
+  const path = join(notesDir(), `${id}.md`);
+  if (!existsSync(path)) return null;
+  try {
+    if(!lstatSync(path).isFile())return null;
+    return parseNote(id, readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 export function longNotes(): LongNote[] {
+  if (selectedLongNoteBackend(dir()) === "sqlite") return sqliteLongNotes();
   if (!snapshotActive) return scanNotes();
   if (!snapshot) snapshot = scanNotes();
   // A copy: `memoryCatalog` sorts its input in place, and a shared array must not be reordered by
@@ -657,8 +705,8 @@ export function factsFor(task: Pick<Task, "id" | "rootId">): string {
 }
 
 /** One fact per file for long memory; short memory facts go to the task's facts.md. */
-export function remember(taskId: string, w: MemoryWrite): string {
-  const text = redactCredentials(w.text.trim()).slice(0, 2000);
+export function remember(taskId: string, w: MemoryWrite, correctionRef?: string): string {
+  const text = redactCredentials(cleanKnowledgeText(w.text)).slice(0, 2000);
   if (!text) return "";
   if (w.scope === "short") {
     const path = join(shortDir(taskId), "facts.md");
@@ -686,34 +734,86 @@ export function remember(taskId: string, w: MemoryWrite): string {
   const area: MemoryArea = w.area === "research" || w.area === "life" ? w.area : "general";
   const origin: MemoryOrigin = w.origin ?? "model";
   const sourceRef = w.sourceRef?.trim().slice(0, 300) || taskId;
+  // A permanent forget must not be undone by a later model, plugin or external extraction from raw
+  // material that is still present. A person can deliberately remember the same thing again.
+  if (origin !== "person" && noteForgotten({ key, project, visibility, text })) return "";
   const existing = longNotes().find((n) => n.key === key && n.project === project && n.visibility === visibility);
-  const corrects = w.scope === "long" ? (existing?.corrects ?? null) : null;
+  if (existing?.deleted) return "";
+  const sqlite=selectedLongNoteBackend(dir())==='sqlite';
+  const corrects = correctionRef ?? existing?.corrects ?? null;
   // ASCII slugs keep their historical filename, so an external edit to an old note is still the
   // same note. CJK and other titles get a collision-free stable id rather than collapsing to "note".
   const simple = visibility === "global" && safe(key) === key && /^[a-z0-9][a-z0-9_-]{1,47}$/.test(key);
   const id = existing?.id ?? (simple ? key : `mn_${contentHash(`${visibility}\0${project}\0${key}`).slice(0, 16)}`);
   const path = join(notesDir(), `${id}.md`);
-  const current = existsSync(path) ? read(path) : null;
+  const current = !sqlite && existsSync(path) ? read(path) : null;
   const version = (existing && Number.isInteger(existing.version) ? existing.version : 0) + 1;
-  if (existing && current) {
-    const historyPath = join(dir(), "long", "history", `${id}.md`);
-    const history = existsSync(historyPath) ? read(historyPath) : "";
-    const entry = `## version ${existing.version} · ${existing.updated || "unknown date"}\n\n${current.trim()}\n\n`;
+  const updated = new Date().toISOString();
+  const note: LongNote = { id, key, title, subject, text, project, projectLabel, visibility, area, origin, sourceRef, recall: w.recall === false || existing?.recall === false ? false : true, corrects, version, updated, source: safe(taskId), legacy: false };
+  if (sqlite) {
+    const result = publishLongNote(note, existing?.version ?? null, dir(), /^row:\d+$/u.test(sourceRef)?`${taskId}:${sourceRef}`:undefined);
+    if (!result.ok) throw Error(`Long note publication failed: ${result.reason}`);
+    if (result.replayed) return path;
+  } else {
+    if (existing && current) {
+      const historyPath = join(dir(), "long", "history", `${id}.md`);
+      const history = existsSync(historyPath) ? read(historyPath) : "";
+      const entry = `## version ${existing.version} · ${existing.updated || "unknown date"}\n\n${current.trim()}\n\n`;
+      enqueue({ kind: "write", target: join("long", "history", `${id}.md`), content: history + entry,
+        baseHash: existsSync(historyPath) ? contentHash(history) : null, source: taskId });
+    }
     enqueue({
       kind: "write",
-      target: join("long", "history", `${id}.md`),
-      content: history + entry,
-      baseHash: existsSync(historyPath) ? contentHash(history) : null,
+      target: join("long", "notes", `${id}.md`),
+      content: `---\nid: ${id}\nkey: ${key}\ntitle: ${title}\nsubject: ${subject}\nproject: ${project}\nprojectLabel: ${projectLabel}\nvisibility: ${visibility}\narea: ${area}\norigin: ${origin}\nsourceRef: ${sourceRef}\nrecall: ${note.recall ? "true" : "false"}\ncorrects: ${corrects ?? ""}\nversion: ${version}\nupdated: ${updated}\nsource: ${safe(taskId)}\n---\n${text}\n`,
+      baseHash: current === null ? null : contentHash(current),
       source: taskId,
     });
   }
-  enqueue({
-    kind: "write",
-    target: join("long", "notes", `${id}.md`),
-    content: `---\nid: ${id}\nkey: ${key}\ntitle: ${title}\nsubject: ${subject}\nproject: ${project}\nprojectLabel: ${projectLabel}\nvisibility: ${visibility}\narea: ${area}\norigin: ${origin}\nsourceRef: ${sourceRef}\nrecall: ${w.recall === false ? "false" : "true"}\ncorrects: ${corrects ?? ""}\nversion: ${version}\nupdated: ${new Date().toISOString()}\nsource: ${safe(taskId)}\n---\n${text}\n`,
-    baseHash: current === null ? null : contentHash(current),
-    source: taskId,
-  });
+  // Rewriting an existing note is a correction, not a new fact. Derived graph objects and migrated
+  // pages stop being current until they are rebuilt from this version. Loaded lazily because the
+  // graph itself reads notes for evidence checks.
+  if (existing && (current || sqlite)) {
+    try {
+      const { invalidateKnowledgeSource } = require("../knowledge/graph") as typeof import("../knowledge/graph");
+      invalidateKnowledgeSource({
+        sourceKind: "note",
+        sourceId: id,
+        relatedSources: taskId ? [{ kind: "task", id: taskId }] : [],
+        reason: "memory.rewrite",
+      });
+    } catch {
+      // The note file remains authoritative; a failed derived invalidation is retried by the next
+      // rebuild rather than blocking the write.
+    }
+    // An answer snapshot and a task's routing brief are copies of the old wording. They are not
+    // authoritative and cannot be repaired in place, so they are dropped with the derived graph.
+    try {
+      const { dropDerivedCaches } = require("../governance/rebuild") as typeof import("../governance/rebuild");
+      dropDerivedCaches(id);
+    } catch {}
+  }
+  // The memory effect applies the file just after this call. Index the exact text we wrote now, so a
+  // new note is a source even before the next full backfill; a failed derived write never blocks it.
+  try {
+    const { indexKnowledgeSource } = require("../knowledge/extract") as typeof import("../knowledge/extract");
+    const { ownerId, personalScope, projectScope } = require("../recent-topic") as typeof import("../recent-topic");
+    const noteScope = visibility === "global" || project === "general" || project === "global" ? personalScope(ownerId()) : projectScope(project);
+    const noteOrigin = origin === "person" ? "user" : origin === "model" ? "model" : origin === "plugin" ? "plugin" : "source";
+    indexKnowledgeSource({
+      sourceKind: "note",
+      sourceId: id,
+      text: `${title}\n${subject}\n${text}`,
+      scope: noteScope,
+      origin: noteOrigin,
+      sourceVersion: String(version),
+      sourceTitle: title,
+    });
+    const { ingestKnowledgeGraph } = require("../knowledge/ingest") as typeof import("../knowledge/ingest");
+    ingestKnowledgeGraph({ source: { kind: "note", id } });
+  } catch {
+    // A derived index may be rebuilt later; the note itself is already queued for a durable write.
+  }
   return path;
 }
 
@@ -889,6 +989,8 @@ export interface MemoryHit {
 export interface MemoryProject {
   id: string;
   label: string;
+  /** An explicit Talk selection limits recall even when another project is mentioned. */
+  bound?: true;
 }
 
 /** Stable project identity for a task. Explicit work folders separate unrelated research projects. */
@@ -896,7 +998,8 @@ export function projectForTask(
   task: Pick<Task, "cwd" | "meta"> & Partial<Pick<Task, "goal" | "title">>,
 ): MemoryProject {
   const explicitId = oneLine(task.meta.projectId ?? "", 80);
-  if (explicitId) return { id: explicitId, label: oneLine(task.meta.projectLabel ?? explicitId, 80) };
+  if (explicitId) return { id: explicitId, label: oneLine(task.meta.projectLabel ?? explicitId, 80),
+    ...(task.meta.projectBound==='1'?{bound:true}:{}) };
   const explicitLabel = oneLine(task.meta.projectLabel ?? task.meta.project ?? "", 80);
   if (explicitLabel && explicitLabel.toLowerCase() !== "general") {
     const named = namedProject(explicitLabel) ?? explicitLabel;
@@ -918,10 +1021,14 @@ export function projectIdForLabel(label: string): MemoryProject {
   return { id: `prj_${contentHash(`label\0${clean}`).slice(0, 16)}`, label: clean };
 }
 
-function noteVisible(note: LongNote, query: string, project?: MemoryProject, areas?: MemoryArea[]): boolean {
+function noteVisible(note: LongNote, query: string, project?: MemoryProject, areas?: MemoryArea[], allow?: (note: LongNote) => boolean): boolean {
   if (!note.recall) return false;
+  // The caller's own gate runs before any ranking: a note the caller may not read must not occupy a
+  // slot that an authorized note could have used.
+  if (allow && !allow(note)) return false;
   if (areas?.length && note.area !== "general" && !areas.includes(note.area)) return false;
   if (note.visibility === "global") return true;
+  if (project?.bound) return note.project===project.id && note.projectLabel===project.label;
   const lower = query.toLowerCase();
   // A person explicitly naming another stored project (or one of its notes) may compare it. This
   // is the only path that lets another project's body enter the prompt, and the name must appear
@@ -932,8 +1039,40 @@ function noteVisible(note: LongNote, query: string, project?: MemoryProject, are
   return note.project === project.id;
 }
 
-function visibleNotes(notes: LongNote[], query: string, project?: MemoryProject, areas?: MemoryArea[]): LongNote[] {
-  return notes.filter((note) => noteVisible(note, query, project, areas));
+/** Only a person-authored replacement of a specific version in the same scope can retire it. */
+export function supersededRules(notes: LongNote[]): Map<number, LongNote> {
+  const retired = new Map<number, LongNote>();
+  if (!notes.some((note) => note.corrects)) return retired;
+  const index = new Map(notes.map((note) => [note.id + "@v" + note.version, note]));
+  for (const next of notes) {
+    if (!next.corrects || next.origin !== "person") continue;
+    const link = /^((?:person-|mn_)[a-f0-9]+@v\d+)#(\d+)$/u.exec(next.corrects);
+    const prior = link && index.get(link[1]!);
+    if (prior && prior.id !== next.id && prior.origin === "person" && prior.visibility === next.visibility &&
+        prior.project === next.project && prior.area === next.area && prior.source === next.source) retired.set(Number(link[2]), prior);
+  }
+  return retired;
+}
+
+/** Recheck only a model suggestion tied to the person's own dated sample statement.
+ * Approval preserves its source. A person's rewrite is a separate assertion. */
+export function supersededSampleNote(note: LongNote): boolean {
+  if (note.origin !== "model" || !note.sourceRef || !/(?:样本量|例数)/u.test(note.text)) return false;
+  const id = /^row:(\d+)$/u.exec(note.sourceRef)?.[1];
+  if (!id) return false;
+  const row = db().threadRow(Number(id));
+  return !!row?.taskId && safe(row.taskId) === note.source && sampleNoteReplaced(row, note.text);
+}
+
+function visibleNotes(notes: LongNote[], query: string, project?: MemoryProject, areas?: MemoryArea[], allow?: (note: LongNote) => boolean, history = false): LongNote[] {
+  const retired = new Set(supersededRules(notes).values());
+  return notes.filter((note) => !retired.has(note) && noteVisible(note, query, project, areas, allow) &&
+    (history || !supersededSampleNote(note)));
+}
+
+/** Apply recall, supersession, project and origin checks before the host matches subjects. */
+export function recallableNotes(query: string, project: MemoryProject, allow: (note: LongNote) => boolean) {
+  return visibleNotes(longNotes(), query, project, undefined, allow);
 }
 
 interface MemoryCandidate {
@@ -1008,10 +1147,11 @@ function lexicalCandidates(notes: LongNote[], qTerms: string[], taken: Set<strin
  * arrive as labeled chunks with the terms that connected them. Context stays bounded: at most
  * `limit` notes, one excerpt each.
  */
-export function searchMemory(text: string, opts: { limit?: number; project?: MemoryProject; areas?: MemoryArea[] } = {}): MemoryHit[] {
+export function searchMemory(text: string, opts: { limit?: number; project?: MemoryProject; areas?: MemoryArea[]; allow?: (note: LongNote) => boolean; history?: boolean } = {}): MemoryHit[] {
   const limit = Math.max(1, opts.limit ?? 3);
   const currentNotes = longNotes();
-  const exact = relevantNotes(text, limit, opts.project, opts.areas, currentNotes);
+  const notes = visibleNotes(currentNotes, text, opts.project, opts.areas, opts.allow, opts.history);
+  const exact = rankNamedNotes(notes, text, limit);
   const hits: MemoryHit[] = exact.map((n) => ({ note: n, excerpt: n.text, why: "key or subject names this task", whole: true, ord: 0, chunks: 0 }));
 
   let state: MemoryIndexState | null = null;
@@ -1020,7 +1160,6 @@ export function searchMemory(text: string, opts: { limit?: number; project?: Mem
   } catch {
     state = null;
   }
-  const notes = visibleNotes(state?.notes ?? currentNotes, text, opts.project, opts.areas);
   const qTerms = [...new Set(terms(text))].slice(0, 32);
   if (!qTerms.length || hits.length >= limit) return hits;
 
@@ -1088,7 +1227,7 @@ export const MEMORY_VIEW_NOTES = 500;
 /** The memory panel: every note's metadata, provenance, recall controls and index status. */
 export function memoryView(): MemoryView {
   const state = tryIndex();
-  const all = (state?.notes ?? longNotes()).slice().sort((a, b) => b.updated.localeCompare(a.updated) || a.key.localeCompare(b.key));
+  const all = (state?.notes ?? longNotes()).filter(n => !n.deleted).sort((a, b) => b.updated.localeCompare(a.updated) || a.key.localeCompare(b.key));
   const notes = all.slice(0, MEMORY_VIEW_NOTES);
   const conflicts = conflictsOf(all);
   const conflicted = new Set(conflicts.flatMap((c) => c.ids));
@@ -1179,7 +1318,7 @@ export function memoryCatalogWith(
   maxChars = 2400,
   project?: MemoryProject,
   areas?: MemoryArea[],
-): { text: string; notes: { id: string; version: number; key: string; subject: string }[] } {
+): { text: string; notes: { id: string; version: number; key: string; subject: string }[]; shown: { id: string; version: number }[] } {
   let listed: LongNote[] = [];
   try {
     listed = visibleNotes(longNotes(), "", project, areas);
@@ -1192,18 +1331,20 @@ export function memoryCatalogWith(
     "## Long-term memory",
     `${notes.length} note(s) in long/notes/. Recall is automatic: a note whose key or subject strongly names this task is included whole; otherwise the closest passages are included as labeled chunks.`,
   ].join("\n");
-  if (!notes.length) return { text: `${head}\n- (none yet)`, notes: meta };
+  if (!notes.length) return { text: `${head}\n- (none yet)`, notes: meta, shown: [] };
   const lines: string[] = [];
+  const shown: { id: string; version: number }[] = [];
   let used = head.length;
   for (const n of notes) {
     const line = `- ${n.key} [${n.subject}]${n.updated ? ` (${n.updated.slice(0, 10)})` : ""}: ${n.text.split("\n")[0]!.slice(0, 100)}`;
     if (used + line.length + 1 > maxChars && lines.length) break;
     lines.push(line);
+    shown.push({ id: n.id, version: n.version });
     used += line.length + 1;
   }
   const more = notes.length - lines.length;
   if (more > 0) lines.push(`- (+${more} more; older notes are still searched by content)`);
-  return { text: [head, ...lines].join("\n"), notes: meta };
+  return { text: [head, ...lines].join("\n"), notes: meta, shown };
 }
 
 export function memoryCatalog(maxChars = 2400, project?: MemoryProject, areas?: MemoryArea[]): string {
@@ -1285,11 +1426,15 @@ function nameScore(text: string, words: Set<string>, runs: string[], note: LongN
 }
 
 /** Long notes whose key or subject names the task; full text, not only the index line. */
-export function relevantNotes(text: string, limit = 3, project?: MemoryProject, areas?: MemoryArea[], notes = longNotes()): LongNote[] {
+export function relevantNotes(text: string, limit = 3, project?: MemoryProject, areas?: MemoryArea[], notes = longNotes(), allow?: (note: LongNote) => boolean): LongNote[] {
+  return rankNamedNotes(visibleNotes(notes, text, project, areas, allow), text, limit);
+}
+
+function rankNamedNotes(notes: LongNote[], text: string, limit: number): LongNote[] {
   const lower = text.toLowerCase();
   const runs = nameWords(lower);
   const words = new Set(runs);
-  return visibleNotes(notes, text, project, areas)
+  return notes
     .map((n) => ({ n, score: nameScore(lower, words, runs, n) }))
     .filter((x) => x.score > 0)
     .sort((a, b) => b.score - a.score || b.n.updated.localeCompare(a.n.updated) || a.n.key.localeCompare(b.n.key))

@@ -13,6 +13,7 @@ import {
   outboxRetryAllowed,
   outboxStateLabel,
   readOutboxItem,
+  clearDeliveryNotice,
   removeOutbox,
   retryable,
   updateOutboxItem,
@@ -198,6 +199,9 @@ test("a recent sending row is left alone, while a stale claim can be retried", (
 test("removing an item never mutates the rest of the queue", () => {
   const one = item("id-1", { createdAt: 1_000, updatedAt: 1_000 });
   const two = item("id-2", { createdAt: 2_000, updatedAt: 2_000 });
+  const removed:string[]=[];
+  const nodes=['id-1','id-2'].map(deliveryId=>({dataset:{deliveryId},remove(){removed.push(deliveryId)}}));
+  clearDeliveryNotice(nodes,'id-1');expect(removed).toEqual(['id-1']);
   const left = removeOutbox([one, two], "id-1");
   expect(left.map((x) => x.id)).toEqual(["id-2"]);
   expect(one.id).toBe("id-1");

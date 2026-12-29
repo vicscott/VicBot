@@ -79,6 +79,21 @@ function makeTask(id = "twithdraw01", over: Partial<Task> = {}): Task {
   } as unknown as Task;
 }
 
+test('a live answer changes focus without copying the reply into the cached transcript', () => {
+  const t = makeTask('tcard', {role:'chat'});
+  db().putTask(t);
+  say(t.id,'原始问题');
+  const card = db().putCard({id:'card',taskId:t.id,kind:'question',allowText:true,title:'材料',body:'数据',options:[],status:'open',answer:null,createdAt:Date.now(),answeredAt:null});
+  db().addThread({author:'host',kind:'card',text:'数据',taskId:t.id,cardId:card.id,pointer:null,delivery:'sent'});
+  expect(conversationState(t).currentFocus).toBe('原始问题');
+  const answered = db().putCard({...card,status:'answered',answer:{text:'发放130份',device:'test',option:null},answeredAt:Date.now()});
+  expect(conversationState(t).currentFocus).toBe('发放130份');
+  expect(conversationState(t).recentRequests).toEqual(['原始问题','发放130份']);
+  expect(JSON.stringify(readConversationState(t.id))).not.toContain('发放130份');
+  db().putCard({...answered,status:'expired'});
+  expect(conversationState(t).recentRequests).toEqual(['原始问题']);
+});
+
 /** A person message, with the note that carried it in the status it has now. */
 function say(taskId: string, text: string, note?: { id: string; status: Note["status"]; owner?: string }): ThreadRow {
   if (note) {
@@ -203,13 +218,14 @@ describe("the prompt", () => {
     say(root.id, DECIDED);
     say(root.id, DROPPED, { id: "n_dropped", status: "queued" });
     refreshTopic(root.id, { eventId: "first" });
-    expect(buildBundle({ task: root, template: pick("explore"), kind: "bundle", ask: "列出主分析步骤" }).memory).toContain("777");
+    expect(buildBundle({ task: root, template: pick("explore"), kind: "bundle", ask: "列出主分析步骤" }).memory).toContain("n=777");
     db().putNote({ ...db().note("n_dropped")!, status: "withdrawn" });
     // The snapshot is rebuilt by the withdrawal itself; a read-only flip has to ask for the same
     // rebuild, which is what the product does in `withdraw()`.
     refreshTopic(root.id, { eventId: "after-withdraw" });
     const bundle = buildBundle({ task: root, template: pick("explore"), kind: "bundle", ask: "列出主分析步骤" });
-    expect(bundle.memory).not.toContain("777");
+    // The prompt also contains a timestamp, which may end in .777Z.
+    expect(bundle.memory).not.toContain("n=777");
     expect(bundle.memory).toContain("n=41");
   });
 });

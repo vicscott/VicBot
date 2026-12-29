@@ -9,8 +9,43 @@ Install [Bun](https://bun.sh) 1.3 or later. Put the CLIs you use on `PATH` and c
 | `pi` | `pi` | Durable base for persistent sessions, deep work and fallback |
 | `codex` | `codex` | Default task execution, planning and reviews |
 | `deepseek` | `dsh` | Opt-in exploration and web search with a DeepSeek key |
+| `local-chat` | Built in | Text-only exploration through an unmetered local Chat Completions server |
+| `openai-compatible` | Built in | Cloud/New API text and research through a loopback OpenAI-compatible proxy |
+
+To opt in to local inference, set `VICBOT_HARNESSES=local-chat`, `VICBOT_LOCAL_CHAT_PORT` and `VICBOT_LOCAL_CHAT_MODEL` before starting the Host. The adapter sends prompts to `http://127.0.0.1:<port>/v1/chat/completions` without credentials, redirects or tools. Use a local server that does not forward requests to a paid service. The adapter cannot enforce upstream spending limits.
+
+For a Cloud Host that calls a New API proxy, set `VICBOT_HARNESSES=openai-compatible`, `VICBOT_MODEL_BASE_URL` (the proxy base, including `/v1`), `VICBOT_MODEL_TOKEN` (an ephemeral, scoped token) and `VICBOT_MODEL_NAME` before starting the Host. The adapter streams `<base>/chat/completions`, reports token usage (and a dollar `usage.cost` when the proxy supplies one), and may call the read-only `web_fetch` and `search_papers` research tools when the run allows web research. It never reads `OPENAI_API_KEY` or another upstream provider key; the proxy is the only model endpoint. Plain HTTP is accepted only for a loopback proxy; a remote endpoint must use HTTPS.
 
 See [harness setup](harness-plugins.md) for credentials and selection rules.
+
+## Choose a model per bot
+
+Open **Settings → Engines and models → Models by bot**. Each of the six bots (host, researcher, coder,
+operator, librarian, reviewer) can have its own `provider/model` or bare model id, and **Shared
+defaults by model profile** covers the five profiles when a bot has no choice of its own. The
+resolution order is: an explicit model on the task, then the bot, then its profile, then the engine
+default. Leaving a field blank — or choosing **Use default** — restores inheritance and is exactly
+the old behaviour.
+
+The model list comes from the host's Pi `models.json`; typing a `provider/model` is supported when a
+model is not listed. Only engines that declare model selection use it: Pi's SDK and CLI paths do, and
+an installed plugin may opt in through `capabilities.model`. Other engines keep their own default
+and the run record says so instead of pretending the choice applied. The run records
+`requestedModel`, `effectiveModel` and the `model` the harness reported as separate facts. Changing
+the model of a resumed conversation starts a fresh native session rather than carrying a transcript
+that another model produced.
+
+A model choice does not change a budget, the daily cap, a token or a network grant. Associative
+recall and KAG relation extraction remain separate opt-ins with their own endpoint/model settings.
+
+KAG relation extraction can optionally use the same local Chat Completions server for cross-sentence
+relations that the deterministic extractor cannot see. It is off by default. To opt in, set
+`VICBOT_KAG_LLM` to `1` and either provide a full `VICBOT_KAG_LLM_URL` or the `VICBOT_LOCAL_CHAT_PORT`
+and `VICBOT_LOCAL_CHAT_MODEL` values already used above. The default is loopback only. An external
+endpoint needs the separate `VICBOT_KAG_LLM_REMOTE` opt-in, HTTPS, a token, a dollar cap and explicit
+source-kind and scope allowlists; enabling the feature never sends anything by itself. The model only
+proposes candidates for review. Limits, validation and the explicit extraction endpoint are described
+in [the KAG contract](knowledge-graph.md#optional-model-relation-extraction).
 
 ```sh
 bun install
@@ -61,11 +96,7 @@ needs HTTPS or localhost. See [`docs/voice.md`](voice.md).
 
 For WeChat, configure the Official Account's server URL to your public HTTPS host and path, then set `VICBOT_WECHAT_TOKEN`, `VICBOT_WECHAT_AES_KEY`, `VICBOT_WECHAT_APP_ID` and `VICBOT_WECHAT_PUBLIC_HOST`; the callback listener defaults to `127.0.0.1:7421` and must be reached only through your own proxy. Set `VICBOT_WECHAT_OPENIDS` from the id the bridge replies with, and optionally `VICBOT_WECHAT_APP_SECRET` for delayed replies and final reports on an account that Tencent permits to use the customer-service API. A personal-subject account cannot use that API; its report stays in VicBot. `VICBOT_WECHAT_REQUIRE_SAFE=1` rejects plaintext pushes; `VICBOT_WECHAT_READ_ARTICLES=1` enables automatic article-page reads (off by default); `VICBOT_WECHAT_CHAT=1` enables general conversation. See [`docs/wechat.md`](wechat.md).
 
-For WeChat ClawBot, no server configuration is needed. Run `vic clawbot login` on the daemon host,
-scan the printed QR with WeChat, and the daemon picks up the session automatically. Send `/id` to
-the bot if the owner id was not auto-detected, then `vic clawbot allow <id>`. `vic clawbot status`
-shows the account and allowlist; `vic clawbot logout` removes the local session. See
-[`docs/clawbot.md`](clawbot.md).
+For WeChat Customer Service, follow the [setup and pairing guide](wecom-kf.md).
 
 The native Android and iPhone apps can also receive WeChat exports, links, and files through the
 phone's share menu. See [`docs/mobile-sharing.md`](mobile-sharing.md) for the share flow and
@@ -80,6 +111,38 @@ QR code. Pairing is finished in the app.
 For Outlook, register a public-client Entra app with delegated Graph mail and calendar permissions, set `VICBOT_OUTLOOK_CLIENT_ID`, then run `vic outlook login`. The loopback daemon does not need a callback route. See [`docs/outlook.md`](outlook.md).
 
 Missing harnesses degrade instead of breaking: when only pi is installed, everything runs on pi and reviews run in a fresh pi session. When none is installed, tasks wait in "needs route" and say why.
+
+## Connecting a plugin
+
+Open **Settings → Plugin marketplace**, install the plugin, then open it. Where a sign-in link is available, scan the QR code or choose **Open on this device**. Keep VicBot open until the provider confirms the connection.
+
+| Plugin | What the user does | One-time host setup |
+|---|---|---|
+| WeChat Customer Service | Open the pairing code and scan it in WeChat. Open the service chat. | Configure the service account, callback and API access. |
+| Telegram | Open the bot link or scan the code, then press Start in the private chat. | Connect the bot from BotFather. |
+| X | Approve access in X. For a loopback callback, use the computer running VicBot. | Register the matching OAuth callback and client ID under administrator settings. |
+| Outlook | Open Microsoft sign-in and enter the code shown in VicBot. | Configure the Microsoft application once. |
+| Agent Mail | Use WeChat to connect a separate Tencent Agent Mail address. | Install the mail plugin and its provider integration. |
+| QQ Mail, Gmail and other IMAP mailboxes | Expand the manual mailbox section and enter the mailbox address and provider authorization code or app password. | Custom servers may require host settings. |
+| Xiaohongshu | Share a link and the text you want to keep; the bookmark works with no account. | No account connection is required for the bookmark. Reading a page needs the Xiaohongshu reader plugin. |
+
+What happens when a shared article, page, PDF or note arrives is one setting: **Settings → General → Content reading**. The default keeps each channel's existing choice; an override can read automatically, only on request, or not at all. See [content-policy.md](content-policy.md).
+
+Installed plugins are also listed in a read-only capability catalogue. `vic plugins list` shows the
+install/configure/connect state and queryable sources, `vic plugins resolve "<text>"` matches an
+ordinary request, and `vic plugins run` reaches only bounded read actions. Web, WeChat, Telegram and
+the other entry points share the same catalogue, so the person can ask “现在 telegram 频道里有哪些商品”
+without learning a command. See [plugin-capabilities.md](plugin-capabilities.md).
+
+## Saving shared sources
+
+| Where the source arrived | How to save it |
+|---|---|
+| [WeChat Customer Service](wecom-kf.md) | Pair with a QR code and paste an official account article URL into the service chat. Forward a card if your WeChat client offers that destination. |
+| [Telegram](telegram.md) | Send the bot just the links. A message with commentary stays in the conversation. |
+| [Mail](mail.md) | Run `vic mail save-links <account> <uid>` to collect supported links from a selected message. The message keeps its unread state by default. |
+| [X](social.md) | Run `vic social x save <url>` to read a post through a connected X account and keep its author and original link. |
+| [Xiaohongshu](xiaohongshu.md) | `vic social xhs save` bookmarks the shared text and canonical link; `vic social xhs read` also asks the independent reader for the page. A login wall or failure keeps the bookmark and says the page was not read. |
 
 ## Using it
 
@@ -115,8 +178,7 @@ vic paper "<forwarded post>" [--cwd dir] [--effort e] [--save-only] [--read]
                                      save a paper from a post and recall related records and notes; --read opts into one WeChat page fetch
 vic outlook status|login|logout | mail list|read|send ... | calendar list|add ...
                                      Microsoft 365 mail and calendar; see: vic outlook help
-vic clawbot login|status|logout | allow <user id>
-                                     WeChat ClawBot QR login and allowlist; no public URL needed
+vicbot wecom-kf pair|status|unbind    pair or disconnect WeChat Customer Service
 vic market [ls] [query] [--discipline d] | show|install|rm|enable|disable <id> | check <dir|pack.json> | dirs
 vic route <text> | cards | answer <card> [option] [--text t]
 vic pair [--scope full|standard|notify] | harness list | harness init <dir> [--id id] [--name name] [--lang bun|python] | harness check <dir|id> [--no-run] [--timeout ms] [--json] | harness reload | harness disable|enable <id> | templates [reseed <role>] | profile [text] | keeper
@@ -151,7 +213,7 @@ Cards are first-answer-wins across devices.
 
 ## API contract
 
-Every client — the web shell, the CLI, Telegram, the WeChat Official Account bridge, WeChat ClawBot and a native app — uses the same `/v1` API. The daemon serves an OpenAPI 3.1 document at `GET /v1/openapi.json`. That route is open because it contains route shapes, not conversation data; it is generated from the live route table, and contract tests fail if a served route, its scope, a `$ref` or an example drifts from the document.
+Every client — the web shell, the CLI, Telegram, the WeChat Official Account bridge, WeChat Customer Service and a native app — uses the same `/v1` API. The daemon serves an OpenAPI 3.1 document at `GET /v1/openapi.json`. That route is open because it contains route shapes, not conversation data; it is generated from the live route table, and contract tests fail if a served route, its scope, a `$ref` or an example drifts from the document.
 
 [`docs/api.md`](api.md) covers pairing, the three scopes, error envelopes, SSE reconnect semantics, pagination caps and the additive compatibility rule. Generate TypeScript types with the standard toolchain:
 
@@ -164,7 +226,7 @@ bunx openapi-typescript vicbot-openapi.json -o vicbot-api.d.ts
 
 The quickest start is `vic harness init ./my-plugin`, then `vic harness check ./my-plugin` and `vic harness add ./my-plugin --yes`. It writes a starter manifest, stdio plugin and README, never overwrites an existing destination, and does not run the plugin. The default starter is Bun/TypeScript; add `--lang python` for a standard-library Python 3 starter and edit `entry.cmd` if your interpreter is not `python3` (`python` on Windows). The starter returns a fixed reply and files no verdict, so implement the turn before relying on it.
 
-Third-party harnesses are stdio plugins: put a manifest and its program in `~/.vicbot/harness/<name>/` and run `vic harness reload` (or restart the daemon). A `stdio` entry runs any program that speaks the JSON-lines protocol (`hello` → `ready`, `turn` → `text`/`tool`/`usage`/`done`); relative command paths resolve against the manifest's own directory. `in-process` entries are reserved for the built-in adapters (pi, codex, deepseek, null and the optional omp adapter). `serves` rules and `rank` decide which requests a harness takes.
+Third-party harnesses are stdio plugins: put a manifest and its program in `~/.vicbot/harness/<name>/` and run `vic harness reload` (or restart the daemon). A `stdio` entry runs any program that speaks the JSON-lines protocol (`hello` → `ready`, `turn` → `text`/`tool`/`usage`/`done`); relative command paths resolve against the manifest's own directory. `in-process` entries are reserved for the built-in adapters (pi, codex, deepseek, null, local-chat, openai-compatible and the optional omp adapter). `serves` rules and `rank` decide which requests a harness takes.
 
 Plugins hot-plug while the daemon runs. The daemon watches `~/.vicbot/harness/` and, about 1.5 seconds after a change, reloads only what changed: unchanged plugins keep their adapter and probe result, deleted or edited ones are unloaded, and running tasks finish on the adapter they started with (new selections fail over). A plugin is loaded only in a form you allowed: `vic harness add --yes`, `vic harness reload` and a daemon start allow what they load, and a plugin that appears or is edited by hand opens a card ("Load it" needs a full-scope device; "Ignore" is remembered until the plugin changes). `vic harness disable <id>` and `vic harness enable <id>` stop and resume loading any harness, built-ins included. Decisions are kept in `~/.vicbot/harness-state.json`, outside the plugin folder, so a plugin cannot allow itself.
 

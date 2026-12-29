@@ -188,7 +188,9 @@ A real push channel would need three separate pieces:
 
 Telegram is the supported out-of-app delivery path today (and WeChat/WeCom bridges for their
 networks). The **update** card and release link are durable in VicBot, so opening the app later still
-shows them; that is not an OS notification.
+shows them; that is not an OS notification. On Android, opening that banner also offers a verified
+one-click APK install: the app downloads the release asset, checks its published SHA-256 and package
+identity, then hands it to the Android package installer for the system confirmation.
 
 ## Deliberately not included
 
@@ -212,19 +214,17 @@ shows them; that is not an OS notification.
 - `ui/manifest.webmanifest` — the single manifest source. Bun bundles it (and the HTML icon links)
   into hashed assets; `/manifest.webmanifest` and `/icons/*` serve the same files directly.
 - `ui/icons/` — generated 192/512/maskable/apple icons and the SVG mark.
-- `ui/index.html` — manifest, theme, Apple meta, safe-area viewport, install button, pairing and
-  offline banners.
+- `ui/index.html` — manifest, theme, Apple metadata and safe-area viewport.
 - `ui/outbox.ts` — the outbox record, validation, bounds, device binding, state rules and the
   attempted-vs-not-sent outcome helper.
 - `ui/outbox-store.ts` — IndexedDB storage; a row is written before each network attempt. Queue
   insertion, revision-checked state updates and guarded removal are transactional.
 - `ui/draft.ts` — the composer draft record, per-destination keys, validation, bounds, TTL, device
   binding and serialization.
-- `ui/app.ts` — service-worker registration (non-fatal), install prompt, token cleanup on 401,
-  reachability/probe state, the visible outbox, pinned-credential manual retry, the send/discard lock,
-  the explicit one-off direct-send consent path and draft capture/restore/reconciliation.
-- `ui/style.css` — offline banner, safe-area padding, touch-sized controls, actions visible without
-  hover, and the sticky dialog close control.
+- `ui/main.ts` — service worker registration, navigation and offline notices.
+- `ui/features/settings/general.ts` and `ui/features/connect/` — installation and pairing.
+- `ui/core/send.ts` and `ui/features/thread/` — message delivery, manual retry and drafts.
+- `ui/shell.css` and feature styles — safe-area padding and touch controls.
 - `tests/stream.test.ts` — the replay/live subscription boundary, buffered delivery and duplicate-row
   suppression when a thread row races the replay query.
 - `tests/pwa.test.ts` — manifest fields and icon resolution, PNG signatures and dimensions, worker
@@ -252,7 +252,7 @@ shows them; that is not an OS notification.
   batch; skipped history stays at the newest 1,000 rows with their text cleared; a symlinked
   sibling note is left out of the rebuilt manifest. A failing bus
   listener or worker wakeup is isolated from the committed write.
-- `scripts/outbox-browser.mjs` — the reusable Playwright/system-Chrome probe. It starts a fresh
+- `scripts/outbox-browser.mjs` — the reusable Ego-Lite probe. It starts a fresh
   loopback daemon with real paired devices and the production service worker, then covers offline
   queue and offline reload, lost response, malformed 2xx, uncertain-item offline retry, simultaneous
   Retry with and without Web Locks, closed-page sending recovery, in-flight discard in two tabs,
@@ -261,7 +261,7 @@ shows them; that is not an OS notification.
   change between the identity response and POST followed by revocation, composer edits during a
   delayed IndexedDB write, and concurrent insertion from two tabs. It is not part of `bun test`.
 
-- `scripts/draft-recovery-browser.mjs` — a Playwright/system-Chrome probe that starts a throwaway
+- `scripts/draft-recovery-browser.mjs` — a Ego-Lite probe that starts a throwaway
   loopback daemon with two paired devices. It covers Home and conversation drafts across reload,
   quote and attachment restoration, a deleted staged file reported both live and on restore, a send
   with a deleted file rejected into the outbox, a send finishing after a destination switch (after the

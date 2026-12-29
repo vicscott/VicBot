@@ -39,6 +39,8 @@ export interface WecomKfConfig {
   openKfIds: Set<string>;
   pairAccount?: string;
   relayPort?: number;
+  /** SSH destination for the callback alone, independent of the device relay. */
+  relayTarget?: string;
   pollOwner?: boolean;
   /**
    * Explicit opt-in for customer-facing deployments: allow any external_userid to chat at
@@ -51,6 +53,8 @@ export interface WecomKfConfig {
   allowPublicBind: boolean;
   /** Fetch `mp.weixin.qq.com` article pages automatically. Off by default (AUP/robots). */
   readArticles: boolean;
+  /** Read a shared Xiaohongshu note automatically. Off by default; explicit /read still reads. */
+  readXhs: boolean;
   /** Treat allowlisted text/cards as ordinary conversation (default true for KF chat). */
   chat: boolean;
 }
@@ -69,11 +73,13 @@ export const WECOM_ENV_KEYS = [
   "VICBOT_WECOM_OPEN_KFIDS",
   "VICBOT_WECOM_PAIR_ACCOUNT",
   "VICBOT_WECOM_RELAY_PORT",
+  "VICBOT_WECOM_RELAY_SSH",
   "VICBOT_WECOM_POLL_OWNER",
   "VICBOT_WECOM_OPEN",
   "VICBOT_WECOM_WELCOME",
   "VICBOT_WECOM_ALLOW_PUBLIC_BIND",
   "VICBOT_WECOM_READ_ARTICLES",
+  "VICBOT_XHS_READ_SHARES",
   "VICBOT_WECOM_CHAT",
 ] as const;
 
@@ -143,11 +149,13 @@ export function wecomKfConfig(): WecomKfConfig | null {
     openKfIds: csv(get("VICBOT_WECOM_OPEN_KFIDS")),
     pairAccount: get("VICBOT_WECOM_PAIR_ACCOUNT")?.trim() || undefined,
     relayPort: relayPort ? Number(relayPort) : undefined,
+    relayTarget: get("VICBOT_WECOM_RELAY_SSH")?.trim() || undefined,
     pollOwner: flag(get("VICBOT_WECOM_POLL_OWNER")),
     open: flag(get("VICBOT_WECOM_OPEN"), false),
     welcome: welcome ? welcome.slice(0, 500) : null,
     allowPublicBind: flag(get("VICBOT_WECOM_ALLOW_PUBLIC_BIND"), false),
     readArticles: flag(get("VICBOT_WECOM_READ_ARTICLES"), false),
+    readXhs: flag(get("VICBOT_XHS_READ_SHARES"), false),
     chat: flag(get("VICBOT_WECOM_CHAT"), true),
   };
 }
@@ -166,6 +174,10 @@ export function wecomKfProblem(cfg: WecomKfConfig | null = wecomKfConfig()): Wec
     return "VICBOT_WECOM_PAIR_ACCOUNT must be an allowed open_kfid";
   }
   if (cfg.pollOwner && !cfg.pairAccount) return "VICBOT_WECOM_POLL_OWNER requires VICBOT_WECOM_PAIR_ACCOUNT";
+  if (cfg.relayTarget && !/^[a-z_][a-z0-9_-]*@[a-z0-9][a-z0-9.-]*$/i.test(cfg.relayTarget)) {
+    return "VICBOT_WECOM_RELAY_SSH must be user@host";
+  }
+  if (cfg.relayTarget && cfg.relayPort === undefined) return "VICBOT_WECOM_RELAY_SSH requires VICBOT_WECOM_RELAY_PORT";
   if (cfg.relayPort !== undefined && (!Number.isInteger(cfg.relayPort) || cfg.relayPort < 1024 || cfg.relayPort > 65535)) {
     return "VICBOT_WECOM_RELAY_PORT must be between 1024 and 65535";
   }

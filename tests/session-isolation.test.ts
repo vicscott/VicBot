@@ -1,6 +1,6 @@
 import { beforeEach, expect, test } from "bun:test";
 import { grantDigest, grantForTask, narrowGrant, permissionDigest } from "../src/context/scope";
-import { strictResume } from "../src/engine/session";
+import { strictResume, sessionGrantKey } from "../src/engine/session";
 import type { Installed } from "../src/harness/registry";
 import { db, Store, useStore } from "../src/store";
 import { seedTemplates } from "../src/templates";
@@ -57,7 +57,7 @@ function task(over: Partial<Task> & { id: string }): Task {
 const cursorHarness = { manifest: { id: "pi", capabilities: { resume: "cursor" } } } as unknown as Installed;
 
 /** A live cursor session for this task, as a previous turn would have left it. */
-function seedCursor(t: Task): void {
+function seedCursor(t: Task, legacy = false): void {
   db().putTask(t);
   db().putSession({
     id: "s_1",
@@ -69,10 +69,50 @@ function seedCursor(t: Task): void {
     lostReason: null,
     createdAt: Date.now(),
     usedAt: Date.now(),
-    grantKey: grantDigest(grantForTask(t), { harness: "pi", model: t.meta.model ?? null }),
+    grantKey: legacy ? grantDigest(grantForTask(t), {harness:"pi",model:null}) : sessionGrantKey(t,grantForTask(t), { harness: "pi", model: t.meta.model ?? null }),
     permissionKey: permissionDigest(grantForTask(t)),
   });
 }
+
+test('recovering a read-only task after a tool loop retires the repetitive cursor', () => {
+  const t = task({id:'loop',role:'explore'});
+  seedCursor(t);
+  expect(strictResume(t,cursorHarness,true).resume).toBe('native-1');
+  const plan=strictResume(t,cursorHarness,true,null,true);
+  expect(plan.kind).toBe('recovery');
+  expect(plan.resume).toBeNull();
+  expect(plan.note).toContain('repeated tool loop');
+  expect(strictResume(t,cursorHarness,true).resume).toBeNull();
+});
+
+test('a local Talk cannot resume a cursor that already read another conversation',()=>{
+  const t=task({id:'local-talk',role:'chat'});seedCursor(t);
+  const existing=db().session(t.id,'pi')!;
+  db().putSession({...existing,reads:[{kind:'topic',id:'tp_'+t.id,version:'2'}]});
+  expect(strictResume(t,cursorHarness,true,null,false,true).resume).toBe('native-1');
+  db().putSession({...existing,reads:[{kind:'topic',id:'tp_other',version:'1'}]});
+  expect(strictResume(t,cursorHarness,true,null,false,false).resume).toBe('native-1');
+  const plan=strictResume(t,cursorHarness,true,null,false,true);
+  expect(plan.resume).toBeNull();
+  expect(plan.note).toContain('another conversation');
+});
+
+for(const tool of ['project_context','knowledge_query','knowledge_evidence','knowledge_relations','knowledge_timeline'])
+  test(`a local Talk retires the cursor after a cross-conversation tool view (${tool})`,()=>{
+    const t=task({id:'local-talk',role:'chat'});seedCursor(t);
+    const existing=db().session(t.id,'pi')!;
+    db().putSession({...existing,reads:[{kind:'memory-epoch',id:tool,version:'1'}]});
+    expect(strictResume(t,cursorHarness,true,null,false,false).resume).toBe('native-1');
+    expect(strictResume(t,cursorHarness,true,null,false,true).resume).toBeNull();
+  });
+
+test('a record search cannot reuse the context of a whole project overview',()=>{
+  const t=task({id:'local-talk',role:'chat'});seedCursor(t);
+  const existing=db().session(t.id,'pi')!;
+  db().putSession({...existing,reads:[{kind:'memory-epoch',id:'project_context',version:'1'}]});
+  expect(strictResume(t,cursorHarness,true,null,false,false,true).resume).toBe('native-1');
+  expect(strictResume(t,cursorHarness,true,null,false,false,false).resume).toBeNull();
+});
 
 test("the same permissions resume the same cursor", () => {
   const t = task({ id: "t1", role: "chat" });
@@ -80,6 +120,22 @@ test("the same permissions resume the same cursor", () => {
   const plan = strictResume(t, cursorHarness, true);
   expect(plan.kind).toBe("delta");
   expect(plan.resume).toBe("native-1");
+});
+
+test('changing the device or project maintenance scope retires the native cursor',()=>{
+  const t=task({id:'boundary',role:'build',meta:{actorDevice:'desktop',actorScope:'full',project:'alpha'}});
+  seedCursor(t);
+  for(const meta of [{...t.meta,actorDevice:'phone'},{...t.meta,actorScope:'standard'},{...t.meta,knowledgeMaintenance:'1'},{...t.meta,project:'beta'},{...t.meta,parallel:'sibling'},{...t.meta,projectBound:'1'},{...t.meta,projectId:'other'}]){
+    const grant=grantForTask(t);
+    expect(sessionGrantKey({...t,meta},grant,{harness:'pi',model:null})).not.toBe(sessionGrantKey(t,grant,{harness:'pi',model:null}));
+  }
+  expect(strictResume({...t,meta:{...t.meta,actorDevice:'phone'}},cursorHarness,true).resume).toBeNull();
+});
+
+test("a pre-upgrade chat with file tools cannot resume in knowledge-only mode", () => {
+  const t = task({id:"pre", role:"chat",status:"blocked"});
+  seedCursor(t,true);
+  expect(strictResume(t,cursorHarness,true).resume).toBeNull();
 });
 
 test("a narrower grant cannot ride the old cursor", () => {

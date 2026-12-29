@@ -321,15 +321,24 @@ test("a briefing is an ordinary task with the paper meta and bounded exact block
   expect(r.blocks[0]!.text).toContain("https://example.org/brief-paper");
   for (const block of r.blocks) expect(block.text.length).toBeLessThanOrEqual(3900);
 
-  // The reviewer must see the same exact blocks; the contract refers to them by name.
+  // The verifier sees designated task records but never the worker's memory blocks.
   const supplied = suppliedContext(r.task!.id);
   expect(supplied).toContain("## Records supplied to the worker");
   expect(supplied).toContain("### library-recall [library]");
   expect(supplied).toContain("No saved record shares");
+  expect(supplied).not.toContain('memory-recall');
 
   // A retry's bare start must not erase the records the review contract refers to.
   db().enqueue(r.task!.id, "start", {}, `retry:${r.task!.id}`);
   expect(suppliedContext(r.task!.id)).toContain("### library-recall [library]");
+  db().enqueue(r.task!.id, 'start', {context: [
+    {name:'memory-recall',source:'memory',text:'PRIVATE_NOTE'},
+    {name:'paper',source:'memory',text:'PRIVATE_ALIAS'},
+    {name:'future-block',source:'engine',text:'PRIVATE_UNKNOWN'},
+    {name:'article-evidence',source:'web',text:'PUBLIC_ARTICLE'},
+  ]}, `bounded:${r.task!.id}`);
+  expect(suppliedContext(r.task!.id)).toContain('PUBLIC_ARTICLE');
+  expect(suppliedContext(r.task!.id)).not.toContain('PRIVATE_');
 });
 
 test("saving a forwarded post is idempotent and keeps the person's post as the note", async () => {

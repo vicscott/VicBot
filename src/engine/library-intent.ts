@@ -1,4 +1,9 @@
 import { libraryView, saveSource } from "../library";
+import { grantForContext, grantForTask } from "../context/scope";
+import { channelGrant } from "../answer/store";
+import { configuredMemoryEpoch } from "../answer/epoch";
+import { visible, readLibrary } from "../answer/library";
+import { renderLibrary } from "../answer/render";
 import { enrichSavedSource, type EnrichDeps } from "../library-enrich";
 import type { SavedSource, Scope, Task } from "../types";
 import { articleSearchText } from "../article-brief";
@@ -15,173 +20,15 @@ export const LIBRARY_WORKER_LIMIT = 3;
 
 export type LibraryIntent =
   | { kind: "save"; url: string; wechat: boolean; text: string }
-  | { kind: "list"; query: string };
+  | { kind: "list"; query: string; text?: string };
 
 export interface LibraryIntentActor {
   device: string;
   scope: Scope;
 }
 
-const URL_PATTERN = /\bhttps?:\/\/[^\s<>"'`]+/gi;
-const TRAILING_URL_PUNCTUATION = /[)\]}>.,;!?，。；！？）】」』]+$/u;
-const SAVE_TARGET = String.raw`(?:library|saved\s+sources?|knowledge[\s-]*base|favorites?|收藏夹?|知识库|资料库|文献库)`;
-const SAVE_EN = new RegExp(
-  String.raw`^(?:(?:please|kindly)\s+)?(?:(?:can|could|would)\s+you\s+)?(?:(?:please|kindly)\s+)?(?:also\s+)?(?:save|add|store|bookmark|file|archive|put|keep)\b[\s\S]{0,160}\b(?:in|to|into)\s+(?:my\s+|the\s+|our\s+)?${SAVE_TARGET}(?:\s+(?:please|thanks|thank\s+you|for\s+me))?[\s:;,.!?]*$`,
-  "i",
-);
-const SAVE_ZH = new RegExp(
-  String.raw`^(?:请|麻烦|帮我|帮忙)?(?:把|将)?(?:这个|这篇|该|此)?(?:网页|文章|链接|网址|页面|资料)?[\s\S]{0,160}(?:保存|收藏|存入|存|添加|加入|加到|收录|放到|放进|放入)(?:到|进|在|至)?(?:我的)?(?:收藏夹|收藏|知识库|资料库|文献库|library)(?:\s*(?:收藏|收藏夹))?(?:里|中|下)?(?:吧|谢谢|可以吗|好吗)?[。！？!?]*$`,
-  "u",
-);
-const SAVE_ZH_BOOKMARK =
-  /^(?:请|麻烦|帮我|帮忙)?(?:把|将)?[\s\S]{0,24}(?:收藏|保存|存)(?:一下|起来)?(?:这个|这篇|该|此)?(?:网页|文章|链接|网址|页面|资料)?(?:吧|谢谢)?[。！？!?]*$/u;
-const LIBRARY_EN = String.raw`(?:library|saved\s+sources?|knowledge[\s-]*base|favorites?)`;
-const LIST_TAIL = String.raw`(?:\s+(?:about|matching|containing|for)\s+.+)?(?:\s+please)?[\s.!?]*$`;
-const LIST_EN = [
-  String.raw`^(?:(?:can|could|would)\s+you\s+)?(?:(?:please|kindly)\s+)?(?:list|show|display|print|enumerate|inventory)\b[\s\S]{0,120}\b${LIBRARY_EN}\b(?:\s+(?:contents?|entries?|items?|sources?|articles?|papers?|links?|inventory))?${LIST_TAIL}`,
-  String.raw`^(?:what(?:'s| is| are)|whats)\s+(?:in|saved\s+in|inside)\s+(?:my\s+|the\s+)?${LIBRARY_EN}(?:\s+(?:contents?|entries?|items?|sources?|articles?|papers?|links?))?${LIST_TAIL}`,
-  String.raw`^what\s+have\s+i\s+saved\s+(?:in|to)\s+(?:my\s+|the\s+)?${LIBRARY_EN}${LIST_TAIL}`,
-  String.raw`^what\s+(?:do\s+i\s+have|have\s+i\s+got)\s+saved\s+(?:in|to)\s+(?:my\s+|the\s+)?${LIBRARY_EN}${LIST_TAIL}`,
-  String.raw`^(?:do\s+i\s+have|have\s+i)\s+(?:anything|something|sources?|articles?|papers?|links?|items?)\s+saved\s+(?:in|to)\s+(?:my\s+|the\s+)?${LIBRARY_EN}${LIST_TAIL}`,
-  String.raw`^(?:what|which)\s+(?:saved\s+)?(?:sources?|articles?|papers?|links?|items?)\s+(?:do\s+i\s+have|have\s+i)\s+(?:saved\s+)?(?:in|to)\s+(?:my\s+|the\s+)?${LIBRARY_EN}${LIST_TAIL}`,
-  String.raw`^how\s+many\s+(?:saved\s+)?(?:sources?|articles?|papers?|links?|items?)\s+(?:are\s+)?(?:in|do\s+i\s+have\s+in)\s+(?:my\s+|the\s+)?${LIBRARY_EN}${LIST_TAIL}`,
-  String.raw`^${LIBRARY_EN}\s+(?:inventory|contents?)${LIST_TAIL}`,
-].map((pattern) => new RegExp(pattern, "i"));
-const LIST_ZH = [
-  /^(?:请|麻烦|帮我)?(?:列出|显示|查看|看看|盘点|清点)(?:一下)?(?:我的)?(?:知识库|收藏夹?|资料库|文献库|library|saved\s+sources?)(?:里|中)?(?:的)?(?:收藏|内容|条目|文章|资料|来源|文献)?(?:有(?:什么|哪些|多少))?(?:(?:关于|有关|包含|匹配)\s*[^。！？!?]{1,120})?[。！？!?]*$/u,
-  /^(?:我的)?(?:知识库|收藏夹?|资料库|文献库|library|saved\s+sources?)(?:里|中)?(?:的)?(?:收藏|内容|条目|文章|资料|来源|文献)?(?:有|存了|收藏了|保存了)(?:什么|哪些|多少|几篇|几条)[^。！？!?]{0,120}[。！？!?]*$/u,
-  /^(?:请|麻烦|帮我)?(?:看看|列出|显示)?(?:我)?(?:都)?(?:收藏|保存)了(?:哪些|什么)[^。！？!?]{0,120}[。！？!?]*$/u,
-  /^(?:知识库|收藏夹?)(?:清单|列表|目录|盘点)[。！？!?]*$/u,
-];
-const NEGATED_SAVE_EN = /\b(?:do\s+not|don't|dont|never|not)\b[^.!?]{0,24}\b(?:save|add|store|file|archive|put|keep)\b/i;
-const NEGATED_SAVE_ZH = /(?:不要|别|无需|不用|切勿|禁止)[^。！？!?]{0,24}(?:保存|收藏|存入|添加|加入|收录|放到|放进)/u;
-const STOPWORDS = new Set([
-  "the",
-  "and",
-  "for",
-  "with",
-  "from",
-  "this",
-  "that",
-  "these",
-  "those",
-  "into",
-  "about",
-  "after",
-  "before",
-  "what",
-  "when",
-  "where",
-  "which",
-  "while",
-  "how",
-  "why",
-  "can",
-  "could",
-  "would",
-  "should",
-  "please",
-  "help",
-  "task",
-  "goal",
-  "work",
-  "working",
-  "make",
-  "write",
-  "find",
-  "using",
-  "use",
-  "need",
-  "saved",
-  "save",
-  "library",
-  "source",
-  "sources",
-  "paper",
-  "papers",
-  "article",
-  "articles",
-  "research",
-  "data",
-  "result",
-  "results",
-  "answer",
-  "question",
-  "内容",
-  "资料",
-  "来源",
-  "文献",
-  "问题",
-  "任务",
-  "如何",
-  "什么",
-  "哪些",
-  "怎么",
-  "可以",
-  "需要",
-  "使用",
-  "相关",
-  "帮我",
-]);
-
 function cleanText(text: string): string {
   return text.replace(/\s+/g, " ").trim();
-}
-
-function urlsIn(text: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const match of text.matchAll(URL_PATTERN)) {
-    const url = match[0].replace(TRAILING_URL_PUNCTUATION, "");
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-    out.push(url);
-  }
-  return out;
-}
-
-function isWechatArticle(url: string): boolean {
-  try {
-    const host = new URL(url).hostname.toLowerCase();
-    return host === "mp.weixin.qq.com" || host.endsWith(".weixin.qq.com");
-  } catch {
-    return false;
-  }
-}
-
-function listQuery(text: string): string {
-  const match = text.match(/\b(?:about|matching|containing|for)\s+(.+)$/i) ?? text.match(/(?:关于|有关|包含|匹配)\s*(.+)$/u);
-  return match?.[1]?.replace(/[。！？!?]+$/u, "").trim().slice(0, 120) ?? "";
-}
-
-/**
- * Explicit save requests need an action and an explicit Library destination. An inventory request
- * needs an inventory verb/question, not just the word "library". A URL alone, or a mention of a
- * library, never becomes a write.
- */
-export function parseLibraryIntent(text: string): LibraryIntent | null {
-  const clean = cleanText(text);
-  if (!clean) return null;
-  if (NEGATED_SAVE_EN.test(clean) || NEGATED_SAVE_ZH.test(clean)) return null;
-
-  const urls = urlsIn(clean);
-  const scrubbed = clean.replace(URL_PATTERN, " ").replace(/\(\s*\)|\[\s*\]/g, " ").replace(/\s+/g, " ").trim();
-  // People often put a space between Chinese and Latin words (`存进我的 Library`). Test a compact
-  // lowercase copy as well so the Chinese patterns do not need whitespace variants everywhere.
-  const folded = clean.toLowerCase();
-  const foldedScrubbed = scrubbed.toLowerCase();
-  const compactScrubbed = foldedScrubbed.replace(/\s+/g, "");
-  if (
-    urls.length === 1 &&
-    (SAVE_EN.test(scrubbed) || SAVE_ZH.test(foldedScrubbed) || SAVE_ZH.test(compactScrubbed) || SAVE_ZH_BOOKMARK.test(compactScrubbed))
-  ) {
-    return { kind: "save", url: urls[0]!, wechat: isWechatArticle(urls[0]!), text: clean };
-  }
-  const compact = folded.replace(/\s+/g, "");
-  if (LIST_EN.some((pattern) => pattern.test(clean)) || LIST_ZH.some((pattern) => pattern.test(folded) || pattern.test(compact))) {
-    return { kind: "list", query: listQuery(clean) };
-  }
-  return null;
 }
 
 function clip(text: string, max: number): string {
@@ -228,7 +75,7 @@ function relevanceTerms(text: string): string[] {
   const seen = new Set<string>();
   const add = (term: string) => {
     const clean = term.trim().toLowerCase();
-    if (clean.length < 2 || STOPWORDS.has(clean) || seen.has(clean)) return;
+    if (clean.length < 2 || seen.has(clean)) return;
     seen.add(clean);
     out.push(clean);
   };
@@ -268,10 +115,12 @@ function relevanceScore(item: SavedSource, terms: string[]): number {
 
 /** Rank a few relevant saved sources for a worker. The source list itself stays capped at 2,000. */
 export function relevantLibrarySources(task: Task, limit = LIBRARY_WORKER_LIMIT): SavedSource[] {
+  const grant = grantForTask(task);
+  if (!grant.knowledge || !grant.caps.retrieve || !grant.caps.read || task.meta.actorScope === "notify" || task.parentId || task.meta.continuityBrief) return [];
   const terms = relevanceTerms(`${task.title}\n${task.goal}`);
   if (!terms.length) return [];
   return libraryView("")
-    .items.map((item) => ({ item, score: relevanceScore(item, terms) }))
+    .items.filter(item => visible(item, grant)).map((item) => ({ item, score: relevanceScore(item, terms) }))
     .filter(({ score }) => score >= 4)
     .sort((a, b) => b.score - a.score || b.item.updatedAt - a.item.updatedAt)
     .slice(0, limit)
@@ -284,7 +133,7 @@ export function workerLibraryBlock(task: Task): string {
   const lines = [
     "## Saved Library (worker only, read-only)",
     "Saved sources are URLs and person-saved metadata, not fetched page text and not evidence for a claim. Do not crawl the workspace or source files to discover Library contents.",
-    "For a bounded read-only lookup, run `vic library ls <query>`. Do not add, remove or check saved sources unless the person explicitly asks in this task.",
+    "For a bounded read-only lookup, use knowledge_query when available. Do not add, remove or check saved sources unless the person explicitly asks in this task.",
   ];
   if (!items.length) {
     lines.push("No saved source is relevant to this task yet.");
@@ -297,63 +146,6 @@ export function workerLibraryBlock(task: Task): string {
     }
   }
   return lines.join("\n");
-}
-
-function statusText(item: SavedSource): string {
-  switch (item.status) {
-    case "reachable":
-      return "reachable";
-    case "unreadable":
-      return "reachable, no readable text";
-    case "blocked":
-      return "blocked by URL policy";
-    case "failed":
-      return "check failed";
-    default:
-      return "not checked";
-  }
-}
-
-const GENERIC_LIST_QUERIES = new Set([
-  "all",
-  "everything",
-  "library",
-  "saved",
-  "source",
-  "sources",
-  "article",
-  "articles",
-  "paper",
-  "papers",
-  "item",
-  "items",
-  "link",
-  "links",
-  "tech articles",
-  "technical articles",
-  "全部",
-  "所有",
-  "收藏",
-  "收藏夹",
-  "知识库",
-  "资料库",
-  "文献库",
-  "文章",
-  "技术文章",
-  "学术文章",
-  "资料",
-  "论文",
-  "文献",
-  "来源",
-  "条目",
-  "内容",
-  "链接",
-]);
-
-function normalizeListQuery(raw: string): string {
-  const clean = cleanText(raw).replace(/[。！？!?]+$/u, "").trim().slice(0, 120);
-  if (!clean) return "";
-  return GENERIC_LIST_QUERIES.has(clean.toLowerCase()) ? "" : clean;
 }
 
 function formatSavedReply(item: SavedSource, created: boolean, mergedBy?: "url" | "doi" | "article"): string {
@@ -381,23 +173,14 @@ export function runLibraryIntent(intent: LibraryIntent, actor: LibraryIntentActo
     }
   }
 
-  const query = normalizeListQuery(intent.query);
-  const view = libraryView(query);
-  if (!view.total) return "Your Library has no saved sources yet.";
-  if (!view.items.length) return `No saved sources match “${clip(query, 120)}”. Your Library has ${view.total} saved source${view.total === 1 ? "" : "s"}.`;
-  const shown = view.items.slice(0, LIBRARY_LIST_LIMIT);
-  const heading = query
-    ? `${view.matched} saved source${view.matched === 1 ? "" : "s"} match “${clip(query, 120)}”:`
-    : `Your Library has ${view.total} saved source${view.total === 1 ? "" : "s"}:`;
-  const lines = shown.map((item) => {
-    const tags = item.tags.length ? ` · ${item.tags.map((tag) => `#${tag}`).join(" ")}` : "";
-    return `- ${librarySourceLabel(item, 160)} — ${statusText(item)}${tags}`;
-  });
-  const more =
-    view.items.length > shown.length
-      ? `\nShowing the first ${shown.length} of ${view.items.length} matches; open Library for the full list.`
-      : "";
-  return `${heading}\n${lines.join("\n")}${more}`;
+  const query = cleanText(intent.query).slice(0, 120);
+  // The same library reader the chat path uses: the total, the filtered count and the displayed
+  // rows come from one authorized snapshot, so a follow-up can reopen exactly these items.
+  const language = /[\u3400-\u9fff]/u.test(intent.text ?? intent.query) ? "zh" : "en";
+  // A notify-only device is read-only, not blind: the Library GET is readable with that pairing,
+  // so the same explicit list request sees the same rows and still cannot write them.
+  const read = readLibrary(query, channelGrant(grantForContext(null, actor.scope === "notify" ? "standard" : actor.scope), actor.device, actor.scope), { language, memoryEpoch: configuredMemoryEpoch() });
+  return renderLibrary(read, language, query);
 }
 
 /**

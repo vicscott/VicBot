@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { BOUNDS, SNAPSHOT, WORK_DIR } from "../config";
 import { pinPacks } from "../market";
 import { db, newId } from "../store";
-import type { Contract, Effort, Mode, Role, Route, Shape, Task, Trust } from "../types";
+import type { Budget, Contract, Effort, Mode, Role, Route, Shape, Task, Trust } from "../types";
 import { propose } from "./contract";
 import { defaultTrust } from "./policy";
 import { CUSTOM_CWD_META, scanWorkspaceFiles, WORKSPACE_FILES_META } from "./workspace-index";
@@ -62,6 +62,12 @@ export function titleOf(goal: string): string {
 /** Root budgets cover the work, one verdict follow-up, one review and one rework. */
 const ROOT_FACTOR = 3;
 
+/** The durable budget a root task gets for an effort. Shared with a semantic plan that reuses an intake task. */
+export function budgetForEffort(effort: Effort): Budget {
+  const base = BOUNDS[effort];
+  return { toolCalls: base.toolCalls * ROOT_FACTOR, minutes: base.minutes * ROOT_FACTOR, cost: base.cost * ROOT_FACTOR };
+}
+
 export function createTask(input: NewTask): Task {
   const id = newId("t");
   const parent = input.parent;
@@ -69,6 +75,12 @@ export function createTask(input: NewTask): Task {
   const trust = input.trust ?? (route ? defaultTrust(route) : "read");
   const base = BOUNDS[input.effort];
   const meta = { ...(input.meta ?? {}) };
+  if (parent?.meta.workspaceOnly === '1') meta.workspaceOnly = '1';
+  if (parent?.meta.conversationOnly === '1') meta.conversationOnly = '1';
+  if(parent?.meta.readChoices!==undefined){
+    meta.readChoices=parent.meta.readChoices;
+    meta.packs=parent.meta.packs??'[]';
+  }
   if (!meta.packs) {
     // A child inherits the parent's selection even when that selection is empty. Without the
     // explicit "[]", a pack installed after the parent started could enter through a child goal.
@@ -124,7 +136,7 @@ export function createTask(input: NewTask): Task {
     reworks: 0,
     loopTrips: 0,
     meta,
-    budget: { toolCalls: base.toolCalls * ROOT_FACTOR, minutes: base.minutes * ROOT_FACTOR, cost: base.cost * ROOT_FACTOR },
+    budget: budgetForEffort(input.effort),
     used: { toolCalls: 0, minutes: 0, cost: 0 },
     result: null,
     tokens: 0,

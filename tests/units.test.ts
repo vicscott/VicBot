@@ -6,10 +6,12 @@ import { join } from "node:path";
 import { authenticate, createPairCode, redeemPairCode, revokeDevice } from "../src/auth";
 import { HARNESS_DIR, TEMPLATE_DIR, VERSION } from "../src/config";
 import { describeTool, stepOf, thought } from "../src/progress";
-import { analyzeFrame, decideFrame, framingTerms, isAck, overlap, terms, type Candidate } from "../src/engine/frame";
+import { analyzeFrame, decideFrame, framingTerms, overlap, terms, type Candidate } from "../src/engine/frame";
 import { keywordTerms, parseRoutingKeywords } from "../src/engine/lexicon";
 import { rememberRoutingKeywords } from "../src/engine/routing-index";
-import { isIdea } from "../src/engine/intent";
+import { continuesConversation, isAcknowledgement, isIdea, startsNewTopic } from "../src/engine/intent";
+import { validateSemanticOutput } from "../src/semantics/validate";
+import type { SemanticIntent, SemanticRelation, SemanticRequest, SemanticUnderstanding } from "../src/semantics/types";
 import { digest } from "../src/digest";
 import { buildBundle } from "../src/context/bundle";
 import { envelope } from "../src/context/envelope";
@@ -33,9 +35,49 @@ import { decide, pick, propose, score, seedTemplates } from "../src/templates";
 import { ensureMemory, remember, rebuildManifest } from "../src/wake/memory";
 import type { PlanItem } from "../src/types";
 
-const manifests = readdirSync(HARNESS_DIR)
-  .filter((f) => f.endsWith(".json"))
-  .map((f) => parseManifest(JSON.parse(readFileSync(join(HARNESS_DIR, f), "utf8"))));
+// First-party manifests plus the optional Codex and DeepSeek plugins. The plugins live under
+// plugins/agents and are not installed by default; the engine tests need their manifests to check
+// ids, serves and preferences that outlive the move to stdio.
+const manifests = [
+  ...readdirSync(HARNESS_DIR)
+    .filter((f) => f.endsWith(".json"))
+    .map((f) => parseManifest(JSON.parse(readFileSync(join(HARNESS_DIR, f), "utf8")))),
+  ...["codex", "deepseek"].map((id) =>
+    parseManifest(JSON.parse(readFileSync(join(import.meta.dir, "..", "plugins", "agents", id, "harness.json"), "utf8"))),
+  ),
+];
+
+const UNDERSTAND_REQUEST: SemanticRequest = {
+  requestId: "frame-intent-fixture",
+  operation: "understand",
+  text: "fixture",
+  authorization: { taskId: "t0000000000", requestId: null, kinds: ["answer"], scope: "full" },
+};
+
+/**
+ * A validated semantic decision for framing tests. The fixture passes through the same strict
+ * validator as the semantic service, so the test exercises structured intents rather than a
+ * test-only classifier.
+ */
+function understanding(intents: SemanticIntent[], relation: SemanticRelation = "new"): SemanticUnderstanding {
+  const result = validateSemanticOutput(UNDERSTAND_REQUEST, {
+    language: "en",
+    intents: intents.map((kind, index) => ({ kind, confidence: Math.max(0.1, 0.9 - index * 0.1) })),
+    entities: [],
+    references: [],
+    relation,
+    informationNeed: "what the message shares or asks",
+    freshness: "none",
+    conditions: [],
+    needsClarification: false,
+    clarification: null,
+    capabilityIds: [],
+    execution: { route: "explore", effort: "quick", shape: "single", web: false, research: false, chat: false, knowledgeOnly: false },
+  });
+  if (!result.ok) throw new Error(`invalid semantic fixture: ${result.detail}`);
+  return result.value as SemanticUnderstanding;
+}
+
 test("serve rules and long command tokens are rejected at parse time", () => {
   const base = { id: "x", protocol: "1.0", entry: { kind: "stdio", cmd: ["x"] }, routes: ["explore"] };
   expect(() => parseManifest({ ...base, serves: [null] })).toThrow("serves[0] must be an object");
@@ -60,22 +102,21 @@ beforeEach(() => {
   seedTemplates();
 });
 
-test("the route mapping lives in the manifests: codex executes, pi is the durable base, deepseek explores", () => {
-  setHarnesses(installed(["pi", "codex"]));
-  const pickId = (r: "explore" | "build" | "operate", e: "quick" | "standard" | "deep", role: "worker" | "chair" | "verify" = "worker", exclude: string[] = []) => selectHarness({ route: r, effort: e, role, exclude })?.manifest.id;
-  expect(pickId("build", "quick")).toBe("codex");
-  expect(pickId("explore", "quick")).toBe("codex");
-  expect(pickId("explore", "standard")).toBe("codex");
-  expect(pickId("operate", "standard")).toBe("codex");
-  expect(pickId("build", "standard")).toBe("codex");
-  // Nothing claims deep work at a lower rank, so the durable base takes it.
-  expect(pickId("build", "deep")).toBe("pi");
-  expect(pickId("explore", "deep")).toBe("pi");
-  expect(pickId("explore", "standard", "chair")).toBe("codex");
-  expect(pickId("build", "standard", "verify")).toBe("codex");
-  expect(pickId("explore", "standard", "verify", ["codex"])).toBe("pi");
+test("pi covers every route and role by default; installed plugins wait for a preference or designation", () => {
+  const pickId = (r: "explore" | "build" | "operate", e: "quick" | "standard" | "deep", role: "worker" | "chair" | "verify" = "worker", exclude: string[] = [], designated?: string) =>
+    selectHarness({ route: r, effort: e, role, exclude, designated })?.manifest.id;
   setHarnesses(installed(["pi"]));
-  expect(pickId("build", "deep")).toBe("pi");
+  // Removing every optional plugin leaves every route, effort and role served by Pi.
+  for (const route of ["explore", "build", "operate"] as const) {
+    for (const effort of ["quick", "standard", "deep"] as const) {
+      for (const role of ["worker", "chair", "verify"] as const) expect(pickId(route, effort, role)).toBe("pi");
+    }
+  }
+  // An installed Codex plugin does not displace the default; it is chosen explicitly.
+  setHarnesses(installed(["pi", "codex"]));
+  expect(pickId("build", "standard")).toBe("pi");
+  expect(pickId("build", "standard", "worker", [], "codex")).toBe("codex");
+  expect(pickId("build", "standard", "worker", ["pi"])).toBe("codex");
   setHarnesses([]);
   expect(pickId("build", "deep")).toBeUndefined();
 });
@@ -137,6 +178,12 @@ test("Outlook commands and untrusted-mail guidance reach workers, never reviewer
 
 test("verdicts are validated and capped; the tag is a fallback", () => {
   expect(normalize({ decision: "pass" })).toBeNull();
+  expect(normalize({ decision: "handoff", route: "operate", brief: { goal: "Open a public reference" } }))
+    .toMatchObject({ decision: "handoff", route: "operate", reason: "Open a public reference" });
+  expect(normalize({ decision: "handoff", route: "unknown", brief: { goal: "Open a reference" } })).toBeNull();
+  expect(normalize({ decision:'handoff', route:'build', brief:{goal:'work', artifacts:['p'.repeat(201)]} })).toBeNull();
+  expect(normalize({ decision:'handoff', route:'build', brief:{goal:'work', constraints:Array(10).fill('c'.repeat(200))} })).toBeNull();
+  expect(normalize({ decision: "handoff", route: "operate", brief: {} })).toBeNull();
   expect(normalize({ decision: "maybe", reason: "x" })).toBeNull();
   const v = normalize({ decision: "handoff", reason: "r".repeat(5000), route: "build", brief: { goal: "g", tried: Array(50).fill("t".repeat(200)) } })!;
   expect(v.reason.length).toBe(2000);
@@ -181,28 +228,37 @@ test("loop guard: the same call three times trips", () => {
   expect(g.observe(call)?.reason).toContain("3×");
 });
 
-test("router: explicit workload hints defer route semantics to triage unless @harness is designated", () => {
-  const natural = route("deep research the policy evidence");
-  expect(natural).toMatchObject({ route: "explore", effort: "deep", shape: "orchestrated", research: true, web: true, triage: true });
-  const designated = route("@codex deep research this");
-  expect(designated).toMatchObject({ designated: "codex", shape: "designated", effort: "deep", research: false, triage: false });
+test("loop guard: polling the team inbox is a wait, not a runaway call", () => {
+  const g = new LoopGuard();
+  const inbox = { kind: "tool" as const, id: "1", name: "team_inbox", input: "{}", phase: "start" as const };
+  for (let i = 0; i < 6; i++) expect(g.observe(inbox)).toBeNull();
+  expect(g.trips).toBe(0);
+  // A repeated side-effecting call still trips after the same number of tries.
+  const send = { kind: "tool" as const, id: "2", name: "team_send", input: "{}", phase: "start" as const };
+  expect(g.observe(send)).toBeNull();
+  expect(g.observe(send)).toBeNull();
+  expect(g.observe(send)?.reason).toContain("team_send");
 });
 
-test("research templates are chosen deterministically from the request and pinned on the task", () => {
-  const key = (goal: string, meta?: Record<string, string>) => researchTemplate({ goal, meta }).key;
-  expect(key("deep research the policy effect")).toBe("general");
-  expect(key("deep research React vs Vue for a small team")).toBe("comparison");
-  expect(key("deep research VS Code extension security")).toBe("general");
-  expect(key("deep research the unemployment rate by region")).toBe("quantitative");
-  expect(key("deep research interest rates and housing")).toBe("quantitative");
-  expect(key("deep research how the committee rates the proposals")).toBe("general");
-  expect(key("deep research 比较 React 和 Vue")).toBe("comparison");
-  expect(key("deep research 各地区的统计数据")).toBe("quantitative");
-  // Comparison wins when a question also mentions data.
-  expect(key("compare the datasets for the two regions")).toBe("comparison");
-  // A stored plan wins over new wording; an unknown value falls back to the heuristic.
-  expect(key("deep research the policy", { researchPlan: "quantitative" })).toBe("quantitative");
-  expect(key("deep research the policy", { researchPlan: "made-up" })).toBe("general");
+test("router: natural language leaves workload to structured decisions; @harness stays explicit", () => {
+  const natural = route("deep research the policy evidence");
+  expect(natural).toMatchObject({ route: "explore", effort: "quick", shape: "single", research: false, web: false, triage: true });
+  const designated = route("@codex deep research this");
+  expect(designated).toMatchObject({ designated: "codex", shape: "designated", effort: "quick", research: false, triage: false });
+});
+
+test("research templates come from stored or structured plans, never from request text", () => {
+  const key = (input: Parameters<typeof researchTemplate>[0]) => researchTemplate(input).key;
+  // No structured decision degrades to the bounded general plan.
+  expect(key({})).toBe("general");
+  expect(key({ meta: { researchPlan: "comparison" } })).toBe("comparison");
+  expect(key({ meta: { researchPlan: "quantitative" } })).toBe("quantitative");
+  expect(key({ routing: { plan: "comparison", subquestions: [] } })).toBe("comparison");
+  expect(key({ routing: { plan: "quantitative", subquestions: [] } })).toBe("quantitative");
+  // A stored plan wins over a later structured decision; a renewal keeps its original shape.
+  expect(key({ meta: { researchPlan: "quantitative" }, routing: { plan: "comparison", subquestions: [] } })).toBe("quantitative");
+  // Unknown stored or structured values degrade to general instead of guessing from the goal.
+  expect(key({ meta: { researchPlan: "made-up" } })).toBe("general");
 });
 
 test("each research template is bounded, independent and leaves synthesis to the parent", () => {
@@ -214,7 +270,7 @@ test("each research template is bounded, independent and leaves synthesis to the
   for (const [planKey, keys] of shapes) {
     const meta = { research: "1", researchPlan: planKey };
     const plan = researchPlan({ goal: "deep research the question", meta });
-    expect(researchTemplate({ goal: "deep research the question", meta }).key).toBe(planKey);
+    expect(researchTemplate({ meta }).key).toBe(planKey);
     expect(plan.map((p) => p.key)).toEqual(keys);
     expect(plan.length).toBeLessThanOrEqual(6);
     expect(plan.every((p) => p.dependsOn.length === 0 && p.route === "explore")).toBe(true);
@@ -225,31 +281,27 @@ test("each research template is bounded, independent and leaves synthesis to the
   }
 });
 
-test("sub-question fan-out extracts only explicit, bounded lists and ignores code, quotes and sources", () => {
-  const two = "deep research the policy:\n1. What changed in 2026?\n2. Who is affected?";
-  expect(researchSubquestions(two)).toEqual(["What changed in 2026?", "Who is affected?"]);
-  const three = "deep research the policy\n1) how the rule is applied\n2) which firms are covered\n3) what the appeals path is";
-  expect(researchSubquestions(three)).toHaveLength(3);
-  expect(researchSubquestions("deep research the policy\n1. only one question here")).toBeNull();
-  expect(researchSubquestions("deep research the policy\n1. first question here\n2. second question here\n3. third question here\n4. fourth question here")).toBeNull();
-  // A source-style line is skipped, not counted as an item or as a fourth sub-question.
-  expect(researchSubquestions("deep research the policy\n1. first question here\n2. second question here\n3. third question here\n4. https://example.org/source")).toHaveLength(3);
-  // An over-long item falls back instead of being silently dropped.
-  expect(researchSubquestions(`deep research the policy\n1. first question here\n2. second question here\n3. ${"long ".repeat(70)}`)).toBeNull();
-  expect(researchSubquestions(`deep research the policy\n1. first question here\n2. second question here\n3. third question here\n4. ${"long ".repeat(70)}`)).toBeNull();
-  expect(researchSubquestions("deep research the policy\n1. Introduction\n2. Methods\n3. Results")).toBeNull();
-  expect(researchSubquestions("deep research the policy\n> 1. quoted question here?\n> 2. another quoted question?")).toBeNull();
-  expect(researchSubquestions("deep research the policy\n```\n1. code line here\n2. another code line\n```")).toBeNull();
-  expect(researchSubquestions("deep research the policy\n| 1. table question |\n| 2. another table question |")).toBeNull();
-  expect(researchSubquestions("deep research the policy\n1. https://example.org/a\n2. https://example.org/b")).toBeNull();
-  expect(researchSubquestions("deep research the policy\n- What changed?\n- Who is affected?")).toEqual(["What changed?", "Who is affected?"]);
-  expect(researchSubquestions("deep research the policy\n- scope\n- evidence")).toBeNull();
-  expect(researchSubquestions("deep research the policy\n1、政策有什么变化？\n2、谁受到影响？")).toEqual(["政策有什么变化？", "谁受到影响？"]);
-  // A quotation list added after the request is not scanned by creation, but the validator also refuses junk.
+test("structured fan-out keeps only two or three explicit, bounded sub-questions", () => {
+  const routing = (subquestions: string[], plan: "general" | "comparison" | "quantitative" = "general") => ({ plan, subquestions });
+  expect(researchSubquestions(routing(["What changed in 2026?", "Who is affected?"]))).toEqual(["What changed in 2026?", "Who is affected?"]);
+  expect(researchSubquestions(routing(["how the rule is applied", "which firms are covered", "what the appeals path is"]))).toHaveLength(3);
+  expect(researchSubquestions(routing(["policy changes in 2026", "who is affected"]))).toHaveLength(2);
+  expect(researchSubquestions(routing(["政策有什么变化？", "谁受到影响？"]))).toEqual(["政策有什么变化？", "谁受到影响？"]);
+  expect(researchSubquestions(routing(["2026年に何が変わりましたか？", "誰が影響を受けますか？"]))).toHaveLength(2);
+  // A single item, four or more, a URL, a bare word or a non-general plan never fans out.
+  expect(researchSubquestions(routing(["only one question here"]))).toBeNull();
+  expect(researchSubquestions(routing(["first question here", "second question here", "third question here", "fourth question here"]))).toBeNull();
+  expect(researchSubquestions(routing(["https://example.org/a", "another question here"]))).toBeNull();
+  expect(researchSubquestions(routing(["one", "two"]))).toBeNull();
+  expect(researchSubquestions(routing(["What changed in 2026?", "Who is affected?"], "comparison"))).toBeNull();
+  expect(researchSubquestions(null)).toBeNull();
+  // The stored fan-out is authoritative; malformed storage never falls back to a second decision.
   expect(pinnedSubquestions({ researchFanout: "not json" })).toBeNull();
   expect(pinnedSubquestions({ researchFanout: "[]" })).toBeNull();
   expect(pinnedSubquestions({ researchFanout: JSON.stringify(["one", "two"]) })).toBeNull();
   expect(pinnedSubquestions({ researchFanout: JSON.stringify(["What changed in 2026?", "Who is affected?"]) })).toHaveLength(2);
+  expect(pinnedSubquestions(undefined, routing(["What changed in 2026?", "Who is affected?"]))).toHaveLength(2);
+  expect(pinnedSubquestions({ researchFanout: JSON.stringify(["one", "two"]) }, routing(["What changed in 2026?", "Who is affected?"]))).toBeNull();
 });
 
 test("a pinned fan-out splits the general evidence part without changing synthesis or verification", () => {
@@ -330,7 +382,8 @@ test("a failed plan part still renews the plan", () => {
 });
 
 test("a blocked handoff child does not strand its parent", () => {
-  const parent = createTask({ goal: "parent", route: "explore", effort: "standard" });
+  // This test is about a blocked child, not about the parent acceptance policy.
+  const parent = createTask({ goal: "parent", route: "explore", effort: "standard", contract: { acceptance: [], constraints: [], artifacts: [] } });
   const child = createTask({ goal: "child", route: "build", effort: "standard", parent });
   db().transition(parent.id, "any", "waiting_child", {}, "handed off");
   settle(child.id, "blocked", "needs input");
@@ -346,24 +399,27 @@ test("a blocked handoff child does not strand its parent", () => {
 
 test("router: @harness designation parses syntax; natural language goes through triage", () => {
   expect(route("@codex look into this")).toMatchObject({ designated: "codex", shape: "designated", triage: false, text: "look into this" });
-  expect(route("implement the parser in src/parse.ts")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "standard" });
+  expect(route("implement the parser in src/parse.ts")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "quick" });
   expect(route("孕期环境对神经发育的影响")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "quick" });
-  expect(route("请部署这个服务可以吗？")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "standard" });
+  expect(route("请部署这个服务可以吗？")).toMatchObject({ designated: null, triage: true, route: "explore", effort: "quick" });
   expect(route("???")).toMatchObject({ route: null, triage: false });
 });
 
-test("web tasks go to a harness with web search; the reviewer still differs", () => {
+test("web tasks prefer a declared web harness and otherwise fall back to Pi", () => {
   setHarnesses(installed(["pi", "codex"]));
-  // omp used to be the web-capable default; without it, a web request falls back to the ranked worker.
-  expect(selectHarness({ route: "explore", effort: "quick", role: "worker", web: true })?.manifest.id).toBe("codex");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "worker", web: true })?.manifest.id).toBe("codex");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "verify", web: true, exclude: ["codex"] })?.manifest.id).toBe("pi");
+  // Neither shipped manifest declares web search, so the preference falls back to the default Pi
+  // runtime rather than refusing the run. A designation still names Codex when the person asks.
+  expect(selectHarness({ route: "explore", effort: "quick", role: "worker", web: true })?.manifest.id).toBe("pi");
+  expect(selectHarness({ route: "explore", effort: "standard", role: "worker", web: true })?.manifest.id).toBe("pi");
+  expect(selectHarness({ route: "explore", effort: "standard", role: "verify", web: true, designated: "codex" })?.manifest.id).toBe("codex");
   const spec = { runId: "r", cwd: "/tmp", system: "S", prompt: "P", policy: policyFor("standard", "read", { toolCalls: 80, minutes: 15, cost: 1 }, true), resume: null, sessionDir: "/tmp/s" };
   expect(ompArgv(["omp"], spec, null)).toContain("--tools=read,grep,glob,web_search");
   expect(codexArgv(["codex"], spec)).toContain('web_search="live"');
 });
 
 test("progress steps read as plain words and hide bookkeeping", () => {
+  expect(describeTool("memory_search", '{"query":"personal fact"}')).toBe("Checking saved memories");
+  expect(describeTool("knowledge_query", "{}", "zh")).toBe("查找知识库资料");
   expect(describeTool("web_search", '{"query":"ABCD data access China"}')).toBe("Searching the web: “ABCD data access China”");
   expect(describeTool("read", '{"path":"https://grants.nih.gov/grants/guide/notice-files/NOT-OD-25-083.html"}')).toStartWith("Opening grants.nih.gov/");
   expect(describeTool("bash", `/bin/zsh -lc 'bun test'`)).toBe("Running `bun test`");
@@ -433,7 +489,7 @@ test("a memory_effects table from before the root column is migrated without los
   }
 });
 
-test("framing heuristics: CJK bigrams, follow-up words, and close calls", () => {
+test("framing heuristics: CJK bigrams, structured follow-ups, and close calls", () => {
   const cohort = createTask({ goal: "我现在做一些流行病学类的研究，需要申请各种数据库：出生或者青少年队列，至少有多组学数据（脑影像，行为量表，测序等）", route: "explore", effort: "standard" });
   const bun = createTask({ goal: "What is the latest stable version of Bun and what changed in it?", route: "explore", effort: "standard" });
   const now = Date.now();
@@ -443,32 +499,47 @@ test("framing heuristics: CJK bigrams, follow-up words, and close calls", () => 
   ];
   expect(overlap(framingTerms("哪些青少年队列有脑影像数据"), framingTerms(cohort.goal))).toBeGreaterThan(0.4);
   expect(decideFrame({ text: "哪些青少年队列有脑影像和测序数据", now }, pool)).toMatchObject({ decision: "continue", taskId: cohort.id, reason: "similar" });
-  expect(decideFrame({ text: "那它的发布说明在哪里？", now }, pool)).toMatchObject({ decision: "continue", taskId: bun.id, reason: "followup" });
-  expect(decideFrame({ text: "那这些队列里，哪个对香港的研究者最容易申请？", now }, pool)).toMatchObject({ decision: "continue", taskId: cohort.id, alt: bun.id });
+  expect(decideFrame({ text: "那它的发布说明在哪里？", understanding: understanding(["question"], "followup"), now }, pool)).toMatchObject({ decision: "continue", taskId: bun.id, reason: "followup" });
+  expect(decideFrame({ text: "那这些队列里，哪个对香港的研究者最容易申请？", understanding: understanding(["question"], "followup"), now }, pool)).toMatchObject({ decision: "continue", taskId: cohort.id, alt: bun.id });
   expect(decideFrame({ text: "Write a limerick about cats", now }, pool)).toMatchObject({ decision: "new", alt: null });
-  expect(decideFrame({ text: "新问题：哪些青少年队列有脑影像", now }, pool)).toMatchObject({ decision: "new", reason: "asked-new" });
-  expect(decideFrame({ text: "ok thanks", now }, pool).reason).toBe("ack");
+  expect(decideFrame({ text: "新问题：哪些青少年队列有脑影像", understanding: understanding(["request"], "new"), now }, pool)).toMatchObject({ decision: "new", reason: "asked-new" });
+  expect(decideFrame({ text: "ok thanks", understanding: understanding(["confirmation"], "followup"), now }, pool).reason).toBe("ack");
   expect(decideFrame({ text: "how does Bun compare to Deno", now: now + 2 * 60 * 60_000 }, pool)).toMatchObject({ decision: "new" });
 });
 
-test("framing: Chinese acknowledgements are acknowledgements, not new work", () => {
+test("framing: a structured acknowledgement is not new work", () => {
+  const task = createTask({ goal: "brain imaging cohort metadata", route: "explore", effort: "standard" });
+  db().patchTask(task.id, { status: "done" });
+  const done = db().task(task.id)!;
+  const now = Date.now();
+  const pool: Candidate[] = [{ task: done, touched: now - 60_000, topic: framingTerms(done.goal) }];
   for (const text of ["感谢", "谢谢啦", "辛苦了", "好嘞", "行", "嗯嗯", "了解", "明白了", "收到！", "get it", "all good"]) {
-    expect(isAck(text)).toBe(true);
+    expect(decideFrame({ text, understanding: understanding(["confirmation"], "followup"), now }, pool)).toMatchObject({
+      decision: "ack",
+      taskId: task.id,
+      reason: "ack",
+    });
   }
+  // An acknowledgement that also asks for work is a continuation, not a silent ack.
   for (const text of ["好的，帮我看看日志", "感谢，但是再查一下", "明白了，接下来做什么？"]) {
-    expect(isAck(text)).toBe(false);
+    expect(decideFrame({ text, understanding: understanding(["confirmation", "request"], "followup"), now }, pool).reason).not.toBe("ack");
   }
+  // No decision fails closed: the wording alone is not classified.
+  expect(decideFrame({ text: "感谢", now }, pool)).toMatchObject({ decision: "new", reason: "new" });
 });
 
 test("framing: a Chinese rewrite request continues the recent conversation", () => {
   const task = createTask({ goal: "explain the paper conclusion", route: "explore", effort: "standard" });
   const now = Date.now();
   const pool: Candidate[] = [{ task, touched: now - 60_000, topic: framingTerms(task.goal) }];
-  expect(decideFrame({ text: "把刚才那个再精简成3句话发科室群里", now }, pool)).toMatchObject({
+  const text = "把刚才那个再精简成3句话发科室群里";
+  expect(decideFrame({ text, understanding: understanding(["request"], "followup"), now }, pool)).toMatchObject({
     decision: "continue",
     taskId: task.id,
     reason: "followup",
   });
+  // Without a decision the wording is not read as a follow-up phrase.
+  expect(decideFrame({ text, now }, pool)).toMatchObject({ decision: "new" });
 });
 
 test("framing: reminders, long follow-up-looking requests and two-word overlaps start new conversations", () => {
@@ -479,11 +550,23 @@ test("framing: reminders, long follow-up-looking requests and two-word overlaps 
     { task: remind, touched: now - 60_000, topic: framingTerms(remind.goal) },
     { task: paper, touched: now - 10 * 60_000, topic: framingTerms(paper.goal) },
   ];
-  expect(decideFrame({ text: "Remind me in 10 minutes to drink water.", now }, pool).decision).toBe("new");
-  expect(decideFrame({ text: "What if VicBot sent me a weekly digest of new cohort data releases?", now }, pool).decision).toBe("new");
+  expect(decideFrame({ text: "Remind me in 10 minutes to drink water.", understanding: understanding(["command"], "new"), now }, pool).decision).toBe("new");
+  expect(decideFrame({ text: "What if VicBot sent me a weekly digest of new cohort data releases?", understanding: understanding(["share"], "followup"), now }, pool).decision).toBe("new");
   expect(decideFrame({ text: "Suggest 5 short names for a GitHub repo about imaging transcriptomics", now }, pool).decision).toBe("new");
   expect(decideFrame({ text: "What are the main pitfalls when using the Allen Human Brain Atlas for imaging work?", now }, pool)).toMatchObject({ decision: "continue", taskId: paper.id });
-  expect(decideFrame({ text: "and why?", now }, pool)).toMatchObject({ decision: "continue", taskId: remind.id, reason: "followup" });
+  expect(decideFrame({ text: "and why?", understanding: understanding(["question"], "followup"), now }, pool)).toMatchObject({ decision: "continue", taskId: remind.id, reason: "followup" });
+});
+
+test("framing follows the validated idea decision and fails closed without one", () => {
+  const recent = createTask({ goal: "brain imaging cohort metadata", route: "explore", effort: "standard" });
+  const now = Date.now();
+  const pool: Candidate[] = [{ task: recent, touched: now - 60_000, topic: framingTerms(recent.goal) }];
+  const text = "What if VicBot sent me a weekly digest of new cohort data releases?";
+  expect(decideFrame({ text, understanding: understanding(["share"], "followup"), now }, pool).decision).toBe("new");
+  // A request is work, so it stays in the recent conversation.
+  expect(decideFrame({ text, understanding: understanding(["request"], "followup"), now }, pool)).toMatchObject({ decision: "continue", taskId: recent.id, reason: "followup" });
+  // No validated decision fails closed instead of guessing from the message text.
+  expect(decideFrame({ text, now }, pool)).toMatchObject({ decision: "new", reason: "new" });
 });
 
 test("framing exposes up to three related conversations for the composer, send target first", () => {
@@ -501,7 +584,7 @@ test("framing exposes up to three related conversations for the composer, send t
   expect(analysis.related.every((item) => item.reason === "similar")).toBe(true);
   expect(analysis.related[0]!.score).toBe(1);
 
-  const followup = analyzeFrame({ text: "and why?", now }, pool);
+  const followup = analyzeFrame({ text: "and why?", understanding: understanding(["question"], "followup"), now }, pool);
   expect(followup.decision).toMatchObject({ decision: "continue", taskId: tasks[0]!.id, reason: "followup" });
   expect(followup.related).toHaveLength(1);
   expect(followup.related[0]).toMatchObject({ reason: "followup", score: 0, task: { id: tasks[0]!.id } });
@@ -695,12 +778,12 @@ test("explicit new conversations do not offer related conversations", () => {
   const task = createTask({ goal: "brain imaging cohort metadata", route: "explore", effort: "standard" });
   const now = Date.now();
   const pool: Candidate[] = [{ task, touched: now, topic: framingTerms(task.goal) }];
-  expect(analyzeFrame({ text: "新问题：brain imaging cohort metadata", now }, pool).related).toEqual([]);
+  expect(analyzeFrame({ text: "新问题：brain imaging cohort metadata", understanding: understanding(["request"], "new"), now }, pool).related).toEqual([]);
   expect(analyzeFrame({ text: "brain imaging cohort metadata", fresh: true, now }, pool).related).toEqual([]);
   expect(analyzeFrame({ text: "brain imaging cohort metadata", context: task.id, now }, pool).related).toEqual([]);
   expect(analyzeFrame({ text: "brain imaging cohort metadata", configured: true, now }, pool).related).toEqual([]);
-  expect(analyzeFrame({ text: "ok thanks", now }, pool).related).toEqual([]);
-  expect(analyzeFrame({ text: "remind me in 10 minutes", now }, pool).related).toEqual([]);
+  expect(analyzeFrame({ text: "ok thanks", understanding: understanding(["confirmation"], "followup"), now }, pool).related).toEqual([]);
+  expect(analyzeFrame({ text: "remind me in 10 minutes", understanding: understanding(["command"], "new"), now }, pool).related).toEqual([]);
 });
 
 test("framing preflights older conversations instead of only looking at the newest twenty", () => {
@@ -717,9 +800,42 @@ test("the reported version matches package.json", () => {
   expect(VERSION).toBe(pkg.version);
 });
 
-test("ideas are told apart from requests", () => {
-  for (const t of ["I think VicBot should learn from my edits", "what if the sidebar grouped by project?", "maybe we could cache the router", "我觉得可以每周给我一个总结", "有个想法：把报告做成卡片", "如果把任务按项目分组会不会更清楚"]) expect(isIdea(t)).toBe(true);
-  for (const t of ["I think there is a bug, can you fix it?", "what is a monad", "please summarize this paper", "帮我查一下最新的 Bun 版本", "我觉得这个不对，请修复", "explain quickly what a monad is", "I think the build is broken", "我觉得这里报错了"]) expect(isIdea(t)).toBe(false);
+test("a validated semantic decision tells an idea from a work request", () => {
+  expect(isIdea(understanding(["share"]))).toBe(true);
+  expect(isIdea(understanding(["share", "question"]))).toBe(true);
+  for (const intents of [["request"], ["command"], ["share", "request"], ["share", "command"], ["question"], ["status"]] as SemanticIntent[][]) {
+    expect(isIdea(understanding(intents))).toBe(false);
+  }
+  // No decision fails closed instead of classifying the message text.
+  expect(isIdea(undefined)).toBe(false);
+  expect(isIdea(null)).toBe(false);
+});
+
+test("validated framing decisions cover new topics, continuations and acknowledgements", () => {
+  expect(startsNewTopic(understanding(["request"], "new"))).toBe(true);
+  expect(startsNewTopic(understanding(["request"], "topic-switch"))).toBe(true);
+  expect(startsNewTopic(understanding(["request"], "followup"))).toBe(false);
+  // An acknowledgement is not a new topic even when the relation says so.
+  expect(startsNewTopic(understanding(["confirmation"], "new"))).toBe(false);
+  expect(startsNewTopic(undefined)).toBe(false);
+  expect(startsNewTopic(null)).toBe(false);
+
+  for (const relation of ["followup", "correction", "expansion", "citation"] as SemanticRelation[]) {
+    expect(continuesConversation(understanding(["request"], relation))).toBe(true);
+  }
+  for (const relation of ["new", "topic-switch", "ambiguous"] as SemanticRelation[]) {
+    expect(continuesConversation(understanding(["request"], relation))).toBe(false);
+  }
+  expect(continuesConversation(undefined)).toBe(false);
+  expect(continuesConversation(null)).toBe(false);
+
+  expect(isAcknowledgement(understanding(["confirmation"]))).toBe(true);
+  expect(isAcknowledgement(understanding(["confirmation", "smalltalk"]))).toBe(true);
+  for (const intents of [["confirmation", "question"], ["confirmation", "request"], ["confirmation", "command"], ["confirmation", "share"], ["smalltalk"], ["request"]] as SemanticIntent[][]) {
+    expect(isAcknowledgement(understanding(intents))).toBe(false);
+  }
+  expect(isAcknowledgement(undefined)).toBe(false);
+  expect(isAcknowledgement(null)).toBe(false);
 });
 
 test("digest: conclusion, parts and leading sentences", () => {

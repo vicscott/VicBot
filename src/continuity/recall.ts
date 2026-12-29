@@ -1,5 +1,15 @@
 import { matchTerms, startOfLocalDay } from "./intent";
-import { retentionOf, topicBrief, type RecentTopic } from "../recent-topic";
+import {
+  currentDecisions,
+  decisionSubject,
+  pendingSampleChanges,
+  retentionOf,
+  sampleDecisionOwner,
+  sampleObjects,
+  sampleSubject,
+  topicBrief,
+  type RecentTopic,
+} from "../recent-topic";
 
 /**
  * Choosing which piece of recent work a message is about, and saying what happened there.
@@ -63,10 +73,7 @@ export function recallCandidates(
   options: { topics: readonly RecentTopic[]; now?: number; limit?: number },
 ): RecallSet {
   const now = options.now ?? Date.now();
-  // Match on what the message is *about*. "昨天那个…怎么样了" shares its frame with every question ever
-  // asked, so counting those words made a weather task look like a match for a private note. The frame
-  // words are the ones `introducesNewSubject` already ignores.
-  const query = new Set([...terms(text)].filter((term) => !ASKING_FRAME.has(term)));
+  const query = terms(text);
   // How many shared terms a match needs: a two-term query has to share both, because one shared word
   // out of two is a coincidence ("的发" spans 的·发票 and 的·发布 and means nothing). A one-word query
   // has nothing to corroborate it with and stands alone.
@@ -163,6 +170,9 @@ export function whenLabel(ts: number, now: number, lang: "zh" | "en"): string {
 }
 
 export interface RecallOptions {
+  question?: string;
+  intent?: import("./intent").Intent;
+  hint?: import("../recent-topic").TopicQuestionHint;
   now?: number;
   lang: "zh" | "en";
   /** False when the snapshot no longer describes the record; the answer then says so. */
@@ -180,14 +190,7 @@ export function recallAnswer(topic: RecentTopic, options: RecallOptions): string
   const zh = options.lang === "zh";
   const when = whenLabel(topic.lastActiveAt, now, options.lang);
   const lines: string[] = [];
-  /**
-   * The newest statement wins, and a decision outranks a mere quotation.
-   *
-   * Two rules, both about not presenting an old figure as the current one. A report that labels its own
-   * conclusion is a claim and may be the headline; a report quoted by its first line is not, so a later
-   * correction is not buried under it. And when a person's correction is the newest statement in the
-   * record, the answer says so and names what it replaced, instead of repeating the number it replaced.
-   */
+  // Message order traces replacements. A report cannot override a decision.
   const rowOf = (refs: readonly { kind: string; id: string }[]): number =>
     Math.max(0, ...refs.map((ref) => (ref.kind === "message" ? Number(ref.id) || 0 : 0)));
   // Only an assertion can be the headline. A question, a deferral or "张三说应该改用 n=44" is worth
@@ -200,37 +203,99 @@ export function recallAnswer(topic: RecentTopic, options: RecallOptions): string
   const labelled = topic.findings.filter((finding) => finding.basis !== "line" && finding.basis !== "mention" && !finding.unconfirmed);
   // A report is what has a conclusion. A person's sentence is a decision or a question, and quoting it
   // as "the conclusion" said the person's own question was the state of the work.
-  const headline = topic.findings.filter((finding) => finding.origin === "worker" && finding.basis !== "mention" && !finding.unconfirmed).at(-1);
-  // The newest statement is still cited even when it cannot be the headline: the reader has to be able
-  // to open it.
-  const newest = topic.findings.at(-1);
-  const lastDecision = topic.decisions.at(-1);
-  // A decision loses only to a report that claims its own conclusion: a later one-line quotation is not a
-  // finding that overturns what the person decided, and a report with no line at all settles nothing.
-  // Only a report can overturn a decision, and only while the record still supports it: a person's
-  // question or a report the check found to contradict the decision is not a newer state.
-  const decisionIsCurrent = !!lastDecision && (!headline || rowOf(lastDecision.refs) > rowOf(headline.refs));
-  const superseded = lastDecision
-    ? ([...topic.findings].reverse().find((finding) => finding.basis === "conclusion" && rowOf(finding.refs) < rowOf(lastDecision.refs)) ??
-      [...labelled].reverse().find((finding) => rowOf(finding.refs) < rowOf(lastDecision.refs)))
+  const subject = options.hint?.decision ?? options.intent?.quantity;
+  const active = currentDecisions(topic.decisions);
+  // A conversation can state the sample size of two analyses. Then "the" figure does not exist: an
+  // answer has to name the one that was asked for, and say that an unnamed correction was not counted.
+  const objects = sampleObjects(topic);
+  const asked = options.hint?.subject ?? options.intent?.subject ?? null;
+  const pending = pendingSampleChanges(topic);
+  // Two analyses in one conversation cannot be answered with "the" figure. One analysis still can, when the
+  // question names it and there is no decision to report — otherwise a conversation whose only statement is
+  // the record answered with whatever a report happened to conclude.
+  // One analysis, and nothing decided: the record's own statement is the answer. A decision that exists at all
+  // belongs to that analysis when it is the only one, so the ordinary path handles it.
+  const namedWithoutDecision = asked !== null && objects.includes(asked) && active.length === 0;
+  // A pending correction is its own reason to answer from the record: with a real gap the old value must not be
+  // presented as the latest, even when only one analysis is named.
+  if (objects.length >= 2 || namedWithoutDecision || pending.length > 0) {
+    return multiObjectSampleAnswer(topic, options, { objects, asked, pending, when, zh });
+  }
+  // Only a decision about the analysis asked about can answer the question. With one analysis in the
+  // conversation an unnamed decision is still its own (there is nothing else it could be about).
+  const aboutAsked = (decision: { text: string }): boolean =>
+    !asked || sampleSubject(decision.text) === asked || (objects.length <= 1 && !sampleSubject(decision.text));
+  const lastDecision = subject ? active.filter((d) => decisionSubject(d.text) === subject && aboutAsked(d)).at(-1) : active.filter(aboutAsked).at(-1);
+  const headline = topic.findings.filter((finding) => finding.origin === "worker" && finding.basis !== "mention" && !finding.unconfirmed &&
+    (!subject || !lastDecision || decisionSubject(finding.text) === subject)).at(-1);
+  const history: { text: string; refs: { kind: string; id: string }[] }[] = [];
+  const showHistory = options.hint?.history || options.intent?.period === "history";
+  if (lastDecision && (showHistory || options.hint?.initial || options.intent?.period === "initial")) {
+    let cursor = lastDecision;
+    while (cursor.supersedes && cursor.supersededRefs?.length) {
+      const previous = { text: cursor.supersedes, refs: cursor.supersededRefs };
+      if (!rowOf(previous.refs) || rowOf(previous.refs) >= rowOf(cursor.refs)) break;
+      history.push(previous);
+      const prior = topic.decisions.find((d) => rowOf(d.refs) === rowOf(previous.refs) && d.text === previous.text);
+      if (!prior) break;
+      cursor = prior;
+    }
+  }
+  const figureIn = (text: string): string[] => [...text.matchAll(/(?:\bn\s*=|共纳入|共入组|共招募)\s*(\d{1,7})/giu)].map(match => match[1]!);
+  const printed = headline ? figureIn(headline.text) : [];
+  const decided = lastDecision ? figureIn(lastDecision.text) : [];
+  const reporting = lastDecision && headline && rowOf(headline.refs) > rowOf(lastDecision.refs) &&
+    decided.length && printed.length && printed.every(value => !decided.includes(value)) ? headline : null;
+  // Never label an unrelated progress update as the conclusion a correction replaced.
+  const superseded = lastDecision?.supersedes
+    ? lastDecision.supersededRefs?.length
+      ? { text: lastDecision.supersedes, refs: lastDecision.supersededRefs }
+      : [...topic.decisions, ...labelled].reverse().find((entry) =>
+          entry.text === lastDecision.supersedes && rowOf(entry.refs) < rowOf(lastDecision.refs))
     : undefined;
   lines.push(
     zh
       ? `${when}那次：${topic.title}（#${topic.rootId}${lastDecision ? "，起始请求" : ""}）`
       : `${when}, on "${topic.title}" (#${topic.rootId}${lastDecision ? ", the initial request" : ""})`,
   );
-  if (decisionIsCurrent) {
-    lines.push(zh ? `已定：${lastDecision!.text}${lastDecision!.supersedes ? `（取代：${lastDecision!.supersedes}）` : ""}` : `Decided: ${lastDecision!.text}${lastDecision!.supersedes ? ` (replaces: ${lastDecision!.supersedes})` : ""}`);
-    if (superseded) lines.push(zh ? `原结论（已更正）：${superseded.text}` : `Earlier conclusion (superseded): ${superseded.text}`);
+  if (subject && !lastDecision && !headline && topic.decisions.length) {
+    lines.push(zh ? "这次读取的记录不足以确认该事项的决定。" : "The available records do not establish a decision on this subject.");
+    return lines.join("\n");
+  }
+  const earliest = history.at(-1);
+  if (showHistory && lastDecision) {
+    lines.push(history.length
+      ? (zh ? `可追溯到 ${history.length} 次更正，以下按时间排列。` : `${history.length} linked changes, oldest first.`)
+      : (zh ? "现有记录无法确认更正次数。" : "The record does not establish how many changes occurred."));
+    for (const old of history.slice().reverse()) {
+      lines.push(`${zh ? "历史（已更正）" : "Superseded"} #${rowOf(old.refs)}: ${old.text}`);
+    }
+  } else if (earliest) {
+    const explicit = /^(?:决定|已定)[：:]/u.test(earliest.text);
+    lines.push(zh ? (explicit ? "最初决定：" : "无法确认最初决定。可追溯的最早记录：") + earliest.text
+      : "Earliest linked record: " + earliest.text);
+  }
+  if (lastDecision) {
+    lines.push(zh ? `已定：${lastDecision.text}${!showHistory && lastDecision.supersedes ? `（取代：${lastDecision.supersedes}）` : ""}` : `Decided: ${lastDecision.text}${!showHistory && lastDecision.supersedes ? ` (replaces: ${lastDecision.supersedes})` : ""}`);
+    if (superseded && !showHistory) lines.push(zh ? `原结论（已更正）：${superseded.text}` : `Earlier conclusion (superseded): ${superseded.text}`);
+    // Above the decision is the state; below it is what a run said. Naming the disagreement is the point:
+    // silently keeping the wrong figure, or silently correcting it, both hide a conflict the person has to
+    // be able to see.
+    if (reporting) {
+      lines.push(
+        zh
+          ? `报告（与已定不一致）：${reporting.text}（本报告写 n=${printed.join("/")}，已定为 n=${decided.join("/") || "另一值"}）`
+          : `Report (differs from the decision): ${reporting.text} (this report says n=${printed.join("/")}, decided n=${decided.join("/") || "another value"})`,
+      );
+    }
   } else if (headline) {
     lines.push(zh ? `结论：${headline.text}` : `Conclusion: ${headline.text}`);
-    if (lastDecision) {
-      lines.push(zh ? `已定：${lastDecision.text}${lastDecision.supersedes ? `（取代：${lastDecision.supersedes}）` : ""}` : `Decided: ${lastDecision.text}${lastDecision.supersedes ? ` (replaces: ${lastDecision.supersedes})` : ""}`);
-    }
   }
   // Said plainly, and never as the conclusion: an unconfirmed report keeps its own words and loses only
   // the promotion. The decision above it is the state.
-  for (const finding of topic.findings.filter((entry) => entry.unconfirmed).slice(-2)) {
+  const warnings = topic.findings.filter((entry) => entry.unconfirmed &&
+    (!subject || decisionSubject(entry.text) === subject)).slice(-2);
+  for (const finding of warnings) {
     const detail = finding.unconfirmed!;
     const said = detail.stated ? `（本报告写 n=${detail.stated}，已定为 n=${detail.current ?? "另一值"}）` : "";
     lines.push(zh ? `报告（未确认，与已定不符）：${finding.text}${said}` : `Report (unconfirmed, differs from the decision): ${finding.text}${said}`);
@@ -243,18 +308,51 @@ export function recallAnswer(topic: RecentTopic, options: RecallOptions): string
   if (topic.pending.length) lines.push(zh ? `未完成：${topic.pending.join("；")}` : `Not done: ${topic.pending.join("; ")}`);
   if (topic.constraints.length) lines.push(zh ? `约束：${topic.constraints.join("；")}` : `Constraints: ${topic.constraints.join("; ")}`);
   if (topic.nextAction) lines.push(zh ? `下一步：${topic.nextAction}` : `Next: ${topic.nextAction}`);
-  // What the answer used, in the order it used it: the decision first, then the headline, then the rest
-  // newest-first. Collecting them in storage order and cutting at six kept the oldest and dropped the
-  // correction — the one row a reader has to be able to open.
+  // What the answer rests on, in the order it uses it: the decision first, then what it replaced, then
+  // the earliest linked record. A question the person asked is not evidence of anything, a model's
+  // suggestion is a proposal rather than a finding, and a report that disagrees with the decision is
+  // exactly what the answer does *not* rest on — so none of them is listed here. The disagreement line
+  // above quotes that report's own words, and quoting is not the same claim as supporting.
   const ordered: string[] = [];
   const add = (refs: readonly { kind: string; id: string }[]) => {
     for (const ref of refs) ordered.push(ref.kind === "message" ? `消息 #${ref.id}` : `${ref.kind} ${ref.id}`);
   };
+  // A report is citable when it says nothing about this decision's figure: the acknowledgement a run
+  // produced is part of the record, and a reader may want to open it. What is not citable is a question
+  // (not evidence of anything), a model's suggestion (a proposal, not a finding), and a report that
+  // carries a different figure for the same decision — the answer does not rest on that one, and the
+  // disagreement line above quotes its own words. Quoting is not supporting.
+  const contradicts = (text: string): boolean => {
+    if (!lastDecision) return false;
+    const values = figureIn(text);
+    const hold = figureIn(lastDecision.text);
+    return values.length > 0 && values.every((value) => !hold.includes(value));
+  };
+  // A plain statement of the sample size is a *record of what was said*, not a ground the answer rests
+  // on: the decision chain already names it through "replaces"/"earliest", and an unrelated one from the
+  // same conversation would be cited against a question it does not address. The multi-object answer cites
+  // the statements it actually quotes.
+  const carriedStatement = (finding: { text: string; origin: string }): boolean =>
+    finding.origin === "person" && decisionSubject(finding.text) === "sample";
+  // A finding whose row is already a decision is cited by the decision line; listing it twice says one
+  // statement is two sources.
+  // Rows a decision already names — its own, and the one it replaced — are cited by that decision line.
+  const decidedRows = new Set(topic.decisions.flatMap((decision) =>
+    [...decision.refs, ...(decision.supersededRefs ?? [])].filter((ref) => ref.kind === "message").map((ref) => ref.id)));
+  // A person's remark that says nothing about this quantity is not a source for it: a note about charts being
+  // checked was being cited as evidence for a sample size. Reports stay citable (an acknowledgement is part of
+  // the record), and anything that mentions the quantity or carries a figure stays citable.
+  const offSubject = (finding: { text: string; origin: string }): boolean =>
+    finding.origin === "person" && !/\bn\s*=\s*\d|样本量|例数|受试者|入组/iu.test(finding.text);
+  const citable = topic.findings.filter((finding) => finding.basis !== "mention" && !finding.unconfirmed &&
+    !contradicts(finding.text) && !carriedStatement(finding) && !offSubject(finding) &&
+    !finding.refs.some((ref) => ref.kind === "message" && decidedRows.has(ref.id)));
   if (lastDecision) add(lastDecision.refs);
   if (superseded) add(superseded.refs);
-  if (newest) add(newest.refs);
-  for (const finding of [...topic.findings].reverse()) add(finding.refs);
-  for (const decision of [...topic.decisions].reverse()) add(decision.refs);
+  if (earliest) add(earliest.refs);
+  if (showHistory) for (const old of history) add(old.refs);
+  for (const finding of citable) add(finding.refs);
+  if (!lastDecision && headline) add(headline.refs);
   const refs = [...new Set(ordered)];
   if (refs.length) lines.push(zh ? `依据：${refs.slice(0, 6).join("、")}` : `Sources: ${refs.slice(0, 6).join(", ")}`);
   if (options.verified === false) {
@@ -262,6 +360,152 @@ export function recallAnswer(topic: RecentTopic, options: RecallOptions): string
   }
   if (retentionOf(topic, now) !== "full") {
     lines.push(zh ? `（${Math.round((now - topic.lastActiveAt) / 86_400_000)} 天前的工作，只保留摘要与依据。）` : `(${Math.round((now - topic.lastActiveAt) / 86_400_000)} days old: summary and sources only.)`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * The answer when one conversation states the sample size of two analyses.
+ *
+ * There is no "the" figure to give, so this does not give one. It hands back the record of the analysis
+ * that was asked for, keeps an unnamed correction out of every decided line, and asks which one was meant
+ * when the question did not say. Nothing here guesses, and nothing retires the other analysis.
+ */
+function multiObjectSampleAnswer(
+  topic: RecentTopic,
+  options: RecallOptions,
+  context: { objects: string[]; asked: string | null; pending: { text: string; refs: { kind: string; id: string; version?: string }[] }[]; when: string; zh: boolean },
+): string {
+  const { objects, asked, pending, when, zh } = context;
+  type Ref = { kind: string; id: string; version?: string };
+  type Entry = {
+    text: string;
+    refs: Ref[];
+    decided: boolean;
+    at: number;
+    superseded?: Ref[];
+    supersedes?: string;
+    current: boolean;
+  };
+  const at = (refs: readonly Ref[]): number => Math.max(0, ...refs.filter((ref) => ref.kind === "message").map((ref) => Number(ref.id) || 0));
+  const refOf = (entry: Entry | undefined): string | null => {
+    const id = entry?.refs.find((ref) => ref.kind === "message")?.id;
+    return id ? `消息 #${id}` : null;
+  };
+  const currentIds = new Set(
+    currentDecisions(topic.decisions).flatMap((decision) => decision.refs.filter((ref) => ref.kind === "message").map((ref) => ref.id)),
+  );
+  const entries: Entry[] = [
+    ...topic.decisions.map((decision) => ({
+      text: decision.text,
+      refs: decision.refs as Ref[],
+      decided: true,
+      at: at(decision.refs as Ref[]),
+      superseded: decision.supersededRefs as Ref[] | undefined,
+      supersedes: decision.supersedes,
+      current: decision.refs.some((ref) => ref.kind === "message" && currentIds.has(ref.id)),
+    })),
+    ...topic.findings
+      .filter((finding) => finding.origin === "person" && finding.basis === "person")
+      .map((finding) => ({ text: finding.text, refs: finding.refs as Ref[], decided: false, at: at(finding.refs as Ref[]), current: false })),
+  ];
+  const byRow = new Map<number, Entry>();
+  for (const entry of entries) {
+    const id = Number(entry.refs.find((ref) => ref.kind === "message")?.id ?? 0);
+    if (id) byRow.set(id, entry);
+  }
+  /**
+   * Which analysis an entry belongs to, followed by message identity.
+   *
+   * A correction that names no analysis inherits its object from the statement it replaced — and that
+   * statement may itself be a correction that names none ("44 → 46 → 48" is two such hops). Reading only
+   * the first hop left the newest correction ownerless while the one before it kept the object, which is
+   * how the *replaced* 46 was shown as the current figure of 甲 while 48 was the decision of record.
+   * The walk is bounded, refuses cycles, and returns null when the chain leaves the snapshot: a gap said
+   * out loud, never a guess.
+   */
+  // One implementation, shared with the snapshot: follow `supersededRefs` and the replaced text by identity.
+  const ownerOf = (entry: Entry): string | null =>
+    sampleDecisionOwner(topic, {
+      text: entry.text,
+      supersedes: entry.supersedes,
+      refs: entry.refs as never,
+      supersededRefs: entry.superseded as never,
+    });
+  const owned = entries
+    .map((entry) => ({ entry, object: ownerOf(entry) }))
+    .filter((item): item is { entry: Entry; object: string } => item.object !== null);
+  /**
+   * The figure to show for one analysis: the current decision first, then an older decision, then a
+   * statement. A replaced decision is never presented as the value of an analysis that has a newer one.
+   */
+  const rankOf = (entry: Entry): number => (entry.decided ? (entry.current ? 2 : 1) : 0);
+  const newest = (object: string): Entry | undefined =>
+    owned
+      .filter((item) => item.object === object)
+      .map((item) => item.entry)
+      .sort((left, right) => rankOf(left) - rankOf(right) || left.at - right.at)
+      .at(-1);
+  const cite = (entry: Entry | undefined): string => {
+    const id = refOf(entry);
+    return id ? `（${id}）` : "";
+  };
+  const used: Ref[] = [];
+  const number = (count: number): string => (["零", "一", "两", "三", "四", "五", "六", "七", "八", "九", "十"][count] ?? String(count));
+  const lines: string[] = [
+    zh ? `${when}那次：${topic.title}（#${topic.rootId}）` : `${when}, on "${topic.title}" (#${topic.rootId})`,
+  ];
+  if (asked) {
+    const own = newest(asked);
+    if (own) {
+      // A decision is the state; a plain statement is quoted as the record. Both carry their own row.
+      lines.push(
+        own.decided
+          ? zh ? `已定：${own.text}${cite(own)}` : `Decided: ${own.text} ${cite(own)}`
+          : zh ? `记录里「${asked}」是：${own.text}${cite(own)}` : `The record for "${asked}": ${own.text} ${cite(own)}`,
+      );
+      used.push(...own.refs);
+    } else {
+      lines.push(
+        zh
+          ? `这份记录里没有「${asked}」的样本量。请说明是哪一项分析，或直接告诉我数字。`
+          : `This record states no sample size for "${asked}". Say which analysis you mean, or give me the figure.`,
+      );
+    }
+  } else {
+    // Every analysis it actually holds, each with its own figure and its own row. Never a fixed "two".
+    lines.push(zh ? `这份记录里有${number(objects.length)}项分析：` : `This record states the sample size of ${objects.length} analyses:`);
+    for (const object of objects) {
+      const own = newest(object);
+      lines.push(`- ${object}：${own ? `${own.text}${cite(own)}` : zh ? "（没有可引用的记录）" : "(no record to cite)"}`);
+      if (own) used.push(...own.refs);
+    }
+    lines.push(zh ? "你要哪一项？" : "Which one do you mean?");
+  }
+  // The unnamed correction keeps its own words and its own status, on separate lines: the words are evidence
+  // of what was said, the status is evidence of what it is not.
+  for (const item of pending) {
+    const own = asked ? newest(asked) : undefined;
+    if (own && at(item.refs) < own.at) continue;
+    const id = item.refs.find((ref) => ref.kind === "message")?.id;
+    lines.push(zh ? `原话：${item.text}${id ? `（消息 #${id}）` : ""}` : `Quoted: ${item.text}${id ? ` (message #${id})` : ""}`);
+    lines.push(zh ? "状态：未计入已定 — 这句更正没有指明是哪一项分析。" : "Status: not counted as decided — the correction names no analysis.");
+    used.push(...item.refs);
+  }
+  // A current decision whose correction chain leaves the snapshot cannot be attributed. It is not folded
+  // into any analysis; the gap is named with its own row so the reader can open it.
+  for (const entry of entries) {
+    if (!entry.decided || !entry.current || ownerOf(entry) !== null) continue;
+    if (asked && !entry.text.includes(asked)) continue;
+    const id = refOf(entry);
+    lines.push(zh ? `原话：${entry.text}${id ? `（${id}）` : ""}` : `Quoted: ${entry.text}${id ? ` (${id})` : ""}`);
+    lines.push(zh ? "状态：无法归属 — 它的更正链在本快照之外，未计入任何一项分析。" : "Status: unattributable — its correction chain is outside this snapshot.");
+    used.push(...entry.refs);
+  }
+  const refs = [...new Set(used.map((ref) => (ref.kind === "message" ? `消息 #${ref.id}` : `${ref.kind} ${ref.id}`)))];
+  if (refs.length) lines.push(zh ? `依据：${refs.slice(0, 8).join("、")}` : `Sources: ${refs.slice(0, 8).join(", ")}`);
+  if (options.verified === false) {
+    lines.push(zh ? `（这份记录可能落后于最新进展，重建中；以上时间点为准。）` : `(This reading may lag the latest state; it is being rebuilt. The timestamp above is what it covers.)`);
   }
   return lines.join("\n");
 }
@@ -289,91 +533,39 @@ export function recallRefs(topic: RecentTopic): string[] {
   return [...out];
 }
 
-/** The short-term block an L1 turn may read: the same snapshot, without the rest of memory. */
-/**
- * Words that describe the *asking*, not the subject.
- *
- * Kept deliberately small: this list is about the frame of a question ("上回", "怎么说的"), not about
- * what people talk about. Anything added here stops being evidence that the subject changed.
- */
-const FRAME_PHRASES = [
-  "上回", "上次", "前一次", "前一回", "之前", "前面", "昨天", "前晚", "那天", "当时", "时候", "早些时候",
-  "那个", "这个", "那件", "这件", "我们", "你们", "咱们", "咱俩", "讨论", "聊过", "聊到", "说过", "提到",
-  "一下", "到底", "怎么", "怎么样", "什么", "为什么", "这样", "那样", "如何", "是否", "记得", "来着",
-  "结论", "结果", "哪一步", "进展", "情况", "后来", "最后", "现在", "哪些", "多少",
-];
-
-/**
- * Every bigram of every frame phrase, built rather than typed out.
- *
- * `terms()` splits at script boundaries only, so "怎么样" contributes 怎么 *and* 么样. Listing the
- * phrases by hand left 么样 behind, and that one bigram was enough for a weather task to look like a
- * match for a private note.
- */
-const EN_FRAME = new Set([
-  "yesterday", "today", "last", "previous", "earlier", "prior", "recent", "our", "discussion", "conversation",
-  "talk", "exchange", "round", "session", "chat", "said", "mentioned", "remember", "recall", "conclusion",
-  "outcome", "result", "takeaway", "agree", "agreed", "settle", "settled", "yesterdays",
-  // The verbs of reporting and agreeing. They are the English half of 讨论/说/定, and leaving them out
-  // made "What did we conclude about X" a two-term query in which `conclude` was a subject word, so a
-  // match on X alone was rejected as half a match.
-  "conclude", "concluded", "concluding", "discuss", "discussed", "decide", "decided", "say", "says", "saying",
-  "tell", "told", "mention", "mentions", "agreeing", "settling", "summarize", "summarise", "summarized", "summary",
-  "recap", "remind", "reminded", "explain", "explained", "ask", "asked", "check", "checked", "where", "when",
-  "what", "why", "how", "which", "who",
-  // Function words: they carry no subject, and one of them in a query turned a single-term subject into
-  // a two-term demand that no title could satisfy.
-  "about", "with", "for", "and", "the", "was", "were", "have", "has", "had", "do", "does", "did", "is", "are",
-  "of", "on", "in", "to", "from", "that", "this", "there", "here", "any", "some", "give", "get", "got",
-  "make", "made", "again", "still", "now", "then", "just", "only", "also", "but", "not", "you", "your",
-]);
-
-const ASKING_FRAME = new Set<string>(EN_FRAME);
-for (const phrase of FRAME_PHRASES) {
-  ASKING_FRAME.add(phrase);
-  const chars = [...phrase];
-  for (let index = 0; index + 1 < chars.length; index += 1) ASKING_FRAME.add(`${chars[index]}${chars[index + 1]}`);
+/** These helpers accept the semantic subject only, never an unparsed question. */
+export function hasOwnSubject(subject: string): boolean {
+  return subject.trim().length > 0;
 }
 
-/**
- * Whether the message names anything at all, once the asking frame is removed.
- *
- * "为什么会这样？" is frame all the way down: after removing the frame phrases, a single-character
- * remainder is not a subject. "这一步有什么风险？" keeps 风险, so it does name something. The distinction
- * matters because a topic titled with the question itself — a task created from a follow-up — is that
- * question's echo, not a subject, and treating it as one made a retried follow-up ask "which one?".
- */
-export function hasOwnSubject(text: string): boolean {
-  let rest = text;
-  for (const phrase of FRAME_PHRASES) rest = rest.split(phrase).join(" ");
-  for (const word of EN_FRAME) rest = rest.replace(new RegExp(`\\b${word}\\b`, "giu"), " ");
-  return /[a-z]{3,}/iu.test(rest) || /[\u3400-\u9fff]{2,}/u.test(rest);
-}
-
-/**
- * Whether a message introduces a subject the bound topic knows nothing about.
- *
- * The signal is negative and that is the point: a follow-up is a message whose content words are all
- * words the topic already carries ("why?", "what are the risks?", "then do it"). A message whose content
- * words appear nowhere in the topic has changed the subject, whatever pronoun it opens with.
- */
 export function introducesNewSubject(text: string, topic: RecentTopic): boolean {
-  const terms = [...matchTerms(text)].filter((term) => !ASKING_FRAME.has(term) && !/^[a-z]{2,3}$/.test(term));
-  const subject = [
-    topic.title,
+  const terms = [...matchTerms(text)].filter((term) => !/^[a-z]{2,3}$/.test(term));
+  // Two corpora, because they answer different questions. `named` is what the topic is *called*; it
+  // includes the opening request, which routinely mentions a data source, a follow-up schedule or a
+  // file name that the topic never worked on. `owned` is what the topic actually *decided*, which is
+  // the only part of a snapshot that can honestly say "this conversation is about that".
+  const named = [topic.title, ...topic.aliases].join("\n").toLowerCase();
+  // What the topic has heard about itself: its aliases, what it decided, and what the person asserted. An
+  // opening "样本量定为 n=44" belongs here — it is the topic's own subject however little was decided.
+  const owned = [
     topic.aliases.join(" "),
-    topic.objective,
-    ...topic.findings.map((finding) => finding.text),
     ...topic.decisions.map((decision) => decision.text),
-    ...topic.completed,
-    ...topic.pending,
-  ]
-    .join("\n")
-    .toLowerCase();
-  const unmatched = terms.filter((term) => !subject.includes(term));
+    ...topic.findings.filter((finding) => finding.origin === "person" && finding.basis === "person").map((finding) => finding.text),
+  ].join("\n").toLowerCase();
+  const unmatched = terms.filter((term) => !named.includes(term) && !owned.includes(term));
+  if (terms.length < 2 || unmatched.length < 2) return false;
+  // Nothing this message is about is anything the topic decided. Sharing a word with the opening
+  // request is not sharing a subject: "上次那个随访表…" and an opening sentence that says "按 2024
+  // 随访表复核" are two different topics, and answering the first with the second is how a binding
+  // starts lying. Only applied when the topic has decisions to be measured against.
+  // Only a topic that has decided something can be shown to know nothing about a message: with no
+  // decisions its subject is its name, and sharing that name is enough. The rule exists to catch a message
+  // that shares only the incidental words of a long opening request ("按 2024 随访表复核").
+  const decided = topic.decisions.map((decision) => decision.text).join("\n").toLowerCase();
+  if (decided.replace(/\s+/g, "").length > 0 && !terms.some((term) => decided.includes(term))) return true;
   // Two unmatched content words, and nothing the topic does recognise: one stray bigram is noise, two
   // are a different question.
-  return terms.length >= 2 && unmatched.length >= 2 && unmatched.length === terms.length;
+  return unmatched.length === terms.length;
 }
 
 export function followupBrief(topic: RecentTopic, lang: "zh" | "en", now = Date.now()): string {

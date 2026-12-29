@@ -1,5 +1,6 @@
 import {
   addMailAccount,
+  fileMailShares,
   listMail,
   mailAccounts,
   mailFolders,
@@ -35,6 +36,7 @@ vic mail list <account> [--folder <name>] [--unread] [--q <text>] [--limit <n>] 
 vic mail read <account> <uid> [--folder <name>] [--peek]
 vic mail mark <account> <uid> [--unread] [--folder <name>]
 vic mail move <account> <uid> --to <folder> [--folder <name>]
+vic mail save-links <account> <uid> [--folder <name>] [--task <task id>] [--seen] [--json]
 vic mail send <account> --to <a,b> [--cc <a,b>] --subject <text> [--body <text> | --body-file <path>]
 
 QQ Mail and Gmail need an app password / authorization code, not the account password.
@@ -78,7 +80,7 @@ function line(message: string): void {
   console.log(message);
 }
 
-export async function mailCommand(argv: string[]): Promise<void> {
+export async function mailCommand(argv: string[], deps: { saveLinks?: typeof fileMailShares } = {}): Promise<void> {
   const [command, ...tail] = argv;
   if (!command || command === "help" || command === "--help") {
     console.log(HELP);
@@ -192,6 +194,29 @@ export async function mailCommand(argv: string[]): Promise<void> {
         if (!to) throw new MailError("--to <folder> is required");
         await moveMail(rest[0], rest[1], to, { folder: str(flags.folder) });
         line(`Moved to ${to}.`);
+        return;
+      }
+      // The links in one message the person picked, filed in the library. Nothing is fetched beyond
+      // the message itself and the unread flag is left alone unless `--seen` asks for it.
+      case "save-links": {
+        if (!rest[0] || rest[1] === undefined) throw new MailError("usage: vic mail save-links <account> <uid> [--folder <name>]");
+        const result = await (deps.saveLinks ?? fileMailShares)(rest[0], rest[1], {
+          folder: str(flags.folder),
+          taskId: str(flags.task),
+          markSeen: bool(flags.seen),
+        });
+        if (json) {
+          console.log(JSON.stringify(result, null, 2));
+          return;
+        }
+        const who = result.message.from ? ` from ${result.message.from}` : "";
+        line(`Message: ${result.message.subject}${who}  [${result.message.uid}]`);
+        for (const entry of result.filed) {
+          line(`${entry.created ? "Saved" : "Already saved"}: ${entry.item.title ?? entry.item.url}`);
+          line(`  ${entry.item.url}`);
+        }
+        for (const entry of result.skipped) line(`Not filed: ${entry.url} — ${entry.reason}`);
+        if (!result.filed.length && !result.skipped.length) line("No share links in this message.");
         return;
       }
       case "send": {

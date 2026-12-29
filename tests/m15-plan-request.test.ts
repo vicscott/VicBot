@@ -180,6 +180,9 @@ test("a new requirement during a part still re-plans, and the new plan belongs t
   expect(after.meta.requestTrace).toBe(noteTrace!);
   expect(traceById(noteTrace!)?.status).toBe("done");
   expect(traceById(request.traceId)?.status).toBe("superseded");
+  // The re-plan of a main Talk is a Host plan run; an old `chair: true` payload is not a Chair turn.
+  expect(db().runs(root.id).some((run) => run.purpose === "plan")).toBe(true);
+  expect(db().runs(root.id).some((run) => run.purpose === "chair")).toBe(false);
 });
 
 test("createChildren takes the request it is given, and never reads the newest trace", () => {

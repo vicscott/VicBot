@@ -1,6 +1,6 @@
 # Bioinformatics acceptance eval
 
-This turns the 2026-12-05 bioinformatics acceptance into a repeatable suite. It uses the same 10 conversations and 62 turns.
+This repeatable suite covers 10 conversations and 62 turns.
 
 ## Two modes
 
@@ -12,6 +12,28 @@ This turns the 2026-12-05 bioinformatics acceptance into a repeatable suite. It 
 The fixture is a **test harness**, not a model. It reads the request from the prompt and emits a
 canned verdict. A green fixture run proves the product state machine; it does not prove a model
 would answer well.
+
+## Admission: only the fixture starts
+
+The runner now judges its own request before it creates a directory, takes a port, or starts a
+daemon (`evals/budget/preflight.ts`). The outcome today:
+
+| Request | Result |
+|---|---|
+| `fixture` | Runs the frozen plan: `eval-worker`, `eval-chair`, `eval-critic`, `eval-reviewer`, `eval-alternate`, all `stdio`, all `[process.execPath, <repo>/evals/bioinfo/fixture.ts, …]` |
+| `pi` / `codex` / `omp` | **Refused**, exit code 2, nothing created |
+
+Paid modes stay refused until a hard-limit executor is registered: a mechanism that can refuse the
+*next* request once an experiment's total is reached. A daily cap, a per-run reservation, a person's
+authorisation, a harness's own promise to respect `maxCost`, an environment variable or a command-line
+flag cannot serve as that mechanism.
+
+The admitted plan is checked against the manifests on disk: exactly the five ids, each entry the plan's
+interpreter and the plan's fixture file. Any extra manifest — for example one left in a reused `--out`
+directory — is a different plan, and the runner refuses to start (`--out` must be a fresh directory).
+The daemon receives this run's `HOME`, `VICBOT_HOME` and `VICBOT_MEMORY_DIR`, and an explicit
+`VICBOT_HARNESSES` allowlist, so a user plugin or an older profile cannot join the experiment. A restart
+inside the run re-checks the same plan and keeps this run's state.
 
 ## Commands
 
@@ -32,7 +54,35 @@ bun run eval:bioinfo:omp
 
 # A specific output directory, or a different daily cap
 bun evals/bioinfo/run.ts pi --split=holdout --cap=3 --out=/tmp/vicbot-pi-holdout
+
+# Continue an experiment this runner already started, reading the cases it already settled
+bun evals/bioinfo/run.ts fixture --split=dev --case=S5 --out=/tmp/vicbot-eval --resume
+
+# The experiment's own total in dollars (default 1)
+bun evals/bioinfo/run.ts fixture --out=/tmp/vicbot-eval --budget=2
 ```
+
+## The experiment's total, on this runner
+
+Every case is a request in a ledger at `<out>/experiment.sqlite` (`evals/budget/ledger.ts`), and the
+gate (`evals/budget/gate.ts`) decides **before** the case creates its directory, uploads a sample or
+sends an event:
+
+| Situation | What happens |
+|---|---|
+| New request, fits the total | Executes; settles with the runs' reported cost after the case |
+| Same request id, already in flight | **Refused** (`in-flight`): no directory, no event, no second charge |
+| Same request id, already settled | **Refused** to execute; the recorded `result.json` is read and reported as `reused` |
+| Experiment closed, or the total is spent | **Refused** (`closed` / `total`); nothing runs and no case output is written |
+| Unknown price | Refused: an unbounded request cannot be totalled |
+
+A resumed run (`--resume`) may only open a directory that holds this runner's own ledger. When every
+selected case is already recorded, the runner does not start a daemon at all: it reads the results and
+reports. The total on disk wins, so a second call cannot raise the ceiling by asking for more.
+
+The report gains a `budget` block (`report.json`) and an "Experiment budget" section (`report.md`):
+executed, reused, refused, the ledger's state and the bill reconciliation. Offline cases reserve $0,
+so the total never limits them — it is the boundary the paid path would need and still does not have.
 
 Results go to `evals/runs/<mode>-<split>-<timestamp>/` (ignored by git):
 

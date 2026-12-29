@@ -1,0 +1,88 @@
+.editor-panel, .file-view, .file-pages {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.editor-panel [hidden] { display: none; }
+.file-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.file-actions .field { width: auto; max-width: 100%; min-width: 100px; flex: 1; }
+.file-actions .hint { margin-right: auto; }
+.file-name {
+  padding: 10px 12px 0;
+  font: 13px/1.5 var(--mono);
+  overflow-wrap: anywhere;
+  max-height: 5em;
+  overflow: auto;
+}
+.file-tree, .file-content, .file-grid {
+  overflow: auto;
+  min-height: 0;
+  flex: 1;
+  overscroll-behavior: contain;
+}
+.file-empty {
+  max-width: 29em;
+  padding: 54px 22px;
+  margin: auto;
+  text-align: center;
+}
+.file-empty p { margin-top: 10px; }
+.file-tree { padding: 8px 12px; }
+.file-tree summary {
+  cursor: pointer;
+  padding-block: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.file-tree summary .icon-only { float: right; margin-top: -7px; }
+.file-children { padding-left: 12px; border-left: 1px solid var(--line); }
+.file-tree .file-entry {
+  display: flex;
+  justify-content: start;
+  width: 100%;
+  min-height: 36px;
+  padding: 4px 8px;
+  border: none;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: transparent;
+  font-size: 14px;
+}
+.file-tree .file-entry:hover { background: var(--accent-soft); }
+.file-content > textarea {
+  width: 100%;
+  height: 100%;
+  display: block;
+  resize: none;
+  padding: 16px;
+  color: var(--ink);
+  background: var(--raised);
+  font: 14px/1.65 var(--mono);
+  tab-size: 4;
+  border: none;
+}
+.file-content > .form-error, .file-content > .hint { margin: 16px; overflow-wrap: anywhere; }
+.file-content > img, .file-grid canvas { display: block; margin: auto; max-width: 100%; }
+.file-content > img { cursor: zoom-in; }
+.file-content > img.full-size, .file-grid.zoomed canvas { max-width: none; cursor: zoom-out; }
+.word-paper { padding: 24px; font-size: 15px; line-height: 1.8; overflow-wrap: anywhere; white-space: pre-wrap; }
+.word-paper p { margin-bottom: .65em; }
+.word-heading { font-size: 1.2em; font-weight: 600; }
+.editor-panel table { border-collapse: collapse; }
+.editor-panel :is(td, th) { border: 1px solid var(--line-2); padding: 5px 9px; }
+.file-grid table { font: 13px/1.45 var(--mono); white-space: pre; }
+.file-grid th { background: var(--sheet); position: sticky; top: 0; }
+.file-grid tr > th:first-child { left: 0; }
+.file-grid thead { position: sticky; top: 0; z-index: 1; }

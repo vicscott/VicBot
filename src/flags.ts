@@ -33,7 +33,9 @@ export const FLAGS: readonly FlagSpec[] = [
   { key: "continuity.retrieval", what: "answer a knowledge question from wiki and evidence (L2)", def: true, off: "knowledge questions take the ordinary route" },
   { key: "wiki.write", what: "the Librarian writes accepted outcomes into the long-term wiki", def: true, off: "no wiki writes; raw records only" },
   { key: "wiki.read", what: "wiki pages are read when answering", def: true, off: "wiki pages are not read (writes still land)" },
+  { key: "knowledge.graph", what: "bounded KAG traversal", def: true, off: "authorized direct retrieval only" },
   { key: "retrieval.unified", what: "one retrieval entry point across wiki, memory, library and conversations", def: true, off: "existing per-source retrieval only" },
+  { key: "recall.dynamic", what: "a run may recall long-term notes when new tool content names a record it does not hold", def: true, off: "only the prompt's baseline recall runs" },
   { key: "bots.ephemeral", what: "temporary bots with their own grant, budget and expiry", def: true, off: "no new temporary bots; existing children still run" },
   { key: "execution.resolver", what: "bot/route/harness/model resolved independently before a run", def: true, off: "the harness list decides, as before" },
 ];

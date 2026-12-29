@@ -381,6 +381,11 @@ export function revokeAttempt(taskId: string, reason: string, now = Date.now()):
   stopRun(taskId);
   if (!attempt) return null;
   const closed = close(attempt.attemptId, "revoked", reason, now);
+  // A parked recovery owns no live permit. Invalidate its future wake even if close was a no-op.
+  const parked = db().task(taskId);
+  if (parked?.status === 'waiting_timer' && parked.meta.interruptionRetry) {
+    db().patchTask(taskId, {meta:{...parked.meta, revokedRecovery: parked.meta.interruptionRetry}});
+  }
   db().event(taskId, null, { kind: "permit", action: "revoked", attemptId: attempt.attemptId, reason });
   return closed;
 }

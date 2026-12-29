@@ -360,9 +360,20 @@ test("P1-6: worker bundles include bounded recent tasks & workspaces in volatile
   rememberRoutingKeywords(nfTask, ["nextflow", "somatic", "体细胞变异"], "worker");
   settle(nfTask.id, "done", "ok", { result: "Nextflow pipeline passed 29 tests." });
 
-  const overview = createTask({
+  const general = createTask({
     title: "Weekly synthesis overview",
     goal: "Summarize all recent projects and workspace paths",
+    route: "explore",
+    effort: "standard",
+  });
+  const outside = buildBundle({ task: general, template: pick("explore"), kind: "bundle", ask: "summarize" });
+  expect(outside.volatile).not.toContain(nfTask.id);
+  expect(outside.volatile).not.toContain(nfDir);
+
+  const overview = createTask({
+    title: "Weekly synthesis overview",
+    goal: "Summarize recent work in this workspace",
+    cwd: nfDir,
     route: "explore",
     effort: "standard",
   });

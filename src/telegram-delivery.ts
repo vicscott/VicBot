@@ -1,5 +1,6 @@
 import { db } from "./store";
 import { safeTelegramError, type Sender, type TelegramConfig } from "./telegram-config";
+import { dueSourceAlertDeliveries, markSourceAlertDeliverySent, retrySourceAlertDelivery, sourceAlertTextById } from "./telegram-source-watch";
 
 const MAX_ATTEMPTS = 8;
 const BASE_RETRY_MS = 60_000;
@@ -13,11 +14,36 @@ function retryDelay(attempts: number): number {
 }
 
 /**
- * Send due watch reports from the durable outbox. A report queued while Telegram was down is picked
- * up when the bridge starts again. The outbox row is unique per (task, chat), so an event replay
- * cannot enqueue the same report twice; a crash between Telegram accepting a message and the row
- * being marked sent can still duplicate that one message (at-least-once delivery).
+ * Send price-drop alerts from the source-monitor outbox. Each alert has one row per allowlisted
+ * private chat and is retried independently, so a Telegram outage does not lose it and a partial
+ * failure cannot silently mark another chat as sent.
  */
+export async function deliverDueSourceAlerts(cfg: TelegramConfig, send: Sender, now = Date.now()): Promise<number> {
+  let delivered = 0;
+  for (const row of dueSourceAlertDeliveries(now, DELIVERY_LIMIT)) {
+    if (!/^[1-9]\d*$/.test(row.chatId) || !cfg.chats.has(row.chatId)) {
+      retrySourceAlertDelivery(row.id, row.attempts, now, "chat is not an allowlisted private chat", true);
+      continue;
+    }
+    const alert = sourceAlertTextById(row.alertId);
+    if (!alert || alert.watch.delivery !== "telegram" || alert.sourceKind !== "channel") {
+      const why = !alert ? "alert was deleted" : alert.sourceKind !== "channel" ? "personal-account alerts stay on full-scope devices" : "Telegram delivery is off";
+      retrySourceAlertDelivery(row.id, row.attempts, now, why, true);
+      continue;
+    }
+    try {
+      await send(row.chatId, alert.text);
+      markSourceAlertDeliverySent(row.id, now);
+      delivered += 1;
+    } catch (err) {
+      const attempts = row.attempts + 1;
+      const error = safeTelegramError(cfg, err);
+      retrySourceAlertDelivery(row.id, attempts, now + retryDelay(attempts), error, attempts >= MAX_ATTEMPTS);
+    }
+  }
+  return delivered;
+}
+
 export async function deliverDueWatchReports(cfg: TelegramConfig, send: Sender, now = Date.now()): Promise<number> {
   let delivered = 0;
   for (const row of db().dueWatchDeliveries(now, DELIVERY_LIMIT)) {
@@ -52,6 +78,7 @@ export function startWatchDelivery(cfg: TelegramConfig, send: Sender, intervalMs
     busy = true;
     try {
       await deliverDueWatchReports(cfg, send);
+      await deliverDueSourceAlerts(cfg, send);
     } catch (err) {
       console.warn(`Telegram: watch delivery failed: ${safeTelegramError(cfg, err)}`);
     } finally {

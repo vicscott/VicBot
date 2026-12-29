@@ -74,7 +74,7 @@ directory to `vic run`; name a daemon-side folder explicitly with `--cwd`.
   (`textTruncated: true`).
 - PDFs are parsed in a child Bun process with a 30 s SIGKILL timeout, a page cap and a 16 MiB image
   cap. The original bytes are kept even when extraction fails, so you can still download the file.
-- A PDF with no selectable text is `empty`, not failed. There is no OCR: scanned PDFs cannot be read
+- A PDF with no selectable text is `empty`, not failed. There is no OCR engine: scanned PDFs cannot be read
   by the worker.
 - The child reads one local path and contains no fetch code; PDF.js auto-fetch, range and stream
   loading are disabled, and no proxy or API environment is passed. This is process isolation and a

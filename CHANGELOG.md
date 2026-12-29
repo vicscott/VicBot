@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Talk and Task now share a single web and mobile client at `/`. The former Daily and Work interface and the preview route have been removed.
+- Open Library for sources, concepts and files. Settings now groups plugins, devices, reading preferences and usage.
+- Rebuild the mobile web assets before syncing Capacitor. Installed web apps replace their cached shell when the updated worker activates.
+
 ## 1.5.0
 
 ### Research conversations

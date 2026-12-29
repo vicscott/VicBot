@@ -332,9 +332,10 @@ test("PubMed also covers an unavailable OpenAlex without inventing a Crossref te
 test("provider failures are reported honestly after the PubMed fallback", async () => {
   const down = fake((url) => (url.includes("eutils.ncbi.nlm.nih.gov") ? response({ esearchresult: { idlist: [] } }) : response({ error: "boom" }, 500)));
   const r = await lookupPapers("single-cell RNA-seq clustering", deps(down));
-  expect(down.calls).toHaveLength(2);
+  expect(down.calls).toHaveLength(3);
+  expect(down.calls[2]?.url).toContain("export.arxiv.org");
   expect(r.candidates).toEqual([]);
-  expect(r.note).toContain("OpenAlex is unavailable");
+  expect(r.note).toContain("OpenAlex and arXiv are unavailable");
 
   clearLookupCache();
   const limited = fake((url) => (url.includes("eutils.ncbi.nlm.nih.gov") ? response({ esearchresult: { idlist: [] } }) : response({ error: "slow down" }, 429, { "retry-after": "30" })));

@@ -43,6 +43,8 @@ export const DISCUSSION_META = {
   id: "discussionId",
   round: "discussionRound",
   participant: "discussionParticipant",
+  /** A trusted request that the chair must supply an explicit cast before planning. */
+  required: "discussionRequired",
 } as const;
 
 const trim = (v: unknown, max: number): string => (typeof v === "string" ? v.normalize("NFKC").replace(/\s+/g, " ").trim().slice(0, max) : "");

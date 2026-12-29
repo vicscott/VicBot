@@ -9,7 +9,7 @@ wins over both.
 
 | Plugin | Directory | Environment fallback | Page |
 | --- | --- | --- | --- |
-| Telegram | `~/.vicbot/telegram/` | `VICBOT_TELEGRAM_TOKEN`, `VICBOT_TELEGRAM_CHATS` | Market → Telegram |
+| Telegram | `~/.vicbot/telegram/` | `VICBOT_TELEGRAM_TOKEN`, `VICBOT_TELEGRAM_CHATS`; optional `VICBOT_TELEGRAM_BOT_TARGETS` | Market → Telegram |
 | Feishu | `~/.vicbot/feishu/` | `VICBOT_FEISHU_APP_ID`, `VICBOT_FEISHU_APP_SECRET`, `VICBOT_FEISHU_VERIFICATION_TOKEN`, `VICBOT_FEISHU_ENCRYPT_KEY` | Market → Feishu |
 | X | `~/.vicbot/x/` | `VICBOT_X_CLIENT_ID`, `VICBOT_X_CLIENT_SECRET` | Market → X |
 
@@ -17,6 +17,11 @@ None of them has a Settings tab. A plugin that ships after the daemon is a page 
 which is the rule in [market.md](market.md): only a default plugin owns a first-level Settings page.
 Installing reveals the page and starts the runtime; removing hides the page and stops it without
 deleting the credentials or the connected accounts, so reinstalling resumes where it stopped.
+
+A connection plugin is also a **capability** in the catalogue described by
+[plugin-capabilities.md](plugin-capabilities.md): its install/config/connect state, its channels, the
+external sources it can query, and its bounded read actions. `vic plugins list` is the quickest way to
+see what an executor can reach without opening the market.
 
 ## The address a provider calls back on
 
@@ -114,6 +119,14 @@ message produce two updates that can land in the same `getUpdates` batch; the lo
 captured before either, so without the re-read that first message was answered "This VicBot is private"
 — telling someone who had just connected that they were not connected.
 
+The optional **personal account** page uses the official Telegram MTProto API. It saves the
+`my.telegram.org` `api_id`/`api_hash` and a dedicated QR-authorized session, both sealed in
+`~/.vicbot/telegram/account.json`; the API returns only account metadata. It never reads `tdata` or an
+existing session. Selecting a channel/group from the account's own dialog list is the read boundary;
+disconnect attempts to revoke the session and deletes the selected sources and their monitors. All
+personal account data is full-scope only; the Bot chat sees public sources only and no personal
+alerts. MTProto uses Telegram TCP directly, so the HTTP proxy above does not carry it.
+
 ## Feishu
 
 1. In the Feishu open platform, create a self-built app, enable the bot capability, and note the App ID
@@ -170,6 +183,9 @@ the view needs any paired device.
 | Route | Actions |
 | --- | --- |
 | `/v1/market/telegram` | `token`, `scan-start`, `scan-status`, `scan-cancel`, `chat-remove` |
+| `/v1/market/telegram/sources` | `add`, `refresh`, `remove` |
+| `/v1/market/telegram/user` | `save-app`, `login-start`, `login-status`, `login-password`, `login-cancel`, `dialogs`, `select`, `read`, `disconnect` |
+| `/v1/market/telegram/source-watches` | `create`, `threshold`, `pause`, `resume`, `remove`, `compare` |
 | `/v1/market/feishu` | `save-app`, `public-url`, `scan-start`, `scan-status`, `scan-cancel`, `bind-code`, `unbind` |
 | `/v1/market/x` | `save-client`, `public-url`, `scan-start`, `scan-status`, `scan-cancel`, `disconnect`, `post`, `timeline` |
 
@@ -195,6 +211,10 @@ by the rules above.
 
 ## Tests
 
-`tests/scan-link.test.ts`, `tests/telegram-plugin.test.ts`, `tests/feishu.test.ts` and
-`tests/x-connector.test.ts` cover the shared scan contract, the install markers, token proof before
-saving, the refusal rules and the OAuth/PKCE exchange, all against a stubbed `fetch`.
+`tests/scan-link.test.ts`, `tests/telegram-plugin.test.ts`, `tests/telegram-source.test.ts`,
+`tests/telegram-source-watch.test.ts`, `tests/telegram-bot-query.test.ts`,
+`tests/telegram-user-client.test.ts`, `tests/feishu.test.ts` and `tests/x-connector.test.ts` cover the
+shared scan contract, the install markers, token proof before saving, public source parsing/dedupe,
+deterministic monitors and alerts, bot-query receipts, account selection/refusal and the OAuth/PKCE
+exchange, all against mocked clients or `fetch`. The public parser was also checked once against the
+live anonymous `https://t.me/s/geminipro18` page without sending any message.

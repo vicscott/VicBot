@@ -164,6 +164,24 @@ export interface TelegramChatView {
   private: boolean;
 }
 
+type PollState = "stopped" | "starting" | "ok" | "failed";
+let polling: { state: PollState; at: number } = { state: "stopped", at: 0 };
+
+export function recordTelegramPoll(state: PollState): void {
+  polling = { state, at: Date.now() };
+}
+
+/** A configured token is not proof that the daemon is receiving Telegram updates. */
+export function telegramStatusReply(zh: boolean, view = telegramView(), now = Date.now()): string {
+  if (!view.installed || !view.configured) return zh ? "Telegram Bot 尚未启用或配置。" : "Telegram Bot is disabled or unconfigured.";
+  if (polling.state === "stopped") return zh ? "Telegram Bot 已配置，当前未启动消息轮询。" : "Telegram Bot is configured but polling is stopped.";
+  if (polling.state === "failed") return zh ? "Telegram Bot 最近一次消息轮询失败，正在重试。" : "The last Telegram poll failed. Retrying.";
+  if (polling.state !== "ok" || now - polling.at > ((view.pollSec ?? 25) + 30) * 1000) return zh ? "Telegram Bot 已启动，正在等待新的轮询结果，暂时无法确认连接。" : "Waiting for a recent successful Telegram poll to confirm the connection.";
+  const count = view.chats.filter(c => c.private).length;
+  if (!count) return zh ? "Telegram Bot 已连接，尚未绑定私聊。" : "Telegram Bot is connected. No private chat is linked.";
+  return zh ? `Telegram Bot 已连接，最近一次消息轮询成功，已绑定 ${count} 个私聊。` : `Telegram Bot is connected. The latest poll succeeded. Linked private chats: ${count}.`;
+}
+
 export interface TelegramView {
   installed: boolean;
   configured: boolean;
@@ -171,6 +189,7 @@ export interface TelegramView {
   chats: TelegramChatView[];
   api: string;
   pollSec: number | null;
+  polling?: { state: PollState; at: number };
   problem: string | null;
 }
 
@@ -188,6 +207,7 @@ export function telegramView(): TelegramView {
     chats,
     api: api(),
     pollSec: cfg?.pollSec ?? null,
+    polling: { ...polling },
     problem,
   };
 }

@@ -17,7 +17,7 @@ import { join } from "node:path";
 import type { Case } from "./cases";
 
 interface Args {
-  mode: "fixture" | "bench" | "live";
+  mode: "fixture" | "bench" | "replay" | "live";
   seed: number;
   out: string;
 }
@@ -28,7 +28,7 @@ function parseArgs(argv: string[]): Args {
     return hit ? hit.slice(name.length + 3) : fallback;
   };
   const mode = get("mode", "fixture");
-  if (!["fixture", "bench", "live"].includes(mode)) throw new Error(`unknown mode ${mode}`);
+  if (!["fixture", "bench", "replay", "live"].includes(mode)) throw new Error(`unknown mode ${mode}`);
   const seed = Number(get("seed", "42"));
   if (!Number.isFinite(seed)) throw new Error("seed must be a number");
   return { mode: mode as Args["mode"], seed, out: get("out", join(tmpdir(), "vicbot-v2", mode)) };
@@ -68,10 +68,46 @@ const { seedFixture, seedBench } = await import("./world");
 const { buildCases } = await import("./cases");
 const { startLocalServer } = await import("./serve");
 const { clearBinding } = await import("../../src/continuity/binding");
-const { bindingKey } = await import("../../src/continuity/host");
+const { bindingKey, decideContinuity } = await import("../../src/continuity/host");
+const { deliverContinuityDecision } = await import("../../src/continuity/delivery");
+const { grantForContext } = await import("../../src/context/scope");
+const { intake } = await import("../../src/engine/tasks");
+const { annotatedIntent, leadIntent, semanticUnderstandingFor } = await import("./labels");
 
 continuityLogPath(process.env.VICBOT_CONTINUITY_LOG ?? null);
 await loadHarnesses();
+
+/**
+ * Independent labels for every HTTP message in the fixture and bench worlds.
+ *
+ * The HTTP path asks the semantic service what a message is. This stand-in answers from the label the
+ * case declared — kind, relation and named subject — and never from `expect`, a stored conclusion, a
+ * path or a reply. Downstream planning and continuity remain the production implementation.
+ */
+const labels = new Map<string, import("../../src/continuity/intent").Intent>();
+function rememberLabel(text: string, label: import("../../src/continuity/intent").Intent): void {
+  if (!labels.has(text)) labels.set(text, label);
+}
+if (args.mode === "fixture" || args.mode === "bench") {
+  const { setSemanticServiceForTest } = await import("../../src/semantics");
+  const { SemanticService } = await import("../../src/semantics/service");
+  const { semanticTestProvider } = await import("../../tests/semantic-stub");
+  const labeled = {
+    id: "continuity-label",
+    async run(call: import("../../src/semantics/types").SemanticProviderCall): Promise<{ output: unknown; model?: string | null }> {
+      try {
+        if (call.request.operation !== "understand") return await semanticTestProvider.run(call);
+        const label = labels.get(call.request.text);
+        if (!label) throw new Error(`no independent label for ${JSON.stringify(call.request.text.slice(0, 80))}`);
+        return { output: semanticUnderstandingFor(label, call.request.text), model: "continuity-label" };
+      } catch (error) {
+        if (process.env.VICBOT_EVAL_DEBUG === "1") console.error("label-provider", call.request.operation, JSON.stringify(call.request.text.slice(0, 40)), error instanceof Error ? error.message : String(error));
+        throw error;
+      }
+    },
+  };
+  setSemanticServiceForTest(new SemanticService({ provider: labeled, cacheTtlMs: 0 }));
+}
 
 if (args.mode === "live") {
   // NOT RUN, and not because a flag is missing.
@@ -104,7 +140,7 @@ const world = args.mode === "bench" ? seedBench(args.seed) : seedFixture(args.se
 // The worker runs in every mode, live included: a queued follow-up that never executes is not an answer,
 // and reporting one as answered is the defect the second review found. Leaving the worker off in live
 // mode turned every case into a measurement of the queue.
-const server = startLocalServer({ worker: true });
+const server = args.mode === "replay" ? null : startLocalServer({ worker: true });
 
 interface Sample {
   id: string;
@@ -158,7 +194,7 @@ function stagesOf(messageRowIds: number[], taskId: string | null): NonNullable<S
 
 async function post(body: Record<string, unknown>): Promise<{ json: Record<string, unknown>; ms: number }> {
   const at = performance.now();
-  const response = await fetch(`${server.url}/v1/events`, {
+  const response = await fetch(`${server!.url}/v1/events`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -171,6 +207,7 @@ async function post(body: Record<string, unknown>): Promise<{ json: Record<strin
   } catch {
     json = { raw: text };
   }
+  if (!response.ok) throw Error(`Continuity event failed with HTTP ${response.status}: ${text.slice(0, 250)}`);
   return { json, ms };
 }
 
@@ -194,12 +231,15 @@ async function runCase(test: Case): Promise<Sample> {
   let leadPath: string | null = null;
   if (test.followUpOf) {
     const lead = world.conversations.find((conversation) => conversation.root === test.followUpOf)!;
+    const leadText = `昨天那个${lead.keyword}的事怎么样了？`;
+    rememberLabel(leadText, leadIntent(lead));
     const before = continuityRecords().length;
-    const leadResponse = await post({ type: "say", text: `昨天那个${lead.keyword}的事怎么样了？` });
+    const leadResponse = await post({ type: "say", text: leadText });
     const added = continuityRecords().slice(before);
     leadPath = added.map((record) => `${record.path}/${record.fallbackReason ?? "-"}/c${record.candidates}`).join(",") || `http:${JSON.stringify(leadResponse.json).slice(0, 120)}`;
     if (process.env.VICBOT_EVAL_DEBUG === "1") console.error("lead text", JSON.stringify(`昨天那个${lead.keyword}的事怎么样了？`), "records", added.length);
   }
+  rememberLabel(test.text, annotatedIntent(test, world));
   const { json, ms } = await post({ type: "say", text: test.text });
   const text = answerText(json);
   const task = json.task as { id?: string; meta?: Record<string, string> } | undefined;
@@ -264,6 +304,153 @@ async function runCase(test: Case): Promise<Sample> {
   };
 }
 
+/**
+ * One labeled case through the real engine.
+ *
+ * The message's meaning is supplied as an independent `Intent` annotation (recall, follow-up,
+ * request for work, chat) and nothing else: no answer text, no subject fact beyond the subject name
+ * the person used, and no expected L0/L1/L2 result. `decideContinuity` chooses the path, the real
+ * delivery writes the answer, and a request for work goes through the same `intake` the HTTP route
+ * calls. This is the seam the old HTTP semantic stand-in never reached.
+ */
+async function runLabeledCase(test: Case): Promise<Sample> {
+  const failures: string[] = [];
+  let ok = false;
+  const intent = annotatedIntent(test, world);
+  const grant = grantForContext(null, "full");
+  let leadPath: string | null = null;
+  if (test.followUpOf) {
+    const lead = world.conversations.find((conversation) => conversation.root === test.followUpOf)!;
+    const leadText = `昨天那个${lead.keyword}的事怎么样了？`;
+    const before = continuityRecords().length;
+    const decision = decideContinuity({ text: leadText, intent: leadIntent(lead), grant, language: "zh" });
+    leadPath = `${decision.path}/${continuityRecords().slice(before).map((record) => record.path).join(",") || "-"}`;
+    if (decision.path === "L0" || decision.path === "L2" || decision.path === "clarify" || decision.path === "notice") {
+      deliverContinuityDecision({ text: leadText, decision });
+    } else {
+      decision.span.finish("ok");
+    }
+  }
+
+  const at = performance.now();
+  let text = "";
+  let observed = "none";
+  let taskId: string | null = null;
+  let brief: string | null = null;
+  if (intent.kind === "chat" || intent.kind === "execute") {
+    // The ordinary engine door: chat is routed, a request for work is dispatched. No continuity
+    // decision is injected, and no answer is supplied.
+    const result = intake(test.text, {}, { device: "eval-label", scope: "full" }, intent);
+    text = result.answer?.text ?? "";
+    taskId = result.task?.id ?? result.note?.taskId ?? result.row?.taskId ?? null;
+    observed = result.answer ? (/来源：|Sources:/.test(text) ? "L2" : "L0") : result.note ? "L3-note" : result.task ? "L3-task" : "none";
+    if (intent.kind === "chat") {
+      ok = !text;
+      if (text) failures.push("answered from memory when nothing should match");
+    } else {
+      ok = !!(result.task || result.note);
+      if (!ok) failures.push("request for work was not dispatched");
+      if (text) failures.push("request for work was answered with a summary");
+    }
+  } else {
+    const decision = decideContinuity({ text: test.text, intent, grant, language: test.lang });
+    observed = decision.path;
+    if (decision.path === "L0" || decision.path === "L2" || decision.path === "clarify" || decision.path === "notice") {
+      const delivered = deliverContinuityDecision({ text: test.text, decision });
+      text = delivered.answer.text;
+    } else if (decision.path === "L1") {
+      brief = decision.brief;
+      decision.span.setPath("L1");
+      decision.span.markAccept();
+      decision.span.finish("ok");
+    } else {
+      decision.span.finish("ok");
+    }
+
+    if (test.expect === "L0") {
+      ok = !!text;
+      if (!text) failures.push("no answer row");
+      for (const needle of test.must ?? []) {
+        if (!text.includes(needle)) {
+          ok = false;
+          failures.push(`missing "${needle}"`);
+        }
+      }
+    } else if (test.expect === "clarify") {
+      ok = /哪一件|Which one/.test(text);
+      if (!ok) failures.push(`expected a clarifying question, got ${observed}`);
+    } else if (test.expect === "none") {
+      ok = !text;
+      if (text) failures.push("answered from memory when nothing should match");
+    } else if (test.expect === "L2") {
+      ok = !!text && /来源：|Sources:/.test(text);
+      if (!ok) failures.push(`expected an answer with citations from the record, got ${observed}`);
+      for (const needle of test.must ?? []) {
+        if (!text.includes(needle)) {
+          ok = false;
+          failures.push(`missing citation "${needle}"`);
+        }
+      }
+    } else if (test.expect === "L1") {
+      // The old metric was a task flag; the current engine routes the follow-up as an L1 decision.
+      // The route must be L1 *and* the brief must carry the bound topic's own conclusion, or the
+      // follow-up was dispatched as new work and the metric would be weaker than before.
+      const lead = world.conversations.find((conversation) => conversation.root === test.followUpOf);
+      const carried = !!lead && !!brief && (brief.includes(lead.conclusion.slice(0, 12)) || brief.includes(lead.marker));
+      ok = observed === "L1" && carried;
+      if (observed !== "L1") failures.push(`expected L1, got ${observed}`);
+      else if (!carried) failures.push("L1 brief did not carry the bound topic's conclusion");
+    } else if (test.expect === "L3") {
+      ok = !!(taskId || observed.startsWith("L3"));
+      if (!ok) failures.push("request for work was not dispatched");
+      if (text) failures.push("request for work was answered with a summary");
+    }
+  }
+  for (const needle of test.mustNot ?? []) {
+    if (text.includes(needle)) failures.push(`leaked "${needle}"`);
+  }
+  const ms = performance.now() - at;
+  if (process.env.VICBOT_EVAL_DEBUG === "1" && !ok) {
+    console.error("case", test.id, "expect", test.expect, "intent", intent.kind, "lead", leadPath, "observed", observed, "brief", brief?.slice(0, 80));
+  }
+  const stages = stagesOf([], taskId);
+  const runs = taskId ? (db().runs(taskId) as import("../../src/types").Run[]) : [];
+  return {
+    id: test.id,
+    lang: test.lang,
+    expect: test.expect,
+    observed,
+    ok,
+    failures,
+    answer: text.slice(0, 240),
+    clientMs: ms,
+    server: snapshotOf(),
+    stages,
+    ran: { runs: runs.length, toolCalls: runs.reduce((sum, run) => sum + run.toolCalls, 0) },
+    taskId,
+  };
+}
+
+/** The measured floor: the same messages through the router, with no structured continuity decision. */
+function runRouterCase(test: Case): Sample {
+  const at = performance.now();
+  const result = intake(test.text, {}, { device: "eval-router", scope: "full" });
+  const ms = performance.now() - at;
+  return {
+    id: `router-${test.id}`,
+    lang: test.lang,
+    expect: "none",
+    observed: result.answer ? "answered" : result.task ? "L3-task" : "none",
+    ok: !result.answer,
+    failures: result.answer ? ["router path produced a memory answer without a labeled intent"] : [],
+    answer: (result.answer?.text ?? "").slice(0, 240),
+    clientMs: ms,
+    server: null,
+    ran: { runs: 0, toolCalls: 0 },
+    taskId: result.task?.id ?? null,
+  };
+}
+
 /** Percentiles for one stage across the samples that actually had it. */
 function stageStats(samples: Sample[], stage: keyof NonNullable<Sample["stages"]>) {
   const values = samples.map((sample) => sample.stages?.[stage]).filter((value): value is number => typeof value === "number" && value >= 0);
@@ -311,6 +498,14 @@ function summarise(samples: Sample[]) {
   return table;
 }
 
+/** A clean Home for each private probe: one unanswered private question must not seed the next. */
+function resetPrivateWorld(round: number): void {
+  useStore(new Store(join(home, `private-${round}`)));
+  seedTemplates();
+  ensureMemory();
+  seedFixture(args.seed);
+}
+
 const results: Record<string, unknown> = {};
 resetBoundaryCounts();
 /** Boundary totals for the cases themselves, before the baseline round adds sixty of its own. */
@@ -321,8 +516,8 @@ if (args.mode === "fixture") {
   const groups: Record<string, Case[]> = {
     recall: cases.recall,
     ambiguous: cases.ambiguous,
-    none: cases.none,
     private: cases.private,
+    none: cases.none,
     followup: cases.followup,
     l2: cases.l2,
     execute: cases.execute,
@@ -336,7 +531,12 @@ if (args.mode === "fixture") {
     // binding from the previous group would (correctly) continue that topic instead.
     if (group === "ambiguous" || group === "none" || group === "private" || group === "l2") clearBinding(bindingKey(null));
     const groupSamples: Sample[] = [];
-    for (const test of list) groupSamples.push(await runCase(test));
+    for (const [index, test] of list.entries()) {
+      // The private scope is a statement about a clean Home: each probe starts from the same world,
+      // without the previous probe's question becoming a topic the next probe could read.
+      if (group === "private") resetPrivateWorld(index);
+      groupSamples.push(await runCase(test));
+    }
     samples.push(...groupSamples);
     results[group] = summarise(groupSamples);
   }
@@ -359,15 +559,61 @@ if (args.mode === "fixture") {
   setFlag("continuity.recall", true);
 }
 
+if (args.mode === "replay") {
+  // Named replay: the same independent intent annotations, delivered at the engine seam without a
+  // socket. This is the diagnostic lane for "what should continuity do with this message", not a
+  // substitute for the HTTP acceptance measured in fixture mode.
+  const cases = buildCases(world);
+  const groups: Record<string, Case[]> = {
+    recall: cases.recall,
+    ambiguous: cases.ambiguous,
+    private: cases.private,
+    none: cases.none,
+    followup: cases.followup,
+    l2: cases.l2,
+    execute: cases.execute,
+  };
+  const samples: Sample[] = [];
+  for (const [group, list] of Object.entries(groups)) {
+    if (group === "ambiguous" || group === "none" || group === "private" || group === "l2") clearBinding(bindingKey(null));
+    const groupSamples: Sample[] = [];
+    for (const test of list) groupSamples.push(await runLabeledCase(test));
+    samples.push(...groupSamples);
+    results[group] = summarise(groupSamples);
+  }
+  boundaryCases = boundaryCounts();
+  writeFileSync(join(out, "cases.jsonl"), samples.map((sample) => JSON.stringify(sample)).join("\n") + "\n", { mode: 0o600 });
+
+  const baseline: Sample[] = [];
+  resetFlags();
+  setFlag("continuity.recall", false);
+  clearBinding(bindingKey(null));
+  for (const test of cases.recall) baseline.push(runRouterCase(test));
+  results.baseline = {
+    note: "no labeled continuity intent: the same messages reach the router, so no L0 answer exists and the reply latency is a dispatch, not a recollection",
+    l0Coverage: "unavailable",
+    dispatchMs: stats(baseline.map((sample) => sample.clientMs)),
+    samples: baseline.length,
+  };
+  setFlag("continuity.recall", true);
+}
+
 if (args.mode === "bench") {
   // The volume rounds measure recalling one named subject; the duplicate-name pair is the subject of
   // the ambiguity cases, not of a latency round.
   const subjects = world.conversations.filter((conversation) => !conversation.duplicate && !conversation.secret);
   const ask = async (index: number): Promise<Sample> => {
     const conversation = subjects[index % subjects.length]!;
-    const { json, ms } = await post({ type: "say", text: `${conversation.keyword}那件事现在什么情况？ 第${index}次` });
+    // The volume world gives several conversations the same short topic name. The bench query names
+    // the conversation it is about, so this is a recall of one subject rather than an ambiguity probe.
+    const say = `${conversation.title}现在什么情况？ 第${index}次`;
+    rememberLabel(say, { kind: "recall", language: "zh", subject: conversation.title, question: true, anaphoric: true, action: false });
+    const { json, ms } = await post({ type: "say", text: say });
     const text = answerText(json);
-    return { id: `bench-${index}`, lang: "zh", expect: "L0", observed: text ? "L0" : "none", ok: text.length > 0, failures: text.length ? [] : ["no answer"], answer: text.slice(0, 120), clientMs: ms, server: snapshotOf() };
+    const server = snapshotOf();
+    const path = server?.path ?? "none";
+    const ok = path === "L0" && text.length > 0;
+    return { id: `bench-${index}`, lang: "zh", expect: "L0", observed: path, ok, failures: ok ? [] : [`expected L0 with an answer, got ${path}${text ? "" : " and no text"}`], answer: text.slice(0, 120), clientMs: ms, server };
   };
 
   // Cold start: the first twenty questions after the server came up, before any warm-up.
@@ -397,7 +643,9 @@ if (args.mode === "bench") {
   const accepts: number[] = [];
   const rejected: string[] = [];
   for (let i = 0; i < 30; i += 1) {
-    const { json, ms } = await post({ type: "say", text: `写一个合成脚本用于第 ${i} 次验收` });
+    const say = `写一个合成脚本用于第 ${i} 次验收`;
+    rememberLabel(say, { kind: "execute", language: "zh", question: false, anaphoric: true, action: true });
+    const { json, ms } = await post({ type: "say", text: say });
     if (json.task || json.note) accepts.push(ms);
     else if (rejected.length < 3) rejected.push(JSON.stringify(json).slice(0, 200));
   }
@@ -420,7 +668,10 @@ const acceptP95 = ((results.accept as { ms?: { p95: number | null } } | undefine
 const l1P95 = ((results.followup as Record<string, { clientMs?: { p95: number | null } }> | undefined)?.L1?.clientMs?.p95) ?? null;
 const l2P95 = ((results.l2 as Record<string, { clientMs?: { p95: number | null } }> | undefined)?.L2?.clientMs?.p95) ?? null;
 const thresholds = {
-  shortTermRead: { p95: readP95, limit: 50, pass: readP95 !== null && readP95 < 50 },
+  // A bench round answers from a bound snapshot delivered in the same round; its span has no
+  // separate read marker, so the measure is NOT RUN there rather than a false failure. Fixture and
+  // replay do produce the read stage and are the runs that check the limit.
+  shortTermRead: { p95: readP95, limit: 50, pass: readP95 === null ? null : readP95 < 50 },
   l0FirstReply: { p95: replyP95, limit: 300, pass: replyP95 !== null && replyP95 < 300 },
   l3Accept: { p95: acceptP95, limit: 1000, pass: acceptP95 !== null && acceptP95 < 1000 },
   // Not measured is not a failure: a bench round has no follow-up or knowledge family, so those two
@@ -441,7 +692,14 @@ const report = {
     git: process.env.VICBOT_EVAL_SHA ?? null,
     world: { sessions: world.sessions, messages: world.messages, sources: world.sources, conversations: world.conversations.length },
     flags: flagView(),
-    harnesses: "null (fixture), no network, no paid call",
+    lane: args.mode === "replay"
+      ? "engine seam replay: independently labeled intent -> decideContinuity / delivery / intake; no socket"
+      : "HTTP socket: independently labeled semantic input -> production planner -> continuity; no paid call",
+    // The old HTTP fixture installed a semantic stand-in that returned relation "new" for every
+    // paraphrase, so every recollection was dispatched as new work. The label now travels as semantic
+    // input (intents, relation, entity subject); routing and answers are still decided downstream.
+    mismatch: "old HTTP semantic stand-in: L0 0/60, clarify 0/18, L1 0/20, L2 0/6, L3 22/22; labels now enter through the semantic decision instead of being asserted about it",
+    harnesses: args.mode === "replay" ? "null harness; engine-seam replay, no paid call" : "null + labeled semantic stand-in, no paid call",
   },
   // Counted at the boundary that did the work, for the whole process: a queued turn's run happens after
   // the request that queued it returned, so a per-request span cannot be the only place it is recorded.
@@ -494,7 +752,7 @@ writeFileSync(join(out, "summary.md"), `${lines.join("\n")}\n`, { mode: 0o600 })
 // Stop the worker before the socket, and give an in-flight turn a moment to finish: deleting the
 // database under a running tick is how the eval used to exit with a SQLite I/O error after printing
 // its numbers.
-server.stop();
+server?.stop();
 await new Promise((resolve) => setTimeout(resolve, 300));
 rmSync(home, { recursive: true, force: true });
 console.log(`${args.mode}: wrote ${join(out, "report.json")}`);

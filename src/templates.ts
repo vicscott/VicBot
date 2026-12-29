@@ -2,10 +2,11 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { COMPILED, TEMPLATE_DIR, TEMPLATE_TUNING } from "./config";
 import { db } from "./store";
+import hostGuidance from '../templates/host-guidance.md' with { type: 'text' };
 import { TEMPLATE_TEXT } from "./templates-embedded";
 import type { Role, TemplateRow } from "./types";
 
-export const ROLES: Role[] = ["explore", "build", "operate", "chat", "triage", "verify", "chair", "tune"];
+export const ROLES: Role[] = ["explore", "build", "operate", "chat", "triage", "verify", "chair", "tune", "plan"];
 
 interface Source {
   role: Role;
@@ -69,7 +70,9 @@ export function commonProtocol(dir = TEMPLATE_DIR): string {
 
 /** The stable prefix for a role. No ids, no clock: the same version renders the same bytes. */
 export function render(row: TemplateRow, common = commonProtocol()): string {
-  return `ROLE: ${row.role}\n\n${common}\n\n## Role protocol\n${row.protocol}\n\n## Policy (v${row.version})\n${row.policy}\n`;
+  // `plan` is the Host planning role: it shares the host identity guidance but not the Chair template.
+  const host = row.role === 'chat' || row.role === 'triage' || row.role === 'chair' || row.role === 'plan';
+  return `ROLE: ${row.role}\n\n${common}\n\n## Role protocol\n${row.protocol}\n\n## Policy (v${row.version})\n${row.policy}\n${host ? '\n' + hostGuidance.trim() + '\n' : ''}`;
 }
 
 /**
@@ -130,7 +133,8 @@ export function pick(role: Role): Rendered {
   const n = (picks.get(role) ?? 0) + 1;
   picks.set(role, n);
   const row = candidate && n % TEMPLATE_TUNING.trialEvery === 0 ? candidate : active;
-  return { role, version: row.version, hash: row.hash, text: render(row) };
+  const text = render(row);
+  return { role, version: row.version, hash: hashText(text), text };
 }
 
 export function score(role: Role, version: number, ok: boolean): void {

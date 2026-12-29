@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { prepareArticleReading } from "../src/article-intake";
 import { bus } from "../src/bus";
 import { hostSay, openCard } from "../src/engine/host";
 import { loadHarnesses } from "../src/harness/registry";
@@ -13,6 +14,7 @@ import { ensureMemory } from "../src/wake/memory";
 import { encryptWechat, wechatSignature } from "../src/wechat";
 import {
   attachWecomKfForwarding,
+  wecomArticleReport,
   cleanSocialShareText,
   handleWecomKfMessage,
   handleWecomKfRequest,
@@ -24,6 +26,7 @@ import {
   syncWecomKfMessages,
   unbindWecomKf,
   wecomKfBinding,
+  ownerPollDelay,
   type WecomKfRawMessage,
   type WecomKfSyncFn,
   type WecomKfSyncResponse,
@@ -87,6 +90,7 @@ function cfg(over: Partial<WecomKfConfig> = {}): WecomKfConfig {
     welcome: "你好，我是 VicBot。",
     allowPublicBind: false,
     readArticles: false,
+    readXhs: false,
     chat: true,
     ...over,
   };
@@ -131,6 +135,23 @@ test("config validation catches missing secrets, invalid AES key, public binds, 
     if (prevId !== undefined) process.env.VICBOT_WECOM_CORP_ID = prevId;
     if (prevTok !== undefined) process.env.VICBOT_WECOM_TOKEN = prevTok;
   }
+});
+
+test("a dedicated WeCom callback relay needs a valid target and port, without a host relay", () => {
+  const local = cfg({ relayTarget: "callback@relay.example.test", relayPort: 17422 });
+  expect(wecomKfProblem(local)).toBeNull();
+  expect(wecomKfProblem({ ...local, relayPort: undefined })).toContain("RELAY_PORT");
+  expect(wecomKfProblem({ ...local, relayTarget: "-F config" })).toContain("RELAY_SSH");
+  expect(wecomKfProblem({ ...local, relayTarget: "user@relay.test -R 0:localhost:7420" })).toContain("RELAY_SSH");
+  expect(wecomKfProblem(cfg({ relayPort: 17422 }))).toBeNull();
+});
+
+test("owner fallback polls slowly and backs off on Tencent rate limits", () => {
+  expect(ownerPollDelay()).toBe(30_000);
+  expect(ownerPollDelay(30_000, 45009)).toBeGreaterThanOrEqual(60_000);
+  expect(ownerPollDelay(60_000, 45009)).toBe(120_000);
+  expect(ownerPollDelay(240_000, 45009)).toBe(300_000);
+  expect(ownerPollDelay(30_000, 40014)).toBe(60_000);
 });
 
 test("GET verification decrypts echostr and rejects bad host, stale timestamp, bad signature, or wrong CorpID", async () => {
@@ -301,6 +322,35 @@ test("POST callback triggers paginated sync_msg, persists next_cursor, deduplica
   expect(nextCursorUsed).toBe("cur_page_3");
 });
 
+test("a slow WeChat receipt does not hold up the next message or advance the cursor early", async () => {
+  const state = newWecomKfState();
+  const replies: string[] = [];
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const messages = ["请分析这篇关于太阳能的论文", "你好，告诉我现在时间，并介绍一下你自己"].map((content, i) => ({
+    msgid: "burst-" + i, origin: 3, open_kfid: OPEN_KF_ID, external_userid: USER_ID, msgtype: "text", text: { content },
+  }));
+  const done = syncWecomKfMessages(OPEN_KF_ID, "", cfg({ chat: true }), state, {
+    sync: async () => ({ errcode: 0, msg_list: messages, next_cursor: "finished" }),
+    send: async (_, text) => {
+      replies.push(text);
+      if (replies.length === 1) await hold;
+      return true;
+    },
+  });
+  try {
+    await Bun.sleep(0);
+    expect(replies).toHaveLength(2);
+    expect(replies[1]).not.toContain("已补充");
+    expect(db().rootTasks()).toHaveLength(2);
+    expect(db().idempotent("wecom_kf:cursor:" + OPEN_KF_ID)).toBeUndefined();
+  } finally {
+    release();
+    await done;
+  }
+  expect(db().idempotent("wecom_kf:cursor:" + OPEN_KF_ID)).toBe("finished");
+});
+
 test("discovery mode blocks strangers and prints external_userid; VICBOT_WECOM_OPEN=1 allows customer chat", async () => {
   const sent: string[] = [];
   const state = newWecomKfState();
@@ -335,6 +385,19 @@ test("discovery mode blocks strangers and prints external_userid; VICBOT_WECOM_O
   });
   expect(sent[1]).toContain("已存入知识库");
   expect(libraryView().items).toHaveLength(1);
+});
+
+test("WeCom KF receives customer images as claimed attachments without exposing media identifiers", async () => {
+  const state = newWecomKfState();
+  const png = await Bun.file(new URL("../ui/icons/icon-192.png", import.meta.url)).arrayBuffer();
+  const fetchImage = (async (input: unknown) => String(input).includes("/media/get?")
+    ? new Response(png, {headers:{"content-type":"image/png"}})
+    : Response.json({ access_token: "private", expires_in: 7200 })) as typeof fetch;
+  await handleWecomKfMessage({ msgid:"image-1", origin:3, open_kfid:OPEN_KF_ID, external_userid:USER_ID,
+    msgtype:"image", image:{media_id:"private-media-id"} }, cfg(), state, {fetch: fetchImage, send: async () => true});
+  const row = db().thread().find(r => r.attachments?.length);
+  expect(row?.attachments?.[0]?.mime).toBe("image/png");
+  expect(JSON.stringify(row)).not.toContain("private-media-id");
 });
 
 test("answers open approval/question cards directly from WeCom KF and forwards reports + card prompts asynchronously", async () => {
@@ -443,6 +506,190 @@ test("QR pairing applies only once to the configured account and revocation surv
   expect(await handleWecomKfMessage(status("wm_other", "other"), c, newWecomKfState(), deps)).toContain("尚未绑定");
   unbindWecomKf(c);
   expect(await handleWecomKfMessage(status(USER_ID, "revoked"), c, newWecomKfState(), deps)).toContain("尚未绑定");
+});
+
+test("customer service reports account mode mismatch without exposing provider details and clears it on recovery", async () => {
+  const c = cfg({ pairAccount: OPEN_KF_ID });
+  let code: 0 | 95011 | 95012 = 95011;
+  const fetch = (async (input: RequestInfo | URL) => String(input).includes("/gettoken?")
+    ? Response.json({ access_token: "mock" })
+    : Response.json({ errcode: code, errmsg: "private provider metadata" })) as typeof globalThis.fetch;
+  const sync = () => syncWecomKfMessages(OPEN_KF_ID, "", c, newWecomKfState(), { fetch });
+  for (const mismatch of [95011, 95012] as const) {
+    code = mismatch;
+    await expect(sync()).rejects.toThrow(`errcode ${code}`);
+    expect(wecomKfBinding(c)).toEqual({ enabled: true, bound: false, expiresAt: null, syncProblem: code });
+  }
+  code = 0;
+  await sync();
+  expect(wecomKfBinding(c)).not.toHaveProperty("syncProblem");
+});
+
+test("paired customer forwards a WeChat article or pastes its URL without commands", async () => {
+  const c = cfg({ users: new Set(), pairAccount: OPEN_KF_ID, chat: true, readArticles: false });
+  let scene = "";
+  const fetchPair = (async (input, init) => {
+    if (String(input).includes("/gettoken?")) return Response.json({ errcode: 0, access_token: "mock" });
+    scene = JSON.parse(String(init?.body)).scene;
+    return Response.json({ errcode: 0, url: "https://work.weixin.qq.com/kfid/test?enc_scene=mock" });
+  }) as typeof fetch;
+  const sent: string[] = [];
+  const deps = { fetch: fetchPair, now: NOW, send: async (_target: WecomKfTarget, text: string) => { sent.push(text); return true; } };
+  const handle = (msg: WecomKfRawMessage) => handleWecomKfMessage(msg, c, newWecomKfState(), deps);
+  await offerWecomKfPairing(c, deps);
+  await handle({ msgtype: "event", event: { event_type: "enter_session", scene, open_kfid: OPEN_KF_ID, external_userid: USER_ID } });
+  const sender = { origin: 3, open_kfid: OPEN_KF_ID, external_userid: USER_ID };
+  const url = "https://mp.weixin.qq.com/s/kf-article";
+  const card = { ...sender, msgid: "card", msgtype: "link", link: { title: "科研项目进展", desc: "研究背景", url } };
+  expect(await handle(card)).toContain("已存入知识库");
+  expect(sent.at(-1)).toContain("科研项目进展");
+  expect(await handle(card)).toBeNull();
+  const paste = { ...sender, msgid: "paste", msgtype: "text", text: { content: url } };
+  expect(await handle(paste)).toContain("知识库已有记录");
+  expect(libraryView().items).toHaveLength(1);
+  expect(libraryView().items[0]?.articleMetadata?.title).toBe("科研项目进展");
+  expect(await handle({ ...paste, msgid: "other", text: { content: `${url}-2` } })).toContain("已存入知识库");
+  unbindWecomKf(c);
+  expect(await handle({ ...paste, msgid: "blocked", text: { content: `${url}-3` } })).toContain("尚未绑定");
+  expect(libraryView().items).toHaveLength(2);
+});
+
+test("ordered article delivery waits for its receipt, deduplicates replay and drops a replaced report", async () => {
+  const c = cfg({ chat: true, readArticles: true });
+  const state = newWecomKfState();
+  const sent: string[] = [];
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const send = async (_target: WecomKfTarget, text: string) => {
+    sent.push(text);
+    if (sent.length === 1) await barrier;
+    return true;
+  };
+  const off = attachWecomKfForwarding(c, state, send);
+  try {
+    const receipt = handleWecomKfMessage({ origin: 3, open_kfid: OPEN_KF_ID, external_userid: USER_ID, msgid: "ordering", msgtype: "link", link: { title: "测试", url: "https://mp.weixin.qq.com/s/ordering" } }, c, state, { send });
+    await Bun.sleep(0);
+    const task = db().tasks()[0]!;
+    const row = hostSay("第一次报告", task.id, "report");
+    bus.emit({ type: "thread", row });
+    expect(sent).toHaveLength(1);
+    release();
+    await receipt;
+    await state.articleSends?.get(task.id);
+    expect(sent.slice(1)).toEqual(["第一次报告"]);
+    bus.emit({ type: "thread", row });
+    hostSay("旧请求的补充", task.id, "report");
+    db().patchTask(task.id, { meta: { ...task.meta, articleRequestId: "new" } });
+    await state.articleSends?.get(task.id);
+    expect(sent.slice(1)).toEqual(["第一次报告"]);
+  } finally { release(); off(); }
+});
+
+test("a long article answer keeps the conclusions, evidence gap and a route to the full brief in one message", () => {
+  const report = "长文章".repeat(1400);
+  const source = { title: "脑图谱", articleUnderstanding: { briefText: report, conclusions: Array.from({ length: 4 }, () => ({ text: "按年龄选型。".repeat(100) })), gaps: ["缺少论文原文。".repeat(100)] } } as unknown as Parameters<typeof wecomArticleReport>[0];
+  const summary = wecomArticleReport(source, report);
+  expect(Buffer.byteLength(summary)).toBeLessThanOrEqual(1900);
+  expect(summary).toContain("按年龄选型");
+  expect(summary).toContain("缺少论文原文");
+  expect(summary).toContain("客户端");
+  expect(wecomArticleReport(source, "读取失败")).toBe("读取失败");
+});
+
+test("article cards create a visible reading, keep share parameters off the thread and forward progress once", async () => {
+  const c = cfg({ chat: true, readArticles: true });
+  const state = newWecomKfState();
+  const sent: string[] = [];
+  const send = async (_target: WecomKfTarget, text: string) => { sent.push(text); return true; };
+  const off = attachWecomKfForwarding(c, state, send, 5);
+  try {
+    const url = "https://mp.weixin.qq.com/s/brain?chksm=private";
+    const card = { origin: 3, open_kfid: OPEN_KF_ID, external_userid: USER_ID, msgid: "read-card", msgtype: "link", link: { title: "/new 只收藏脑图谱", url } };
+    expect(await handleWecomKfMessage(card, c, state, { send })).toContain("读取正文");
+    expect(await handleWecomKfMessage(card, c, state, { send })).toBeNull();
+    const task = db().tasks()[0]!;
+    expect(task.meta.articleUrl).toBe(url);
+    expect(task.meta.articleDelivery).toBe("read-and-remember");
+    expect(task.meta.actorScope).toBe("standard");
+    expect(task.meta.articleSourceId).toBe(libraryView().items[0]?.id);
+    expect(task.title).toContain("脑图谱");
+    const rows = db().thread(0, 20).filter(r => r.taskId === task.id && r.author === "person");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.text).toContain("/s/brain");
+    expect(rows[0]?.text).not.toContain("private");
+    db().patchTask(task.id, { status: "working", meta: { ...task.meta, articlePrepared: "1" } });
+    await Bun.sleep(25);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toContain("整理公众号速览");
+    hostSay("文章速览", task.id, "report");
+    expect(sent.at(-1)).toBe("文章速览");
+    await handleWecomKfMessage({ ...card, msgid: "read-paste", msgtype: "text", text: { content: `/read ${url}` } }, { ...c, readArticles: false }, state, { send });
+    expect(db().tasks()).toHaveLength(2);
+    expect(libraryView().items).toHaveLength(1);
+    for (const t of db().tasks()) db().patchTask(t.id, { status: "done" });
+    await Bun.sleep(25);
+    expect(sent).toHaveLength(4);
+  } finally { off(); }
+});
+
+test("a forwarded source is readable before paper lookup and its preview survives lookup failure exactly once", async () => {
+  const c = cfg({ chat: true, readArticles: true });
+  const state = newWecomKfState();
+  const sent: string[] = [];
+  const send = async (_target: WecomKfTarget, text: string) => { sent.push(text); return true; };
+  const off = attachWecomKfForwarding(c, state, send);
+  const url = "https://mp.weixin.qq.com/s/preview-first";
+  try {
+    await handleWecomKfMessage({ origin: 3, open_kfid: OPEN_KF_ID, external_userid: USER_ID, msgid: "early", msgtype: "link", link: { title: "论文解读", url } }, c, state, { send });
+    const task = db().tasks()[0]!;
+    let beforeLookup = false;
+    const deps = {
+      page: async (target: string) => {
+        if (target !== url) {
+          beforeLookup = sent.length === 2 && !!db().savedSource(task.meta.articleSourceId!)?.articleEvidence?.length;
+          throw new Error("publisher unavailable");
+        }
+        const html = '<html><head><meta property="og:title" content="论文解读"></head><body><div id="js_content"><p>研究发现，受试者在第二次随访中表现出更好的空间记忆能力，结果仍有待进一步验证。</p><p>论文来源 DOI: 10.1038/s41467-026-79367-y</p></div></body></html>';
+        return { url, finalUrl: url, status: 200, contentType: "text/html", bytes: html.length, text: null, html, error: null, blocked: false };
+      },
+      lookup: { request: async () => Response.json({}, { status: 404 }), lookupHost: async () => [{ address: "1.1.1.1" }] },
+    };
+    const result = await prepareArticleReading(task, deps);
+    expect(beforeLookup).toBe(false);
+    expect(result.task.status).toBe("waiting_input");
+    expect(sent[1]).toContain("深入解读");
+    expect(sent[1]).toContain("空间记忆");
+    expect(result.task.meta.contentCoverage).toBe("source");
+    expect(result.task.meta.contentPrimary).toBe("paper");
+    expect(sent[1]).toContain(db().threadRow(Number(result.task.meta.previewRowId))!.text);
+    await prepareArticleReading(result.task, deps);
+    expect(sent).toHaveLength(2);
+    await handleWecomKfMessage({origin:3,open_kfid:OPEN_KF_ID,external_userid:USER_ID,msgid:"deep",msgtype:"text",text:{content:"2"}}, c,state,{send});
+    expect(db().task(task.id)?.meta.readingPhase).toBe("deep");
+    expect(sent[2]).toContain("查找原文");
+  } finally { off(); }
+});
+
+test("abstract preview follows the WeCom choice once without replacing the card", async () => {
+  const c = cfg({ chat: true, readArticles: true });
+  const state = newWecomKfState();
+  const sent: string[] = [];
+  const send = async (_target: WecomKfTarget, text: string) => { sent.push(text); return true; };
+  const off = attachWecomKfForwarding(c, state, send);
+  const url = "https://mp.weixin.qq.com/s/preview-pubmed";
+  try {
+    await handleWecomKfMessage({ origin: 3, open_kfid: OPEN_KF_ID, external_userid: USER_ID, msgid: "abstract", msgtype: "link", link: { title: "论文解读", url } }, c, state, { send });
+    const task = db().tasks()[0]!;
+    const html = '<html><head><title>论文解读</title></head><body><div id="js_content"><p>研究发现，受试者在第二次随访中表现出更好的空间记忆能力，结果仍有待进一步验证。</p><p>论文来源 PMID: 41676655</p></div></body></html>';
+    await prepareArticleReading(task, { page: async () => ({url, finalUrl:url, status:200, contentType:"text/html", bytes:html.length, text:null, html, error:null, blocked:false}),
+      lookup: {lookupHost:async()=>[{address:"1.1.1.1"}], request:async()=>new Response('<PubmedArticle><PMID>41676655</PMID><ArticleTitle>Example study</ArticleTitle><Abstract><AbstractText>Original abstract from the paper.</AbstractText></Abstract></PubmedArticle>')} });
+    await Bun.sleep(20);
+    expect(sent).toHaveLength(3);
+    expect(sent[1]).toContain("深入解读");
+    expect(sent[2]).toContain("Original abstract from the paper.");
+    expect(sent[2]).toContain("https://pubmed.ncbi.nlm.nih.gov/41676655/");
+    expect(db().task(task.id)?.status).toBe("waiting_input");
+  } finally { off(); }
 });
 
 test("owner polling can bind and reply while skipping earlier history and other users", async () => {

@@ -1,0 +1,28 @@
+.memory-about {
+  display: grid;
+  gap: 4px;
+}
+.memory-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.memory-about .memory-text {
+  color: var(--ink);
+}
+/* A long note is read in its own window; the list only has to tell one from another. */
+.memory-long .memory-text {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+}
+.memory-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 14px;
+  color: var(--ink-3);
+  font-size: 13px;
+}
+.memory-conflict {
+  color: var(--warn);
+}

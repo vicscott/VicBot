@@ -3,11 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { digestFor, observe, recordObservation } from "../src/consistency";
-import { hashAnswer } from "../src/delivery-check";
+import { hashAnswer, linkDeliveredAnswer, observationForReport } from "../src/delivery-check";
+import { grantForTask } from "../src/context/scope";
+import { shortReport } from "../src/engine/report-text";
+import { reportProvenance } from "../src/report-provenance";
 import { refreshTopic, topicForRoot } from "../src/recent-topic";
 import { db, Store, useStore } from "../src/store";
 import { pick, seedTemplates } from "../src/templates";
-import type { Task, ThreadRow } from "../src/types";
+import type { Run, Task, ThreadRow } from "../src/types";
 import { ensureMemory } from "../src/wake/memory";
 
 /**
@@ -124,6 +127,68 @@ const seed = (): Task => {
   say(root.id, "更正：队列甲主分析改用 n=44，伪影样本保留。");
   return root;
 };
+
+describe("report provenance", () => {
+  function bind(root: Task, answer: string, runId: string) {
+    const run = { id: runId, taskId: root.id, status: "ended", final: answer + "\n<verdict>pass</verdict>" } as Run;
+    db().putRun(run);
+    observed(root.id, answer, runId);
+    const row = report(root.id, `Done: #${root.id} ${root.title}\n${shortReport(answer)}`);
+    linkDeliveredAnswer({ taskId: root.id, threadId: row.id, answer });
+    return { run, row };
+  }
+
+  test("identical answers use the named execution only when its attempt and check agree", () => {
+    const t = seed();
+    const bindRow = (runId?: string, attemptId = "a2", answer = CORRECT) => {
+      const row = report(t.id, answer);
+      linkDeliveredAnswer({ threadId: row.id, taskId: t.id, answer, producer: runId ? { runId, attemptId } : undefined });
+      return observationForReport(t.id, row.id);
+    };
+    for (const n of [1, 2]) {
+      db().putRun({ id: "r" + n, taskId: t.id, attemptId: "a" + n, status: "ended", final: CORRECT } as Run);
+      observed(t.id, CORRECT, "r" + n);
+    }
+    expect(bindRow("r2")?.runId).toBe("r2");
+    expect(bindRow("r1", "a1")?.runId).toBe("r1");
+    expect(bindRow()).toBeNull();
+    expect(bindRow("r1", "a2")).toBeNull();
+    expect(bindRow("missing")).toBeNull();
+    observed(t.id, STALE, "r1");
+    expect(bindRow("r2", "a2", STALE)).toBeNull();
+  });
+
+  test("identical excerpts keep distinct full-answer digests after a later delivery", () => {
+    const t = seed();
+    const prefix = CORRECT + "复核资料。".repeat(520);
+    const a = bind(t, prefix + "初次复核。", "r-first");
+    const b = bind(t, prefix + "二次复核。", "r-next");
+    db().patchTask(t.id, { result: "unrelated later result" });
+    expect(a.row.text).toBe(b.row.text);
+    const first = reportProvenance(t.id, a.row.id, grantForTask(t));
+    const next = reportProvenance(t.id, b.row.id, grantForTask(t));
+    expect(first).toMatchObject({ runId: a.run.id, presentation: "excerpt", answerHash: hashAnswer(prefix + "初次复核。") });
+    expect(next).toMatchObject({ runId: b.run.id, presentation: "excerpt", answerHash: hashAnswer(prefix + "二次复核。") });
+    expect(first!.reportHash).toBe(next!.reportHash);
+    expect(JSON.stringify(first)).not.toContain("复核资料");
+    db().putRun({ ...a.run, final: b.run.final });
+    expect(reportProvenance(t.id, a.row.id, grantForTask(t))).toBeNull();
+  });
+
+  test("the check refuses other conversations, altered text and runs from another task", () => {
+    const t = seed();
+    const { row, run } = bind(t, STALE, "r-check");
+    const grant = grantForTask(t);
+    expect(reportProvenance(t.id, row.id, grant)).toMatchObject({ presentation: "full", verdict: "conflict" });
+    expect(reportProvenance(t.id, row.id, { ...grant, scopes: ["personal:local"] })).toBeNull();
+    expect(reportProvenance(t.id, row.id, { ...grant, knowledge: false })).toBeNull();
+    db().putRun({ ...run, taskId: "other" });
+    expect(reportProvenance(t.id, row.id, grant)).toBeNull();
+    db().putRun(run);
+    db().db.query("UPDATE thread SET text = ? WHERE id = ?").run(row.text + "改写。", row.id);
+    expect(reportProvenance(t.id, row.id, grant)).toBeNull();
+  });
+});
 
 describe("a task that delivered two answers", () => {
   test("the correct report is not marked; the conflicting one after it is", () => {

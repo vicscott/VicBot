@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBundle } from "../src/context/bundle";
+import { writePage } from '../src/wiki';
 import { conversationState, readConversationState, resetConversationState } from "../src/conversation-state";
 import { refreshTopic, topicForRoot } from "../src/recent-topic";
 import { db, Store, useStore } from "../src/store";
@@ -11,18 +12,22 @@ import type { Task } from "../src/types";
 import { ensureMemory, remember, searchMemory } from "../src/wake/memory";
 
 let home = "";
-let previous: string | undefined;
+let previous: string | undefined, previousHome: string | undefined;
 
 beforeEach(() => {
+  previousHome = process.env.VICBOT_HOME;
   previous = process.env.VICBOT_MEMORY_DIR;
   home = mkdtempSync(join(tmpdir(), "vicbot-context-"));
-  process.env.VICBOT_MEMORY_DIR = home;
+  process.env.VICBOT_HOME = home;
+  process.env.VICBOT_MEMORY_DIR = join(home,'memory');
   useStore(new Store(":memory:"));
   seedTemplates();
   ensureMemory();
 });
 
 afterEach(() => {
+  if (previousHome === undefined) delete process.env.VICBOT_HOME;
+  else process.env.VICBOT_HOME = previousHome;
   if (previous === undefined) delete process.env.VICBOT_MEMORY_DIR;
   else process.env.VICBOT_MEMORY_DIR = previous;
   rmSync(home, { recursive: true, force: true });
@@ -97,6 +102,62 @@ function envelopeOf(text: string, source: string): string {
 /** Triage memory is assembled into the volatile part; the worker's goes into memory. */
 const allText = (bundle: ReturnType<typeof buildBundle>) => bundle.memory + "\n" + bundle.volatile;
 
+test('a Talk that did not request recall excludes another recent topic from prompts and read receipts',()=>{
+  const {root}=seedCorrected();
+  const other=makeTask('tother00001',{role:'chat',title:'Other poll',goal:'Independent poll registered 8057',result:'registered 8057'});
+  db().putTask(other);say(other.id,other.goal);refreshTopic(other.id,{eventId:'other-poll'});
+  const tag=topicForRoot(other.id)!.topicId;
+  for(const kind of ['bundle','delta','recovery'] as const){
+    const input={task:{...root,role:'chat' as const},template:pick('chat'),kind,ask:'use the current values'};
+    const local=buildBundle({...input,recallOtherChats:false});
+    expect(allText(local)).not.toContain('8057');
+    expect(local.obtained.topics.some(ref=>ref.startsWith(tag+'@'))).toBeFalse();
+    expect(local.obtained.topics.some(ref=>ref.startsWith('tp_'+root.id+'@'))).toBeTrue();
+    const recall=buildBundle({...input,recallOtherChats:true});
+    expect(allText(recall)).toContain('8057');
+    expect(recall.obtained.topics.some(ref=>ref.startsWith(tag+'@'))).toBeTrue();
+  }
+});
+
+test('a project Talk applies its recall choice to automatic Wiki text and citations',()=>{
+  const meta={actorDevice:'local',actorScope:'full',projectBound:'1',project:'Migration',projectLabel:'Migration'};
+  const task=makeTask('tlocalwiki',{role:'chat',goal:'Spoonbill observations',meta});
+  const old=makeTask('tearlierwiki',{role:'chat',meta});db().putTask(task);db().putTask(old);
+  const page=writePage({kind:'topics',title:'Spoonbill',project:'Migration',scope:'proj:Migration',body:'Spoonbill count 4816',
+    sources:[{kind:'task',id:old.id,version:String(old.updatedAt)}],origin:'task-done'}).page!;
+  for(const recallOtherChats of [true,false]){
+    const bundle=buildBundle({task,template:pick('chat'),kind:'bundle',ask:'Spoonbill',latestRequest:'Spoonbill',recallOtherChats});
+    expect(bundle.obtained.wiki.some(ref=>ref.startsWith(page.id+'@'))).toBe(recallOtherChats);
+    expect(allText(bundle).includes('4816')).toBe(recallOtherChats);
+  }
+});
+
+test('local historical values keep unrelated task titles and results out of a chat prompt',()=>{
+  const {root}=seedCorrected();
+  const other=makeTask('tother00001',{title:'UNRELATED_TITLE',result:'UNRELATED_RESULT'});
+  db().putTask(other);
+  const input={task:{...root,role:'chat' as const},template:pick('chat'),kind:'bundle' as const,ask:'old count?'};
+  const ordinary=buildBundle({...input,recallOtherChats:true});
+  expect(allText(ordinary)).toContain('UNRELATED_TITLE');
+  for(const memory of [true,false]){
+    const local=buildBundle({...input,recallOtherChats:false,omitAmbientMemory:memory});
+    expect(allText(local)).not.toContain('UNRELATED_TITLE');
+    expect(allText(local)).not.toContain('UNRELATED_RESULT');
+    expect(local.obtained.taskSummaries).toEqual([]);
+    if(memory)expect(local.memory).toBe('');
+  }
+});
+
+test("external runtimes receive no automatic decision or roster injection", () => {
+  const { root } = seedCorrected();
+  for (const role of ["triage", "explore"] as const) {
+    const bundle = buildBundle({ task: root, template: pick(role), kind: "bundle", ask: "继续", externalRecipient: true });
+    expect(allText(bundle)).not.toContain(CORRECTION);
+    expect(bundle.provided.decisions).toEqual([]);
+    expect(bundle.obtained.taskSummaries).toEqual([]);
+  }
+});
+
 describe("the conversation's own decision reaches the prompt", () => {
   test("triage sees the correction, where it came from, inside its own envelope", () => {
     const { root, correctionRow } = seedCorrected();
@@ -110,11 +171,35 @@ describe("the conversation's own decision reaches the prompt", () => {
     expect("把 2024 随访表核对一遍").not.toContain("44");
   });
 
+  test("triage and worker both receive only the active rows of an interleaved decision chain", () => {
+    const root = makeTask("tchain00001");
+    db().putTask(root);
+    const rows = ["决定：主分析样本量采用 n=41。", "更正：主分析样本量改为 n=44。", "决定：主分析多重校正采用 BH。", "更正：主分析样本量改为 n=46。", "更正：主分析多重校正改用 Holm。"].map((text, i) => {
+      const row = say(root.id, text);
+      refreshTopic(root.id, { eventId: `chain-${i}` });
+      return String(row.id);
+    });
+    for (const role of ["triage", "explore"] as const) {
+      const bundle = buildBundle({ task: root, template: pick(role), kind: "bundle", ask: "请核对主分析方案" });
+      const block = envelopeOf(allText(bundle), "conversation-decisions");
+      expect(block).toContain("n=46");
+      expect(block).toContain("Holm");
+      expect(block).not.toContain("n=41");
+      expect(block).toContain("(replaces: 更正：主分析样本量改为 n=44。");
+      expect(bundle.provided.decisions).toEqual([rows[4]!, rows[3]!]);
+      const history = envelopeOf(allText(bundle), "conversation-state");
+      for (const id of rows.slice(0, 3)) expect(history).toContain("[superseded #" + id + "]");
+      for (const id of rows.slice(3)) expect(history).not.toContain("[superseded #" + id + "]");
+      expect(readConversationState(root.id)!.recentRequests.join(" ")).not.toContain("[superseded");
+    }
+  });
+
   test("the worker stage sees it too, and the stale snapshot is rebuilt rather than read", () => {
     const { root } = seedCorrected();
     const stale = readConversationState(root.id);
     expect(stale).not.toBeNull();
-    expect(JSON.stringify(stale)).not.toContain("44");
+    expect(JSON.stringify(stale)).not.toContain("n=44");
+    expect(stale!.recentRequests.join(" ")).toContain("n=41");
     const before = JSON.stringify(readConversationState(root.id));
     const bundle = buildBundle({ task: root, template: pick("explore"), kind: "bundle", ask: "列出主分析步骤" });
     expect(envelopeOf(bundle.memory, "conversation-decisions")).toContain(CORRECTION);

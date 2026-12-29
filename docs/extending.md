@@ -11,5 +11,6 @@ plain in-process function; an edition imports VicBot and registers its own imple
 | `bus.on(listener)` | `src/bus.ts` | the PWA stream | Mirror committed thread rows, task and card changes to cloud storage. Messages are emitted only after the SQLite write commits; SQLite stays the source of truth. |
 | harness plugins | `~/.vicbot/harness/` | built-ins | Add agents as stdio plugins; see [`harness-plugins.md`](harness-plugins.md). |
 | capability plugin contract | `src/capabilities/protocol.ts` | local validation | Define research and life workflows independently of executor selection. See [the v1 protocol](plugin-protocol.md). |
+| plugin capability catalogue | `src/plugin-capabilities.ts` | built-in optional plugins | Discover install/config/connect state, channels, sources and bounded read-only actions. See [plugin-capabilities.md](plugin-capabilities.md). |
 
 Keep these contracts small. A new hook is added when a second implementation actually needs it.

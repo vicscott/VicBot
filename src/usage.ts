@@ -1,4 +1,4 @@
-import { BOUNDS, dailyCapUsd } from "./config";
+import { dailyCapUsd, effortCeiling } from "./config";
 import { db } from "./store";
 import { USAGE_PERIODS } from "./types";
 import type {
@@ -41,6 +41,20 @@ interface EndedRun {
   run: Run;
   rootId: string;
   endedAt: number;
+}
+
+/**
+ * The dollars a row holds against the day.
+ *
+ * A run that was admitted carries its ceiling. A row that does not — an older row, a restored one, a
+ * hand-edited one — falls back to its effort's bound, and an effort this build does not know reads as
+ * the largest bound. Reading it as zero would be the one answer that cannot be right: a price this
+ * build cannot read is not a free run.
+ */
+function ceilingFor(run: Run): number {
+  const reserved = run.reservedCostUsd;
+  if (typeof reserved === "number" && Number.isFinite(reserved) && reserved >= 0) return reserved;
+  return effortCeiling(run.effort);
 }
 
 /** Legacy rows may contain a value written before validation existed; never let it poison a total. */
@@ -100,11 +114,12 @@ const round4 = (n: number): number => Math.round(n * 10000) / 10000;
  * task's budget:
  *
  * - Recorded dollars count when a run ended today and its harness reported a usable dollar cost.
- * - A run that reported no usage, no dollars, partly rejected usage, or was orphaned by a restart
+ * - A run that reported no usage, no dollars, partly rejected usage, was orphaned by a restart, or
+ *   ended without confirming its own end (a stream that never reported an exit, `stream-broken`)
  *   holds the greater of its admitted ceiling and any dollars it did report. A legacy row without
  *   reporting flags is treated the same way. That is a budget hold, not an estimate of the
- *   provider's bill. Without it a cost-silent harness would never consume the guard, and a restart
- *   could erase the day's spend.
+ *   provider's bill. Without it a cost-silent harness would never consume the guard, a restart
+ *   could erase the day's spend, and a report cut off mid-run would be read as final.
  * - A run still in flight holds the greater of its admitted ceiling and its reported dollars. When
  *   it ends, its reported dollars replace the hold, so two runs admitted together cannot each
  *   spend the same remaining allowance.
@@ -150,7 +165,7 @@ export function dailyCapState(now = Date.now(), limit = USAGE_RUN_LIMIT): DailyC
       runningRuns += 1;
       // A run can report an increment above its admitted ceiling before execute stops it. Never
       // reserve less than dollars it has already reported.
-      reserved += Math.max(run.reservedCostUsd ?? BOUNDS[run.effort].cost, read.usage.cost);
+      reserved += Math.max(ceilingFor(run), read.usage.cost);
       continue;
     }
     if (run.status !== "ended") continue;
@@ -161,13 +176,20 @@ export function dailyCapState(now = Date.now(), limit = USAGE_RUN_LIMIT): DailyC
     }
     // An orphan may have died before its last usage event. Legacy rows predate the reporting flags.
     // Neither can prove its recorded dollars are complete, so both hold their admitted ceiling.
+    // A run whose stream ended without an exit (`stream-broken`) reported only what reached us before
+    // it was cut off: that report is a lower bound, not a bill, so it is held at max(reported, ceiling)
+    // instead of being recorded as final. The row keeps the reported dollars; only the day's bucket moves.
+    // `costUnconfirmed` carries the same fact when a deliberate stop (cancel, revocation, time or loop
+    // ceiling) supplied the run's outcome: the reason stays on the row, the money stays a lower bound.
     const hold =
       run.usageReported !== true ||
       run.usageCostReported !== true ||
       read.partial ||
-      run.outcome === "orphaned";
+      run.outcome === "orphaned" ||
+      run.outcome === "stream-broken" ||
+      run.costUnconfirmed === true;
     if (hold) {
-      held += Math.max(run.reservedCostUsd ?? BOUNDS[run.effort].cost, read.usage.cost);
+      held += Math.max(ceilingFor(run), read.usage.cost);
       costUnknownRuns += 1;
     } else {
       recorded += read.usage.cost;

@@ -40,7 +40,9 @@ export function applyOutboundProxy(env: NodeJS.ProcessEnv = process.env, home = 
     .split(",")
     .map((entry) => entry.trim())
     .filter(Boolean);
-  for (const host of ["127.0.0.1", "localhost", "::1"]) if (!list.includes(host)) list.push(host);
+  // daemon.env only imports VICBOT_ keys. Preserve the shell’s exclusions across repeated calls.
+  const extra = (env.VICBOT_NO_PROXY ?? "").split(",").map(host => host.trim()).filter(Boolean);
+  for (const host of [...extra, "127.0.0.1", "localhost", "::1"]) if (!list.includes(host)) list.push(host);
   env.NO_PROXY = list.join(",");
   env.no_proxy = env.NO_PROXY;
   return proxy;

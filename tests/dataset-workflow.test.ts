@@ -28,7 +28,7 @@ import { normalize } from "../src/engine/verdict";
 import { setHarnesses } from "../src/harness/registry";
 import type { Adapter, Manifest } from "../src/harness/types";
 import type { VEvent } from "../src/types";
-import { installPack, packBlock, parsePack, pinPacks } from "../src/market";
+import { installPack, matchPacks, packBlock, parsePack } from "../src/market";
 import { db, Store, useStore } from "../src/store";
 import { seedTemplates } from "../src/templates";
 import { ensureMemory, memoryCatalog } from "../src/wake/memory";
@@ -175,7 +175,7 @@ test("coordinate passes completed upstream part results into downstream dependsO
   expect(ctx[0]!.text).toContain("redcap.link/HBN_DUA");
 });
 
-test("browser snapshot shows select options/required flags and mode switch reopens session at last URL", async () => {
+test("browser snapshot shows select options/required flags and legacy mode selection preserves the visible Ego-Lite session", async () => {
   const snapshot: RawSnapshot = {
     url: "https://example.com/register",
     title: "Dataset Registration",
@@ -225,10 +225,10 @@ test("browser snapshot shows select options/required flags and mode switch reope
   expect(formatted.text).toContain('selected="Select one"');
   expect(formatted.text).toContain('options=[Select one | China | Hong Kong SAR | United Kingdom | United States (+190 more)]');
 
-  // Verify headless -> headful mode switch closes the headless driver and reopens headful at lastUrl.
-  const launches: { headful: boolean; gotos: string[]; closed: boolean }[] = [];
-  setBrowserDriverFactory(async ({ headful }) => {
-    const rec = { headful, gotos: [] as string[], closed: false };
+  // A legacy mode change must leave the current Space and registration form intact.
+  const launches: { taskId: string; gotos: string[]; closed: boolean }[] = [];
+  setBrowserDriverFactory(async ({ taskId }) => {
+    const rec = { taskId, gotos: [] as string[], closed: false };
     launches.push(rec);
     const driver: Driver = {
       async goto(url) {
@@ -257,15 +257,13 @@ test("browser snapshot shows select options/required flags and mode switch reope
   const g1 = grantBrowser({ taskId: t.id, runId: "r_1", act: true, limit: 10 })!;
   await runBrowserAction({ action: "open", input: { url: "https://example.com/register" }, task: db().task(t.id)!, runId: "r_1", act: true, grant: grantFor(g1.token), origin: "grant" });
   expect(launches).toHaveLength(1);
-  expect(launches[0]!.headful).toBe(false);
-
-  // Switch task browser mode to headful; next action should launch a headful driver and reopen the URL.
-  const updatedTask = setTaskBrowser(t.id, true, "headful");
+  expect(launches[0]!.taskId).toBe(t.id);
+  const updatedTask = setTaskBrowser(t.id, true, "headless");
   expect(updatedTask.meta.browserMode).toBe("headful");
   await runBrowserAction({ action: "snapshot", input: {}, task: db().task(t.id)!, runId: "r_1", act: true, grant: grantFor(g1.token), origin: "grant" });
-  expect(launches).toHaveLength(2);
-  expect(launches[0]!.closed).toBe(true);
-  expect(launches[1]!.headful).toBe(true);
+  expect(launches).toHaveLength(1);
+  expect(launches[0]!.closed).toBe(false);
+  expect(launches[0]!.gotos).toEqual(["https://example.com/register"]);
 });
 
 test("provider 402 quota errors block cleanly with a retryable card instead of silent fallback or verdict retry", async () => {
@@ -294,7 +292,7 @@ test("provider 402 quota errors block cleanly with a retryable card instead of s
       const sid = `s_${spawns}`;
       async function* events(): AsyncGenerator<VEvent> {
         yield { kind: "session", id: sid, state: "live" };
-        yield { kind: "error", text: "402 Payment Required: Mistral: API budget exhausted." };
+        yield { kind: 'error', text: spawns === 3 ? '403 permission_error RAW_PRIVATE' : '429: {"code":"insufficient_quota","message":"RAW_PRIVATE https://example.com/offer"}' };
         yield { kind: "exit", code: 1 };
       }
       return { events: events(), kill() {}, sessionId: () => sid };
@@ -312,6 +310,17 @@ test("provider 402 quota errors block cleanly with a retryable card instead of s
   const card = db().cards({ open: true }).find((c) => c.taskId === triageTask.id)!;
   expect(card.kind).toBe("blocked");
   expect(card.title).toContain("quota exhausted");
+  expect(JSON.stringify([card,afterTriage.statusReason,afterTriage.pause])).not.toContain('RAW_PRIVATE');
+  for (const title of ['额度','访问']) {
+    const task=createTask({goal:'请汇总这份调查',route:'explore',effort:'quick',role:'chat'});
+    await wake(task.id,[{id:spawns+1,taskId:task.id,kind:'start',payload:{},dedupe:null,status:'claimed',createdAt:Date.now()}]);
+    const paused=db().cards({open:true}).find(c=>c.taskId===task.id)!;
+    expect(paused.title).toContain(title);
+    expect(paused.options[0]?.label).toBe('重试');
+    const report=db().threadFor([task.id],20).find(row=>row.kind==='report')!;
+    expect(report.text).toContain(title);
+    expect(JSON.stringify([paused,report.text,db().task(task.id)?.statusReason])).not.toMatch(/RAW_PRIVATE|example\.com|permission_error|insufficient_quota|缺少输入/);
+  }
 
   // 2. Answering "Try again" on a blocked fresh triage task enqueues a clean start (no synthetic retry note).
   answerCard(card.id, "retry", null, { device: "local", scope: "full" });
@@ -393,12 +402,12 @@ test("upgraded brain-mri pack validates and matches developmental multi-omics co
 
   installPack("brain-mri");
   const goal = '我的研究领域是脑发育，现在需要发育阶段的脑影像队列，最好还有一些其他组学的数据，我有学术邮箱：“researcher@example.edu”，你帮我尽可能多的申请到可用的数据集';
-  const pinned = pinPacks(goal);
+  const pinned = matchPacks(goal, db().marketInstalls()).map((match) => ({ id: match.install.pack.id, version: match.install.pack.version, skills: match.skills.map((skill) => skill.id) }));
   expect(pinned.some((p) => p.id === "brain-mri")).toBe(true);
   const brainPin = pinned.find((p) => p.id === "brain-mri")!;
   expect(brainPin.skills).toContain("developmental-cohort-access");
 
-  const t = createTask({ goal, route: "explore", effort: "standard" });
+  const t = createTask({ goal, route: "explore", effort: "standard", meta: { packs: JSON.stringify(pinned) } });
   const block = packBlock(t);
   expect(block).toContain("Developmental and multi-omics cohort access");
   expect(block).toContain("NOT-OD-25-083");

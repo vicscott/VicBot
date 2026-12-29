@@ -1,0 +1,81 @@
+.versions {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--sheet);
+}
+.versions button {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  height: 38px;
+  padding: 0 16px;
+  border-right: 1px solid var(--line);
+  color: var(--ink-2);
+  font: 12px/38px var(--mono);
+  white-space: nowrap;
+}
+.versions b {
+  font-weight: 600;
+}
+.versions [aria-current] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.sheet-of-work {
+  max-width: 860px;
+  padding: 8px 28px 40px;
+}
+/* Label on the left, words on the right: who said it is as visible as what was said. */
+.clause {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr);
+  gap: 8px 24px;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--line);
+}
+.clause h3 {
+  font-size: 14px;
+  font-weight: 600;
+}
+.clause small {
+  color: var(--ink-3);
+  font: 12px var(--mono);
+}
+.clause p {
+  position: relative;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.clause p + p {
+  margin-top: 8px;
+}
+.clause .added {
+  padding: 6px 10px;
+  margin-inline: -10px;
+  background: var(--accent-soft);
+}
+.tag {
+  margin-left: 10px;
+  padding: 1px 7px;
+  border: 1px solid var(--line-2);
+  color: var(--ink-2);
+  font: 12px var(--mono);
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .sheet-of-work {
+    padding: 0 16px 32px;
+  }
+  .clause {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .clause header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+  }
+}

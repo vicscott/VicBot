@@ -9,6 +9,7 @@ import { paperInbox, parseForwarded, type ForwardedPost, type PaperIntakeOptions
 import { clip, normalizeUrl, oneLine, scanUrls } from "./urls";
 import { isWechatArticleUrl, readWechatArticle, wechatArticleUrls, type WechatArticle } from "./wechat-article";
 import { wechatReadArticles } from "./wechat-config";
+import { resolveContentReading } from "./content-policy";
 
 /**
  * Paper intake with one extra step for WeChat. A forwarded article is fetched best-effort; if it
@@ -180,7 +181,7 @@ export async function wechatInbox(
     return { ...result, article: null, paperFound: true, understandingTask: null, recoveryStatus: null };
   }
 
-  const wantsRead = deps.readArticle ?? wechatReadArticles();
+  const wantsRead = (deps.readArticle ?? wechatReadArticles()) && resolveContentReading("wechat-article").allowed;
   let article = wantsRead ? await (deps.article ? deps.article(articleUrl) : readWechatArticle(articleUrl)) : null;
   let record = article?.record ?? emptyArticleRecord();
   if (!article?.record) {
@@ -194,7 +195,7 @@ export async function wechatInbox(
     record.metadata.description ||= titleFromRaw(raw);
   }
   if (wantsRead && needsArticleRecovery(record)) {
-    if (opts.allowRecovery ?? actor.scope === "full") {
+    if (actor.scope === "full" && opts.allowRecovery !== false) {
       record.recovery = await recoverArticlePaper(record, deps.lookup ?? {});
     } else {
       record.recovery = {
@@ -235,6 +236,8 @@ export async function wechatInbox(
 
   async function finishArticle(result: PaperIntakeResult): Promise<{ item: SavedSource; understandingTask: Task | null }> {
     let item = result.item;
+    // Re-sharing a link must not replace a previously read page with empty evidence.
+    if (result.alreadySaved && !article && item.articleMetadata) return { item, understandingTask: null };
     const artifacts = article?.record && article.text !== undefined
       ? storeArticleContent(item.id, article.text ?? record.content.excerpt, article.html ?? "", article.url)
       : null;

@@ -1,0 +1,125 @@
+.figures {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+.figure {
+  padding: 16px 20px 18px;
+  border: 1px solid var(--rule);
+  border-radius: var(--r2);
+  background: var(--raised);
+}
+.figure small {
+  color: var(--ink-2);
+  font-size: 13px;
+}
+.figure strong {
+  display: block;
+  font: 600 26px/1.4 var(--display);
+  font-variant-numeric: tabular-nums;
+}
+.figure p {
+  color: var(--ink-2);
+  font-size: 13px;
+}
+.limit {
+  display: grid;
+  gap: 8px;
+}
+.limit.reached p:first-child {
+  color: var(--bad);
+}
+.limit-bar {
+  height: 8px;
+  border-radius: var(--pill);
+  background: var(--line);
+  overflow: hidden;
+}
+.limit-bar i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.limit.reached .limit-bar i {
+  background: var(--bad);
+}
+.gaps {
+  display: grid;
+  gap: 4px;
+  padding-left: 18px;
+  color: var(--ink-2);
+  font-size: 13px;
+  list-style: disc;
+}
+.amount {
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+.filters .field {
+  width: auto;
+  flex: 1 1 200px;
+}
+.filters select.field {
+  flex: none;
+}
+.runs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  justify-items: start;
+}
+.runs small {
+  display: block;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.runs .title {
+  min-width: 140px;
+}
+.runs td a {
+  color: var(--ink);
+  text-decoration-color: var(--line-2);
+}
+@media (max-width: 760px) {
+  .filters .tools,
+  .filters .field {
+    flex: 1 1 100%;
+  }
+  .filters select.field {
+    flex: 1 1 40%;
+  }
+  .runs .table,
+  .runs tbody {
+    display: block;
+  }
+  .runs thead {
+    display: none;
+  }
+  .runs tr {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px 16px;
+    padding: 12px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .runs td {
+    padding: 0;
+    border: 0;
+    text-align: left;
+  }
+  .runs td::before {
+    content: attr(data-label) " ";
+    color: var(--ink-3);
+  }
+  .runs .title {
+    grid-column: 1 / -1;
+    order: -1;
+  }
+  .runs .title::before {
+    content: none;
+  }
+  .runs small {
+    display: inline;
+    margin-left: 6px;
+  }
+}

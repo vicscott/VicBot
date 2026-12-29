@@ -1,13 +1,20 @@
-import { beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { HOME } from "../src/config";
 import { articleReadingMeta, articleReadingRequest } from "../src/article-reading";
 import { WECHAT_PAGE_UA, paperUrlFromArticleText, prepareArticleReading } from "../src/article-intake";
 import { emptyArticleRecord, makeArticleEvidence } from "../src/article-store";
+import { type ContentPrimary } from "../src/content-plan";
 import { createTask } from "../src/engine/create";
 import { cancel, intake } from "../src/engine/tasks";
 import { saveSource } from "../src/library";
+import { setSemanticServiceForTest } from "../src/semantics";
+import { SemanticService } from "../src/semantics/service";
 import { db, Store, useStore } from "../src/store";
 import type { FetchedPage } from "../src/retrieval";
 import type { ArticleRecord, Task } from "../src/types";
+import { semanticTestProvider, semanticTestService } from "./semantic-stub";
 
 const wechat = "https://mp.weixin.qq.com/s/reading-test";
 const paperUrl = "https://www.nature.com/articles/s41467-026-79367-y";
@@ -26,6 +33,26 @@ const actor = { device: "test", scope: "full" as const };
 beforeEach(() => {
   useStore(new Store(":memory:"));
 });
+
+afterEach(() => {
+  setSemanticServiceForTest(semanticTestService());
+});
+
+/** A trusted classifier output for cases whose evidence depends on the semantic content type. */
+function classifyAs(primary: ContentPrimary, tags: ContentPrimary[] = []): void {
+  setSemanticServiceForTest(new SemanticService({
+    cacheTtlMs: 0,
+    provider: {
+      id: "article-reading-structured",
+      async run(call) {
+        if (call.request.operation === "classify") {
+          return { output: { label: primary, labels: [primary, ...tags], confidence: 1 }, model: "test" };
+        }
+        return semanticTestProvider.run(call);
+      },
+    },
+  }));
+}
 
 function readingTask(over: Partial<Task> = {}): Task {
   return createTask({
@@ -156,6 +183,7 @@ test("a Nature article falls back to its reference PDF", async () => {
 });
 
 test("WeChat and paper evidence remain separate when a PDF is merged", async () => {
+  classifyAs("paper");
   saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" });
   const task = createTask({
     goal: `阅读并记忆「${wechat}」及其延伸内容。`, route: "explore", effort: "standard", web: true,
@@ -166,6 +194,8 @@ test("WeChat and paper evidence remain separate when a PDF is merged", async () 
   article.paper = { doi: "10.1038/s41467-026-79367-y", pmid: null, arxiv: null, title: null, authors: [], year: null, venue: null, type: "url", url: paperUrl, volume: null, issue: null, pages: null, firstAuthor: null, correspondingAuthors: [], affiliations: [], firstAffiliation: null };
   article.evidence = makeArticleEvidence([{ section: "body", text: "公众号作者强调小样本和固定扫描顺序会限制结论推广。" }], wechat);
   await prepareArticleReading(task, {
+    // Keep bibliographic enrichment offline just like the page and PDF fixtures.
+    lookup: { request: async () => Response.json({}, { status: 404 }) },
     // The browser is the fallback, not the first read: a WeChat article is served to an ordinary GET.
     browser: async () => { throw new Error("the browser should not run when the page is readable"); },
     // The body names its source paper, so the linked-paper read has something to resolve and the
@@ -183,6 +213,7 @@ test("WeChat and paper evidence remain separate when a PDF is merged", async () 
 });
 
 test("legacy WeChat evidence without paper metadata is linked by its bare DOI", async () => {
+  classifyAs("paper");
   const body = "公众号作者强调小样本和固定扫描顺序。论文来源：Moser J 等。Precision functional imaging in infants using multi-echo fMRI at 7T. DOI: 10.1038/s41467-026-79367-y。研究解读。";
   const source = saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱", articleEvidence: makeArticleEvidence([{ section: "body", text: body }], wechat) }).item;
   const task = createTask({
@@ -279,6 +310,23 @@ test("a WeChat page is fetched as the browser it is served to, and any other pag
   expect(paperAgents).toEqual([undefined]);
 });
 
+test("a notice with a reference DOI gets a notice plan without external paper requests", async () => {
+  classifyAs("notice");
+  const task = readingTask({ meta: { ...articleReadingMeta({ url: wechat, language: "zh", delivery: "read-and-remember", text: wechat }), actorScope: "full" } });
+  const requests: string[] = [];
+  const result = await prepareArticleReading(task, {
+    page: async url => {
+      requests.push(url);
+      return page(url, wechatPage("项目申报通知", "申请人须在12月31日前提交项目申请材料和单位推荐信，逾期无法补交。参考 DOI: 10.1038/s41467-026-79367-y"));
+    },
+    lookup: { request: async url => { requests.push(url); return Response.json({}); } },
+  });
+  expect(requests).toEqual([wechat]);
+  expect(result.task.meta.contentPrimary).toBe("notice");
+  expect(result.context.text).toContain("截止时间");
+  expect(db().savedSource(result.task.meta.articleSourceId!)?.articlePaper ?? null).toBeNull();
+});
+
 test("a signed share link is what gets read, and the canonical URL is what gets filed", async () => {
   const signed = `${wechat}?chksm=fd377679b6ac&scene=1&srcid=1212`;
   const source = saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" }).item;
@@ -287,14 +335,16 @@ test("a signed share link is what gets read, and the canonical URL is what gets 
     // WeChat serves an article only to the link that carried it; the canonical form is answered with a captcha.
     meta: { ...articleReadingMeta({ url: signed, language: "zh", delivery: "read-and-remember", text: signed }), articleSourceId: source.id, actorDevice: actor.device, actorScope: actor.scope },
   });
+  const ending = "结尾还介绍了如何选择适龄模板。";
   const asked: string[] = [];
   await prepareArticleReading(task, {
-    page: async (url) => { asked.push(url); return page(url, wechatPage("婴儿脑功能图谱", "公众号作者强调小样本和固定扫描顺序会限制结论推广。")); },
+    page: async (url) => { asked.push(url); return page(url, wechatPage("婴儿脑功能图谱", "公众号作者强调小样本和固定扫描顺序会限制结论推广。".repeat(120) + ending)); },
     lookup: { request: async () => Response.json({}, { status: 404 }) },
   });
   expect(asked).toEqual([signed]);
   // The record and its evidence keep the identity the library dedupes on, not the share URL.
   const saved = db().savedSource(source.id)!;
+  expect(readFileSync(join(HOME, saved.articleContentPath!), "utf8")).toContain(ending);
   expect(saved.url).toBe(wechat);
   expect(saved.articleEvidence?.every((item) => item.sourceUrl === wechat)).toBe(true);
 });

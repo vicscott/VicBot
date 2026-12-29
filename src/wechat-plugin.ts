@@ -7,8 +7,6 @@ import { startWechat } from "./wechat";
 import { wechatConfigured } from "./wechat-config";
 import { startWecomKf } from "./wecom-kf";
 import { wecomKfConfig, wecomKfConfigured } from "./wecom-kf-config";
-import { startWeixinBot } from "./weixin-bot";
-import { weixinBotConfigured } from "./weixin-bot-config";
 
 const removed = join(HOME, "wechat-plugin.uninstalled");
 
@@ -21,22 +19,19 @@ export function wechatPluginView(): WechatPluginView {
     installed: wechatPluginInstalled(),
     officialAccount: wechatConfigured(),
     customerService: wecomKfConfigured(),
-    personalWeChat: weixinBotConfigured(),
   };
 }
 
 export function wechatPluginRuntime(relay: ReturnType<typeof relayConfig>) {
   let officialAccount: ReturnType<typeof startWechat> = null;
   let customerService: ReturnType<typeof startWecomKf> = null;
-  let personalWeChat: ReturnType<typeof startWeixinBot> = null;
   let tunnel: ReturnType<typeof startReverseTunnel> | null = null;
 
   function stop(): void {
     tunnel?.stop();
     officialAccount?.stop();
     customerService?.stop();
-    personalWeChat?.stop();
-    tunnel = officialAccount = customerService = personalWeChat = null;
+    tunnel = officialAccount = customerService = null;
   }
 
   function start(): void {
@@ -45,13 +40,13 @@ export function wechatPluginRuntime(relay: ReturnType<typeof relayConfig>) {
     customerService = startWecomKf();
     const settings = wecomKfConfig();
     if (customerService && settings?.relayPort) {
-      if (relay && settings.relayPort !== relay.port) {
-        tunnel = startReverseTunnel(relay.target, settings.relayPort, settings.callbackHost, settings.callbackPort, "wecom-kf");
+      const target = settings.relayTarget ?? relay?.target;
+      if (target && settings.relayPort !== relay?.port) {
+        tunnel = startReverseTunnel(target, settings.relayPort, settings.callbackHost, settings.callbackPort, "wecom-kf");
       } else {
-        console.warn("WeCom KF: the callback tunnel needs VICBOT_RELAY_SSH and a dedicated remote port.");
+        console.warn("WeCom KF: configure VICBOT_WECOM_RELAY_SSH or a host relay and a dedicated remote port.");
       }
     }
-    personalWeChat = startWeixinBot();
   }
 
   function setInstalled(installed: boolean): void {

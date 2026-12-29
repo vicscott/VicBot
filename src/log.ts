@@ -5,6 +5,7 @@ import { LOG_FILE, LOG_MAX_BYTES, LOG_MAX_FILES, VERSION } from "./config";
 export type LogLevel = "info" | "warn" | "error";
 export type LogEventName =
   | "daemon.starting"
+  | "workspace.chairs.adopted"
   | "daemon.started"
   | "daemon.start_failed"
   | "daemon.stopping"
@@ -13,9 +14,11 @@ export type LogEventName =
   | "relay.start_failed"
   | "task.engine_error"
   | "keeper.error"
+  | "followup.error"
   | "watch.start_failed"
   | "harness.hot_reload"
-  | "harness.watch_error";
+  | "harness.watch_error"
+  | "harness.isolation";
 
 /**
  * The only details a log record may carry. This is deliberately an allowlist: prompts, message

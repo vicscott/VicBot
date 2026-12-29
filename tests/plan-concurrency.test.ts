@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTask } from "../src/engine/create";
 import { createChildren } from "../src/engine/plan";
-import { resetAdmissionState } from "../src/engine/spend";
+import { admitRun, resetAdmissionState } from "../src/engine/spend";
 import { wake } from "../src/engine/loop";
 import { parseManifest } from "../src/harness/manifest";
 import { setHarnesses, type Installed } from "../src/harness/registry";
@@ -99,6 +99,26 @@ test("parallelPlanReader admits only independent, direct, read-only plan explore
   ).toBe(true);
 
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("a reader waits in the inbox while a sibling holds the remaining allowance", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vicbot-held-reader-"));
+  const parent = parentTask(dir);
+  const reader = readerTask(parent);
+  const held = admitRun(parent, "standard", { requested: parent.budget, owner: "sibling" });
+  try {
+    expect(held.reserve).toBeTruthy();
+    db().enqueue(reader.id, "start", {}, "reader-held");
+    startWorker();
+    tick();
+    expect(db().pendingTasks()).toContain(reader.id);
+    expect(db().task(reader.id)?.status).toBe("queued");
+    expect(db().cards({ open: true })).toHaveLength(0);
+  } finally {
+    stopWorker();
+    held.release();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("reader leases share only with readers of the same parent and never with a writer", () => {

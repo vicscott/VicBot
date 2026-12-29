@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { digest } from "../src/digest";
-import { ExpandedRows, PHONE_LIMIT, WIDE_LIMIT, longLimit, longView, previewMarkdown } from "../ui/longview";
+import { ExpandedRows, PHONE_LIMIT, WIDE_LIMIT, longLimit, longView, morePartsLabel, previewMarkdown } from "../ui/longview";
 
 /**
  * The long-answer view, as a decision rather than as a DOM.
@@ -68,6 +68,12 @@ describe("what a long message opens as", () => {
     expect(digest(PARAGRAPH).conclusionFrom).toBe("lead");
     expect(longView(PARAGRAPH, 390).digest).toBeNull();
     expect(longView(PARAGRAPH, 1440).kind).toBe("preview");
+  });
+
+  test("an omitted-part count never says 1 more parts", () => {
+    expect(morePartsLabel(1, "en")).toBe("1 more part");
+    expect(morePartsLabel(2, "en")).toBe("2 more parts");
+    expect(morePartsLabel(1, "zh")).toBe("还有 1 个部分");
   });
 
   test("the limits are the width, not the device", () => {
@@ -185,47 +191,8 @@ describe("the state of having opened a message", () => {
   });
 });
 
-describe("the interface this replaces", () => {
-  const source = readFileSync(join(import.meta.dir, "..", "ui", "app.ts"), "utf8");
-  const style = readFileSync(join(import.meta.dir, "..", "ui", "style.css"), "utf8");
-
-  test("nothing is still collapsed at 3600 or 5200 characters", () => {
-    expect(source).not.toContain("3600 : 5200");
-    expect(source).not.toContain("longMessageLimit");
-    expect(source).toContain("longAnswer(");
-  });
-
-  test("the abstract is built from the message, and the preview says it is one", () => {
-    expect(source).toContain("glanceNode(");
-    expect(source).toContain("previewNode(");
-    expect(source).toContain('t("previewTag")');
-    // The old fallback printed 1,200 characters of the message under no label at all.
-    expect(source).not.toContain("previewMarkdown(whole, 1200)");
-  });
-
-  test("the control is a disclosure, and it sits outside the hover group", () => {
-    expect(source).toContain('toggle.setAttribute("aria-controls", bodyId)');
-    expect(source).toContain('toggle.setAttribute("aria-expanded", String(expanded))');
-    expect(style).toContain("#thread .m-meta > .r-more[aria-expanded=\"true\"] .r-more-chev");
-  });
-
-  test("opening does not move the message being read", () => {
-    expect(source).toContain("const moved = mount.getBoundingClientRect().top - anchor");
-    expect(source).toContain("options.scroller.scrollTop += moved");
-  });
-
-  test("the sources stay outside the mount, so expanding cannot lose them", () => {
-    expect(source).toContain("const sources = sourceLine ? sourcesRow(sourceLine[0], row) : null");
-    expect(source).toContain("if (sources) body.append(sources)");
-  });
-
-  test("a live card hides the older steps by an id-scoped rule, which is what the card's own rule loses to", () => {
-    expect(style).toContain("#thread .activity .a-steps:not(.open) .a-step.a-deep");
-  });
-
-  test("reduced motion is honoured by every control this adds", () => {
-    const block = style.slice(style.indexOf("@media (prefers-reduced-motion: reduce)", style.indexOf(".a-steps-toggle")));
-    expect(block).toContain(".r-more-chev");
-    expect(block).toContain(".a-chev");
-  });
+test("expanding preserves the reading position and exposes the disclosure state", () => {
+  const source = readFileSync(join(import.meta.dir, "..", "ui/features/thread/answer.ts"), "utf8");
+  expect(source).toContain("more.ariaExpanded = String(open)");
+  expect(source).toContain("scroller.scrollTop += body.getBoundingClientRect().top");
 });

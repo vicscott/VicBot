@@ -1,4 +1,5 @@
-import { lookupPapers, type LookupDeps } from "./lookup";
+import { paperClues, confirmPaper } from "./paper-identity";
+import { crossrefCitation, lookupPapers, type LookupDeps } from "./lookup";
 import type { ArticleRecord, ArticleRecovery, PaperCandidate } from "./types";
 
 const EN_STOP = new Set([
@@ -94,6 +95,30 @@ export function articleRecoveryQueries(record: ArticleRecord): string[] {
   return queries;
 }
 
+/** The lead identifies the featured work. A DOI from the references alone is insufficient. */
+export async function wechatCitation(record: ArticleRecord, deps: LookupDeps = {}) {
+  const lead = record.evidence.filter(e => !e.section.startsWith("paper:")).slice(0, 3).map(e => e.text).join(" ").split(/参考文献|References\s*[:：]/i)[0]!.slice(0, 2400);
+  const named = /(?:题为|题目为|标题为)\s*[“《「"]?\s*([A-Za-z0-9][^”》」"（。\n]{10,299}?)(?=\s*(?:[”》」"（。]|的(?:研究|论文|文章)))/u.exec(lead)?.[1]?.trim();
+  const paper = record.paper;
+  if (!paper && !named) return null;
+  const title = paper?.title || named;
+  const key = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  const match = paper?.doi && (!paper.title || !paper.authors.length || !paper.year || !paper.venue)
+    ? await crossrefCitation(paper.doi, deps).catch(() => null) : null;
+  const verified = match && (title ? key(match.title) === key(title) : key(lead).includes(key(match.title))) ? match : null;
+  if (!verified && (!named || paper?.title)) return null;
+  const authors = paper?.authors.length ? paper.authors : verified?.authors ?? [];
+  return {
+    doi: paper?.doi ?? null, pmid: paper?.pmid ?? null, arxiv: paper?.arxiv ?? null,
+    title: verified?.title ?? title ?? null, authors, year: paper?.year ?? verified?.year ?? null,
+    venue: paper?.venue ?? verified?.venue ?? /(?:在|发表于)\s*([A-Z][A-Za-z &-]{1,65}?)\s*(?:期刊|杂志)/u.exec(lead)?.[1] ?? null,
+    type: paper?.type ?? verified?.kind ?? null, url: verified?.url ?? paper?.url ?? null,
+    volume: paper?.volume ?? verified?.volume ?? null, issue: paper?.issue ?? verified?.issue ?? null, pages: paper?.pages ?? verified?.pages ?? null,
+    firstAuthor: paper?.firstAuthor ?? authors[0] ?? null, correspondingAuthors: paper?.correspondingAuthors ?? [],
+    affiliations: paper?.affiliations ?? [], firstAffiliation: paper?.firstAffiliation ?? null,
+  };
+}
+
 export function needsArticleRecovery(record: ArticleRecord): boolean {
   if (record.paper?.doi || record.paper?.arxiv || record.paper?.pmid) return false;
   if (record.paper?.url) return false;
@@ -107,8 +132,10 @@ export function needsArticleRecovery(record: ArticleRecord): boolean {
  * never merge rows; a strong match may resolve the article, while uncertain candidates stay visible
  * and unselected for the person to inspect.
  */
-export async function recoverArticlePaper(record: ArticleRecord, deps: LookupDeps = {}): Promise<ArticleRecovery> {
-  const queries = articleRecoveryQueries(record);
+export async function recoverArticlePaper(record: ArticleRecord, deps: LookupDeps = {}, commentary = false, titleOnly = false): Promise<ArticleRecovery> {
+  const hints = commentary ? paperClues(record) : null;
+  const queries = titleOnly ? (hints?.queries ?? []).filter(q => q.startsWith("title:")).slice(0, 3)
+    : [...new Set([...(hints?.queries ?? []), ...articleRecoveryQueries(record)])].slice(0, 3);
   if (!queries.length) {
     return { status: "not_found", queries: [], candidates: [], selected: null, reason: "Not enough title, description or distinctive terms to search for the article." };
   }
@@ -119,7 +146,7 @@ export async function recoverArticlePaper(record: ArticleRecord, deps: LookupDep
       const result = await lookupPapers(query, deps);
       for (const candidate of result.candidates) {
         const topicCandidate = query.startsWith("topic:");
-        if (!topicCandidate && candidateScore(record, candidate) < 1.8) continue;
+        if (!commentary && !topicCandidate && candidateScore(record, candidate) < 1.8) continue;
         const duplicate = candidates.find((item) => item.url === candidate.url || (item.doi && candidate.doi && item.doi.toLowerCase() === candidate.doi.toLowerCase()));
         if (!duplicate) candidates.push(candidate);
       }
@@ -129,6 +156,11 @@ export async function recoverArticlePaper(record: ArticleRecord, deps: LookupDep
     }
   }
   candidates.sort((a, b) => candidateScore(record, b) - candidateScore(record, a));
+  if (commentary && candidates.length) {
+    const { selected, reason } = confirmPaper(record, candidates);
+    const ranked = selected ? [selected, ...candidates.filter(item => item !== selected)] : candidates;
+    return { status: selected ? "resolved" : "candidates", queries, candidates: ranked.slice(0, 3), selected, reason };
+  }
   const top = candidates.slice(0, 3);
   const best = top[0];
   const exactTitle = best ? titleSimilarity(record.metadata.title ?? "", best.title) : 0;

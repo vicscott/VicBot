@@ -2,12 +2,13 @@ import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { COMPILED, HARNESS_DIR, ROOT, USER_HARNESS_DIR } from "../config";
 import { killTree, spawnTree } from "../daemon/children";
-import * as codex from "./codex";
-import * as deepseek from "./deepseek";
 import { harnessHealth, resetHarnessHealth } from "./health";
 import { parseManifest } from "./manifest";
+import * as localChat from './local-chat';
 import * as nullHarness from "./null";
 import * as omp from "./omp";
+import * as openaiCompatible from "./openai-compatible";
+import { piWebEntry } from '../pi-ecosystem';
 import * as pi from "./pi";
 import { BUILTIN_MANIFESTS } from "./builtin";
 import { readManifestFile } from "./read";
@@ -15,11 +16,14 @@ import { approve, fingerprint, isDisabled, readHarnessState } from "./state";
 import * as stdio from "./stdio";
 import type { Adapter, Manifest } from "./types";
 
+/** These adapters are usable only when VICBOT_HARNESSES names them; their environment is the opt-in. */
+const OPT_IN_HARNESSES = new Set(["local-chat", "openai-compatible"]);
+
 const MODULES: Record<string, (m: Manifest) => Adapter> = {
   pi: pi.create,
   omp: omp.create,
-  codex: codex.create,
-  deepseek: deepseek.create,
+  "local-chat": localChat.create,
+  "openai-compatible": openaiCompatible.create,
   null: nullHarness.create,
 };
 
@@ -192,6 +196,17 @@ export interface ProbeTiming {
 }
 
 export async function probe(m: Manifest, timing: ProbeTiming = {}): Promise<{ available: boolean; version: string | null; problem: string | null }> {
+  // Pi is the bundled SDK runtime, not an external command. The CLI path still probes `pi` when a
+  // deployment explicitly opts into it.
+  if (m.entry.kind === "in-process" && m.entry.module === "pi" && pi.piDriver() === "sdk") return pi.piSdkProbe();
+  if (m.entry.kind === 'in-process' && m.entry.module === 'local-chat') {
+    const config = localChat.settings();
+    return {available: !!config, version:config?.model ?? null, problem:config ? null : 'Set a local inference port and model'};
+  }
+  if (m.entry.kind === "in-process" && m.entry.module === "openai-compatible") {
+    const config = openaiCompatible.settings();
+    return { available: !!config, version: config?.model ?? null, problem: config ? null : "Set VICBOT_MODEL_BASE_URL, VICBOT_MODEL_TOKEN and VICBOT_MODEL_NAME" };
+  }
   if (m.entry.kind === "in-process" && m.entry.module === "null") return { available: true, version: "null", problem: null };
   try {
     const bin = binary(m.entry.cmd[0]!);
@@ -310,10 +325,14 @@ export async function buildHarnesses(dirs: string[], opts: BuildOptions = {}): P
       try {
         raw = file.text ?? readManifestFile(file.path);
         manifest = resolveEntry(parseManifest(JSON.parse(raw)), file.base ?? dirname(file.path));
+        if (manifest.id==='pi' && manifest.entry.kind==='in-process' && manifest.entry.module==='pi') {
+          manifest.capabilities.web = pi.piDriver()==='sdk' && !!piWebEntry();
+        }
       } catch (err) {
         console.warn(`skipping ${file.path}: ${(err as Error).message}`);
         continue;
       }
+      if (OPT_IN_HARNESSES.has(manifest.id) && !only?.has(manifest.id)) continue;
       if (only ? !only.has(manifest.id) : manifest.test) continue;
       if (isDisabled(manifest.id, state)) continue;
       if (!firstParty && manifest.entry.kind === "in-process") {

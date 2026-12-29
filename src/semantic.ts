@@ -12,10 +12,122 @@
  * It is deterministic, dependency-free and runs in microseconds, including on every `/v1/events`
  * and `/v1/events/stream` request. Known limitation: synonyms with no shared stem ("glia" and
  * "astrocyte") do not match. A trained embedding model is a future upgrade behind the same
- * `vectorize` boundary.
+ * `vectorize` boundary. No provider in this module opens a network connection; the local encoder
+ * is the default, and a replacement is supplied explicitly by its caller.
  */
 
 export const DIMENSIONS = 512;
+
+/** A provider owns one vector space. Change id when the model or preprocessing changes.
+ * Return one L2-normalized vector per input, in order. Empty inputs may yield a zero vector.
+ * Query and document encoders must use the same dimensions and coordinate system.
+ *
+ * `version` is optional metadata for a cache or index that stores vectors. A vector is reusable
+ * only while the provider id, version and dimensions all still match; callers that do not persist
+ * vectors can ignore it.
+ */
+export interface EmbeddingProvider {
+  readonly id: string;
+  readonly version?: string;
+  readonly dimensions: number;
+  embed(texts: readonly string[], purpose: "query" | "document", signal?: AbortSignal): Promise<readonly Float32Array[]>;
+}
+
+/** The identity of one encoder space, suitable for tagging cached or persisted vectors. */
+export interface EmbeddingSpace {
+  id: string;
+  version: string | null;
+  dimensions: number;
+}
+
+/** Synchronous recall uses only a local encoder. Network adapters belong on async paths. */
+export interface LocalEmbeddingProvider extends EmbeddingProvider {
+  embedSync(text: string, purpose: "query" | "document"): Float32Array;
+}
+
+/** Read the space a provider promises to encode in, without calling it. */
+export function embeddingSpace(provider: EmbeddingProvider): EmbeddingSpace {
+  const id = typeof provider.id === "string" ? provider.id.trim() : "";
+  if (!id) throw new Error("the vector provider has no id");
+  if (!Number.isInteger(provider.dimensions) || provider.dimensions <= 0) {
+    throw new Error("the vector provider has no valid dimensions");
+  }
+  const version = typeof provider.version === "string" && provider.version.trim()
+    ? provider.version.trim()
+    : null;
+  return { id, version, dimensions: provider.dimensions };
+}
+
+/** True only when both providers describe the same reusable coordinate system. */
+export function sameEmbeddingSpace(left: EmbeddingSpace, right: EmbeddingSpace): boolean {
+  return left.id === right.id && left.version === right.version && left.dimensions === right.dimensions;
+}
+
+export interface EmbeddingBatchInput {
+  /** Every query text for this call, encoded together in one provider batch. */
+  queries: readonly string[];
+  /** Every document text for this call, encoded together in one provider batch. */
+  documents: readonly string[];
+  /** Transport or message cancellation, forwarded to both provider batches. */
+  signal?: AbortSignal;
+}
+
+/** Validated output of one query batch and one document batch in the same encoder space. */
+export interface EmbeddingBatch {
+  space: EmbeddingSpace;
+  queries: readonly Float32Array[];
+  documents: readonly Float32Array[];
+}
+
+function checkedVectors(
+  raw: readonly Float32Array[] | unknown,
+  expected: number,
+  dimensions: number,
+  purpose: "query" | "document",
+): readonly Float32Array[] {
+  if (!Array.isArray(raw) || raw.length !== expected) {
+    throw new Error(`the ${purpose} encoder returned the wrong number of vectors`);
+  }
+  const vectors: Float32Array[] = [];
+  for (const [index, vector] of raw.entries()) {
+    if (!vector || typeof vector.length !== "number" || vector.length !== dimensions) {
+      throw new Error(`the ${purpose} vector ${index + 1} has the wrong dimensions`);
+    }
+    for (let at = 0; at < vector.length; at++) {
+      if (!Number.isFinite(vector[at])) {
+        throw new Error(`the ${purpose} vector ${index + 1} has a non-finite value`);
+      }
+    }
+    vectors.push(vector);
+  }
+  return vectors;
+}
+
+/**
+ * Encode a batch of queries and a batch of documents through one replaceable provider.
+ *
+ * The two purposes are separate provider calls because a provider may map them differently, but
+ * every query is sent once and every document is sent once. The result carries the encoder space
+ * so a caller can reject vectors tagged with a different provider id, version or dimension before
+ * merging them into an index. A provider that throws, returns the wrong count, returns a vector of
+ * the wrong size or returns a non-finite value rejects the whole batch; the caller decides whether
+ * to degrade to `localEmbedding`. Cancellation is forwarded and rethrown, never converted into a
+ * degraded result.
+ */
+export async function embedBatch(provider: EmbeddingProvider, input: EmbeddingBatchInput): Promise<EmbeddingBatch> {
+  const space = embeddingSpace(provider);
+  if (input.signal?.aborted) input.signal.throwIfAborted();
+
+  const queries = input.queries.length
+    ? checkedVectors(await provider.embed(input.queries, "query", input.signal), input.queries.length, space.dimensions, "query")
+    : [];
+  input.signal?.throwIfAborted();
+  const documents = input.documents.length
+    ? checkedVectors(await provider.embed(input.documents, "document", input.signal), input.documents.length, space.dimensions, "document")
+    : [];
+  input.signal?.throwIfAborted();
+  return { space, queries, documents };
+}
 
 const STOP = new Set([
   "a", "an", "the", "and", "or", "but", "if", "then", "than", "that", "this", "these", "those",
@@ -113,6 +225,17 @@ export function vectorizeTerms(tokens: Iterable<string>): Float32Array {
 export function vectorize(text: string): Float32Array {
   return vectorizeTerms(terms(text));
 }
+
+export const localEmbedding: LocalEmbeddingProvider = {
+  id: "hashed-terms-v1",
+  version: "1",
+  dimensions: DIMENSIONS,
+  embedSync: vectorize,
+  async embed(texts, purpose, signal) {
+    signal?.throwIfAborted();
+    return texts.map(text => this.embedSync(text, purpose));
+  },
+};
 
 export function cosine(a: Float32Array, b: Float32Array): number {
   let sum = 0;

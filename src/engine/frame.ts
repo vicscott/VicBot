@@ -1,19 +1,21 @@
 import { db } from "../store";
 import { basename } from "node:path";
+import type { SemanticUnderstanding } from "../semantics/types";
 import { FINAL, type Frame, type FrameReason, type Task } from "../types";
-import { isIdea } from "./intent";
+import { continuesConversation, isAcknowledgement, isIdea, startsNewTopic } from "./intent";
 import { keywordTerms, parseRoutingKeywords, terms } from "./lexicon";
 import { CUSTOM_CWD_META, strongIdentifiers, taskWorkspaceFiles } from "./workspace-index";
 
 export { terms } from "./lexicon";
 
 /**
- * Decides whether a message starts a new conversation or continues one. It runs on every message, so it
- * is a fast heuristic with no model call; the person can correct it with one click, and that is recorded.
+ * Decides whether a message starts a new conversation or continues one. Topic overlap is computed
+ * locally; acknowledgements, continuations and new topics come only from a validated semantic
+ * decision. Without one, framing fails closed and never guesses a classification from the wording.
  */
 
 export const FRAMING = {
-  /** A follow-up phrase attaches to the last conversation only if it was touched this recently. */
+  /** A validated continuation attaches to the last conversation only if it was touched this recently. */
   followupWindowMs: 30 * 60_000,
   /** Share of the message's terms found in a conversation to call it the same topic. */
   similar: 0.4,
@@ -21,43 +23,14 @@ export const FRAMING = {
   maybe: 0.2,
   /** A message with at least this many terms must share three of them, not two, to match a topic. */
   longMessageTerms: 6,
-  /** An idea opener ("what if…") on a message this long that shares nothing with the last conversation starts a new one. */
+  /** An idea (from the validated semantic decision) this long that shares nothing with the last conversation starts a new one. */
   followupMaxWords: 8,
   /** The composer can offer this many conversations before the person sends. */
   related: 3,
   candidates: 40,
 };
 
-const NEW = /^\s*(new (task|topic|question|conversation)|unrelated|different (question|topic)|separately)\b|^\s*(新(任务|问题|话题)|另一个问题|另外一个问题|换个(话题|问题)|无关的?问题)/i;
-const FOLLOWUP =
-  /^\s*(and|also|plus|then|so|but|what about|how about|and what|what if|instead|again|same|more (on|about|detail)|go on|continue|keep going|next|why|is (it|that|this)|are (they|those|these)|can (it|you also)|does (it|that)|it|that|this|these|those|them)\b|^\s*(那|那么|还有|另外|再|继续|接着|然后|所以|但是|为什么|上面|刚才|之前|前面|这个|那个|这些|那些|它|他们|第[一二三四五六七八九十\d]+[个条点项]|展开|详细|具体|改成|换成|同样|一样|精简|缩短|扩写|改短|润色|翻译成|整理成|总结成|发到|发给|写到|列成|变成)|^\s*(?:把|将)(?:刚才|上面|之前|前面|这个|那个|它|这段|这篇|这条|这些|那些|内容|答案|结果)/i;
-const ACK_WORD =
-  "(?:thanks?(?: you)?(?: (?:so|very) much)?|thank you(?: so much)?|thx|ty|appreciate it|all good|sounds good|got it|get it|understood|ok(?:ay)?|great|nice|cool|perfect|awesome|good|fine|(?:ha){1,4}h?|lol|lmao|谢谢(?:你|您)?|多谢(?:啦)?|感谢(?:你|您)?|谢啦|谢了|辛苦(?:了|啦)?|好的?(?:呀|嘞)?|好嘞|行|可以|没问题|收到(?:了|啦)?|明白了?|知道了|了解(?:了)?|不错|很好|嗯+|哈{1,6}|嘿嘿|👍|🙏)";
-const ACK = new RegExp(`^\\s*${ACK_WORD}(?:[\\s,，!.。！~]+${ACK_WORD})*[\\s!.。！~]*$`, "i");
-/** A thank-you or sign-off with no question in it. Only used when no conversation is there to take it. */
-const THANKS = /^\s*(?:(?:thanks?|thank you|thx|ty|cheers|appreciate it|all good|got it)\b|谢谢(?:你|您)?|多谢(?:啦)?|感谢(?:你|您)?|谢啦|谢了|辛苦了?|明白了?|知道了|了解(?:了)?|收到(?:了|啦)?|好嘞|没问题|👍|🙏)[^?？]{0,80}$/i;
-/** "Thanks, now also check X" is a request, not a sign-off. */
-const ASKS = /\b(?:can|could|would|will|please|also|now|but|next|then|check|find|make|do|send|write)\b|帮|能不能|可以|再|请|还要|接下来/i;
-/** Each reminder is its own timer; word overlap with an earlier reminder does not make it a follow-up. */
-const REMINDER = /^\s*(?:please\s+)?(?:remind me|set (?:a|an) (?:reminder|alarm|timer))\b|^\s*(?:请)?(?:提醒我|帮我设(?:个|一个)?(?:提醒|闹钟))/i;
-const GREETING = /^\s*(hi|hello|hey|hiya|yo|good (?:morning|afternoon|evening|night)|morning|gm|gn|早上好|早安|早|上午好|中午好|下午好|晚上好|晚安|你好|您好|嗨|哈喽|哈啰)(?:\s+(?:there|vicbot))?[\s,，!.。！~]*$/i;
 const MENTION = /#(t[0-9a-f]{10})\b/;
-
-export function isAck(text: string): boolean {
-  return ACK.test(text) || (THANKS.test(text) && !ASKS.test(text));
-}
-
-/** A bare greeting gets a reply from the host; it is not work. Null when the text is more than a greeting. */
-export function greetingReply(text: string): string | null {
-  const m = GREETING.exec(text);
-  if (!m) return null;
-  const word = m[1]!.toLowerCase();
-  if (/[\u3400-\u9fff]/.test(word)) return word === "晚安" ? "晚安！" : `${word === "早" ? "早上好" : word}！有事直接说。`;
-  if (/night|^gn$/.test(word)) return "Good night!";
-  if (/morning|^gm$/.test(word)) return "Good morning! What can I do for you?";
-  if (/afternoon|evening/.test(word)) return `Good ${word.split(" ")[1]}! What can I do for you?`;
-  return "Hi! What can I do for you?";
-}
 
 const CJK_RUN = /[\u3400-\u9fff\uf900-\ufaff]+/g;
 
@@ -298,6 +271,12 @@ export interface FrameInput {
   fresh?: boolean;
   /** Composer preview: strong identifiers only, never a guessed destination. */
   preview?: boolean;
+  /**
+   * The validated semantic decision for this message when the caller already has one. Framing reads
+   * only its relation and intents; it never classifies the wording. Without a decision it fails
+   * closed: no acknowledgement, continuation or new-topic branch runs and ranking decides.
+   */
+  understanding?: SemanticUnderstanding | null;
   now?: number;
 }
 
@@ -357,18 +336,18 @@ function rank(text: string, now: number, pool?: Candidate[]): Ranking {
 }
 
 /** The send decision for an already-ranked pool. Kept separate so the composer sees the same ranking. */
-function decideRanked(text: string, { scored, recent }: Ranking): Decision {
+function decideRanked(text: string, { scored, recent }: Ranking, understanding: SemanticUnderstanding | null | undefined): Decision {
   const best = scored[0];
   const autoBest = scored.find((item) => item.auto);
-  if (recent && isAck(text)) return frame(FINAL.includes(recent.task.status) ? "ack" : "continue", recent.task.id, "ack", 0.8);
-  if (recent && FOLLOWUP.test(text)) {
+  if (recent && isAcknowledgement(understanding)) return frame(FINAL.includes(recent.task.status) ? "ack" : "continue", recent.task.id, "ack", 0.8);
+  if (recent && continuesConversation(understanding)) {
     const recentScore = scored.find((x) => x.c.task.id === recent.task.id);
     // A weak partial match is a suggestion, not evidence that a follow-up belongs to the recent
     // conversation. Only a strong/auto match prevents a better conversation from taking the turn.
     const mine = recentScore?.auto ? recentScore.score : 0;
     if (best && best.c.task.id !== recent.task.id && best.score >= FRAMING.maybe && best.score > mine * 2) return frame("continue", best.c.task.id, "similar", Math.round(best.score * 100) / 100, recent.task.id);
     const other = scored.find((item) => item.c.task.id !== recent.task.id && item.score >= FRAMING.maybe)?.c.task.id ?? null;
-    if (mine > 0 || !isIdea(text) || wordCount(text) <= FRAMING.followupMaxWords) return frame("continue", recent.task.id, "followup", 0.75, other);
+    if (mine > 0 || !isIdea(understanding) || wordCount(text) <= FRAMING.followupMaxWords) return frame("continue", recent.task.id, "followup", 0.75, other);
   }
   if (autoBest && autoBest.score >= FRAMING.similar) {
     const second = scored.find((item) => item !== autoBest && item.auto && item.score >= FRAMING.similar)?.c.task.id ?? null;
@@ -396,9 +375,9 @@ function previewMatches(text: string, pool: Candidate[]): RelatedMatch[] {
   }).sort((a, b) => b.touched - a.touched).slice(0, FRAMING.related);
 }
 
-function relatedMatches(text: string, ranking: Ranking, decision: Decision): RelatedMatch[] {
+function relatedMatches(ranking: Ranking, decision: Decision, understanding: SemanticUnderstanding | null | undefined): RelatedMatch[] {
   // A bare acknowledgment does not need an invitation to open a conversation.
-  if (isAck(text)) return [];
+  if (isAcknowledgement(understanding)) return [];
   const out: RelatedMatch[] = [];
   const seen = new Set<string>();
   const add = (item: RelatedMatch) => {
@@ -413,7 +392,7 @@ function relatedMatches(text: string, ranking: Ranking, decision: Decision): Rel
     const task = chosen?.c.task ?? conversationOf(decision.taskId);
     if (task) add(match(task, chosen?.suggest ?? 0, decision.reason === "followup" ? "followup" : "similar", chosen?.c.touched ?? conversationTouched(task)));
   }
-  if (ranking.recent && FOLLOWUP.test(text)) {
+  if (ranking.recent && continuesConversation(understanding)) {
     const recent = ranking.recent;
     add(match(recent.task, ranking.scored.find((x) => x.c.task.id === recent.task.id)?.score ?? 0, "followup", recent.touched));
   }
@@ -434,7 +413,7 @@ export function analyzeFrame(input: FrameInput, pool?: Candidate[]): FrameAnalys
   const text = input.text.trim();
   const usable = (t: Task | null): t is Task => !!t && t.status !== "cancelled" && !t.meta.mergedInto;
   if (input.fresh) return { decision: frame("new", "", "chosen", 1), related: [] };
-  if (NEW.test(text)) return { decision: frame("new", "", "asked-new", 1), related: [] };
+  if (startsNewTopic(input.understanding)) return { decision: frame("new", "", "asked-new", 1), related: [] };
   if (input.preview) {
     const quoted = input.quoteTask ? conversationOf(input.quoteTask) : null;
     const quoteMatch = quoted && usable(quoted) ? [match(quoted, 1, "quote", conversationTouched(quoted), "引用消息来自这段会话；只有点选才会续接")] : [];
@@ -452,13 +431,12 @@ export function analyzeFrame(input: FrameInput, pool?: Candidate[]): FrameAnalys
   if (input.configured) return { decision: frame("new", "", "asked-new", 1), related: [] };
   if (input.context) {
     const t = conversationOf(input.context);
-    if (usable(t)) return { decision: frame(isAck(text) && FINAL.includes(t.status) ? "ack" : "continue", t.id, "context", 0.9), related: [] };
+    if (usable(t)) return { decision: frame(isAcknowledgement(input.understanding) && FINAL.includes(t.status) ? "ack" : "continue", t.id, "context", 0.9), related: [] };
     return { decision: frame("new", "", "stopped", 1), related: [] };
   }
-  if (REMINDER.test(text)) return { decision: frame("new", "", "new", 1), related: [] };
   const ranking = rank(text, now, pool);
-  const decision = decideRanked(text, ranking);
-  return { decision, related: relatedMatches(text, ranking, decision) };
+  const decision = decideRanked(text, ranking, input.understanding);
+  return { decision, related: relatedMatches(ranking, decision, input.understanding) };
 }
 
 export function decideFrame(input: FrameInput, pool?: Candidate[]): Decision {

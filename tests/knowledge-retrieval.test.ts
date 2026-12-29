@@ -196,6 +196,17 @@ test("rebuilding the concept index keeps what a person set and still hides candi
   expect(candidates).toHaveLength(0);
 });
 
+test("a structured semantic subject reaches the record without widening the grant", () => {
+  const own = world.conversations[0]!;
+  const scoped = world.grants.limited;
+  // The literal query names nothing the record carries; the structured subject does.
+  expect(run("zzq-nonexistent-subject", "current", scoped).hits).toHaveLength(0);
+  const hinted = retrieve("zzq-nonexistent-subject", "current", scoped, { limit: 8 }, { subject: own.keyword });
+  expect(hinted.hits.length).toBeGreaterThan(0);
+  // The hint changes vocabulary, not authorization: every result is still this conversation's.
+  expect(hinted.hits.every((hit) => hit.scope === `conv:${own.root}`)).toBe(true);
+});
+
 test("every surface says what it is trusted for", () => {
   const surfaces = retrievalSurfaces().map((row) => row.kind);
   expect(surfaces).toEqual(["wiki", "note", "concept", "source", "message"]);

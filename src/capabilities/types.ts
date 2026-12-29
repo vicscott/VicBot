@@ -88,7 +88,9 @@ export interface Capability {
   recognize(text: string, language?: string | null): CapabilityMatch | null;
   ready(task: Task): boolean;
   reset?(target: Task | null, request: CapabilityRequest): Record<string, string>;
-  prepare(task: Task): Promise<{ task: Task; context?: CapabilityContext }>;
+  prepare(task: Task, vision?: import("../reading-images").ImageVision): Promise<{ task: Task; context?: CapabilityContext }>;
+  /** Rebuild prepared context from the durable source after yielding the model lane. */
+  restoreContext?(task: Task): CapabilityContext;
   deliver(task: Task, result: string, host: CapabilityHost): CapabilityDelivery;
   steps(task: Task, checks: { id: string; ok: boolean; detail: string; attempt: number }[]): CapabilityStep[];
   view?(task: Task): CapabilityBoardView;

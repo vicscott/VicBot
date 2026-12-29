@@ -51,8 +51,8 @@ function request(over: Partial<ExecutionRequest> = {}): ExecutionRequest {
   };
 }
 
-test("the six resident bots exist, with routes and model profiles of their own", () => {
-  expect(RESIDENT_BOTS.map((spec: { id: string }) => spec.id)).toEqual(["host", "researcher", "coder", "operator", "librarian", "reviewer"]);
+test("the five resident bots exist, with routes and model profiles of their own", () => {
+  expect(RESIDENT_BOTS.map((spec: { id: string }) => spec.id)).toEqual(["host", "researcher", "coder", "operator", "reviewer"]);
   expect(bot("coder").routes).toEqual(["build"]);
   expect(bot("reviewer").profile).toBe("verification");
   expect(modelProfiles().map((row: { profile: string }) => row.profile)).toEqual(["fast", "reasoning", "coding", "extraction", "verification"]);
@@ -145,6 +145,7 @@ test("old roles convert into bots, so past rows keep running", () => {
   expect(botForRole("verify").id).toBe("reviewer");
   expect(botForRole("build").id).toBe("coder");
   expect(botForRole("operate").id).toBe("operator");
-  expect(botForRole("tune").id).toBe("librarian");
+  expect(botForRole('tune')).toMatchObject({id:'researcher',profile:'extraction'});
+  expect(()=>botForRole('unregistered')).toThrow();
   expect(botForRole("explore").id).toBe("researcher");
 });

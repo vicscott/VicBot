@@ -23,6 +23,7 @@ import {
 import { safeWechatError, wechatConfig, wechatProblem, wechatReady, type WechatConfig } from "../src/wechat-config";
 import { findPaperLink, readWechatArticle, wechatArticleFromHtml } from "../src/wechat-article";
 import { wechatInbox } from "../src/wechat-intake";
+import { clearLookupCache } from "../src/lookup";
 import { ensureMemory } from "../src/wake/memory";
 import type { WechatArticle } from "../src/wechat-article";
 
@@ -104,12 +105,16 @@ function signedPost(xml: string, cfgIn: WechatConfig): Request {
   });
 }
 
+// Callback tests exercise routing and delivery with an unavailable catalog. Dedicated
+// metadata tests inject their own responses. Keep the real callback deadline intact.
+const offlineCatalog = { request: async () => new Response("", { status: 404 }) };
+
 async function post(xml: string, cfgIn: WechatConfig, deps = {}): Promise<Response> {
-  return handleWechatRequest(signedPost(xml, cfgIn), cfgIn, newWechatState(), { now: NOW, deadlineMs: 5000, ...deps });
+  return handleWechatRequest(signedPost(xml, cfgIn), cfgIn, newWechatState(), { now: NOW, deadlineMs: 5000, lookup: offlineCatalog, ...deps });
 }
 
 async function postWithState(xml: string, cfgIn: WechatConfig, state: ReturnType<typeof newWechatState>, deps = {}): Promise<Response> {
-  return handleWechatRequest(signedPost(xml, cfgIn), cfgIn, state, { now: NOW, deadlineMs: 5000, ...deps });
+  return handleWechatRequest(signedPost(xml, cfgIn), cfgIn, state, { now: NOW, deadlineMs: 5000, lookup: offlineCatalog, ...deps });
 }
 
 async function replyText(res: Response): Promise<string> {
@@ -189,7 +194,7 @@ test("an encrypted post gets an encrypted reply in safe mode", async () => {
     headers: { host: "callback.test", "content-type": "text/xml" },
     body: outer,
   });
-  const res = await handleWechatRequest(req, c, newWechatState(), { now: NOW, deadlineMs: 5000 });
+  const res = await handleWechatRequest(req, c, newWechatState(), { now: NOW, deadlineMs: 5000, lookup: offlineCatalog });
   expect(res.status).toBe(200);
   const body = await res.text();
   const replyEncrypt = tagValue(body, "Encrypt");
@@ -342,11 +347,23 @@ test("opted-in title recovery needs full scope even when explicit identifier loo
   const url = "https://mp.weixin.qq.com/s/recovery-scope";
   const parsed = wechatArticleFromHtml(`<html><head><meta property="og:title" content="A recovery scope test"></head><body><div id="js_content"><p>This article has enough body text to recover but no academic metadata.</p></div></body></html>`, url);
   let calls = 0;
-  const lookup = { request: async () => { calls += 1; return new Response("unexpected"); } };
+  const lookup = { lookupHost: async () => [{address:'93.184.216.34'}],
+    request: async () => { calls += 1; return new Response("unexpected"); } };
   const skipped = await wechatInbox(url, { brief: false, allowCatalog: true }, PAPER_ACTOR, { article: async () => parsed, readArticle: true, lookup });
   expect(calls).toBe(0);
   expect(skipped.recoveryStatus).toBe("not_found");
   expect(skipped.item.articleRecovery?.reason).toContain("full scope");
+  await wechatInbox(url, {brief:false, allowRecovery:true}, PAPER_ACTOR, {article:async()=>parsed, readArticle:true, lookup});
+  expect(calls).toBe(0);
+  clearLookupCache();
+  let resolutions = 0;
+  await wechatInbox(url, {brief:false, allowRecovery:true}, {device:'test',scope:'full'}, {
+    article:async()=>parsed, readArticle:true, lookup:{...lookup,lookupHost:async()=>{resolutions++;return [{address:'127.0.0.1'}];}},
+  });
+  expect(resolutions).toBeGreaterThan(0);
+  expect(calls).toBe(0);
+  // Failed lookups are cached for the same query. Exercise the public path independently.
+  clearLookupCache();
   const recovered = await wechatInbox(url, { brief: false, allowRecovery: true }, { device: "test", scope: "full" }, { article: async () => parsed, readArticle: true, lookup });
   expect(calls).toBeGreaterThan(0);
   expect(recovered.item.articleRecovery?.queries.length).toBeGreaterThan(0);
@@ -486,6 +503,16 @@ test("the reader extracts msg_source_url from scripts and decodes escaped URLs",
   expect(escapedArticle.paperUrl).toBe(
     "https://www.nature.com/articles/s41586-020-2649-2?utm_source=wechat&ref=share&x=1",
   );
+});
+
+test("a default /read callback queues Core once and binds the saved source", async () => {
+  const xml = message("/read https://mp.weixin.qq.com/s/content-callback", { msgId: "8056" });
+  const c = cfg({ readArticles: false });
+  const first = await replyText(await post(xml, c));
+  expect(first).toContain("已收藏");
+  expect(await replyText(await post(xml, c))).toBe(first);
+  expect(db().tasks()).toHaveLength(1);
+  expect(db().tasks()[0]!.meta.articleSourceId).toBe(db().savedSources(2)[0]!.id);
 });
 
 test("an article page is fetched only with /read or the account opt-in", async () => {
@@ -655,7 +682,7 @@ test("/paper save skips the briefing, and a non-WeChat paper link uses the ordin
   expect(db().tasks().length).toBe(1);
 });
 
-test("chat mode starts a conversation, continues it, and /new starts another", async () => {
+test("chat mode accepts another turn before the first finishes and /new starts fresh", async () => {
   const c = cfg({ chat: true });
   const state = newWechatState();
 
@@ -666,21 +693,23 @@ test("chat mode starts a conversation, continues it, and /new starts another", a
   expect(state.current.get(OPENID)).toBe(tasks[0]!.id);
 
   const follow = await replyText(await postWithState(message("Add two garden stops to that plan"), c, state));
-  expect(follow).toContain(`Queued for #${tasks[0]!.id}`);
-  expect(db().tasks()).toHaveLength(1);
-  expect(state.current.get(OPENID)).toBe(tasks[0]!.id);
+  expect(follow).toContain("Working in VicBot");
+  expect(db().tasks()).toHaveLength(2);
+  const next = state.current.get(OPENID)!;
+  expect(next).not.toBe(tasks[0]!.id);
+  expect(db().notes(tasks[0]!.id)).toHaveLength(0);
 
   const status = await replyText(await postWithState(message("/status"), c, state));
-  expect(status).toContain(`#${tasks[0]!.id}`);
+  expect(status).toContain(`#${next}`);
 
   const unknown = await replyText(await postWithState(message("/reset"), c, state));
   expect(unknown).toContain("Unknown command");
-  expect(db().tasks()).toHaveLength(1);
+  expect(db().tasks()).toHaveLength(2);
 
   const fresh = await replyText(await postWithState(message("/new Plan a train trip to Kyoto"), c, state));
   expect(fresh).toContain("Working in VicBot");
-  expect(db().tasks()).toHaveLength(2);
-  expect(state.current.get(OPENID)).not.toBe(tasks[0]!.id);
+  expect(db().tasks()).toHaveLength(3);
+  expect(state.current.get(OPENID)).not.toBe(next);
 });
 
 test("chat mode keeps a plain link conversational, while /paper still saves a paper", async () => {

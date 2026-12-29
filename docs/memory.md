@@ -219,15 +219,62 @@ memory suggestion.
   local history, while only the current body enters recall.
 - Short facts append until the cap, then the oldest lines are dropped. Promoting a durable fact to a
   long note is deliberate.
-- Nothing deletes a long note. The keeper archives a finished task's short memory; it also reports
-  short-memory directories whose task no longer exists under `orphans` and leaves them in place,
-  because a missing database row does not prove the file is invalid. Long notes stay until you
-  remove the file or ask for a change.
+- Logical deletion stops recall and keeps the file and revisions. Permanent forget is a separate,
+  explicitly confirmed operation: it removes local originals and derived copies and cannot be
+  undone. See **Permanent forget** below for its scope and for the copies it cannot reach.
 - A skipped journal row keeps only its path and reason, not the text that was not written, and the
   newest 1,000 are retained as an audit trail; `vic keeper` shows the newest reasons. Skipping means
   the file was left alone on purpose, not that the message failed. A full or unreadable journal is
   different: the message is refused before commit rather than accepted without its memory write.
-- Memory is per install, not per device, and is never sent anywhere except into a harness prompt.
+- Memory is per install, not per device, and is never sent anywhere except into an authorized harness prompt or the host memory tools. Pi receives what the grant allows; an external stdio agent receives project-level excerpts for a research or organization task and never raw personal notes, conversation rows or revision bodies.
+
+## Permanent forget
+
+`POST /v1/memory/{id}/control` with `{"deleted":true,"expectedVersion":n}` is a logical delete: the
+note stops being recalled but its file and revision history stay. Permanent forget is different and
+requires full scope, a preview, and an explicit confirmation.
+
+1. `GET /v1/memory/forget?kind=<kind>&id=<id>` resolves one target: `note`, `knowledge-node`,
+   `knowledge-edge`, `source`, `wiki`, or `conversation`. It returns the note ids, derived graph
+   objects, wiki pages, affected sessions, task ids, local paths, a digest and the external copies
+   this host cannot reach. The preview is read-only.
+2. `POST /v1/memory/forget` with `{kind, id, digest, confirm: true}` re-resolves the same scope and
+   refuses with HTTP 409 if it changed. Only then does it delete.
+
+The CLI follows the same two steps:
+
+```sh
+vic memory forget note mn_0123456789abcdef      # preview and print the digest
+vic memory forget note mn_0123456789abcdef --confirm <digest>
+```
+
+What is removed locally:
+
+- the note file, every local revision file, the FTS chunks, the manifest entry and pending memory
+  journal rows for that note;
+- knowledge nodes and edges whose only active evidence came from the target; objects still
+  supported by another source lose that one evidence row, and the report names both sets;
+- wiki pages that cite the target, their revision bodies and queued jobs. A hand-edited page that
+  cites the target is deleted too: a permanent forget outranks preserving a derived copy;
+- sessions that actually read the target, or a short-term subject summary that could contain it:
+  their native id is cleared, they are marked lost, and the local native session directory is
+  removed;
+- short-term subject summaries are re-derived from the surviving conversation rows, so a note or
+  source that existed only in a summary does not remain there;
+- answer snapshots, answer selections and task memory briefs (`memorySources`,
+  `memoryBriefEpoch`, `memorySaved`). These are short-lived copies, so the safe unit is the whole
+  cache rather than a text match; the preview reports how many rows and tasks are affected;
+- for a saved source: the library row, stored article text/HTML and derived concept/default-keyword
+  rows;
+- for a conversation: its thread rows, runs, checks, cards, events, traces, pending memory effects,
+  short memory, conversation-state file, workspace snapshots, attachments and local session rows.
+
+A durable tombstone is written before the content is removed. Automatic writes, legacy concept
+extraction, wiki generation from an old source and wiki jobs queued under an older memory revision
+are refused after that. An explicit new person request can remember the same thing again; a rebuild
+cannot resurrect it from raw material on its own. The report lists the external boundaries
+explicitly: model-provider logs, delivered chat messages, backups or copies on another device,
+provider-side harness history, and any file outside `VICBOT_HOME`.
 
 ## Inspecting and editing
 

@@ -8,8 +8,9 @@ There are two entry kinds:
 
 - **`stdio`** — recommended for third parties. VicBot starts your program and talks to it in JSON lines.
   None of your code runs inside the daemon.
-- **`in-process`** — built-in adapters only (`pi`, `omp`, `codex`, `deepseek`, `null`). VicBot does not
-  load third-party modules into the daemon.
+- **`in-process`** — built-in adapters only (`pi`, `omp`, `local-chat`, `openai-compatible`, `null`). VicBot does not
+  load third-party modules into the daemon. `pi` starts the bundled Pi SDK worker in its own process; the
+  other in-process entries are local fixtures or opt-in adapters.
 
 ## Which built-in harness runs what
 
@@ -18,21 +19,42 @@ slot, and a designation overrides everything for one task.
 
 | Harness | Role | What it serves |
 |---|---|---|
-| `deepseek` | exploration (opt-in) | `explore` workers, driven through `dsh --profile headless --json` with `--session-id` resume. Installed automatically once `dsh` is on `PATH`, but ranked below the defaults until a working DeepSeek key exists; prefer it in Settings or designate it per task. |
-| `codex` | default execution | `build` and `operate` workers at quick/standard effort, plus `verify` and `chair`. |
-| `pi` | durable base | deep effort, long conversations, `tune`, and the fallback whenever no higher-ranked harness matches. `pi` keeps its session on disk and resumes it by id, which is the durability the engine relies on for long tasks. |
+| `pi` | bundled default | Every bot, route, effort and role: host, researcher, coder, operator, librarian and reviewer. It runs the bundled Pi SDK in a separate worker process, keeps its native session under the task's directory, and resumes only the exact session the host names. |
+| `codex` | optional plugin | `build` and `operate` workers plus `verify` and `chair`. Install `plugins/agents/codex` when the `codex` CLI is configured. |
+| `deepseek` | optional plugin | `explore` workers, through `dsh --profile headless --json` with `--session-id` resume. Install `plugins/agents/deepseek` when the harness is configured. |
 
-`omp` is no longer shipped by default. Its adapter stays in the binary, and a manifest kept at
-`plugins/harness/omp.json` can be copied to `~/.vicbot/harness/omp.json` and loaded with
-`vic harness reload` when you want it.
+Removing both optional plugins leaves Pi serving every route and role. Codex and DeepSeek Harness are
+not loaded from the checkout: install them from `plugins/agents/codex` and `plugins/agents/deepseek`
+into `~/.vicbot/harness` with `vic harness add`, then reload. Their ids are unchanged, so existing
+route, effort and role preferences keep working.
+
+The SDK worker reads credentials only from VicBot's own Pi agent directory
+(`$VICBOT_HOME/pi/agent`, or `VICBOT_PI_AGENT_DIR`). To configure it, sign in there:
+
+```sh
+PI_CODING_AGENT_DIR="$HOME/.vicbot/pi/agent" pi
+```
+
+The worker gets a disposable HOME, a private temporary directory and no inherited provider keys, so a
+task folder's `.env` or the operator's personal `~/.pi` login cannot stand in for that configuration.
+`VICBOT_PI_DRIVER=cli` (or the older `VICBOT_PI_CLI=1`) explicitly selects the previous `pi` CLI
+invocation; that path inherits the operator environment and exists for compatibility and test fixtures.
+
+`openai-compatible` is an opt-in in-process adapter for a local New API or other OpenAI-compatible
+proxy. Set `VICBOT_HARNESSES=openai-compatible` together with `VICBOT_MODEL_BASE_URL` (including
+`/v1`), `VICBOT_MODEL_TOKEN` (ephemeral and scoped to the Host) and `VICBOT_MODEL_NAME`. The adapter
+posts to `<base>/chat/completions` with a bearer token, consumes the SSE stream, reports token usage,
+and can execute only the read-only `web_fetch` and `search_papers` tools when the run's policy allows
+web research. It never reads an upstream provider key. Plain HTTP is limited to loopback; use HTTPS
+for a remote endpoint. The adapter is loaded only when named in `VICBOT_HARNESSES`.
 
 `deepseek` is inert until `dsh` is on `PATH` (`npm i -g @deepseek-ai/dsh`) and a working DeepSeek key is
-available (`DEEPSEEK_API_KEY`, a `$DSH_HOME/.env`, or a key saved through dsh; VicBot passes a
-`--patch` overlay that re-enables the credential store the headless profile disables). Until then it
-is ranked below the defaults so exploration still runs on `codex`. Its headless profile accepts one task per process, writes NDJSON with
+available (`DEEPSEEK_API_KEY`, a `$DSH_HOME/.env`, or a key saved through dsh; the plugin passes a
+`--patch` overlay that re-enables the credential store the headless profile disables). Its headless
+profile accepts one task per process, writes NDJSON with
 `session`/`text`/`thinking`/`tool_call`/`tool_result`/`final` events, and resumes with `--session-id`.
 The DeepSeek Harness is a developer preview: projection field names can change between releases, so the
-adapter reads the documented fields defensively and drops an unknown event instead of failing the run.
+plugin reads the documented fields defensively and drops an unknown event instead of failing the run.
 
 ## Where manifests are read from
 
@@ -85,6 +107,8 @@ After adding, editing or removing a manifest, rebuild the running daemon's regis
 | `capabilities.system` | no | `append` (the adapter makes context a system prompt) or `preamble` (it goes in the prompt). |
 | `capabilities.web` | no | Declares a web-search tool. Web tasks prefer harnesses that declare it and fall back with a warning when none is available. |
 | `capabilities.resume`, `effort`, `sandbox`, `images`, `approvals`, `steering` | no | Declarations the policy layer reads. Not enforced for stdio plugins. |
+| `capabilities.hostTools` | no | The plugin implements `tool_request` / `tool_result`. Only a plugin that declares it can receive host memory tools on a knowledge-only run; without it that run is reduced to no tools. A declared plugin must drop its own filesystem and command tools for that run, or refuse it; the declaration does not make the host assume the runtime's tools are gone. |
+| `capabilities.model` | no | The plugin accepts the optional `model` in the `turn` message. Declare it only if the plugin really selects that model; a VicBot run reports the configured model as effective only for harnesses that declare this. Without it, the harness keeps its own default and the run records the limitation. |
 | `routes`, `roles` | yes | Which routes (`explore`, `build`, `operate`) and roles (`worker`, `verify`, `chair`, `tune`) it accepts. |
 | `serves` | no | Ordered selection rules; the first harness by `rank` with a match serves the request. Each rule may contain only `route`, `effort` and `role`; an unknown field or value is rejected so a typo cannot widen a rule to a wildcard. |
 | `rank` | no | Lower wins ties. Third-party plugins should use 100+. |
@@ -94,12 +118,13 @@ After adding, editing or removing a manifest, rebuild the running daemon's regis
 
 Transport: one JSON object per line over stdin/stdout. Log to **stderr** — stdout must stay protocol-only.
 Non-JSON stdout lines are ignored. Protocol major must be 1; minor versions add fields, never change the
-meaning of existing ones.
+meaning of existing ones. The daemon currently sends `"protocol":"1.4"`; a plugin that implements only
+1.0–1.3 still works and simply cannot use host tools.
 
 1. The daemon starts your process and writes:
 
    ```json
-   {"t":"hello","protocol":"1.3","caps":{},"resume":null}
+   {"t":"hello","protocol":"1.4","caps":{},"resume":null}
    ```
 
 2. You answer with a session (the id is stored for bookkeeping):
@@ -111,8 +136,15 @@ meaning of existing ones.
 3. The daemon writes the turn:
 
    ```json
-   {"t":"turn","prompt":"…","tools":[],"policy":{"trust":"read","sandbox":"read-only","tools":"read","approvals":"never","thinking":"low","network":false,"web":false,"maxToolCalls":15,"maxMinutes":3,"maxCost":0.8}}
+   {"t":"turn","prompt":"…","tools":["knowledge_query"],"policy":{"trust":"read","sandbox":"read-only","tools":"read","approvals":"never","thinking":"low","network":false,"web":false,"maxToolCalls":15,"maxMinutes":3,"maxCost":0.8},"model":{"provider":"lmstudio","id":"qwen2.5-coder"}}
    ```
+
+   `tools` names the host tools this run may call. It is empty for a no-tools policy, and a plugin cannot add a name. Each call is checked again by the host against the task's grant, its current attempt and the memory revision.
+
+   `model` is present only when the run resolved a selection and this manifest declares
+   `capabilities.model`. `provider` is null for a bare model id. A plugin that cannot select a model
+   must omit the declaration: VicBot then keeps the harness's own default and states the limitation
+   on the run instead of claiming the configured model applied.
 
 4. You emit any of, in order:
 
@@ -123,9 +155,11 @@ meaning of existing ones.
    | `{"t":"tool","id":"t1","name":"read","input":{…},"phase":"start"}` | Progress card. `phase:"end"`, `ok:false` marks failure. |
    | `{"t":"source","url":"https://…","title":"…","span":"…","accessedAt":1700000000000,"tool":"fetch"}` | A fetch claim. Only `url` is required; `accessedAt` is milliseconds since epoch. The source ledger and evidence bundle show it as **harness-reported and unverified**. |
    | `{"t":"usage","in":0,"out":0,"cacheRead":0,"cost":0,"model":"name"}` | Counts toward the task budget; each message is a **delta**, not a running total. The optional `model` (up to 80 characters) is recorded on the run. |
+   | `{"t":"tool_request","id":"q1","name":"knowledge_query","input":{"query":"…"}}` | Asks the host to run an advertised memory/knowledge tool. The host replies `{"t":"tool_result","id":"q1","ok":true,"result":"…"}` or `ok:false` with an error. A name that was not in `turn.tools` is refused. |
    | `{"t":"approval","id":"a1","tool":"shell"}` | Asks the daemon; it allows only at full trust and replies `{"t":"decision","id":"a1","allow":false}`. |
+   | `{"t":"session","session":"native-2"}` | Replace the stored native cursor after the plugin learns it from its runtime (Codex's `thread.started`, DSH's `session`). |
    | `{"t":"done","text":"…"}` | Ends the run. The daemon terminates the process. |
-   | `{"t":"error","message":"…"}` | Surfaced as a run error. |
+   | `{"t":"error","message":"…"}` | Surfaced as a run error. A plugin must not turn a no-tools policy into a read-only one. |
 
 5. A non-zero exit before `done` is recorded as an error event with the last stderr lines; the verdict
    rules still decide the outcome. Exit when stdin closes.
@@ -167,7 +201,7 @@ A malformed value stops the run and blocks the task; it is never quietly treated
 is labeled **unknown**, not free. If you emit no usage at all, the run is labeled **unreported** and
 its cost is excluded from totals.
 
-**Reporting sources (protocol 1.3).** A research harness should emit one `source` message for every page
+**Reporting sources (protocol 1.3, still supported in 1.4).** A research harness should emit one `source` message for every page
 it actually fetched, as soon as the fetch succeeds:
 
 ```json
@@ -189,11 +223,20 @@ chunked lines.
 
 ## Trust and safety
 
-- Plugins run **as you**, with your environment and credentials. There is no sandbox.
+- Plugins run **as you**, with your environment and credentials. The host starts them behind the
+  OS sandbox described in [isolation.md](isolation.md): VicBot's own data and, for a read-only run,
+  the task folder are not writable, and the network/exec rules come from the task policy. That
+  boundary cannot hide the account itself — a plugin keeps its own login and session files — so
+  installing a plugin is still trusting its code.
 - `capabilities` are declarations, not enforcement. A stdio plugin must enforce the policy itself:
   `trust:"read"` means read-only tools, `trust:"workspace"` means writes stay under the working root,
-  `trust:"full"` may do anything. Network access follows `policy.network`.
-- Install only code you trust, and read it first. VicBot does not (yet) sign, sandbox or auto-update plugins.
+  `trust:"full"` may do anything. Network access follows `policy.network`. `policy.tools:"none"` is
+  absolute: do not quietly substitute a read-only tool set.
+- Install only code you trust, and read it first. VicBot does not sign or auto-update plugins, and
+  the OS sandbox is a boundary, not a reputation system.
+- Host tools are authorized per call. `turn.tools` is an allowlist, not proof that a call will
+  succeed: a revoked attempt, a narrowed grant, a spent budget or a changed memory revision refuses
+  it. The plugin must treat an `ok:false` result as a refusal, not retry with a different name.
 - A plugin that submits work to a remote service sends your prompts there. Say so in your README.
 
 ## Check a plugin
@@ -248,8 +291,8 @@ it while the plugin process is running. Once it exits, group signals are skipped
 may be reused; a plugin that exits before its descendants are cleaned, or daemonizes into a new
 session/group, can leave them behind. It must not leave child processes behind.
 The checker executes the plugin **as you**, with your environment and credentials. Its read-only, no-network
-policy is advisory to the plugin, not a sandbox, and `maxCost: 0` is only a value the plugin may
-ignore. Both the probe and the turn run code that can call paid services. Read the code before running
+policy is advisory to the plugin (the conformance run itself is not sandboxed), and `maxCost: 0` is
+only a value the plugin may ignore. Both the probe and the turn run code that can call paid services. Read the code before running
 the check; `--no-run` still executes the probe.
 
 ## Create a plugin
@@ -382,9 +425,9 @@ source before publishing; an escaped read shows up as a mismatch and aborts the 
 has no `openat`-style traversal, so a process that swaps directories inside the source at exactly the
 right moments is outside what a path-based copy can guarantee. Install from a tree you control.
 
-Installation is validation, not trust. The manifest is checked; the program is not sandboxed and runs
-as you when a task selects it, with your environment and credentials. Its probe also runs at load.
-Read the code before installing it.
+Installation is validation, not trust. The manifest is checked; the program runs as you when a task
+selects it, with your environment and credentials, inside the OS sandbox from
+[isolation.md](isolation.md). Its probe also runs at load. Read the code before installing it.
 
 Then reload the daemon (`vic harness reload` or a restart) to load, replace or drop the plugin.
 
@@ -438,7 +481,7 @@ plugin honors a denial, and its declared sandbox/network policy, still need manu
 - [ ] exits 0 when stdin closes; `done` leaves no orphan process
 - [ ] stdout carries only protocol JSON; logs go to stderr
 - [ ] an `approval` request has a non-empty id and a denial lets the plugin continue or stop cleanly
-- [ ] honors `policy.trust`, `policy.tools` and `policy.network`
+- [ ] honors `policy.trust`, `policy.tools` and `policy.network`; a no-tools turn runs no tools
 - [ ] (optional, research harness) emits a `source` for every page it actually fetched
 - [ ] repeated runs work; no state assumed between processes
 

@@ -1,3 +1,4 @@
+import { contentPrimaryLabel } from "./content-plan";
 import type { ArticleDetail, ArticleUnderstanding, SavedSource } from "./types";
 
 export function articleReportLines(source: SavedSource): string[] {
@@ -29,6 +30,13 @@ export function articleDetailReportLines(detail: ArticleDetail): string[] {
 
 export function understandingReportLines(understanding: ArticleUnderstanding): string[] {
   const lines = [`理解状态：${understanding.status}`];
+  if (understanding.contentPrimary) {
+    lines.push(`内容类型：${[understanding.contentPrimary, ...(understanding.contentTags ?? [])].map((kind) => contentPrimaryLabel(kind, "zh")).join(" · ")}`);
+  }
+  if (understanding.summary) lines.push(`内容摘要：${understanding.summary}`);
+  if (understanding.entities?.length) {
+    lines.push("实体：" + understanding.entities.slice(0, 12).map((entity) => `${entity.name}（${entity.kind}）`).join("；"));
+  }
   if (understanding.researchQuestion) lines.push(`研究问题：${understanding.researchQuestion}`);
   const claims = (title: string, values: ArticleUnderstanding["conclusions"]): void => {
     if (!values.length) return;

@@ -4,16 +4,41 @@ import { ATTACHMENTS, removeAttachment, safeName, uploadAttachment } from "./att
 import { bus } from "./bus";
 import { statusSummary } from "./engine/host";
 import { wechatInbox } from "./wechat-intake";
+import { cleanSocialShareText, hasShareBoilerplate } from "./share-intake";
+import { handleIncomingMessage, normalizeIncomingMessage, type IncomingMessage, type IncomingOptions } from "./message-intake";
+import { xhsReadShares } from "./social/xhs";
+import type { XhsReadResult } from "./social/xhs-reader";
 import { articleReportLines } from "./article-report";
 import { oneLine } from "./urls";
-import { answerCard, intake, type Actor } from "./engine/tasks";
+import { answerCard, type Actor } from "./engine/tasks";
+import { intakeMessage } from "./engine/intake";
 import { db } from "./store";
 import { startWatchDelivery } from "./telegram-delivery";
-import { safeTelegramError, telegramChatIds, telegramConfig, type Sender, type TelegramConfig } from "./telegram-config";
+import { safeTelegramError, telegramChatIds, telegramConfig, telegramReady, type Sender, type TelegramConfig } from "./telegram-config";
+import {
+  addTelegramSource,
+  describeTelegramSource,
+  formatTelegramSourceDetail,
+  listTelegramSources,
+  refreshTelegramSource,
+  removeTelegramSource,
+  telegramSourceView,
+} from "./telegram-source";
+import { askTelegramBot, botQueriesEnabled, formatBotAnswer, normalizeBotTarget, resetTelegramBotQueries, resolveTelegramBotReply, telegramBotTargets, validateBotQuery } from "./telegram-bot-query";
 import { connectorDir } from "./connector-store";
-import { telegramBindSeen, telegramInstalled } from "./telegram-plugin";
+import {
+  compareTelegramItems,
+  createSourceWatch,
+  formatTelegramComparison,
+  listSourceWatches,
+  removeSourceWatch,
+  removeSourceWatchesForSource,
+  setSourceWatchThreshold,
+  sourceWatchSummary,
+} from "./telegram-source-watch";
+import { recordTelegramPoll, telegramBindSeen, telegramInstalled } from "./telegram-plugin";
 import { transcribeAudio, transcriptionConfig, type TranscriptionConfig } from "./transcribe";
-import type { Card, ThreadRow } from "./types";
+import type { Card, Task, ThreadRow } from "./types";
 
 export { telegramConfig };
 export type { Sender, TelegramConfig };
@@ -58,7 +83,7 @@ interface TelegramMessage {
   message_id: number;
   date: number;
   chat: { id: number; type: string };
-  from?: { id: number; first_name?: string; username?: string };
+  from?: { id: number; first_name?: string; username?: string; is_bot?: boolean };
   text?: string;
   caption?: string;
   document?: TelegramDocument;
@@ -79,6 +104,11 @@ export interface TelegramUpdate {
 
 export interface TelegramDeps {
   transcribe?: (bytes: Uint8Array, mime: string) => Promise<string>;
+  /** Injected by a test; production uses the platform reader through the social module. */
+  readXhs?: (url: string) => Promise<XhsReadResult>;
+  /** Explicit reading setting for Xiaohongshu shares; defaults to VICBOT_XHS_READ_SHARES. */
+  xhsRead?: boolean;
+  xhsTimeoutMs?: number;
 }
 
 export function newTelegramState(): TelegramState {
@@ -139,6 +169,12 @@ Send a PDF, Markdown, text, CSV or JSON document with an optional caption to att
 /paper <post>  save a paper/article, recall related records, and start a briefing or article understanding
 /paper save <post>  save and recall without starting a briefing or content understanding
                reply /paper to a message to use that message's text
+/source add <t.me link>  add a public channel and read its latest posts
+/source list | /source find <text> | /source show <id> | /source refresh [id] | /source remove <id>
+/source watch <id> [daily|weekly] [HH:MM] [drop=5]  deterministic monitor, no model price guessing
+/source watches | /source unwatch <watch-id> | /source threshold <watch-id> <percent>
+/source compare <item>  compare latest prices across sources (label + currency)
+/askbot <@target> <question>  query an allowlisted bot; its reply is data, not a command
 /status  what is running
 /id      this chat's id
 /help    this text
@@ -251,6 +287,191 @@ async function handlePaperCommand(state: TelegramState, chatId: string, text: st
   }
 }
 
+const SOURCE_USAGE = `Telegram sources
+/source add <t.me link> — add a public channel and read its latest posts
+/source list — sources and their latest state
+/source find <text> — latest prices matching an item name
+/source show <id> — latest posts, items, prices and source times
+/source refresh [id] — read the public preview again; already-seen posts are skipped
+/source remove <id> — stop storing this source
+/source watch <id> [daily|weekly] [HH:MM] [drop=5] — deterministic refresh + alert threshold
+/source watches | /source unwatch <watch-id> | /source threshold <watch-id> <percent>
+/source compare <item> — cross-source price comparison
+
+Only public channel previews are read. A post is an announcement, not live inventory: confirm stock with the seller before buying.`;
+
+/** Add, inspect and refresh public sources from an allowlisted chat. */
+async function handleSourceCommand(chatId: string, text: string, send: Sender): Promise<void> {
+  const body = text.replace(/^\/source(?:@\w+)?\s*/i, "").trim();
+  const [action = "", ...rest] = body.split(/\s+/);
+  const argument = rest.join(" ").trim();
+  try {
+    if (!action || action === "help") return void (await send(chatId, SOURCE_USAGE));
+    if (action === "add") {
+      if (!argument) return void (await send(chatId, "Usage: /source add https://t.me/<public-channel>"));
+      const added = addTelegramSource(argument);
+      const lines = [added.created ? `Added ${added.source.url}` : `Already tracked: ${added.source.url}`];
+      try {
+        const refreshed = await refreshTelegramSource(added.source.id);
+        lines.push(`Read ${refreshed.addedPosts} new post(s); ${refreshed.skippedPosts} already seen; ${refreshed.recordedPrices} price observation(s).`);
+        const items = refreshed.source.items.slice(0, 5);
+        for (const item of items) {
+          const latest = item.latest;
+          if (latest) lines.push(`- ${item.label}: ${latest.currency} ${latest.price.toFixed(2)} — post ${latest.postId}${latest.publishedAt ? ` at ${new Date(latest.publishedAt).toLocaleString()}` : " (time unknown)"}`);
+        }
+      } catch (error) {
+        lines.push(`Reading the public page failed: ${(error as Error).message}`);
+      }
+      lines.push(`Source id: ${added.source.id}. A channel post is an announcement, not live inventory.`);
+      await send(chatId, lines.join("\n"));
+      return;
+    }
+    if (action === "list") {
+      const sources = listTelegramSources();
+      if (!sources.length) return void (await send(chatId, "No Telegram sources yet. /source add <t.me link>"));
+      await send(chatId, sources.map((source) => describeTelegramSource(source)).join("\n"));
+      return;
+    }
+    if (action === "find") {
+      if (!argument) return void (await send(chatId, "Usage: /source find <item name>"));
+      const needle = argument.toLowerCase();
+      const matches: string[] = [];
+      for (const source of listTelegramSources()) {
+        for (const item of source.items) {
+          if (!item.label.toLowerCase().includes(needle) && !item.key.includes(needle)) continue;
+          const latest = item.latest;
+          if (!latest) continue;
+          matches.push(
+            `${item.label}: ${latest.currency} ${latest.price.toFixed(2)} — ${source.title || `@${source.handle}`}, post ${latest.postId}${latest.publishedAt ? ` at ${new Date(latest.publishedAt).toLocaleString()}` : " (time unknown)"}${item.productRef ? `, ${item.productRef}` : ""}`,
+          );
+        }
+      }
+      await send(chatId, matches.length ? matches.slice(0, 20).join("\n") : `No item matching "${argument}". /source list`);
+      return;
+    }
+    if (action === "show") {
+      if (!argument) return void (await send(chatId, "Usage: /source show <id>"));
+      const source = telegramSourceView(argument);
+      if (!source) return void (await send(chatId, "No source with that id. /source list"));
+      await send(chatId, formatTelegramSourceDetail(source));
+      return;
+    }
+    if (action === "refresh") {
+      if (argument && !telegramSourceView(argument)) return void (await send(chatId, "No public source with that id. /source list"));
+      const ids = argument ? [argument] : listTelegramSources().filter((source) => source.kind === "channel").map((source) => source.id);
+      if (!ids.length) return void (await send(chatId, "No public channel sources to refresh."));
+      const lines: string[] = [];
+      for (const id of ids.slice(0, 10)) {
+        try {
+          const result = await refreshTelegramSource(id);
+          lines.push(`${id}: ${result.addedPosts} new post(s), ${result.skippedPosts} already seen, ${result.recordedPrices} new price observation(s).`);
+        } catch (error) {
+          lines.push(`${id}: ${(error as Error).message}`);
+        }
+      }
+      await send(chatId, lines.join("\n"));
+      return;
+    }
+    if (action === "read") {
+      return void (await send(chatId, "Personal-account sources are only available on a full-scope device in the plugin page; they are not read or listed in Bot chat."));
+    }
+    if (action === "remove") {
+      if (!argument) return void (await send(chatId, "Usage: /source remove <id>"));
+      if (!telegramSourceView(argument)) return void (await send(chatId, "No public source with that id. /source list"));
+      const removed = removeTelegramSource(argument);
+      const monitors = removed ? removeSourceWatchesForSource(argument, actorFor(chatId)) : 0;
+      await send(chatId, removed ? `Removed source ${argument}${monitors ? ` and ${monitors} monitor(s)` : ""}. Existing prices are deleted with it.` : "No public source with that id.");
+      return;
+    }
+    if (action === "watch") {
+      const [id = "", ...schedule] = rest;
+      if (!id) return void (await send(chatId, "Usage: /source watch <id> [daily|weekly] [HH:MM] [drop=5]"));
+      const source = telegramSourceView(id);
+      if (!source) return void (await send(chatId, "No source with that id. /source list"));
+      const dropToken = schedule.find((token) => /^drop=/i.test(token) || /^\d+(?:\.\d+)?%$/.test(token));
+      const dropPercent = dropToken ? Number(dropToken.replace(/^drop=/i, "").replace(/%$/, "")) : 5;
+      const timed = schedule.filter((token) => token !== dropToken);
+      let cadence: "daily" | "weekly" = "weekly";
+      let at = "09:00";
+      if (timed[0] === "daily" || timed[0] === "weekly") {
+        cadence = timed[0];
+        at = timed[1] ?? at;
+      } else if (timed[0]) at = timed[0];
+      const result = createSourceWatch({ sourceId: source.id, cadence, at, weekday: 1, dropPercent, delivery: telegramReady() ? "telegram" : "none" }, actorFor(chatId));
+      await send(chatId, `${result.created ? "Source watch" : "Already watching"} #${result.watch.id}: ${source.title || `@${source.handle}`} — ${result.watch.cadence} at ${String(Math.floor(result.watch.atMinute / 60)).padStart(2, "0")}:${String(result.watch.atMinute % 60).padStart(2, "0")}, alert at a ${result.watch.dropPercent}% drop. Each run refreshes deterministically and stores structured history; it does not ask a model to guess prices.`);
+      return;
+    }
+    if (action === "watches") {
+      const watches = listSourceWatches();
+      if (!watches.length) return void (await send(chatId, "No source monitors yet. /source watch <id>"));
+      await send(chatId, watches.map((watch) => sourceWatchSummary(watch)).join("\n"));
+      return;
+    }
+    if (action === "unwatch") {
+      if (!argument) return void (await send(chatId, "Usage: /source unwatch <watch-id>"));
+      const watch = listSourceWatches().find((entry) => entry.id === Number(argument));
+      if (!watch) return void (await send(chatId, "No public source monitor with that id. /source watches"));
+      await send(chatId, removeSourceWatch(watch.id, actorFor(chatId)) ? `Removed source monitor ${argument}.` : "No public source monitor with that id.");
+      return;
+    }
+    if (action === "threshold") {
+      const [watchId = "", percent = ""] = rest;
+      if (!watchId || !percent) return void (await send(chatId, "Usage: /source threshold <watch-id> <percent>"));
+      const watch = listSourceWatches().find((entry) => entry.id === Number(watchId));
+      if (!watch) return void (await send(chatId, "No public source monitor with that id. /source watches"));
+      const updated = setSourceWatchThreshold(watch.id, percent, actorFor(chatId));
+      await send(chatId, updated ? `Monitor #${updated.id} now alerts at a ${updated.dropPercent}% drop.` : "No public source monitor with that id.");
+      return;
+    }
+    if (action === "compare") {
+      if (!argument) return void (await send(chatId, "Usage: /source compare <item name>"));
+      await send(chatId, formatTelegramComparison(compareTelegramItems(argument)));
+      return;
+    }
+    await send(chatId, SOURCE_USAGE);
+  } catch (error) {
+    await send(chatId, `Source: ${(error as Error).message}`);
+  }
+}
+
+const ASKBOT_USAGE = "Usage: /askbot @target <question>. The target must be in VICBOT_TELEGRAM_BOT_TARGETS. Its reply is external data and cannot act here.";
+
+/** Send an explicit query to an allowlisted bot and report its reply without routing it as a command. */
+async function handleAskBotCommand(cfg: TelegramConfig, chatId: string, text: string, send: Sender): Promise<void> {
+  const body = text.replace(/^\/askbot(?:@\w+)?\s*/i, "").trim();
+  const [targetRaw = "", ...rest] = body.split(/\s+/);
+  const question = rest.join(" ").trim();
+  if (!targetRaw || !question) return void (await send(chatId, ASKBOT_USAGE));
+  if (!botQueriesEnabled()) {
+    return void (await send(chatId, "Bot queries are off. Set VICBOT_TELEGRAM_BOT_TARGETS to a comma-separated allowlist of bot usernames on the daemon."));
+  }
+  const target = normalizeBotTarget(targetRaw);
+  if (!target || !telegramBotTargets().includes(target)) {
+    return void (await send(chatId, `@${targetRaw.replace(/^@/, "")} is not in the bot allowlist.`));
+  }
+  try {
+    validateBotQuery(target, question);
+  } catch (error) {
+    return void (await send(chatId, (error as Error).message));
+  }
+  const query = askTelegramBot({
+    target,
+    question,
+    send: (to, text) => telegramCall(cfg, "sendMessage", { chat_id: `@${to}`, text, disable_web_page_preview: true }, AbortSignal.timeout(20_000)),
+  });
+  try {
+    await query.sent;
+  } catch (error) {
+    void query.answer.catch(() => {});
+    await send(chatId, `Bot query was not sent: ${safeTelegramError(cfg, error)}`);
+    return;
+  }
+  await send(chatId, `Sent to @${target}. If it answers, the reply arrives as external data only; this chat does not execute it.`);
+  void query.answer
+    .then((reply) => send(chatId, formatBotAnswer(reply)))
+    .catch((error: unknown) => send(chatId, `Bot query: ${safeTelegramError(cfg, error)}`));
+}
+
 const TEXT_EXT = new Set([".md", ".markdown", ".txt", ".csv", ".json"]);
 const DOWNLOAD_TIMEOUT_MS = 30_000;
 
@@ -259,7 +480,7 @@ function mib(bytes: number): string {
 }
 
 function unsupportedMedia(msg: TelegramMessage): string | null {
-  if (msg.photo) return "Photos are not supported yet. Send the file as a document (PDF or UTF-8 text).";
+  if (msg.photo) return "Photos are not readable without a file identifier. Please resend the photo.";
   if (msg.audio) return "Audio files are not supported yet. Send a PDF or UTF-8 text document instead.";
   if (msg.video || msg.video_note) return "Videos are not supported yet. Send a PDF or UTF-8 text document instead.";
   if (msg.animation) return "Animations are not supported. Send a PDF or UTF-8 text document instead.";
@@ -403,7 +624,7 @@ async function handleDocument(cfg: TelegramConfig, state: TelegramState, chatId:
       | null;
     const filePath = telegramFilePath(info?.file_path);
     const { name, mime } = documentMeta(msg, filePath);
-    if (mime.startsWith("image/") || mime.startsWith("audio/") || mime.startsWith("video/")) {
+    if (mime.startsWith("audio/") || mime.startsWith("video/")) {
       throw new Error("only PDF and UTF-8 text documents are supported");
     }
     const cap = documentLimit(name, mime);
@@ -423,15 +644,15 @@ async function handleDocument(cfg: TelegramConfig, state: TelegramState, chatId:
       discardUnclaimed(attachment.id);
       throw new Error(`could not read ${name}${reason}`);
     }
-    const prompt = msg.caption?.trim() || "Summarize the attached file.";
+    const prompt = msg.caption?.trim() || (attachment.mime.startsWith("image/") ? "请读取图片并总结其中的内容。" : "Summarize the attached file.");
     let result;
     try {
-      result = intake(prompt, { context: state.current.get(chatId) ?? undefined, attachments: [attachment.id] }, actorFor(chatId));
+      result = await intakeMessage(prompt, { context: state.current.get(chatId) ?? undefined, attachments: [attachment.id] }, actorFor(chatId));
     } catch (err) {
       discardUnclaimed(attachment.id);
       throw err;
     }
-    const status = attachment.status === "empty" ? "\nFile: " + name + " — no text extracted (empty or scanned)" : "\nFile: " + name;
+    const status = attachment.mime.startsWith("image/") ? "\n正在识别图片。" : attachment.status === "empty" ? "\nFile: " + name + " — no text extracted (empty or scanned)" : "\nFile: " + name;
     if (result.task) {
       state.current.set(chatId, result.task.id);
       state.rootChat.set(result.task.rootId, chatId);
@@ -476,6 +697,12 @@ export async function handleTelegramUpdate(
   const msg = update.message;
   if (!msg) return;
   const chatId = String(msg.chat.id);
+  // Another bot's message is never a chat line. A pending explicit query may consume it as data;
+  // otherwise it is dropped before the allowlist, intake, commands or cards can see it.
+  if (msg.from?.is_bot) {
+    resolveTelegramBotReply(msg.from, msg.text ?? msg.caption);
+    return;
+  }
   // A bind is attempted before the allowlist: a chat that is not allowed yet is what it is for.
   if (msg.chat.type === "private" && msg.text) {
     const bind = telegramBindSeen(chatId, msg.text);
@@ -499,6 +726,11 @@ export async function handleTelegramUpdate(
     return;
   }
 
+  if (Array.isArray(msg.photo) && msg.photo.length) {
+    // Telegram sends multiple sizes of the same photo, in ascending order.
+    const photo = msg.photo.at(-1);
+    if (typeof photo?.file_id === "string") return handleDocument(cfg, state, chatId, { ...msg, document: { file_id: photo.file_id, file_size: photo.file_size, file_name: "photo.jpg", mime_type: "image/jpeg" } }, send);
+  }
   if (msg.document) return handleDocument(cfg, state, chatId, msg, send);
   const transcribed = msg.voice ? await handleVoice(cfg, chatId, msg, send, deps) : null;
   if (msg.voice && !transcribed) return;
@@ -509,11 +741,47 @@ export async function handleTelegramUpdate(
   if (text === "/start" || text === "/help") return void (await send(chatId, HELP));
   if (text === "/id") return void (await send(chatId, `chat id ${chatId}`));
   if (text === "/status") return void (await send(chatId, statusSummary()));
-  if (/^\/paper(?:@\w+)?(?:\s|$)/i.test(text)) return handlePaperCommand(state, chatId, text, msg, send);
-  if (text.startsWith("/")) return void (await send(chatId, "Unknown command. /help lists the commands."));
 
   const current = state.current.get(chatId) ?? null;
   const root = current ? rootOf(current) : null;
+  const incoming: IncomingMessage = {
+    channel: "telegram",
+    conversationId: chatId,
+    messageId: String(msg.message_id),
+    sender: chatId,
+    text,
+    source: "text",
+  };
+  const incomingOptions: IncomingOptions = {
+    actor: actorFor(chatId),
+    conversation: current,
+    deliver: (reply) => send(chatId, reply),
+    // Telegram kept its article vault save-only; Xiaohongshu reading is its own opt-in.
+    read: { article: false, xhs: deps.xhsRead ?? xhsReadShares() },
+    language: "en",
+    reader: deps.readXhs,
+    timeoutMs: deps.xhsTimeoutMs,
+    onTask: (task) => {
+      if (!task) return;
+      state.current.set(chatId, task.id);
+      state.rootChat.set(task.rootId, chatId);
+    },
+  };
+  // `/read <share>` and `/paper save <Xiaohongshu|X>` are the same bookmark paths every channel
+  // uses. A paper URL or a WeChat article stays with the command handler below.
+  const explicit = normalizeIncomingMessage(incoming);
+  if (explicit.intent === "read" || explicit.intent === "save") {
+    try {
+      if ((await handleIncomingMessage(incoming, incomingOptions)).handled) return;
+    } catch (err) {
+      await send(chatId, `Share: ${(err as Error).message}`);
+      return;
+    }
+  }
+  if (/^\/paper(?:@\w+)?(?:\s|$)/i.test(text)) return handlePaperCommand(state, chatId, text, msg, send);
+  if (/^\/source(?:@\w+)?(?:\s|$)/i.test(text)) return handleSourceCommand(chatId, text, send);
+  if (/^\/askbot(?:@\w+)?(?:\s|$)/i.test(text)) return handleAskBotCommand(cfg, chatId, text, send);
+  if (text.startsWith("/")) return void (await send(chatId, "Unknown command. /help lists the commands."));
 
   // A reply to a card message answers that card, even with free text.
   const replied = msg.reply_to_message ? state.cardAt.get(`${chatId}:${msg.reply_to_message.message_id}`) : undefined;
@@ -526,8 +794,27 @@ export async function handleTelegramUpdate(
   const card = openCards(root).find((c) => c.options.some((o) => o.id.toLowerCase() === text.toLowerCase() || o.label.toLowerCase() === text.toLowerCase()));
   if (card) return void (await answerVia(card, text, chatId, send));
 
+  // A message that is a share is filed through the one intake every channel now uses. A message
+  // that asks for work ("summarise this", "what does this mean?") stays conversation below.
+  try {
+    if ((await handleIncomingMessage(incoming, incomingOptions)).handled) return;
+  } catch (err) {
+    await send(chatId, `Share: ${(err as Error).message}`);
+    return;
+  }
+
   const before = db().thread(0, 1).at(-1)?.id ?? 0;
-  const result = intake(text, { context: current ?? undefined }, actorFor(chatId));
+  // The share preface ("复制本条信息…") is the app advertising itself, not something the person said. Removing
+  // it keeps the note reading like the note; messages without one are passed through untouched.
+  const typed = hasShareBoilerplate(text) ? cleanSocialShareText(text) : text;
+  let result;
+  try {
+    result = await intakeMessage(typed, { context: current ?? undefined }, actorFor(chatId));
+  } catch (err) {
+    // A failed semantic decision wrote nothing. Say so in the chat and let the person send it again.
+    await send(chatId, (err as Error).message);
+    return;
+  }
   if (result.task) {
     state.current.set(chatId, result.task.id);
     state.rootChat.set(result.task.rootId, chatId);
@@ -556,19 +843,29 @@ export async function handleTelegramUpdate(
   await send(chatId, reply ?? "Noted.");
 }
 
+/** A reading task remembers its originating chat, so a report still finds it after a restart. */
+function storedTelegramChat(task: Task | null): string | null {
+  if (!task || task.meta.readingChannel !== "telegram") return null;
+  const fromDevice = /^telegram:(.+)$/u.exec(task.meta.actorDevice ?? "")?.[1];
+  const id = fromDevice || task.meta.readingConversationId || "";
+  return id && /^-?\d+$/u.test(id) ? id : null;
+}
+
 /** Reports and new cards for conversations owned by a chat. Returns an unsubscribe function. */
 export function attachTelegramForwarding(cfg: TelegramConfig, state: TelegramState, send: Sender): () => void {
   return bus.on((m) => {
-    if (m.type === "thread" && m.row.author === "host" && m.row.delivery === "sent" && m.row.kind === "report" && m.row.taskId) {
+    if (m.type === "thread" && !m.updated && m.row.author === "host" && m.row.delivery === "sent" && m.row.kind === "report" && m.row.taskId) {
       const root = rootOf(m.row.taskId);
       const chat = root ? state.rootChat.get(root) : undefined;
-      if (chat) void send(chat, m.row.text).catch((err: unknown) => console.warn(`Telegram: ${safeTelegramError(cfg, err)}`));
+      const saved = chat ?? storedTelegramChat(db().task(m.row.taskId));
+      if (saved && (cfg.chats.has(saved) || chat)) void send(saved, m.row.text).catch((err: unknown) => console.warn(`Telegram: ${safeTelegramError(cfg, err)}`));
       return;
     }
     if (m.type === "card" && m.card.status === "open" && m.card.taskId) {
       const root = rootOf(m.card.taskId);
       const chat = root ? state.rootChat.get(root) : undefined;
-      if (chat) void sendCard(state, chat, m.card, send).catch((err: unknown) => console.warn(`Telegram: ${safeTelegramError(cfg, err)}`));
+      const saved = chat ?? storedTelegramChat(db().task(m.card.taskId));
+      if (saved && (cfg.chats.has(saved) || chat)) void sendCard(state, saved, m.card, send).catch((err: unknown) => console.warn(`Telegram: ${safeTelegramError(cfg, err)}`));
     }
   });
 }
@@ -647,6 +944,7 @@ export function startTelegram(deps: TelegramDeps = {}): { stop(): void } | null 
   const ctl = new AbortController();
   let stopped = false;
   let offset = loadOffset();
+  recordTelegramPoll("starting");
 
   const loop = async (): Promise<void> => {
     console.log(
@@ -660,6 +958,8 @@ export function startTelegram(deps: TelegramDeps = {}): { stop(): void } | null 
     while (!bootstrapped && !stopped) {
       try {
         const last = (await telegramCall(cfg, "getUpdates", { offset: -1, timeout: 0, limit: 1 }, ctl.signal)) as TelegramUpdate[] | null;
+        if (stopped) return;
+        recordTelegramPoll("ok");
         const newest = last?.at(-1);
         if (newest) {
           offset = newest.update_id + 1;
@@ -668,6 +968,7 @@ export function startTelegram(deps: TelegramDeps = {}): { stop(): void } | null 
         bootstrapped = true;
       } catch (err) {
         if (stopped || ctl.signal.aborted) return;
+        recordTelegramPoll("failed");
         console.warn(`Telegram: cannot check the update offset: ${safeTelegramError(cfg, err)}`);
         await Bun.sleep(3000);
       }
@@ -675,6 +976,8 @@ export function startTelegram(deps: TelegramDeps = {}): { stop(): void } | null 
     while (!stopped) {
       try {
         const updates = (await telegramCall(cfg, "getUpdates", { offset, timeout: cfg.pollSec, allowed_updates: ["message"] }, ctl.signal)) as TelegramUpdate[] | null;
+        if (stopped) return;
+        recordTelegramPoll("ok");
         for (const update of updates ?? []) {
           // A bind earlier in this same batch wrote the chat to disk but not to `cfg.chats`, which is
           // the snapshot the loop started with — so the person's first message right after pressing
@@ -687,6 +990,7 @@ export function startTelegram(deps: TelegramDeps = {}): { stop(): void } | null 
         if (!updates?.length && cfg.pollSec === 0) await Bun.sleep(250);
       } catch (err) {
         if (stopped || ctl.signal.aborted) break;
+        recordTelegramPoll("failed");
         console.warn(`Telegram: poll failed: ${safeTelegramError(cfg, err)}`);
         await Bun.sleep(3000);
       }
@@ -696,9 +1000,11 @@ export function startTelegram(deps: TelegramDeps = {}): { stop(): void } | null 
   started = {
     stop() {
       stopped = true;
+      recordTelegramPoll("stopped");
       ctl.abort();
       off();
       stopDelivery();
+      resetTelegramBotQueries();
       started = null;
       console.log("Telegram: bridge stopped.");
     },

@@ -27,6 +27,16 @@ function str(v: unknown, field: string, max = 500): string {
   return v.trim();
 }
 
+/**
+ * The same contract with more declared deliverable paths. A handoff or a planned part can prove a
+ * file exists without changing the checks the contract already requires; the union is what the parent
+ * shows as its delivery and what the next review reads. Returns the same object when nothing is new.
+ */
+export function withArtifacts(contract: Contract, paths: readonly string[]): Contract {
+  const artifacts = [...new Set([...contract.artifacts, ...paths.filter((path) => path.trim())])];
+  return artifacts.length === contract.artifacts.length ? contract : { ...contract, artifacts };
+}
+
 /** Validates a contract edited by a person or proposed by a run. */
 export function validateContract(raw: unknown): Contract {
   if (!raw || typeof raw !== "object") throw new Error("contract must be an object");
@@ -119,7 +129,8 @@ export function validateContract(raw: unknown): Contract {
         return { id, kind: "support", minSupport: min, maxClaims, maxPages, ...(k.allowEmpty === true ? { allowEmpty: true } : {}) };
       }
       case "judge":
-        return { id, kind: "judge", rubric: str(k.rubric, `${id}.rubric`, 1000) };
+        if (k.citationSupport !== undefined && typeof k.citationSupport !== 'boolean') throw Error(`${id}.citationSupport must be a boolean`);
+        return { id, kind: "judge", rubric: str(k.rubric, `${id}.rubric`, 1000), ...(k.citationSupport === true ? {citationSupport:true} : {}) };
       case "article-understanding":
         return { id, kind: "article-understanding" };
       case "article-brief":

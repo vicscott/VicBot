@@ -5,20 +5,21 @@
  *   bun scripts/outbox-browser.mjs
  *
  * It starts a throwaway loopback daemon with local trust disabled and real paired devices, then
- * drives system Chrome through the failure modes that unit tests cannot cover: offline queue,
+ * drives Ego-Lite through the failure modes that unit tests cannot cover: offline queue,
  * lost-response uncertainty, offline retry of an uncertain item, re-pairing, a send/discard race,
  * IndexedDB unavailable, and concurrent queue insertion from two tabs.
  *
  * This is deliberately outside `bun test`: it needs a browser and is slower than the unit suite.
  * It uses fresh temporary homes and loopback only. It never touches an existing daemon.
  */
-import { chromium } from "playwright-core";
+import { launchEgo, runInEgo, freePort, fixture } from "./ego-qa.mjs";
+import console from "node:console";
+runInEgo(import.meta.url);
 import { lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 
-const ROOT = resolve(import.meta.dir, "..");
-const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const ROOT = resolve(import.meta.dirname, "..");
 const PREFIX = "vicbot-outbox-browser-";
 let child = null;
 let browser = null;
@@ -26,12 +27,6 @@ let home = null;
 let homeIdentity = null;
 const logs = [];
 
-function freePort() {
-  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
-  const port = probe.port;
-  probe.stop(true);
-  return port;
-}
 
 function checkedRemove(path, identity) {
   if (!path) return false;
@@ -86,10 +81,10 @@ function drain(stream, name) {
 async function stopChild() {
   if (!child) return true;
   if (child.exitCode === null) child.kill("SIGTERM");
-  const stopped = await Promise.race([child.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
+  const stopped = await Promise.race([child.exited.then(() => true), fixture.sleep(10_000).then(() => false)]);
   if (stopped && child.exitCode !== null) return true;
   if (child.exitCode === null) child.kill("SIGKILL");
-  const killed = await Promise.race([child.exited.then(() => true), Bun.sleep(5_000).then(() => false)]);
+  const killed = await Promise.race([child.exited.then(() => true), fixture.sleep(5_000).then(() => false)]);
   return killed && child.exitCode !== null;
 }
 
@@ -104,7 +99,7 @@ async function health(port, ms = 20_000) {
     } catch (err) {
       last = err.message;
     }
-    await Bun.sleep(100);
+    await fixture.sleep(100);
   }
   throw new Error(`daemon on ${port} did not become healthy: ${last}`);
 }
@@ -124,8 +119,8 @@ async function api(base, path, { method = "GET", body, token } = {}) {
 }
 
 function pairingCode(dataDir) {
-  const result = Bun.spawnSync(
-    [process.execPath, "-e", 'import { createPairCode } from "./src/auth.ts"; console.log(createPairCode("full").code);'],
+  const result = fixture.spawnSync(
+    ["bun", "-e", 'import { createPairCode } from "./src/auth.ts"; console.log(createPairCode("full").code);'],
     {
       cwd: ROOT,
       env: { ...process.env, VICBOT_HOME: dataDir, VICBOT_LOCAL_TRUST: "0" },
@@ -150,7 +145,7 @@ async function waitForPeople(base, token, text, count, ms = 8_000) {
   while (Date.now() < end) {
     last = (await personRows(base, token, text)).length;
     if (last === count) return;
-    await Bun.sleep(100);
+    await fixture.sleep(100);
   }
   throw new Error(`expected ${count} person row(s) containing ${JSON.stringify(text)}, saw ${last}`);
 }
@@ -177,7 +172,7 @@ async function waitOutbox(page, matcher, ms = 8_000) {
       const text = await outboxText(page);
       if (matcher.test(text)) return text;
     }
-    await Bun.sleep(80);
+    await fixture.sleep(80);
   }
   throw new Error(`outbox did not match ${matcher}: ${await outboxText(page).catch(() => "<not visible>")}`);
 }
@@ -223,7 +218,7 @@ async function testOfflineAndLost(base, token) {
     await page.locator("#input").waitFor({ state: "visible" });
     await waitOutbox(page, /Not sent/i);
     await context.setOffline(false);
-    await page.locator("#outbox-list button", { hasText: "Retry" }).click();
+    await page.locator('#outbox-list button[title^="Retry"]').click();
     await waitOutboxGone(page);
     await waitForPeople(base, token, "offline probe", 1);
 
@@ -245,13 +240,13 @@ async function testOfflineAndLost(base, token) {
     await page.unroute("**/v1/events", handler);
 
     await context.setOffline(true);
-    await page.locator("#outbox-list button", { hasText: "Retry" }).click();
-    await Bun.sleep(300);
+    await page.locator('#outbox-list button[title^="Retry"]').click();
+    await fixture.sleep(300);
     const offlineText = await outboxText(page);
     assert(/Delivery unknown/i.test(offlineText), `offline retry relabeled the uncertain item: ${offlineText}`);
     assert(!/Not sent/i.test(offlineText), `offline retry showed an attempted message as not sent: ${offlineText}`);
     await context.setOffline(false);
-    await page.locator("#outbox-list button", { hasText: "Retry" }).click();
+    await page.locator('#outbox-list button[title^="Retry"]').click();
     await waitOutboxGone(page);
     await waitForPeople(base, token, "lost response probe", 1);
 
@@ -270,7 +265,7 @@ async function testOfflineAndLost(base, token) {
     await waitOutbox(page, /Delivery unknown/i);
     assert((await personRows(base, token, "malformed reply probe")).length === 0, "a malformed reply reached the daemon");
     await page.unroute("**/v1/events", malformedHandler);
-    await page.locator("#outbox-list button", { hasText: "Retry" }).click();
+    await page.locator('#outbox-list button[title^="Retry"]').click();
     await waitOutboxGone(page);
     await waitForPeople(base, token, "malformed reply probe", 1);
     console.log("ok  offline queue, offline reload, lost response, malformed reply, uncertain offline retry");
@@ -382,12 +377,12 @@ async function testOrphanedSendingRecovery(base, token) {
     await waitOutbox(first, /Sending/i);
     await first.close();
     release();
-    await Bun.sleep(300);
+    await fixture.sleep(300);
 
     const second = await context.newPage();
     await boot(second, base);
     await waitOutbox(second, /Delivery unknown/i);
-    await second.locator("#outbox-list button", { hasText: "Retry" }).click();
+    await second.locator('#outbox-list button[title^="Retry"]').click();
     await waitOutboxGone(second);
     await waitForPeople(base, token, "orphan recovery probe", 1);
     console.log("ok  a later page that owns the lock recovers a closed page's sending row as unknown");
@@ -451,7 +446,7 @@ async function testRepair(base, tokenA, tokenB) {
     const other = await context.newPage();
     await boot(other, base);
     await other.evaluate((token) => localStorage.setItem("vicbot.token", token), tokenB);
-    await original.locator("#outbox-list button", { hasText: "Retry" }).click();
+    await original.locator('#outbox-list button[title^="Retry"]').click();
     await waitOutbox(original, /Needs attention/i);
     assert((await personRows(base, tokenA, "repair probe")).length === 0, "the original tab replayed the old device's message");
     assert((await personRows(base, tokenB, "repair probe")).length === 0, "the original tab replayed the old device's message under the new token");
@@ -476,11 +471,11 @@ async function testSimultaneousRetry(base, token) {
     await boot(two, base);
     await waitOutbox(two, /Not sent/i);
     await Promise.all([
-      one.locator("#outbox-list button", { hasText: "Retry" }).click().catch(() => undefined),
-      two.locator("#outbox-list button", { hasText: "Retry" }).click().catch(() => undefined),
+      one.locator('#outbox-list button[title^="Retry"]').click().catch(() => undefined),
+      two.locator('#outbox-list button[title^="Retry"]').click().catch(() => undefined),
     ]);
     await waitForPeople(base, token, "simultaneous retry probe", 1);
-    await Bun.sleep(600);
+    await fixture.sleep(600);
     assert((await personRows(base, token, "simultaneous retry probe")).length === 1, "simultaneous Retry created a second message");
     console.log("ok  two tabs racing Retry produce exactly one message");
   } finally {
@@ -504,11 +499,11 @@ async function testSimultaneousRetryWithoutLocks(base, token) {
     await boot(two, base);
     await waitOutbox(two, /Not sent/i);
     await Promise.all([
-      one.locator("#outbox-list button", { hasText: "Retry" }).click().catch(() => undefined),
-      two.locator("#outbox-list button", { hasText: "Retry" }).click().catch(() => undefined),
+      one.locator('#outbox-list button[title^="Retry"]').click().catch(() => undefined),
+      two.locator('#outbox-list button[title^="Retry"]').click().catch(() => undefined),
     ]);
     await waitForPeople(base, token, "no-locks retry probe", 1);
-    await Bun.sleep(600);
+    await fixture.sleep(600);
     assert((await personRows(base, token, "no-locks retry probe")).length === 1, "retry without Web Locks created a second message");
     console.log("ok  without Web Locks the IndexedDB revision claim still prevents a duplicate");
   } finally {
@@ -544,7 +539,7 @@ async function testCredentialPinning(base, tokenA, tokenB, deviceB) {
       await route.fulfill({ response });
     };
     await page.route("**/v1/meta", handler);
-    await page.locator("#outbox-list button", { hasText: "Retry" }).click();
+    await page.locator('#outbox-list button[title^="Retry"]').click();
     await seen;
 
     const other = await context.newPage();
@@ -595,12 +590,12 @@ async function testComposerDuringWrite(base, token) {
     await page.evaluate(() => (window.__delayOutboxComplete = true));
     await context.setOffline(true);
     await send(page, "composer edit probe");
-    await Bun.sleep(150);
+    await fixture.sleep(150);
     await page.locator("#input").fill("new draft survives");
     await waitOutbox(page, /Not sent/i);
     assert((await page.locator("#input").inputValue()) === "new draft survives", "the queued send erased a draft typed while IndexedDB was writing");
     await context.setOffline(false);
-    await page.locator("#outbox-list button", { hasText: "Retry" }).click();
+    await page.locator('#outbox-list button[title^="Retry"]').click();
     await waitOutboxGone(page, 15_000);
     await waitForPeople(base, token, "composer edit probe", 1);
     assert((await page.locator("#input").inputValue()) === "new draft survives", "the completed send erased a newer draft");
@@ -650,10 +645,10 @@ async function testConcurrentQueue(base, token) {
 async function main() {
   home = mkdtempSync(join(tmpdir(), PREFIX));
   homeIdentity = lstatSync(home);
-  const port = freePort();
+  const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const codeA = pairingCode(home);
-  child = Bun.spawn([process.execPath, join(ROOT, "src/cli.ts"), "serve"], {
+  child = fixture.spawn(["bun", join(ROOT, "src/cli.ts"), "serve"], {
     cwd: ROOT,
     env: {
       ...process.env,
@@ -677,8 +672,7 @@ async function main() {
   const b = await api(base, "/v1/devices/pair", { method: "POST", body: { code: codeB.code, name: "outbox B" } });
   const tokenB = b.token;
 
-  if (!(await Bun.file(CHROME).exists())) throw new Error(`Chrome not found at ${CHROME}; set CHROME_PATH to a Chromium executable`);
-  browser = await chromium.launch({ executablePath: CHROME, headless: true });
+  browser = await launchEgo();
 
   await testOfflineAndLost(base, tokenA);
   await testSimultaneousRetry(base, tokenA);

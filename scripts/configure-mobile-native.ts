@@ -5,6 +5,7 @@
  * - VicBot app icons
  * - Version syncing from root `package.json`
  * - Android release signing hook (uses CI keystore env vars when set, falls back to debug signing so the APK is always installable)
+ * - Android update hand-off (REQUEST_INSTALL_PACKAGES, a cache-only FileProvider and the installer bridge)
  */
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -43,6 +44,16 @@ if (platform !== "ios" && existsSync(androidDir)) {
     </trust-anchors>
   </base-config>
 </network-security-config>
+`,
+  );
+  // The downloaded APK is handed to the Android package installer through a content:// URI. Only the
+  // cache folder this plugin writes to is exposed, and only for that hand-off.
+  writeFileSync(
+    join(xmlDir, "vicbot_file_paths.xml"),
+    `<?xml version="1.0" encoding="utf-8"?>
+<paths>
+  <cache-path name="vicbot_updates" path="updates/" />
+</paths>
 `,
   );
 
@@ -85,10 +96,28 @@ if (platform !== "ios" && existsSync(androidDir)) {
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 </manifest>`);
     }
+    if (!manifest.includes("android.permission.REQUEST_INSTALL_PACKAGES")) {
+      manifest = manifest.replace("</manifest>", `    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+</manifest>`);
+    }
+    if (!manifest.includes("vicbot.fileprovider")) {
+      const provider = `        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="\${applicationId}.vicbot.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/vicbot_file_paths" />
+        </provider>
+`;
+      if (manifest.includes("    </application>")) manifest = manifest.replace("    </application>", `${provider}    </application>`);
+      else manifest = manifest.replace("</application>", `${provider}</application>`);
+    }
     writeFileSync(manifestPath, manifest);
     const javaDir = join(androidDir, "app", "src", "main", "java", ...appId.split("."));
     mkdirSync(javaDir, { recursive: true });
-    for (const name of ["MainActivity.java", "VicBotSharePlugin.java"]) {
+    for (const name of ["MainActivity.java", "VicBotSharePlugin.java", "VicBotInstallerPlugin.java"]) {
       const template = readFileSync(join(nativeDir, "android", name), "utf8");
       writeFileSync(join(javaDir, name), template.replace("package com.vicbot.app;", `package ${appId};`));
     }

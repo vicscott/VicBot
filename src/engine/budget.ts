@@ -1,4 +1,4 @@
-import { BOUNDS } from "../config";
+import { boundsFor } from "../config";
 import type { Budget, Effort, Run, Task } from "../types";
 
 export type Reserve = Budget;
@@ -90,7 +90,7 @@ export interface BudgetPreflight {
 
 function reserveFrom(left: Budget, effort: Effort): Reserve | null {
   if (left.toolCalls < 1 || left.minutes <= MIN_MINUTES || left.cost <= COST_EPSILON) return null;
-  const cap = BOUNDS[effort];
+  const cap = boundsFor(effort);
   return {
     toolCalls: Math.min(cap.toolCalls, Math.floor(left.toolCalls)),
     minutes: floorTo(Math.min(cap.minutes, left.minutes), 2),
@@ -175,7 +175,7 @@ export interface RoundPreflight {
 function requestedBudget(request: BudgetRequest): Budget {
   if (request.reserve) return requestedReserve(request.reserve);
   if (!request.effort) return zero();
-  const cap = BOUNDS[request.effort];
+  const cap = boundsFor(request.effort);
   return { ...cap };
 }
 

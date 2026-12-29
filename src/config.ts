@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import type { Budget, Effort, Route, Trust } from "./types";
 
 /** Keep in sync with package.json; tests/units.test.ts asserts it. */
-export const VERSION = "1.5.0";
+export const VERSION = "1.5.1";
 
 export const ROOT = resolve(import.meta.dir, "..");
 /** True inside a `bun build --compile` executable, whose bundle paths are not real directories. */
@@ -94,6 +94,21 @@ export const BOUNDS: Record<Effort, Budget> = {
   deep: { toolCalls: 300, minutes: 60, cost: 12 },
 };
 
+/**
+ * The ceiling an effort is allowed. An effort this build does not recognise — a row written by an older
+ * version, restored from a backup, or edited by hand — reads as the *largest* bound, never zero: a price
+ * that cannot be read is not a free run, and admission has to hold something rather than crash.
+ */
+export function boundsFor(effort: string | null | undefined): Budget {
+  if (effort && Object.hasOwn(BOUNDS, effort)) return BOUNDS[effort as Effort];
+  return Object.values(BOUNDS).reduce((max, bound) => (bound.cost > max.cost ? bound : max), BOUNDS.quick);
+}
+
+/** Just the dollars of `boundsFor`, for the day's buckets. */
+export function effortCeiling(effort: string | null | undefined): number {
+  return boundsFor(effort).cost;
+}
+
 export const LIMITS = {
   /** The person's standing instructions, sent with every task. */
   instructionsChars: 2000,
@@ -134,7 +149,7 @@ export const LIMITS = {
   attachmentPageViewChars: 12_000,
   /** Short facts kept per task; the newest lines win. */
   factsChars: 3000,
-  concurrency: Number(process.env.VICBOT_CONCURRENCY ?? 3),
+  concurrency: envInt("VICBOT_CONCURRENCY", 5, 1, 5),
   checkTimeoutSec: 120,
 };
 
@@ -148,12 +163,6 @@ export const ROUTE_THRESHOLD = 0.5;
  */
 export const BROWSER = {
   enabled: process.env.VICBOT_BROWSER !== "0",
-  /** Which engine drives the browser pages: "" picks ego lite when its CLI is installed, else Playwright. */
-  engine: (process.env.VICBOT_BROWSER_ENGINE ?? "").trim().toLowerCase(),
-  /** A Chrome/Chromium/Edge executable. Empty means detect an installed one. */
-  executable: process.env.VICBOT_BROWSER_EXECUTABLE ?? "",
-  /** Start visible. Useful for sites that refuse headless sign-in; needs a desktop session. */
-  headful: process.env.VICBOT_BROWSER_HEADFUL === "1",
   /** Local development escape hatch. Off by default: a page must not steer the browser into the LAN. */
   allowPrivate: process.env.VICBOT_BROWSER_ALLOW_PRIVATE === "1",
   /** Extra hosts the browser may reach even though they are local or private. Exact names or ".suffix". */
@@ -161,7 +170,6 @@ export const BROWSER = {
     .split(",")
     .map((h) => h.trim().toLowerCase())
     .filter(Boolean),
-  proxy: process.env.VICBOT_BROWSER_PROXY ?? "",
   maxSessions: Number(process.env.VICBOT_BROWSER_SESSIONS ?? 3),
   idleMs: Number(process.env.VICBOT_BROWSER_IDLE_MS ?? 10 * 60_000),
   actionMs: Number(process.env.VICBOT_BROWSER_ACTION_MS ?? 45_000),

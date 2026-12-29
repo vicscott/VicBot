@@ -8,7 +8,9 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium } from 'playwright-core';
+import { launchEgo, runInEgo } from "./ego-qa.mjs";
+import console from "node:console";
+runInEgo(import.meta.url);
 
 const output = process.argv[2];
 if (output) await mkdir(output, { recursive: true });
@@ -27,11 +29,11 @@ let browser;
 try {
   for (let i = 0; i < 100; i++) {
     const health = await fetch(url + '/healthz').then(r => r.json()).catch(() => null);
-    if (health?.pid === daemon.pid) break;
+    if (health && health.pid === daemon.pid) break;
     assert(i < 99 && daemon.exitCode === null, 'Fixture did not start');
     await delay(100);
   }
-  browser = await chromium.launch(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' });
+  browser = await launchEgo();
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' });
   page.setDefaultTimeout(7500);
   const errors = [];
@@ -46,7 +48,7 @@ try {
   await page.click('#nav-btn');
   await page.waitForSelector('#sidebar');
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.fill('#input', '@null #null:long 比较三项研究的样本和数据来源');
+  await page.fill('#input', '@null #null:long 比较三组队列的样本和数据来源');
   await page.click('#send');
   await page.click('#running-btn');
   const panel = await page.locator('#running-list').boundingBox();
@@ -101,21 +103,22 @@ try {
   await page.click('.home-task-row');
   await page.waitForSelector('#thread table');
   await shot('chat-desktop');
-  // A second browser context has no cookies, drafts or cached conversation from the first one.
+  // A fresh fixture origin has no drafts or cached conversation. Use a cohort question
+  // for short-term recall. Explicit paper queries can route to historical synthesis.
   const second = await browser.newPage({ viewport: { width: 360, height: 800 }, isMobile: true, hasTouch: true,
     colorScheme: 'dark', reducedMotion: 'reduce', locale: 'zh-CN' });
   second.on('pageerror', err => errors.push(err.message));
   second.setDefaultTimeout(5000);
   await second.goto(url);
   await second.waitForSelector('.home-task-row');
-  await second.fill('#input', '上次比较三项研究的样本和数据来源，结论是什么？');
+  await second.fill('#input', '上次比较三组队列的样本和数据来源，结论是什么？');
   const accepted = second.waitForResponse(r => r.url().endsWith('/v1/events') && r.request().postDataJSON()?.type === 'say');
   // The paint stage is measured here, in a browser, because it is the one number the server cannot
   // know: when the answer became visible to the person who asked.
   const paintedAt = await second.evaluate(() => performance.now());
   await second.click('#send');
   const result = await (await accepted).json();
-  assert(result.answer?.pointer?.startsWith('topic:'), 'Expected a direct short-term answer');
+  assert(result.answer?.pointer?.startsWith('topic:'), 'Expected a direct short-term answer, got ' + JSON.stringify({ keys: Object.keys(result), pointer: result.answer?.pointer, queued: result.queued, route: result.task?.route, meta: Object.keys(result.task?.meta ?? {}), goal: result.task?.goal?.slice(0,90) }));
   await second.waitForSelector('.lw-src-chip');
   const paintedMs = Math.round((await second.evaluate(() => performance.now())) - paintedAt);
   console.log(`  painted ${paintedMs} ms after send`);

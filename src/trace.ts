@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { db, newId } from "./store";
 
 /**
@@ -10,7 +11,11 @@ import { db, newId } from "./store";
  *
  * So the identity is explicit and it is a column, not a variable:
  *
- *   request (client message id) → task → attempt → run → tool / model / retrieval
+ *   request (client message id, or a request reference when refused) → task → attempt → run → tool / model
+ *
+ * A card answer is a request of its own: it records the card and the trace that displayed it, and the
+ * turn it enqueues charges its attempt and runs to that answer. A refusal has no admitted client
+ * message, so it keeps the logical request reference instead and never claims the delivery identity.
  *
  * Nothing here keeps a "current span". `traceForTask(taskId)` is how a boundary that only knows its task
  * finds its trace, and it is scoped to that task — two tasks cannot see each other's spans, which is the
@@ -26,6 +31,19 @@ export type SpanKind = "attempt" | "run" | "model" | "retrieval" | "tool";
 export interface TraceRow {
   traceId: string;
   clientMsgId: string | null;
+  /**
+   * The logical request this row measures.
+   *
+   * An accepted message's `clientMsgId` is its request identity. A request refused before admission
+   * has no admitted client message to bind, so it keeps the same reference here instead: the retry
+   * can start without inheriting a refused delivery, and the failure remains attributable to the
+   * request the person sent.
+   */
+  requestRef: string | null;
+  /** The card this request came from or was answered by, when it did. Never the card's text. */
+  cardId: string | null;
+  /** The request that produced the card or request this one continues. */
+  originTrace: string | null;
   /** A digest of the logical message. Same id and same digest is the same request; same id and a
    *  different digest is a different message borrowing an identity, which is refused. */
   digest: string | null;
@@ -114,6 +132,9 @@ function handle() {
     store.db.run(`CREATE TABLE IF NOT EXISTS trace (
       trace_id TEXT PRIMARY KEY,
       client_msg_id TEXT,
+      request_ref TEXT,
+      card_id TEXT,
+      origin_trace TEXT,
       task_id TEXT,
       received_at INTEGER NOT NULL,
       enqueue_at INTEGER,
@@ -165,6 +186,9 @@ function handle() {
     if (!spanHave.has("start_at")) store.db.run("ALTER TABLE trace_span ADD COLUMN start_at INTEGER");
     if (!spanHave.has("request_start_at")) store.db.run("ALTER TABLE trace_span ADD COLUMN request_start_at INTEGER");
     const have = new Set((store.db.query("PRAGMA table_info(trace)").all() as { name: string }[]).map((row) => row.name));
+    if (!have.has("request_ref")) store.db.run("ALTER TABLE trace ADD COLUMN request_ref TEXT");
+    if (!have.has("card_id")) store.db.run("ALTER TABLE trace ADD COLUMN card_id TEXT");
+    if (!have.has("origin_trace")) store.db.run("ALTER TABLE trace ADD COLUMN origin_trace TEXT");
     if (!have.has("digest")) store.db.run("ALTER TABLE trace ADD COLUMN digest TEXT");
     if (!have.has("answer_row")) store.db.run("ALTER TABLE trace ADD COLUMN answer_row INTEGER");
     if (!have.has("visible_client_ms")) store.db.run("ALTER TABLE trace ADD COLUMN visible_client_ms REAL");
@@ -172,6 +196,7 @@ function handle() {
     if (!have.has("painted_estimate")) store.db.run("ALTER TABLE trace ADD COLUMN painted_estimate INTEGER NOT NULL DEFAULT 0");
     if (!have.has("consumed_at")) store.db.run("ALTER TABLE trace ADD COLUMN consumed_at INTEGER");
     if (!have.has("consumed_attempt")) store.db.run("ALTER TABLE trace ADD COLUMN consumed_attempt TEXT");
+    store.db.run("CREATE INDEX IF NOT EXISTS trace_request ON trace (request_ref, received_at DESC)");
     store.db.run("CREATE INDEX IF NOT EXISTS trace_span_trace ON trace_span (trace_id, started_at)");
     store.db.run("CREATE INDEX IF NOT EXISTS trace_span_task ON trace_span (task_id, kind)");
     // A table created inside a transaction that later rolls back is a table that is not there. Marking
@@ -187,6 +212,9 @@ function traceRow(input: Record<string, unknown>): TraceRow {
   return {
     traceId: String(input.trace_id),
     clientMsgId: input.client_msg_id === null || input.client_msg_id === undefined ? null : String(input.client_msg_id),
+    requestRef: input.request_ref === null || input.request_ref === undefined ? null : String(input.request_ref),
+    cardId: input.card_id === null || input.card_id === undefined ? null : String(input.card_id),
+    originTrace: input.origin_trace === null || input.origin_trace === undefined ? null : String(input.origin_trace),
     digest: input.digest === null || input.digest === undefined ? null : String(input.digest),
     answerRow: input.answer_row === null || input.answer_row === undefined ? null : Number(input.answer_row),
     taskId: input.task_id === null || input.task_id === undefined ? null : String(input.task_id),
@@ -249,8 +277,24 @@ export function safeDetail(value: string | null | undefined): string | null {
   return clean.slice(0, 64);
 }
 
+function ref(value: string | null | undefined): string | null {
+  const trimmed = value?.trim() || null;
+  return trimmed ? trimmed.slice(0, 128) : null;
+}
+
 /** Opens the trace for a request, or returns the one its client message id already owns. */
-export function openTrace(input: { clientMsgId?: string | null; now?: number } = {}): string {
+export function openTrace(input: {
+  clientMsgId?: string | null;
+  /** The logical request identity when the message was not admitted (a refusal, a card answer). */
+  requestRef?: string | null;
+  /** The card this request answers. */
+  cardId?: string | null;
+  /** The request that produced the card, when the answer is a follow-up to that request. */
+  originTrace?: string | null;
+  /** The content identity, so two attempts at one request remain distinguishable without the text. */
+  digest?: string | null;
+  now?: number;
+} = {}): string {
   const store = handle();
   const now = input.now ?? Date.now();
   const clientMsgId = input.clientMsgId?.trim() || null;
@@ -259,7 +303,9 @@ export function openTrace(input: { clientMsgId?: string | null; now?: number } =
     if (found) return found.trace_id;
   }
   const traceId = `tr_${newId().slice(0, 12)}`;
-  store.db.query("INSERT INTO trace (trace_id, client_msg_id, task_id, received_at) VALUES (?, ?, NULL, ?)").run(traceId, clientMsgId, now);
+  store.db
+    .query("INSERT INTO trace (trace_id, client_msg_id, request_ref, card_id, origin_trace, digest, task_id, received_at) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)")
+    .run(traceId, clientMsgId, ref(input.requestRef) ?? clientMsgId, ref(input.cardId), ref(input.originTrace), input.digest ?? null, now);
   return traceId;
 }
 
@@ -274,6 +320,50 @@ export interface Claim {
   answerRow: number | null;
   endedAt: number | null;
   status: string | null;
+}
+
+// Planning happens before the transactional claim. Buffer only measurements for
+// that async decision, never the provider input or output. Failed decisions leave
+// no accepted identity. Matching by plan object and digest excludes sibling sends.
+type IntakeRun = {
+  taskId:string; attemptId:string; runId:string; harness:string;
+  began:number; ended:number; status:string; real:boolean; started:boolean; startAt:number|null;
+  model?:{at:number; status:string; modelRequests:number|null; tokens:number|null; cost:number|null};
+};
+type PendingIntake = {digest:string; receivedAt:number; runs:IntakeRun[]; closed:boolean};
+const measuring = new AsyncLocalStorage<PendingIntake>();
+const preparedTiming = new WeakMap<object,PendingIntake>();
+// A decision that fails still made the runs that were observed while it ran. Keeping the buffered
+// timing on the error lets the failure trace name those runs without guessing by task or time.
+const failedTiming = new WeakMap<object,PendingIntake>();
+
+export async function measureIntake<T extends {plan:object}>(digest:string, work:()=>Promise<T>):Promise<T> {
+  const timing:PendingIntake={digest,receivedAt:Date.now(),runs:[],closed:false};
+  try {
+    const result=await measuring.run(timing,work);
+    preparedTiming.set(result.plan,timing);
+    return result;
+  } catch (error) {
+    if (error && typeof error === "object") failedTiming.set(error, timing);
+    throw error;
+  } finally { timing.closed=true; }
+}
+
+export function observeIntakeRun(run:IntakeRun):void {
+  const active=measuring.getStore();
+  if(active && !active.closed)active.runs.push(run);
+}
+
+function recordPreparation(traceId:string,timing:PendingIntake):void {
+  for(const run of timing.runs) {
+    const base={traceId,taskId:run.taskId,attemptId:run.attemptId,runId:run.runId,detail:run.harness};
+    const id=startSpan({...base,kind:'run',now:run.began});
+    endSpan(id,{now:run.ended,status:run.status,real:run.real,started:run.started,startAt:run.startAt});
+    if(run.model){
+      const {at,...model}=run.model;
+      endSpan(startSpan({...base,kind:'model',now:at}),{...model,real:run.real,now:at});
+    }
+  }
 }
 
 /**
@@ -293,9 +383,11 @@ export interface Claim {
  * same message. The alternative — refusing on a missing digest — would turn every retry from an older
  * client into a 409 about content nobody disagreed on.
  */
-export function claimTrace(input: { clientMsgId?: string | null; digest?: string | null; now?: number } = {}): Claim {
+export function claimTrace(input: { clientMsgId?: string | null; digest?: string | null; now?: number; preparation?:object } = {}): Claim {
   const store = handle();
-  const now = input.now ?? Date.now();
+  const pending=input.preparation && preparedTiming.get(input.preparation);
+  const timing=pending && pending.digest===input.digest ? pending : undefined;
+  const now = timing?.receivedAt ?? input.now ?? Date.now();
   const clientMsgId = input.clientMsgId?.trim() || null;
   const digest = input.digest ?? null;
   if (clientMsgId) {
@@ -315,7 +407,11 @@ export function claimTrace(input: { clientMsgId?: string | null; digest?: string
     }
   }
   const traceId = `tr_${newId().slice(0, 12)}`;
-  store.db.query("INSERT INTO trace (trace_id, client_msg_id, digest, task_id, received_at) VALUES (?, ?, ?, NULL, ?)").run(traceId, clientMsgId, digest, now);
+  store.db.query("INSERT INTO trace (trace_id, client_msg_id, request_ref, digest, task_id, received_at) VALUES (?, ?, ?, ?, NULL, ?)").run(traceId, clientMsgId, clientMsgId, digest, now);
+  if(timing){
+    recordPreparation(traceId,timing);
+    preparedTiming.delete(input.preparation!);
+  }
   return { traceId, state: "new", taskId: null, answerRow: null, endedAt: null, status: null };
 }
 
@@ -339,20 +435,22 @@ export function messageDigest(text: string, options: object = {}): string {
   const quote = source.quote as { rowId?: number; text?: string } | undefined;
   const parts = [
     text.trim(),
-    pick("taskId"),
-    pick("context"),
+    pick('conversationId') ? `conversation:${pick('conversationId')}` : pick("taskId"),
+    // An addressed Talk can gain a default execution or be promoted between retries.
+    pick('conversationId') ? '' : pick('context'),
     pick("route"),
     pick("effort"),
     pick("cwd"),
     pick("mode"),
     pick("interrupt"),
-    pick("fresh"),
+    pick('conversationId') ? '' : pick("fresh"),
     // Options that change what the run may do. A message re-sent under the same identity with snapshot
     // turned on is a different request: one of them writes a baseline of the folder and the other does
     // not, so replaying the first answer would answer a question the person did not ask twice.
     pick("snapshot"),
     pick("browser"),
     pick("browserMode"),
+    pick("model"),
     quote ? `quote:${quote.rowId ?? ""}:${quote.text ?? ""}` : "",
     pick("attachments"),
   ];
@@ -391,6 +489,83 @@ export function traceById(traceId: string): TraceRow | null {
 export function traceByClientMessage(clientMsgId: string): TraceRow | null {
   const found = handle().db.query("SELECT * FROM trace WHERE client_msg_id = ?").get(clientMsgId) as Record<string, unknown> | null;
   return found ? traceRow(found) : null;
+}
+
+/**
+ * Every attempt at one logical request, newest first.
+ *
+ * A retried delivery keeps its one admitted trace. A request refused before admission has no
+ * `client_msg_id` — retrying must not replay a refusal as if it were an answer — so it is found by
+ * `request_ref` instead and sits beside the trace the retry later admitted.
+ */
+export function tracesForRequest(requestRef: string, limit = 50): TraceRow[] {
+  const reference = ref(requestRef);
+  if (!reference) return [];
+  const rows = handle()
+    .db.query("SELECT * FROM trace WHERE client_msg_id = ? OR request_ref = ? ORDER BY received_at DESC, rowid DESC LIMIT ?")
+    .all(reference, reference, limit) as Record<string, unknown>[];
+  return rows.map(traceRow);
+}
+
+/** Every trace a card produced: its answer attempts and their terminal states. */
+export function tracesForCard(cardId: string, limit = 50): TraceRow[] {
+  const id = ref(cardId);
+  if (!id) return [];
+  const rows = handle()
+    .db.query("SELECT * FROM trace WHERE card_id = ? ORDER BY received_at DESC, rowid DESC LIMIT ?")
+    .all(id, limit) as Record<string, unknown>[];
+  return rows.map(traceRow);
+}
+
+/**
+ * The request that displayed a card, read from the card's own message row.
+ *
+ * `openCard` writes that row inside the request that produced the card, so its trace is the exact
+ * origin. A card created outside a request has no such row, and null is the honest answer.
+ */
+export function traceForCardMessage(cardId: string): string | null {
+  const id = ref(cardId);
+  if (!id) return null;
+  const row = handle().db.query("SELECT trace_id FROM thread WHERE card_id = ? AND kind = 'card' AND trace_id IS NOT NULL ORDER BY id DESC LIMIT 1").get(id) as { trace_id: string } | null;
+  return row?.trace_id ?? null;
+}
+
+export interface RefusedRequest {
+  /** The client's logical request id, retained even though no delivery was admitted. */
+  requestRef?: string | null;
+  digest?: string | null;
+  taskId?: string | null;
+  cardId?: string | null;
+  originTrace?: string | null;
+  /** A terminal status: rejected, conflict, timeout, cancelled, budget, failed. */
+  status: string;
+  now?: number;
+}
+
+/**
+ * Records a request that produced no task and no answer row, and still has to be traceable.
+ *
+ * The trace is deliberately not bound to `client_msg_id`: the delivery was refused, so a retry with
+ * the same id must reach the decision again rather than replaying this row. Runs the failed decision
+ * already made are still recorded, from the timing buffered by `measureIntake`; the status is the
+ * terminal result a reader can act on.
+ */
+export function recordRefusedIntake(error: unknown, input: RefusedRequest): string {
+  const now = input.now ?? Date.now();
+  const timing = error && typeof error === "object" ? failedTiming.get(error) : undefined;
+  // The trace starts when the person's request reached the decision, not when it failed: its run
+  // spans then have a truthful relative time instead of all being clamped to zero.
+  const traceId = openTrace({
+    requestRef: input.requestRef,
+    cardId: input.cardId,
+    originTrace: input.originTrace,
+    digest: input.digest,
+    now: timing?.receivedAt ?? now,
+  });
+  if (input.taskId) linkTrace(traceId, input.taskId);
+  if (timing) recordPreparation(traceId, timing);
+  endTrace(traceId, safeDetail(input.status) ?? "rejected", now);
+  return traceId;
 }
 
 /** The trace a task belongs to: its open request, else the most recent one. Scoped to that task. */

@@ -5,6 +5,7 @@ import { db } from "../store";
 import type { Budget, Card, Check, Run, Status, Task } from "../types";
 import { NEED_STATUS } from "./decisions";
 import { liveUsage } from "./budget";
+import { coordinationFor, type Coordination } from '../workspace/board';
 import { stripVerdict } from "./verdict";
 import { capabilityForTask } from "../capabilities/registry";
 import type { CapabilitySay } from "../capabilities/types";
@@ -80,7 +81,11 @@ export interface Need {
   position: number;
 }
 
+import {briefVersions,workItems} from './brief-versions';
 export interface Board {
+  planRevision:number;
+  coordination?: Coordination[];
+  items:ReturnType<typeof workItems>;
   goal: string;
   status: Status;
   route: string | null;
@@ -114,6 +119,7 @@ export interface Board {
 }
 
 export interface Team {
+  workorder: ReturnType<typeof briefVersions>[number];
   rootId: string;
   discussion: Say[];
   board: Board;
@@ -136,6 +142,7 @@ function worker(task: Task, harness: string | null): string {
 function speaker(task: Task, run: Run): string {
   if (run.purpose === "verify") return `Reviewer · ${run.harness}`;
   if (run.purpose === "chair") return `Chair · ${run.harness}`;
+  if (run.purpose === "plan") return `Host · ${run.harness}`;
   return worker(task, run.harness);
 }
 
@@ -224,7 +231,7 @@ function runSay(task: Task, run: Run, to: string): Say | null {
   if (run.purpose === "tune") return null;
   if (run.purpose === "verify" && !v && run.outcome?.startsWith("support-")) return null;
   if (run.purpose === "verify") return v?.decision === "pass" ? say(`Looks right. ${v.reason}`, "ok", worker(task, task.harness)) : say(`Not yet: ${v?.reason ?? run.outcome ?? "no verdict"}`, "bad", worker(task, task.harness));
-  if (run.purpose === "chair") {
+  if (run.purpose === "chair" || run.purpose === "plan") {
     if (v?.plan?.length) return say(`Plan in ${v.plan.length} part${v.plan.length > 1 ? "s" : ""}: ${v.plan.map((p) => `${p.key} (${p.route}${p.dependsOn.length ? `, after ${p.dependsOn.join(", ")}` : ""}): ${clip(p.goal.split("\n")[0]!, 120)}`).join("; ")}`, "plain", "the parts");
     return say(v ? `${v.decision}: ${v.reason}` : `Ended without a plan (${run.outcome ?? "no verdict"})`, v?.decision === "pass" ? "plain" : "bad");
   }
@@ -472,7 +479,11 @@ export function team(id: string): Team {
   return {
     rootId: root.id,
     discussion: says,
+    workorder:briefVersions(root.id,0,true)[0]!,
     board: {
+      planRevision:root.renewals+1,
+      coordination:coordinationFor(tasks),
+      items:workItems(tasks),
       goal: root.meta.kind === "idea" ? (root.meta.idea ?? root.title) : capabilityView?.goal ?? root.goal,
       status: root.status,
       route: root.route,

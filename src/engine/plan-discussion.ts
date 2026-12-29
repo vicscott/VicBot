@@ -1,11 +1,11 @@
 import { claimsForAnswer } from "../citations";
 import { BOUNDS } from "../config";
 import { available } from "../harness/registry";
-import { requestsDiscussion } from "../router";
 import { db } from "../store";
 import { FINAL, type Budget, type DiscussionCast, type DiscussionState, type Run, type Task, type Verdict } from "../types";
 import { kick } from "../wake/kick";
 import { createTask } from "./create";
+import { ensureBranchChair } from "../workspace/binding";
 import {
   DISCUSSION_META,
   appendDiscussionClaim,
@@ -71,7 +71,7 @@ export function planDiscussion(task: Task): DiscussionState | null {
 
 export function preparePlanDiscussion(parent: Task, cast: DiscussionCast | undefined): { state: DiscussionState | null; error?: string } {
   const previous = planDiscussion(parent);
-  if (!cast && !previous && !requestsDiscussion(parent.meta.triageOriginal || parent.goal)) return { state: null };
+  if (!cast && !previous && parent.meta[DISCUSSION_META.required] !== "1") return { state: null };
   if (!cast) return { state: null, error: "this plan requires a structured discussion cast" };
   const opts = castOptions(parent);
   const validation = validateDiscussionCast(cast, opts);
@@ -192,7 +192,9 @@ export function advancePlanDiscussion(parent: Task, state: DiscussionState, part
       const meta = { ...parent.meta, [DISCUSSION_ROUND_REVIEW]: String(state.round) };
       store.tx(() => {
         store.transition(parent.id, ["waiting_child"], "queued", { meta }, `chair reviewing discussion round ${state.round}`);
-        store.enqueue(parent.id, "start", { chair: true }, `discussion-chair:${state.id}:${state.round}`);
+        // A management request, not a Chair: the binding decides whether the Host or a branch Chair
+        // reads the round. The dedupe key is kept for rows queued by an older release.
+        store.enqueue(parent.id, "start", { plan: true }, `discussion-chair:${state.id}:${state.round}`);
       });
       kick();
     }
@@ -232,6 +234,7 @@ export function advancePlanDiscussion(parent: Task, state: DiscussionState, part
           [DISCUSSION_META.participant]: participant.key,
         },
       }));
+      for (const child of created) ensureBranchChair(child.id, parent.rootId || parent.id);
       reservation = reserveDiscussionRound(parent, state, created);
       if (!reservation.ok) throw new Error(reservation.detail);
       for (const child of created) store.enqueue(child.id, "start", {}, `discussion-part:${child.id}`);

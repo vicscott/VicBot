@@ -1,6 +1,7 @@
 import {
   addMailAccount,
   cancelMailScan,
+  fileMailShares,
   listMail,
   mailboxView,
   MAIL_PROVIDERS,
@@ -21,6 +22,8 @@ import {
   testMailAccount,
   type MailProvider,
 } from "./mailbox";
+import { operatorMail, type MailOperation } from './operator-mail';
+import { mailAccounts } from './mailbox';
 import { pollScanLink } from "./link-session";
 import { saveOutlookClientId } from "./outlook";
 
@@ -65,9 +68,26 @@ export async function mailGet(params: URLSearchParams, actor: Actor): Promise<un
 
 const stringList = (value: unknown): string[] => (Array.isArray(value) ? value.map((v) => String(v)) : typeof value === "string" ? value.split(",").map((v) => v.trim()).filter(Boolean) : []);
 
-export async function mailPost(input: Record<string, unknown>, actor: Actor): Promise<unknown> {
+export async function mailPost(input: Record<string, unknown>, actor: Actor, deps: { saveLinks?: typeof fileMailShares; accounts?: typeof mailAccounts; perform?: (op:MailOperation)=>Promise<unknown> } = {}): Promise<unknown> {
   full(actor);
-  const type = String(input.type ?? "");
+  const type = String(input.type ?? '');
+  if (input.operator !== undefined || (input.taskId !== undefined && type !== 'save-links')) {
+    if (input.taskId !== undefined || !input.operator || (type!=='send' && type!=='mark' && type!=='move')) throw new MailError('unsupported task operation');
+    const account = String(input.account ?? '');
+    const uid = String(input.uid ?? '');
+    const folder = typeof input.folder === 'string' ? input.folder : undefined;
+    const op: MailOperation = type==='send'
+      ? {type,account,to:stringList(input.to),cc:stringList(input.cc),subject:String(input.subject??''),text:String(input.text??'')}
+      : type==='mark' ? {type,account,uid,folder,read:input.read===true} : {type,account,uid,folder,to:String(input.to??'')};
+    if (type==='mark' && typeof input.read!=='boolean') throw new MailError('read must be boolean');
+    const selected=(deps.accounts??mailAccounts)().find(a=>a.id===account);
+    return operatorMail(input.operator,actor,op,selected,async()=>{
+      if(deps.perform) return deps.perform(op);
+      if(op.type==='send')return sendMail(op.account,{to:op.to,cc:op.cc,subject:op.subject,text:op.text});
+      if(op.type==='mark')return markMail(op.account,op.uid,op.read,{folder:op.folder});
+      return moveMail(op.account,op.uid,op.to,{folder:op.folder});
+    });
+  }
   switch (type) {
     case "install": {
       if (typeof input.installed !== "boolean") throw new MailError("installed must be true or false");
@@ -132,6 +152,20 @@ export async function mailPost(input: Record<string, unknown>, actor: Actor): Pr
     case "move": {
       await moveMail(String(input.account ?? ""), String(input.uid ?? ""), String(input.to ?? ""), { folder: typeof input.folder === "string" ? input.folder : undefined });
       return { ok: true };
+    }
+    // Files the shares in the message the person named into the library. It is an action because it
+    // writes, so the full-scope gate above already covers it; filing leaves the unread flag alone
+    // unless `markSeen` is explicitly true.
+    case "save-links": {
+      const account = String(input.account ?? "").trim();
+      if (!account) throw new MailError("an account id is required");
+      const uid = input.uid === undefined || input.uid === null ? "" : String(input.uid).trim();
+      if (!uid) throw new MailError("a message uid is required");
+      return (deps.saveLinks ?? fileMailShares)(account, uid, {
+        folder: typeof input.folder === "string" ? input.folder : undefined,
+        taskId: typeof input.taskId === "string" ? input.taskId : undefined,
+        markSeen: input.markSeen === true,
+      });
     }
     case "send": {
       return sendMail(String(input.account ?? ""), {

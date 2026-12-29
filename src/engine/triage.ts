@@ -21,8 +21,9 @@ import { normalizeUrl } from "../urls";
 import { isWechatArticleUrl } from "../wechat-article";
 import { conversationState, conversationStateText } from "../conversation-state";
 import { conversationName } from "../conversation-name";
-import { estimateWorkload, requestsDiscussion } from "../router";
+import { estimateWorkload } from "../router";
 import { analyzeFrame, candidates as frameCandidates, conversationOf, conversationStateMatches, framingTerms } from "./frame";
+import { DISCUSSION_META } from "./discussion";
 import { parseRoutingKeywords } from "./lexicon";
 import { CUSTOM_CWD_META, findWorkspaceMatches, strongIdentifiers, taskWorkspaceFiles } from "./workspace-index";
 
@@ -82,6 +83,7 @@ export function normalizeTriage(raw: unknown): TriageDecision | undefined {
   if (t.browser === true) out.browser = true;
   if (typeof t.research === "boolean") out.research = t.research;
   if (t.orchestrate === true) out.orchestrate = true;
+  if (t.discussionRequired === true) out.discussionRequired = true;
   if (typeof t.frameTarget === "string") {
     const clean = t.frameTarget.trim().replace(/^#/, "");
     if (TASK_ID.test(clean)) out.frameTarget = clean;
@@ -142,18 +144,32 @@ export function pinnedTriageCandidates(task: Task): TriageCandidate[] {
  * The candidate ids are pinned in task meta so triage can only attach to an offered conversation.
  */
 export function collectTriageCandidates(text: string, excludeId?: string, now = Date.now()): TriageCandidate[] {
-  const pool = frameCandidates(now, text).filter((c) => c.task.id !== excludeId);
-  if (!pool.length) return [];
+  const source = excludeId ? db().task(excludeId) : null;
+  const scope = source?.meta.parallel;
+  const hint = source?.meta.contextHint;
+  const eligible = (task: Task) => {
+    if (task.id === excludeId) return false;
+    if (!source || !scope) return true;
+    // Simultaneous turns can only point backwards, including within the same millisecond.
+    if (task.createdAt > source.createdAt || (task.meta.personRowId && Number(task.meta.personRowId) >= Number(source.meta.personRowId))) return false;
+    if (scope === "client") return !task.meta.parallel || task.meta.parallel === scope;
+    return task.meta.parallel === scope || task.id === hint;
+  };
+  const pool = frameCandidates(now, text).filter((c) => eligible(c.task));
+  if (!pool.length && !hint) return [];
   const poolById = new Map(pool.map((c) => [c.task.id, c]));
   const analysis = analyzeFrame({ text, now }, pool);
   const picked: { task: Task; touched: number; match: NonNullable<TriageCandidate["match"]> }[] = [];
   const seen = new Set<string>();
   const add = (task: Task, touched: number, match: NonNullable<TriageCandidate["match"]>) => {
-    if (picked.length >= TRIAGE_MAX_CANDIDATES || seen.has(task.id) || task.id === excludeId) return;
+    if (picked.length >= TRIAGE_MAX_CANDIDATES || seen.has(task.id) || !eligible(task)) return;
     if (task.status === "cancelled" || task.meta.mergedInto) return;
     seen.add(task.id);
     picked.push({ task, touched, match });
   };
+
+  const viewed = hint ? conversationOf(hint) : null;
+  if (viewed) add(viewed, viewed.updatedAt, { zh: "当前会话，仅供参考", en: "Current view, relevance unconfirmed" });
 
   // 1. Exact workspace filename matches (e.g. "bedkit.py", "nextflow.config") always surface first.
   for (const match of findWorkspaceMatches(text, excludeId, now)) {
@@ -234,6 +250,7 @@ export function buildTriageContextText(task: Task, candidates: readonly TriageCa
   const lines: string[] = [];
   const libCount = libraryView("").total;
   lines.push(`Library: ${libCount} saved source${libCount === 1 ? "" : "s"}.`);
+  if (task.meta.parallel) lines.push("Treat this as an independent request. A recent or running conversation alone is never evidence of continuity. Answer without waiting. Use frameTarget only for a clear continuation of the same work.");
   if (candidates.length) {
     lines.push("", "Candidate conversations (only use one of these exact ids in frameTarget if this message clearly continues it; otherwise omit frameTarget):");
     for (const c of candidates) {
@@ -301,19 +318,21 @@ export function resolveDispatchPlan(task: Task, decision: TriageDecision, curren
   // `research` off so the chair plans mixed explore + operate parts instead.
   // Workload cues fill a missing research decision. An explicit false must be honoured: it is the
   // only way a follow-up can say "summarise this earlier research" without replaying a deep plan.
+  const discussionRequired = decision.discussionRequired === true || task.meta[DISCUSSION_META.required] === "1";
   const wantsResearch = decision.research === true || (decision.research === undefined && workload.research);
-  const research = wantsResearch && route === "explore" && !browser && decision.orchestrate !== true && !requestsDiscussion(request);
+  const research = wantsResearch && route === "explore" && !browser && decision.orchestrate !== true && !discussionRequired;
   const wantsOrchestration =
-    decision.orchestrate === true || workload.orchestrate || (!skipResearchHeuristics && workload.shape === "orchestrated") || (wantsResearch && browser);
+    decision.orchestrate === true || discussionRequired || workload.orchestrate || (!skipResearchHeuristics && workload.shape === "orchestrated") || (wantsResearch && browser);
   // A chair is expensive. Keep it for explicit split/parallel work, real research, or a genuinely
   // complex mixed browser/research task; a bounded request never becomes orchestrated by accident.
   const orchestrate =
     wantsOrchestration &&
     !research &&
-    (workload.orchestrate ||
+    (decision.orchestrate === true ||
+      discussionRequired ||
+      workload.orchestrate ||
       (!skipResearchHeuristics && workload.level === "complex") ||
-      decision.research === true ||
-      (decision.orchestrate === true && browser && decision.web === true));
+      decision.research === true);
   const order: Record<Effort, number> = { quick: 0, standard: 1, deep: 2 };
   let effort: Effort = decision.effort ?? (skipResearchHeuristics ? "quick" : workload.effort);
   // The model may see context the text alone does not, but it may not drop below the deterministic

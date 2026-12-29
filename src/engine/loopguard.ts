@@ -15,6 +15,11 @@ export class LoopGuard {
   observe(ev: VEvent): Trip | null {
     if (ev.kind !== "tool") return null;
     if (ev.phase === "start") {
+      // A team inbox check has no side effect and returns only what is still unread, so repeating it
+      // is a wait, not a runaway action. Counting it here turned a branch waiting for its peer into
+      // a "loop" that was escalated into a plan, and the parts of that plan no longer owned the
+      // inbox they were split away from. The run's tool budget and the harness limit still bound it.
+      if (ev.name === "team_inbox") return null;
       const key = `${ev.name}\u0000${ev.input}`;
       const n = (this.calls.get(key) ?? 0) + 1;
       this.calls.set(key, n);

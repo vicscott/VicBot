@@ -60,6 +60,7 @@ export interface TopicDecision {
   refs: EvidenceRef[];
   /** The decision this one replaces, when a person changed their mind. */
   supersedes?: string;
+  supersededRefs?: EvidenceRef[];
 }
 
 export interface RecentTopic {
@@ -214,7 +215,9 @@ function toTopic(row: TopicRow): RecentTopic {
     scopeId: row.scope_id,
     owner: row.owner,
     title: row.title,
-    aliases: parse<string[]>(row.aliases, []),
+    // Round 9 wrote an internal object index into the alias list. It is not an alias: it never takes part in
+    // matching, and it is dropped here rather than deleted from the row, so old snapshots heal on the next write.
+    aliases: parse<string[]>(row.aliases, []).filter((alias) => !alias.startsWith("样本对象:")),
     objective: row.objective,
     constraints: parse<string[]>(row.constraints, []),
     findings: parse<Finding[]>(row.findings, []),
@@ -314,7 +317,21 @@ const CONCLUSION_LABEL = /^\s*(?:[-*+]\s*)?(?:\*\*|__)?\s*(conclusions?|findings
  * decision (which the answer can mark as replacing an older one) instead of dissolving into the pile of
  * findings. The list is deliberately about *state change*; an instruction to change something is one.
  */
-const CORRECTION = /(?:更正|改正|修正|改为|改回|改用|改成|换用|推翻|撤销|作废|不再用|instead|correction|correct(?:ed)? to|change(?:d)? to|switch(?:ed)? to|revis(?:e|ed)|replaced? (?:by|with))/iu;
+/**
+ * The verbs that state a change of a quantity.
+ *
+ * One list, because two of them disagreeing is how a chain broke: the snapshot called `更正回 n=44` a
+ * change and the retrieval layer did not, so the newest correction carried no relation. A directional
+ * particle is required (`恢复为`, not `恢复`), so an ordinary sentence about resuming something is not
+ * read as a correction.
+ */
+import { CHANGE_VERBS } from './change-verbs';
+export { CHANGE_VERBS };
+
+const CORRECTION = new RegExp(
+  `(?:更正|改正|修正|换用|推翻|撤销|作废|不再用|${CHANGE_VERBS}|instead|correction|correct(?:ed)? to|change(?:d)? to|switch(?:ed)? to|revis(?:e|ed)|replaced? (?:by|with))`,
+  "iu",
+);
 
 /** A question form: asking whether to change is not changing. */
 const ASKING = /[?？]\s*$|(?:吗|呢)\s*[?？]?\s*$|(?:要不要|该不该|需不需要|是否要|should (?:i|we)|shall (?:i|we)|do you want me to)\b/iu;
@@ -389,6 +406,163 @@ function sharedSubject(a: string, b: string): number {
 }
 
 /**
+ * The analysis a sentence's sample size is about, when the sentence names one.
+ *
+ * "队列甲主分析样本量定为 n=44" is about 队列甲主分析; "决定：样本量更正为 n=46" names no analysis at all.
+ * The distinction is what keeps two cohorts in one conversation from sharing a correction: a sentence
+ * that names its subject may only replace the same subject, and a sentence that names none may only
+ * replace something when there is one candidate to mean. Returning `null` is the honest answer for
+ * "this does not say", and callers must not turn that into "the most recent one".
+ */
+/**
+ * Words that frame a change but never name the thing changed.
+ *
+ * Peeling them from both ends is what keeps "再更正：改用 n=38" from being read as an analysis called
+ * 更正: a correction that does not name its object must come out as `null`, because `null` is the only
+ * honest answer for "this sentence does not say", and callers rely on it to keep ambiguity.
+ *
+ * Longer forms come first (`更正回` before `更正`, `改回到` before `改回`) because the alternation is
+ * ordered: with the short form first, `更正回 n=48` left the single character `回` behind and that became
+ * the name of an analysis — a decision attributed to an object nobody ever mentioned. The same list
+ * carries the words of a *revocation* (`撤回刚才那句更正`, `刚才那句不算`, `撤销刚才的更正`): those sentences
+ * also name no analysis, and leaving 撤回/那句 out invented a second analysis called 撤回刚才那句, which
+ * turned every later answer into "which of these two analyses did you mean?".
+ */
+const SAMPLE_FILLER =
+  "(?:更正回|修正回|改正回|改回到|调整回|回退到|改回|撤回|撤销|作废|取消|不算|刚才|方才|上一句|这一句|上面那句|前面那句|那句|这句|决定|已定|更正|修正|改正|换用|补充|另外|同时|再|又|并|并且|然后|改为|改用|改成|调整成|恢复为|恢复成|定为|确定为|设定为|样本量|例数|入组|纳入|收治|招募|随访|受试者|受试|患者|病例|总计|合计|共计|总共|共|我们|咱们|本次|这一版|上一版|这轮|目前|现在|先|按|为|是|的)";
+
+export function sampleSubject(text: string): string | null {
+  const token = /(?:样本量|例数|\bn\s*=)/u.exec(text);
+  if (!token) return null;
+  // The same clause, before the quantity token; a new sentence starts a new scope.
+  // 的 is the one character that never distinguishes one analysis from another ("临床数据核查的入组"
+  // and "临床数据核查入组" are the same object), so it is removed rather than compared.
+  const head = text.slice(0, token.index).replace(/^[\s\S]*?[。！？；\n]/u, "").replace(/的/gu, "");
+  const name = head
+    .replace(new RegExp(`^(?:(?:${SAMPLE_FILLER})+|[\\s，,：:、])+`, "u"), "")
+    .replace(new RegExp(`(?:(?:${SAMPLE_FILLER})+|[\\s，,：:、])+$`, "u"), "");
+  if (!/[\u3400-\u9fffA-Za-z]/u.test(name)) return null;
+  // A clause is not a name. "我记得现在样本量是 n=44" and "根据上一版样本量是 n=44" carry a pronoun or a
+  // reporting verb, which means the sentence is talking about the figure rather than naming the analysis.
+  if (/[我你他她它俺咱]|记得|以为|觉?得|认为|听说|根据|按照|其实|应该|可能|大概/u.test(name)) return null;
+  // A labelled report is not an analysis: "**结论：** 当前主分析样本量是 n=44" names a claim, not an object.
+  if (/[*#_>]|结论|建议|摘要|提示|说明|报告/u.test(name)) return null;
+  // A name that runs on is a sentence that happened to run into the token.
+  if (name.length > 24) return null;
+  // Nor is a phrase that merely ends where the token begins: "补充记录第 40 条，与样本量无关" names a note,
+  // not an analysis. Numbered items, note words and a trailing conjunction are all sentence furniture.
+  if (/第\s*\d+\s*[条项行]|^记录|^备注|^附注|^说明|[与和及或跟而但并]$/u.test(name)) return null;
+  return name.toLowerCase();
+}
+
+/**
+ * Structured semantic reading of a question about a recorded decision.
+ *
+ * A caller that has already understood the question supplies the subject, the decision it is about,
+ * and whether it asks for the earliest value or the revision history. Retrieval and recollection do
+ * not guess those from a list of question phrases.
+ */
+export interface TopicQuestionHint {
+  /** The analysis or subject the question names, in the record's spelling. */
+  subject?: string | null;
+  /** Which decision the question is about. */
+  decision?: "sample" | "adjustment" | null;
+  /** Asks for the first/earliest value. */
+  initial?: boolean;
+  /** Asks for the revision history or how many times a value changed. */
+  history?: boolean;
+}
+
+/**
+ * The analysis a question is about.
+ *
+ * A structured hint is authoritative: it is the semantic layer's reading of the question. Without
+ * one, the same lexical parser that reads a statement reads the question; it does not strip a
+ * hand-written list of asking phrases.
+ */
+export function askedSubject(question: string, hint?: TopicQuestionHint): string | null {
+  const supplied = hint?.subject?.trim();
+  // The record's own subject extraction removes the possessive particle; a supplied name does too.
+  if (supplied) return supplied.split("的").join("").toLowerCase();
+  return sampleSubject(question);
+}
+
+/**
+ * Which analysis a decision belongs to, followed by message identity.
+ *
+ * A correction that names no analysis inherits its object from the statement it replaced, and that statement
+ * may itself be a correction that names none ("44 → 46 → 48" is two hops). The walk is bounded, refuses
+ * cycles, and returns null when the chain leaves the record — a gap said out loud, never a guess.
+ */
+export function sampleDecisionOwner(
+  topic: RecentTopic,
+  start: {
+    text: string;
+    supersedes?: string;
+    refs: readonly EvidenceRef[];
+    supersededRefs?: readonly EvidenceRef[];
+  },
+): string | null {
+  const byRow = new Map<number, { text: string; supersedes?: string; supersededRefs?: readonly EvidenceRef[] }>();
+  for (const entry of [...topic.decisions, ...topic.findings]) {
+    for (const ref of entry.refs) if (ref.kind === "message") byRow.set(Number(ref.id) || 0, entry);
+  }
+  const visited = new Set<number>();
+  let cursor: { text: string; supersedes?: string; supersededRefs?: readonly EvidenceRef[] } | undefined = start;
+  for (let hop = 0; hop < 12 && cursor; hop += 1) {
+    const named = sampleSubject(cursor.text);
+    if (named) return named;
+    if (cursor.supersedes) {
+      const inherited = sampleSubject(cursor.supersedes);
+      if (inherited) return inherited;
+    }
+    const id = Number(cursor.supersededRefs?.find((ref) => ref.kind === "message")?.id ?? 0);
+    if (!id || visited.has(id)) return null;
+    visited.add(id);
+    cursor = byRow.get(id);
+  }
+  return null;
+}
+
+/**
+ * The named analyses a snapshot carries a sample size for, in the order they appear.
+ *
+ * Only what the person said and decided counts. A model's report can contain the words of either analysis
+ * ("当前主分析样本量是 n=44"), and reading a name out of it would invent a second analysis and turn an
+ * ordinary question into an ambiguous one.
+ */
+export function sampleObjects(topic: RecentTopic): string[] {
+  const seen: string[] = [];
+  const personWords = [
+    ...topic.decisions.map((decision) => decision.text),
+    // A question that happens to carry the words "样本量" names nothing: it asks. Only an assertion can say
+    // which analysis a conversation is about.
+    // A question that happens to carry the words "样本量" names nothing: it asks. `assertsState` catches the
+    // plain cases; a question with a trailing suffix ("…是多少？ #null:…") needs the marker checked anywhere.
+    ...topic.findings
+      .filter((finding) => finding.origin === "person" && assertsState(finding.text) && !/[?？]|是多少|多少|吗|呢/u.test(finding.text))
+      .map((finding) => finding.text),
+  ];
+  for (const text of personWords) {
+    const object = sampleSubject(text);
+    if (object && !seen.includes(object)) seen.push(object);
+  }
+  return seen;
+}
+
+/**
+ * Corrections that name no analysis while the snapshot carries more than one.
+ *
+ * They are kept in the record — the person said those words — and they are not the state of any
+ * analysis. A caller that shows them must say so; a caller that compares figures must not use them.
+ */
+export function pendingSampleChanges(topic: RecentTopic): { text: string; refs: EvidenceRef[] }[] {
+  return topic.findings
+    .filter((finding) => finding.basis === "mention" && decisionSubject(finding.text) === "sample" && statesChange(finding.text))
+    .map((finding) => ({ text: finding.text, refs: finding.refs }));
+}
+
+/**
  * What a correction replaced, among the things it is actually about.
  *
  * Taking "the last conclusion before this row" named an unrelated item whenever a conversation carried
@@ -400,19 +574,135 @@ function supersededBy(
   rowId: number,
   decisions: readonly TopicDecision[],
   picked: readonly { row: { id: number }; finding: Finding }[],
-): string | undefined {
-  const candidates: string[] = [];
-  for (const decision of [...decisions].reverse()) {
-    const at = decision.refs.find((ref) => ref.kind === "message");
-    if (at && Number(at.id) >= rowId) continue;
-    candidates.push(decision.text);
+  namedBefore?: ReadonlyMap<number, Set<string>>,
+  truncatedHistory = false,
+): Pick<TopicDecision, "text" | "refs"> | undefined {
+  const subject = decisionSubject(text);
+  const candidates = [...decisions, ...picked
+    .filter((entry) => entry.finding.basis !== "line" && entry.finding.basis !== "mention")
+    .map((entry) => entry.finding)]
+    .filter((entry) => messageNumber(entry) < rowId)
+    .filter((entry) => !subject || !decisionSubject(entry.text) || decisionSubject(entry.text) === subject)
+    .sort((a, b) => messageNumber(b) - messageNumber(a));
+  // Which analysis this correction is about, and which analyses its candidates could be about.
+  const named = sampleSubject(text);
+  const objects = new Set(
+    subject === "sample"
+      ? candidates
+          .filter((entry) => decisionSubject(entry.text) === "sample" && sharedSubject(entry.text, text) >= 2)
+          .map((entry) => sampleSubject(entry.text))
+          .filter((value): value is string => !!value)
+      : [],
+  );
+  // A correction that names its analysis replaces only that one. A correction that names none is
+  // ambiguous as soon as two analyses are candidates, and an ambiguous correction replaces nothing:
+  // picking "the most recent" is how 队列乙 inherited a correction that belonged to 队列甲, and
+  // retiring every candidate took away a decision the person never changed.
+  const ambiguous = subject === "sample" && !named && objects.size >= 2;
+  // An analysis named in the correction replaces that analysis, and an unnamed statement too when that
+  // analysis is the only one in play: "样本量定为 n=44" then "主分析样本量更正为 n=46" are one object
+  // spelled two ways. It never replaces a differently named analysis.
+  // What was on the table when this correction was written. A correction that names nothing replaces a
+  // statement of the single analysis that had been named by then; with two already named it replaces none,
+  // and a candidate that arrived later is not a candidate at all.
+  const priorNames = namedBefore?.get(rowId);
+  const soleObject = (priorNames ? priorNames.size : objects.size) <= 1;
+  const replaces = (entry: { text: string }): boolean => {
+    if (subject && decisionSubject(entry.text) !== subject) return false;
+    if (subject !== "sample") return true;
+    const other = sampleSubject(entry.text);
+    if (named) return other === named || (other === null && soleObject);
+    if (truncatedHistory) return false;
+    if (priorNames && priorNames.size === 1) return other === null || priorNames.has(other);
+    if (priorNames && priorNames.size >= 2) return false;
+    return !ambiguous;
+  };
+  const related = candidates.find((entry) => replaces(entry) && sharedSubject(entry.text, text) >= 2);
+  // A later report may repeat the person's exact sample size. Retire the person's decision
+  // in that case, or both the old and new values would remain active in the prompt.
+  if (subject === "sample" && related && "origin" in related && related.origin === "worker") {
+    const sample = (s: string) => /\bn\s*=\s*(\d+)(?![\d.]|,\d)/iu.exec(s)?.[1];
+    const repeated = sample(related.text);
+    const previous = candidates.find(entry => (!("origin" in entry) || entry.origin === "person") &&
+      replaces(entry) && decisionSubject(entry.text) === "sample" && sharedSubject(entry.text, text) >= 2);
+    if (repeated && previous && sample(previous.text) === repeated) return previous;
   }
-  // A mention cannot be what a change replaced: naming a question or a deferral there would say the
-  // correction replaced something nobody ever stated.
-  const earlier = picked.filter((entry) => entry.row.id < rowId && entry.finding.basis !== "line" && entry.finding.basis !== "mention");
-  for (const entry of [...earlier].reverse()) candidates.push(entry.finding.text);
-  for (const candidate of candidates) if (sharedSubject(candidate, text) >= 2) return candidate;
+  if (related) return related;
+  if (/^(?:更正[：:]\s*)?(?:改用|改为|改成)\s*n\s*=\s*\d+[。.!！]?$/iu.test(text)) {
+    const matches = candidates.filter((entry) => replaces(entry) && /\bn\s*=\s*\d/iu.test(entry.text));
+    if (matches.length === 1) return matches[0];
+  }
   return undefined;
+}
+
+function messageNumber(entry: Pick<TopicDecision, "refs">): number {
+  return Number(entry.refs.find((ref) => ref.kind === "message")?.id ?? 0);
+}
+
+/** A shared project or analysis name alone cannot link two different research decisions. */
+export function decisionSubject(text: string, hint?: TopicQuestionHint): "sample" | "adjustment" | undefined {
+  if (hint?.decision !== undefined) return hint.decision ?? undefined;
+  const sample = /样本量|例数|sample size|\bn\s*=\s*\d/iu.test(text);
+  const adjustment = /多重(?:比较|检验|校正)|校正方法|校正模型|\b(?:BH|Holm|Bonferroni|FDR)\b|multiple (?:comparisons|testing)/iu.test(text);
+  if (sample === adjustment) return undefined;
+  return sample ? "sample" : "adjustment";
+}
+
+/** Whether the structured reading of the question asks for the revision history. */
+export function asksDecisionHistory(_text: string, hint?: TopicQuestionHint): boolean {
+  return hint?.history === true;
+}
+
+/** Whether the structured reading of the question asks for the earliest recorded value. */
+export function asksInitialDecision(_text: string, hint?: TopicQuestionHint): boolean {
+  return hint?.initial === true;
+}
+
+/** Reconstruct only for the selected, readable topic. Never write reconstructed rows back. */
+export function recoverDecisionHistory(
+  topic: RecentTopic, question: string, grant: { knowledge: boolean; scopes: readonly string[] } | undefined, now: number,
+  hint?: TopicQuestionHint,
+): RecentTopic {
+  if (!grant?.knowledge || !grant.scopes.includes(topic.scopeId) || retentionOf(topic, now) === "expired" ||
+      topic.decisions.length < LIMITS.decisions) return topic;
+  const subject = hint?.decision !== undefined
+    ? (hint.decision ?? undefined)
+    : (sampleSubject(question) !== null ? "sample" : undefined);
+  if (!subject) return topic;
+  const known = topic.decisions.filter((d) => decisionSubject(d.text) === subject);
+  const asksInitial = hint?.initial === true;
+  const asksHistory = hint?.history === true;
+  if (known.length && !asksInitial && !asksHistory) return topic;
+  const rows = substantiveRows(topic.rootId, LIMITS.historyRows);
+  if (String(rows.at(-1)?.id) !== topic.sourceWatermark.split(":")[0]) return topic;
+  const withdrawn = db().withdrawnBeforeDelivery(rows);
+  const chain: TopicDecision[] = [];
+  for (const row of rows) {
+    if (row.author !== "person" || row.kind !== "say" || row.delivery !== "sent" || withdrawn.has(row.id)) continue;
+    const text = clip(row.text, LIMITS.finding);
+    if (decisionSubject(text) !== subject || !assertsState(text)) continue;
+    const initial = /^(?:决定|已定)[：:]/u.test(text);
+    if (!initial && !statesChange(text)) continue;
+    const refs: EvidenceRef[] = [{ kind: "message", id: String(row.id), version: String(row.id) }];
+    const old = supersededBy(text, row.id, chain, []);
+    if (chain.length && (!old || old !== chain.at(-1) || initial)) return topic;
+    chain.push({ text, refs, ...(old ? { supersedes: old.text, supersededRefs: old.refs } : {}) });
+  }
+  if (!chain.length || !/^(?:决定|已定)[：:]/u.test(chain[0]!.text)) return topic;
+  // A partially reconstructed chain must never roll back a newer decision in the snapshot.
+  if (known.some((d) => !chain.some((item) => messageNumber(item) === messageNumber(d) && item.text === d.text))) return topic;
+  return { ...topic, decisions: chain };
+}
+
+export function supersededMessageIds(decisions: readonly TopicDecision[]): Set<string> {
+  return new Set(decisions.flatMap((d) => (d.supersededRefs ?? [])
+    .filter((ref) => ref.kind === "message").map((ref) => ref.id)));
+}
+
+/** Do not promote a superseded row back into the list of active instructions. */
+export function currentDecisions(decisions: readonly TopicDecision[]): TopicDecision[] {
+  const replaced = supersededMessageIds(decisions);
+  return decisions.filter((d) => !d.refs.some((ref) => ref.kind === "message" && replaced.has(ref.id)));
 }
 
 /** The first substantial line of a report that carried no conclusion label. */
@@ -470,12 +760,124 @@ export function refreshTopic(taskId: string, input: RefreshInput): RefreshResult
   }
   const topicId = `tp_${rootId}`;
   const now = input.now ?? Date.now();
-  const rows = substantiveRows(rootId, LIMITS.historyRows);
+  // Two bounded reads, deliberately measured in different units.
+  //
+  // The display window is `LIMITS.historyRows` *rows* (40): what a reader is shown. The sample statements are
+  // filtered in SQL and then bounded at `SAMPLE_HISTORY_LIMIT` *statements* (200) — bounding rows first meant a
+  // conversation with many unrelated messages ran out of budget before reaching the sentence that decides an
+  // answer. One row more than the limit is fetched, so "exactly at the limit" and "past it" are different
+  // answers rather than the same one.
+  const SAMPLE_HISTORY_LIMIT = 200;
+  const rows = store.substantiveThread(rootId, LIMITS.historyRows);
+  const fetchedSamples = store.sampleThread(rootId, SAMPLE_HISTORY_LIMIT + 1);
+  const historyTruncated = fetchedSamples.length > SAMPLE_HISTORY_LIMIT;
+  const historical = historyTruncated ? fetchedSamples.slice(1) : fetchedSamples;
   const said = rows.filter((row) => row.author === "person" && row.kind !== "card" && row.delivery !== "suppressed");
   // A message withdrawn before it was ever delivered is not something the person decided: the note
   // never reached a turn. Excluded by its own note id, so a second message with the same words stands.
   const withdrawn = store.withdrawnBeforeDelivery(said);
   const personRows = said.filter((row) => !withdrawn.has(row.id));
+  // The snapshot this reading replaces, needed both for the decisions it carries and for the rows their
+  // chains name — read once, before the chain is resolved.
+  const prior = readTopic(topicId);
+  /**
+   * The conversation's own sample-size statements, read by identity from its record.
+   *
+   * The display window is 40 rows; attribution needs the row that *named* an analysis, which is often older.
+   * Widening the window is the wrong answer ("invisible" is not "did not happen"), and so is relying on a
+   * snapshot that happens to exist already: one refresh at the end of a long conversation must give the same
+   * answer as a refresh after every message. So the statements are re-read from the task's own thread — same
+   * task, delivered, not withdrawn — in a bounded query. `truncated` says the bound was reached, and a caller
+   * must then refuse to attribute rather than conclude "there was only one".
+   */
+  const historyRows: ThreadRow[] = [];
+  // The query is a superset (it has to allow for spacing variants); the same predicate the rest of the snapshot
+  // uses decides which of those candidates is really a statement. The bound counted candidates, so the number of
+  // verified statements can only be smaller — truncation is therefore never under-reported.
+  const sampleStatements = historical.filter((row) => /样本量|例数|\bn\s*=/iu.test(row.text));
+  // A withdrawn sample statement no longer says anything, and its name must not come back into matching or
+  // output. It does leave a mark: "something about the sample size was said here and is gone", which is
+  // enough to stop a later unnamed correction from being attributed on the strength of what remains.
+  const withdrawnSamples = store.withdrawnBeforeDelivery(sampleStatements);
+  for (const row of sampleStatements) if (!withdrawnSamples.has(row.id)) historyRows.push(row);
+  const withdrawnBefore = (rowId: number): boolean => [...withdrawnSamples.keys()].some((id) => id < rowId);
+  const truncated = historyTruncated;
+  // A correction's chain names the statements it replaced, by row id; read those back too, so the text of a
+  // replaced figure is available even when its row is older than everything above.
+  const chainRows: ThreadRow[] = [];
+  {
+    const known = new Set([...personRows, ...historyRows].map((row) => row.id));
+    for (const decision of prior?.decisions ?? []) {
+      for (const ref of [...(decision.supersededRefs ?? []), ...decision.refs]) {
+        const id = ref.kind === "message" ? Number(ref.id) || 0 : 0;
+        if (!id || known.has(id)) continue;
+        const row = store.threadRow(id);
+        if (!row || row.taskId !== rootId || row.author !== "person" || row.kind === "card" || row.delivery !== "sent") continue;
+        if (store.withdrawnBeforeDelivery([row]).has(row.id)) continue;
+        known.add(id);
+        chainRows.push(row);
+      }
+    }
+  }
+  /** Every statement this reading knows about, oldest first. */
+  const statements = [...personRows, ...historyRows, ...chainRows].sort((left, right) => left.id - right.id);
+  // The analyses this conversation states a sample size for.
+  const objects = new Set<string>(
+    statements.map((row) => sampleSubject(row.text)).filter((value): value is string => !!value),
+  );
+  // Which analyses were already named when each row was written. Attribution is *historical*: a correction
+  // belongs to what was on the table at that moment. A cohort named afterwards cannot make an earlier
+  // correction ambiguous, and one named later cannot be its object either.
+  const namedBefore = new Map<number, Set<string>>();
+  {
+    const seen = new Set<string>();
+    const timeline = statements
+      .map((row) => ({ id: row.id, name: sampleSubject(row.text) as string | null }))
+      .sort((left, right) => left.id - right.id);
+    for (const row of timeline) {
+      if (!namedBefore.has(row.id)) namedBefore.set(row.id, new Set(seen));
+      if (row.name) seen.add(row.name);
+    }
+  }
+  // Rows worth quoting: the row that named each analysis, and the rows a decision replaced. Bounded, because a
+  // snapshot keeps eight findings and a quote must not push the actual conclusions out of it.
+  const quoteRows: ThreadRow[] = [];
+  {
+    const pickedIds = new Set<number>();
+    for (const row of statements) {
+      const name = sampleSubject(row.text);
+      if (!name) continue;
+      const first = statements.find((entry) => sampleSubject(entry.text) === name);
+      if (first && !pickedIds.has(first.id)) {
+        pickedIds.add(first.id);
+        if (!personRows.some((entry) => entry.id === first.id)) quoteRows.push(first);
+      }
+    }
+    for (const row of chainRows) {
+      if (pickedIds.has(row.id) || quoteRows.length >= 4) continue;
+      pickedIds.add(row.id);
+      quoteRows.push(row);
+    }
+  }
+  const ambiguousSampleChange = (text: string, rowId: number): boolean => {
+    if (decisionSubject(text) !== "sample" || sampleSubject(text) || !statesChange(text)) return false;
+    const before = namedBefore.get(rowId)?.size ?? 0;
+    // Two analyses were already on the table and the sentence names neither: it is not a state.
+    // None was named yet, while the conversation does name some: it cannot be attributed either.
+    // One was: this is that analysis's own correction, however many arrive later.
+    // Nothing had been named yet. One analysis is named later in the conversation: this is that one's
+    // correction however late the name arrives. Two or more: the sentence cannot be attributed, and calling
+    // it unique would be the record inventing a fact.
+    // The bound was reached, so "only one analysis had been named" may be an artefact of the read: refuse to
+    // attribute rather than answer with the wrong object.
+    if (truncated) return true;
+    // Something about the sample size was said earlier and has since been withdrawn. What remains cannot prove
+    // which analysis that sentence named, so this correction is not attributed by elimination.
+    if (withdrawnBefore(rowId)) return true;
+    return before >= 2 || (before === 0 && objects.size >= 2);
+  };
+  const rowNumberOf = (entry: { refs?: readonly { kind: string; id: string }[] }): number =>
+    Number(entry.refs?.find((ref) => ref.kind === "message")?.id ?? 0);
   const hostRows = rows.filter((row) => row.author === "host" && row.kind === "report" && row.delivery !== "suppressed");
   const lastRow = rows.at(-1) ?? null;
   const projectId = (input.projectId ?? task.meta.project ?? "").slice(0, 80);
@@ -483,7 +885,6 @@ export function refreshTopic(taskId: string, input: RefreshInput): RefreshResult
   // A conversation belongs to the person, not to the tab it was typed in: "Home" and a phone both
   // have to find it. A project conversation is scoped to the project instead, which is stricter.
   const scopeId = input.scopeId ?? (projectId ? projectScope(projectId) : personalScope(owner));
-  const prior = readTopic(topicId);
   // A one-line question is not a piece of work worth remembering. A snapshot exists once there is an
   // answer to remember — a report row, or a finished task with a result — and not merely because
   // somebody typed something. Otherwise every throwaway message becomes a topic that later matches
@@ -517,12 +918,57 @@ export function refreshTopic(taskId: string, input: RefreshInput): RefreshResult
   const decisions: TopicDecision[] = (prior?.decisions ?? []).filter((decision) => {
     const cited = decision.refs.filter((ref) => ref.kind === "message").map((ref) => Number(ref.id));
     if (!cited.length) return true;
+    // A snapshot taken before this rule existed may hold such a correction as a decision. Re-reading the
+    // record demotes it, so an upgrade does not need a migration.
+    // Only demote when this reading can see the row it came from; a decision whose row has fallen out of
+    // the window is left as it was rather than re-interpreted from an incomplete history.
+    const row = rowNumberOf(decision);
+    if (row && namedBefore.has(row) && ambiguousSampleChange(decision.text, row)) return false;
     return cited.some((id) => !withdrawn.has(id));
   });
+  // Keep the source of a superseded decision even when a progress note falls between the two.
+  // Ordinary person findings below are limited to the last two messages.
+  // The statements a correction may replace: anything the person asserted that states a count for a named
+  // analysis, plus a labelled decision. The old test only recognised "样本量定为", so an opening phrased
+  // "入组例数定为 n=46" was invisible as a target and its correction ended up attaching to nothing.
+  const priorStatements = personRows.flatMap((row) => {
+    const text = clip(row.text, LIMITS.finding);
+    const statesCount = sampleSubject(text) !== null;
+    if (!text || statesChange(text) || !assertsState(text) || !(statesCount || /^(?:决定|已定)[：:]/u.test(text))) return [];
+    const finding: Finding = { text, origin: "person", basis: "person", refs: [{ kind: "message", id: String(row.id), version: String(row.id) }] };
+    return [{row, finding}];
+  });
+  for (const decision of decisions) {
+    if (decision.supersededRefs?.some((ref) => ref.kind === "message" && withdrawn.has(Number(ref.id)))) {
+      delete decision.supersedes;
+      delete decision.supersededRefs;
+    }
+  }
+  // The opening statements are findings too: they are the person's own words about this analysis, and a
+  // snapshot that only kept them as supersede candidates could not quote the figure it is asked for.
+  // They join `picked` before the source list is built, so nothing is counted twice.
+  // The rows that named an analysis, and the rows a decision replaced, are part of the record even when they
+  // are older than the window: a reader has to be able to open the figure behind either.
+  for (const row of quoteRows) {
+    const text = clip(row.text, LIMITS.finding);
+    if (!text) continue;
+    picked.push({ row, finding: { text, refs: [{ kind: "message", id: String(row.id), version: String(row.id) }], origin: "person", basis: assertsState(text) ? "person" : "mention" } });
+  }
+  picked.push(...priorStatements);
+  const sources = [...picked.filter((entry) => !entry.finding.unconfirmed)].sort((a, b) => a.row.id - b.row.id);
   const decidedRows = new Set(decisions.flatMap((decision) => decision.refs.map((ref) => ref.id)));
   // A correction inside the window is both the newest statement of the decision and a row the answer can
   // point at. It is recorded as a decision, so it never competes with a report for the "conclusion" slot.
-  for (const row of personRows.slice(-4)) {
+  // Corrections are found in the conversation's own statements, not only in the last four visible rows: one
+  // refresh after a long stretch of unrelated messages used to lose every correction written before them, so
+  // the answer fell back to the opening figure. Bounded by the decisions the snapshot keeps.
+  const changeRows = statements
+    .filter((row) => {
+      const text = clip(row.text, LIMITS.finding);
+      return text.length >= 4 && statesChange(text);
+    })
+    .slice(-LIMITS.decisions);
+  for (const row of changeRows) {
     const text = clip(row.text, LIMITS.finding);
     // A state change may be short ("改用 n=44"). The length floor exists to keep stray words out of the
     // findings, not to ignore a correction, so it applies only to sentences that change nothing.
@@ -532,10 +978,16 @@ export function refreshTopic(taskId: string, input: RefreshInput): RefreshResult
     if (text.length < 4) continue;
     if (decidedRows.has(String(row.id))) continue;
     const refs: EvidenceRef[] = [{ kind: "message", id: String(row.id), version: String(row.id) }];
+    if (ambiguousSampleChange(text, row.id)) {
+      // Worth keeping, worth quoting, and not a state: nobody can tell which analysis it belongs to, so it
+      // cannot answer for either. Stored as a mention, which every reader already treats that way.
+      picked.push({ row, finding: { text, refs, origin: "person", basis: "mention" } });
+      continue;
+    }
     // What it replaced is the last statement of the same subject — not simply the last row, and not an
     // acknowledgement (quoting one there names nothing).
-    const supersedes = supersededBy(text, row.id, decisions, picked);
-    decisions.push({ text, refs, ...(supersedes ? { supersedes } : {}) });
+    const old = supersededBy(text, row.id, decisions, sources, namedBefore, truncated || withdrawnBefore(row.id));
+    decisions.push({ text, refs, ...(old ? { supersedes: old.text, supersededRefs: old.refs } : {}) });
     decidedRows.add(String(row.id));
   }
   // What the person asserted outranks what a worker concluded: it is the one thing in this record
@@ -559,9 +1011,16 @@ export function refreshTopic(taskId: string, input: RefreshInput): RefreshResult
   // evidence. Keeping both made the citation list three copies of one sentence — and, when the repeat
   // came after a correction, made the corrected-away figure look like the newest word on the subject.
   const seenConclusion = new Set<string>();
+  const seenPersonRow = new Set<string>();
   const findings: Finding[] = picked
     .map((entry) => entry.finding)
     .filter((finding) => {
+      // One statement is one finding, however many paths collected it.
+      if (finding.origin === "person") {
+        const key = `${finding.refs[0]?.id ?? ""}\u0000${finding.text}`;
+        if (seenPersonRow.has(key)) return false;
+        seenPersonRow.add(key);
+      }
       if (finding.origin !== "worker") return true;
       const key = finding.text.trim().toLowerCase();
       if (seenConclusion.has(key)) return false;
@@ -612,7 +1071,7 @@ export function refreshTopic(taskId: string, input: RefreshInput): RefreshResult
   const aliases = dedupe([
     ...(prior?.aliases ?? []),
     ...(input.aliases ?? []),
-  ]).slice(0, LIMITS.aliases);
+  ]).filter((alias) => !alias.startsWith("样本对象:")).slice(0, LIMITS.aliases);
 
   const topic: RecentTopic = {
     topicId,
@@ -711,6 +1170,8 @@ export function topicForRoot(rootId: string): RecentTopic | null {
 }
 
 export interface TopicQuery {
+  /** Optionally restrict an otherwise authorized read to one conversation. */
+  onlyRoot?: string;
   /** Scopes this reader may see. Authorization runs before any ranking. */
   scopes: readonly string[];
   now?: number;
@@ -721,12 +1182,14 @@ export interface TopicQuery {
   includeOld?: boolean;
 }
 
-/**
- * The newest topics a reader may see, bounded by `limit`.
- *
- * One indexed query. Nothing per-candidate happens here: scoring and matching run on this bounded
- * list, which is why ten times the history does not cost ten times the read.
- */
+// A task can move between projects before its snapshot is rebuilt. The old project must
+// lose access immediately. This predicate only excludes stale rows, never grants a new scope.
+export const TOPIC_PROJECT_MATCH = `NOT EXISTS (
+  SELECT 1 FROM tasks AS owner_task WHERE owner_task.id = recent_topic.root_id
+  AND COALESCE(json_extract(owner_task.data, '$.meta.project'), '') <> recent_topic.project_id
+)`;
+
+/** The newest topics a reader may see, bounded by the requested limit. */
 export function recentTopics(query: TopicQuery): RecentTopic[] {
   if (!query.scopes.length) return [];
   const now = query.now ?? Date.now();
@@ -740,12 +1203,13 @@ export function recentTopics(query: TopicQuery): RecentTopic[] {
   const rows = handle()
     .query(
       `SELECT * FROM recent_topic
-        WHERE scope_id IN (${marks})
+        WHERE scope_id IN (${marks}) AND ${TOPIC_PROJECT_MATCH}
+          AND (? IS NULL OR root_id = ?)
           AND (last_active_at >= ?
                OR (? = 1 AND (pinned = 1 OR status <> 'done' OR pending <> '[]')))
         ORDER BY pinned DESC, last_active_at DESC LIMIT ?`,
     )
-    .all(...query.scopes, horizon, keep, limit) as TopicRow[];
+    .all(...query.scopes, query.onlyRoot ?? null, query.onlyRoot ?? null, horizon, keep, limit) as TopicRow[];
   return rows.map((row) => retention(toTopic(row), now));
 }
 
@@ -780,6 +1244,12 @@ export function retention(topic: RecentTopic, now = Date.now()): RecentTopic {
  *
  * A watermark of "newest row id : task.updatedAt" is cheap to check and catches the two ways a
  * snapshot goes wrong: new messages it never saw, and a task that finished after it was taken.
+ *
+ * It does not catch the third: a correction that was already read is withdrawn afterwards. Withdrawing a
+ * pending note changes neither the newest row id nor the task, so the watermark still matched and the answer
+ * kept giving the figure the person had just retracted as the decided value. The rows this reading cites are
+ * therefore re-checked against the note they came from — bounded by the decisions the snapshot keeps, one
+ * primary-key read each, and only after the cheap check has already said the record did not move.
  */
 export function verifyTopic(topic: RecentTopic): { verified: boolean; reason: string | null } {
   const store = db();
@@ -788,11 +1258,22 @@ export function verifyTopic(topic: RecentTopic): { verified: boolean; reason: st
   const rows = substantiveRows(topic.rootId, 1);
   const last = rows.at(-1);
   const expected = `${last?.id ?? 0}:${task.updatedAt}`;
-  if (expected === topic.sourceWatermark) return { verified: true, reason: null };
-  const [rowPart, taskPart] = topic.sourceWatermark.split(":");
-  if (Number(rowPart) > (last?.id ?? 0)) return { verified: false, reason: "the snapshot is ahead of the record" };
-  if (Number(taskPart) !== task.updatedAt) return { verified: false, reason: "the conversation changed after this reading" };
-  return { verified: false, reason: "new messages arrived after this reading" };
+  if (expected !== topic.sourceWatermark) {
+    const [rowPart, taskPart] = topic.sourceWatermark.split(":");
+    if (Number(rowPart) > (last?.id ?? 0)) return { verified: false, reason: "the snapshot is ahead of the record" };
+    if (Number(taskPart) !== task.updatedAt) return { verified: false, reason: "the conversation changed after this reading" };
+    return { verified: false, reason: "new messages arrived after this reading" };
+  }
+  // Every row the reading rests on is a decision or the statement a decision replaced. A finding is a quote,
+  // not the state, so a withdrawn quote does not falsify the value — the decision rows are what matter.
+  const cited = topic.decisions.flatMap((decision) => [...decision.refs, ...(decision.supersededRefs ?? [])])
+    .filter((ref) => ref.kind === "message")
+    .map((ref) => store.threadRow(Number(ref.id) || 0))
+    .filter((row): row is NonNullable<typeof row> => !!row);
+  if (cited.length && store.withdrawnBeforeDelivery(cited).size) {
+    return { verified: false, reason: "a message this reading rests on was withdrawn afterwards" };
+  }
+  return { verified: true, reason: null };
 }
 
 const META = "recent_topic_meta";
@@ -878,6 +1359,14 @@ function markFinding(finding: Finding): string {
 /** The short-term block a lightweight turn may read. Bounded, dated, explicit about its age. */
 export function topicBrief(topic: RecentTopic, now = Date.now()): string {
   const mode = retentionOf(topic, now);
+  // A correction that names no analysis cannot be briefed: whoever reads a brief has no way to tell which
+  // analysis it belongs to, and a brief cannot ask which one was meant. It stays in the record and in a
+  // direct answer that can say so; it is simply not an input.
+  const pending = new Set(pendingSampleChanges(topic).map((item) => item.refs.find((ref) => ref.kind === "message")?.id));
+  const briefed = topic.findings.filter((finding) => {
+    const ref = finding.refs.find((item) => item.kind === "message");
+    return !(ref && pending.has(ref.id) && finding.basis === "mention");
+  });
   const ageH = Math.max(0, Math.round((now - topic.lastActiveAt) / 3_600_000));
   const age = ageH < 24 ? `${ageH}h ago` : `${Math.round(ageH / 24)}d ago`;
   const lines = [
@@ -887,10 +1376,10 @@ export function topicBrief(topic: RecentTopic, now = Date.now()): string {
     topic.completed.length ? `COMPLETED: ${topic.completed.join("; ")}` : "",
     topic.pending.length ? `PENDING: ${topic.pending.join("; ")}` : "",
     topic.decisions.length
-      ? `DECISIONS: ${topic.decisions.map((d) => `${d.text}${d.supersedes ? ` (replaces ${d.supersedes})` : ""}`).join("; ")}`
+      ? `DECISIONS: ${currentDecisions(topic.decisions).map((d) => `${d.text}${d.supersedes ? ` (replaces ${d.supersedes})` : ""}`).join("; ")}`
       : "",
-    topic.findings.length
-      ? `FINDINGS (${topic.findings.map((f) => f.origin).join(", ")}): ${topic.findings.map((f) => markFinding(f)).join("; ")}`
+    briefed.length
+      ? `FINDINGS (${briefed.map((f) => f.origin).join(", ")}): ${briefed.map((f) => markFinding(f)).join("; ")}`
       : "",
     topic.constraints.length ? `CONSTRAINTS: ${topic.constraints.join("; ")}` : "",
     topic.nextAction ? `NEXT: ${topic.nextAction}` : "",

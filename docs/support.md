@@ -124,7 +124,7 @@ are unchanged ([research.md](research.md)).
 - `src/engine/verify.ts` — support checks run after deterministic and judge checks.
 - `src/engine/contract.ts`, `src/engine/tasks.ts` — bounds and full-scope authority.
 - `src/types.ts` — the `support` check kind.
-- `ui/app.ts`, `src/engine/team.ts`, `src/context/bundle.ts` — labels and check text.
+- `ui/features/task/`, `src/engine/team.ts`, `src/context/bundle.ts` — labels and check text.
 - `tests/support.test.ts` — selection, page caps, excerpts, parser failures, scoring, contract bounds,
   full-scope authority, check ordering and the `finish` path.
 - `tests/verification.test.ts` — support review through a fake harness: pass, malformed/missing output,

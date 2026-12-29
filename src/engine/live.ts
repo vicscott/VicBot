@@ -8,6 +8,24 @@ export const live = new Map<string, HarnessRun>();
 export const interrupted = new Set<string>();
 
 /**
+ * The handles that have already been asked to stop.
+ *
+ * `kill()` is an adapter's only stop channel and the adapter contract (`harness/types.ts`) does not
+ * promise it is idempotent. A cancel, a revocation and the executor's own cleanup can all decide to stop
+ * the same run — sometimes within the same tick, sometimes one after the other while the process is still
+ * exiting. This set makes them agree on one request per handle. It is keyed by the handle itself, so a
+ * newer run for the same task (a different object) gets its own stop and is never affected by the old one.
+ */
+const stopping = new WeakSet<HarnessRun>();
+
+/** Claims the single stop for one handle. Only the caller that gets `true` may call `kill()`. */
+export function claimStop(handle: HarnessRun): boolean {
+  if (stopping.has(handle)) return false;
+  stopping.add(handle);
+  return true;
+}
+
+/**
  * Snapshot scans run on worker threads. They are registered here so cancellation and shutdown can
  * abort them even though they have no harness handle, and so a message can still see the task as
  * busy while a capture or rescan is in progress.
@@ -40,7 +58,7 @@ export function killRun(taskId: string): boolean {
   const scan = scans.get(taskId);
   if (!handle && !scan) return false;
   interrupted.add(taskId);
-  handle?.kill();
+  if (handle && claimStop(handle)) handle.kill();
   scan?.();
   return true;
 }
@@ -56,7 +74,7 @@ export function stopRun(taskId: string): boolean {
   const handle = live.get(taskId);
   const scan = scans.get(taskId);
   if (!handle && !scan) return false;
-  handle?.kill();
+  if (handle && claimStop(handle)) handle.kill();
   scan?.();
   return true;
 }

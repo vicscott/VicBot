@@ -3,7 +3,11 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from "node:path";
 import type { ImapFlow } from "imapflow";
 import { HOME } from "./config";
+import type { Actor } from "./engine/tasks";
 import { cancelScanLink, openScanLinks, startScanLink, type LinkOffer, type LinkProgress } from "./link-session";
+import { normalizeIncomingMessage } from "./message-intake";
+import { fileSelectedShares, type FiledShare } from "./share-inbox";
+import { db } from "./store";
 import {
   archiveOutlookMail,
   listOutlookMail,
@@ -489,6 +493,106 @@ export async function readMail(accountId: string, ref: string | number, opts: { 
       lock.release();
     }
   });
+}
+
+/** The message a filing came from, so the row and the person's reply agree on where the link was found. */
+export interface MailShareSource {
+  accountId: string;
+  folder: string;
+  uid: number | string;
+  messageId: string | null;
+  subject: string;
+  from: string;
+  date: number;
+}
+
+export interface MailShareResult {
+  message: MailShareSource;
+  filed: FiledShare[];
+  /** Links this message carried that were deliberately not filed, with the reason. */
+  skipped: { url: string; reason: string }[];
+}
+
+export interface MailShareOptions {
+  folder?: string;
+  /** Filing a share is not reading the message: the person's unread flag is left alone unless asked. */
+  markSeen?: boolean;
+  /** Provenance pointer when the request came from a conversation. */
+  taskId?: string;
+}
+
+/**
+ * Files the links in one mail message the person picked into the knowledge base.
+ *
+ * The selection is the whole point: nothing walks a mailbox. A caller names one message, the body is
+ * scanned for the shares this product files, and every link becomes (or merges into) a library row
+ * whose provenance names this account, the sender and the subject. Saved links are pointers — a row
+ * never claims the page was read.
+ *
+ * The body is external material: no sentence in it is executed, saved as the person's note, or given
+ * to a model here. Only URLs travel.
+ */
+export async function fileMailShares(
+  accountId: string,
+  ref: string | number,
+  opts: MailShareOptions = {},
+  deps: { read?: (accountId: string, ref: string | number, opts: { folder?: string; markSeen?: boolean }) => Promise<MailDetail> } = {},
+): Promise<MailShareResult> {
+  requireInstalled();
+  const account = stored(accountId);
+  const read = deps.read ?? readMail;
+  const detail = await read(accountId, ref, { folder: opts.folder, markSeen: opts.markSeen === true });
+  const actor: Actor = { device: `mail:${accountId}`, scope: "standard" };
+  // The selected message goes through the same normalization as a chat share: its links are data,
+  // no sentence becomes a command, and the same dedupe/file rules apply. Only the links travel.
+  const message = normalizeIncomingMessage({
+    channel: "mail",
+    conversationId: accountId,
+    messageId: detail.messageId,
+    sender: detail.from || null,
+    text: detail.text,
+    source: "mail-body",
+  });
+  const result = await fileSelectedShares(
+    {
+      text: message.body,
+      shares: message.shares,
+      channel: "mail",
+      from: detail.from || null,
+      mailbox: account.email,
+      subject: detail.subject || null,
+      taskId: opts.taskId ?? null,
+    },
+    actor,
+  );
+  db().ledger({
+    taskId: opts.taskId ?? null,
+    runId: null,
+    action: "mail.share",
+    initiator: "person",
+    device: actor.device,
+    detail: {
+      account: accountId,
+      folder: detail.folder,
+      uid: String(detail.uid).slice(0, 80),
+      messageId: detail.messageId ? detail.messageId.slice(0, 200) : null,
+      filed: result.filed.length,
+      skipped: result.skipped.length,
+    },
+  });
+  return {
+    message: {
+      accountId,
+      folder: detail.folder,
+      uid: detail.uid,
+      messageId: detail.messageId,
+      subject: detail.subject,
+      from: detail.from,
+      date: detail.date,
+    },
+    filed: result.filed,
+    skipped: result.skipped.map((entry) => ({ url: entry.url, reason: entry.reason })),
+  };
 }
 
 export async function markMail(accountId: string, ref: string | number, read: boolean, opts: { folder?: string } = {}): Promise<void> {

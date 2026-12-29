@@ -110,7 +110,8 @@ async function prepare(text: string): Promise<string> {
   const started = intake(text, { fresh: true }, actor);
   const taskId = started.task!.id;
   db().patchTask(taskId, {
-    meta: { ...started.task!.meta, articleSourceId: source.id, articleUnderstanding: source.id, articleLanguage: "zh", articleDelivery: delivery },
+    // Exercise delivery for previously queued, single-phase reads.
+    meta: { ...started.task!.meta, readingPhase: "", articleSourceId: source.id, articleUnderstanding: source.id, articleLanguage: "zh", articleDelivery: delivery },
   });
   const prepared = await prepareArticleReading(db().task(taskId)!, {
     page: async (target) => page(target, paperHtml),

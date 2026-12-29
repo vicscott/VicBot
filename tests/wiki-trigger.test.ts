@@ -2,7 +2,9 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store, useStore } from "../src/store";
+import { db, Store, useStore } from "../src/store";
+import { digestFor, observe, recordObservation } from "../src/consistency";
+import { linkDeliveredAnswer } from "../src/delivery-check";
 import { listPages } from "../src/wiki";
 import { drainWikiQueue, queuedJobs } from "../src/wiki";
 import { queueWikiFromReport } from "../src/wiki-triggers";
@@ -76,8 +78,21 @@ function task(over: Partial<Task> = {}): Task {
   } as Task;
 }
 
+function checkedReport(over: Partial<Task> = {}): Task {
+  const report = task(over);
+  const answer = "主分析样本量 n=44。" + report.result!;
+  report.result = answer;
+  db().putTask(report);
+  const digest = digestFor({ ask: "主分析样本量是多少？", decisions: [{ subject: "主分析样本量", state: "current", value: "44" }], pages: [] });
+  recordObservation({ taskId: report.id, runId: "r1", traceId: null, digest, observation: observe(answer, digest), answer });
+  const row = db().addThread({ author: "host", kind: "report", text: answer, taskId: report.id, cardId: null, pointer: null, delivery: "sent" });
+  linkDeliveredAnswer({ threadId: row.id, taskId: report.id, answer });
+  return report;
+}
+
 test("an accepted answer becomes a job, and the job becomes a page", () => {
-  const result = queueWikiFromReport(task(), task().result!);
+  const delivered = checkedReport();
+  const result = queueWikiFromReport(delivered, delivered.result!);
   expect(result.reason).toBeNull();
   expect(result.enqueued).not.toBeNull();
   expect(queuedJobs()).toHaveLength(1);
@@ -121,7 +136,7 @@ test("a short answer is not a page", () => {
 test("the same round does not queue twice", () => {
   const at = 1_700_000_000_000;
   // Retry the same source revision, even if the clock ticks between deliveries.
-  const report = task({ updatedAt: at });
+  const report = checkedReport({ updatedAt: at });
   const first = queueWikiFromReport(report, report.result!, at);
   expect(first.enqueued).not.toBeNull();
   expect(queueWikiFromReport(report, report.result!, at + 1000).enqueued).toBe(first.enqueued);

@@ -111,7 +111,8 @@ test("workers get a bounded relevant Library section; reviewers, chairs and tria
 
   const worker = buildBundle({ task, template: pick("explore"), kind: "bundle", ask: "do it" });
   expect(worker.task).toContain("## Saved Library (worker only, read-only)");
-  expect(worker.task).toContain("vic library ls");
+  expect(worker.task).toContain("knowledge_query");
+  expect(worker.task).not.toContain("vic library ls");
   expect(worker.task).toContain("Do not crawl the workspace or source files");
   expect(worker.task.match(/Cohort retrieval source/g)).toHaveLength(3);
 

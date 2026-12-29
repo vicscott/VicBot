@@ -14,14 +14,14 @@ import type { Task } from "../src/types";
 /**
  * A gate the person is asked to answer has to be a conversation the client can show.
  *
- * The web client hides a conversation while its triage has not finished (`visible()` in ui/app.ts reads
+ * Clients can hide conversations while triage is unfinished (the condition is
  * `role === "triage" && meta.triageDone !== "1"`), so every terminal state of the front-desk triage
  * sets `triageDone`. The two states that ask the person something — the confirmation card and the
  * "which conversation does this continue?" card — were the two that did not. The record said the work
  * was waiting for an answer while the client said there was nothing to see, so the answer could only be
  * given from the CLI or a chat bridge.
  *
- * These tests pin the record half; `scripts/m16-approval-repro.ts` is the browser half.
+ * These tests cover the stored record. Browser behavior is checked separately.
  */
 
 const me = { device: "test", scope: "full" as const };
@@ -84,7 +84,7 @@ test("a task parked on a conversation-choice card is a finished triage too", asy
   // From Home, not a fresh conversation: only that shape is allowed to continue an earlier one.
   // The verb is a strong one on purpose: "接着…继续整理" is read as asking about the record (RECALL
   // matches 接着/刚才 and 整理 alone is not an action verb), so it never reaches the gate at all. That
-  // phrasing is reported as a known limitation.
+  // phrasing remains a known limitation.
   const parked = say("接着刚才那份随访表重跑一遍 #null:triage=locate");
   await idle(20_000);
   const after = get(parked.id);

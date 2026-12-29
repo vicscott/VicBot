@@ -1,24 +1,15 @@
 #!/usr/bin/env bun
-import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
-import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { ATTACHMENTS } from "./attachments";
 import { base, daemonIsLocal } from "./cli-url";
 import { dailyCapLines } from "./usage-format";
-import { HOME, VERSION } from "./config";
-import { loginWeixinBot } from "./weixin-bot";
+import { VERSION } from "./config";
 import { applyOutboundProxy } from "./outbound";
-import {
-  addWeixinBotUser,
-  clearWeixinBotSession,
-  loadWeixinBotSession,
-  weixinBotConfig,
-  weixinBotProblem,
-  weixinBotSessionPath,
-} from "./weixin-bot-config";
 import type { ArticleDetail, ArticleRecovery, ArticleUnderstanding, Card, CitationView, HandoffSheet, LibraryView, MarketEntry, MarketPack, MarketView, MemorySearchView, MemoryView, PairingOffer, PaperCandidate, PaperLookupParsed, PaperLookupResult, SavedSource, SearchSnippetPart, SearchView, SnapshotRef, SourcesView, SystemView, Task, TemplateRow, UsageView, Watch, WatchSourceMemory, WatchView } from "./types";
 import type { RestorePreview } from "./engine/restore";
+import type { ResearchDigestGeneration, ResearchDigestPreview, ResearchDigestSubscriptionView } from "./answer/research-digest";
 
 const TOKEN = process.env.VICBOT_TOKEN;
 
@@ -30,63 +21,137 @@ function localOnly(command: string): void {
   throw new Error(`vic harness ${command} changes files on this machine, but VICBOT_URL points at ${new URL(url).hostname}; run it on the daemon host`);
 }
 
+/**
+ * Research digests are a local feature: they read this host's personal record and write this host's
+ * database. A remote VICBOT_URL or an explicit local-trust opt-out must fail closed rather than act
+ * on a database the person did not mean to use.
+ */
+function localDigestOnly(): void {
+  const url = base();
+  if (!daemonIsLocal(url)) {
+    throw new Error(`research digests are local-only, but VICBOT_URL points at ${new URL(url).hostname}; run this on the daemon host`);
+  }
+  if (process.env.VICBOT_LOCAL_TRUST === "0") {
+    throw new Error("local trust is disabled (VICBOT_LOCAL_TRUST=0); enable it on this host before authorizing research digests");
+  }
+}
+
+async function digestAccess(project: string | null = null, contextTask: string | null = null) {
+  localDigestOnly();
+  const { grantForContext, grantForTask } = await import("./context/scope");
+  const { personalScope } = await import("./recent-topic");
+  const { historyAccess } = await import("./answer/access");
+  let grant = grantForContext(null, "full");
+  let here: Task | null = null;
+  if (project) {
+    const { db } = await import("./store");
+    const candidates = db().rootTasks()
+      .filter((task) => task.status !== "cancelled" && !task.meta.mergedInto && (task.meta.project ?? "").trim() === project)
+      .sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+    const task = contextTask ? db().task(contextTask) : candidates[0];
+    if (!task || task.status === "cancelled" || task.meta.mergedInto || (task.meta.project ?? "").trim() !== project) {
+      throw new Error(`no readable project conversation named "${project}" on this host`);
+    }
+    here = task;
+    // The project scope comes from an existing project conversation. The local CLI is the acting
+    // device; the permission digest itself does not include the device. Personal scope is removed
+    // so a project digest cannot widen into the person's private notes.
+    const taskGrant = grantForTask(task, "full");
+    grant = {
+      ...taskGrant,
+      device: "local",
+      scopes: taskGrant.scopes.filter((scope) => scope !== personalScope(taskGrant.userId)),
+    };
+  }
+  // The same two-axis rule the answer path uses: the grant decides the scope, and this channel's
+  // task visibility decides which conversation rows may be read. A project digest sees only that
+  // project's root conversations; a personal digest sees the general conversation, not every project.
+  const { allowed } = historyAccess(here, { device: grant.device, scope: "full" });
+  return { grant, actor: { device: grant.device }, allowTask: allowed, trustedLocal: true };
+}
+
+function digestId(raw: string | undefined): number {
+  const id = Number(raw);
+  if (!Number.isInteger(id) || id <= 0) throw new Error("a digest subscription id is required");
+  return id;
+}
+
+/**
+ * Resolve project subscriptions under the project conversation grant they were created from.
+ * The host grant is the right reader for personal subscriptions and management metadata, but it
+ * does not hold the project scope, so using it alone would report a healthy project digest as stale.
+ */
+async function digestViews(access: Awaited<ReturnType<typeof digestAccess>>): Promise<ResearchDigestSubscriptionView[]> {
+  const { listResearchDigests } = await import("./answer/research-digest");
+  const views = listResearchDigests(access);
+  const resolved: ResearchDigestSubscriptionView[] = [];
+  for (const view of views) {
+    if (!view.subscription.project) {
+      resolved.push(view);
+      continue;
+    }
+    try {
+      const projectAccess = await digestAccess(view.subscription.project, view.subscription.contextTask);
+      const current = listResearchDigests(projectAccess).find((candidate) => candidate.subscription.id === view.subscription.id);
+      resolved.push(current ?? view);
+    } catch {
+      resolved.push({
+        ...view,
+        authorization: { state: "changed", reason: "the project conversation is no longer readable" },
+        due: false,
+        lastDigest: null,
+      });
+    }
+  }
+  return resolved;
+}
+
+function digestPeriod(raw: string | undefined): "weekly" | "monthly" {
+  if (raw === "weekly" || raw === "monthly") return raw;
+  throw new Error("usage: vic digest <preview|subscribe> <weekly|monthly> [--at 09:00] [--weekday mon|--day 1] [--project id] [--zh] [--authorize <digest>]");
+}
+
+function printDigestPreview(preview: ResearchDigestPreview): void {
+  console.log(`period    ${preview.period}`);
+  console.log(`schedule  ${preview.summary}`);
+  console.log(`project   ${preview.project ?? "personal records"}`);
+  console.log(`device    ${preview.device}`);
+  console.log(`grant     revision ${preview.grantRevision} · memory ${preview.memoryEpoch}`);
+  console.log(`next      ${new Date(preview.nextAt).toLocaleString()}`);
+  console.log(`authorization ${preview.authorization}`);
+}
+
+function printDigestView(view: ResearchDigestSubscriptionView): void {
+  const subscription = view.subscription;
+  const stale = subscription.status !== "revoked" && view.authorization.state !== "current" && view.authorization.state !== "paused";
+  const state = subscription.status === "revoked"
+    ? "revoked"
+    : subscription.status === "paused"
+      ? stale ? "paused*" : "paused"
+      : stale ? "armed*" : "armed";
+  const cadence = subscription.period === "weekly"
+    ? `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][subscription.weekday ?? 1]} ${atText(subscription.atMinute)}`
+    : `day ${subscription.monthDay} ${atText(subscription.atMinute)}`;
+  const project = subscription.project ? `project ${subscription.project}` : "personal";
+  console.log(`${subscription.id}  ${state.padEnd(7)} ${subscription.period.padEnd(7)} ${cadence.padEnd(12)} ${project}${view.due ? " · due" : ""}`);
+  const next = subscription.status === "revoked" ? "next —" : `next ${new Date(subscription.nextAt).toLocaleString()}`;
+  if (view.lastDigest) {
+    const digest = view.lastDigest;
+    console.log(`    ${next} · last digest #${digest.id} · ${new Date(digest.periodStart).toLocaleDateString()} → ${new Date(digest.periodEnd).toLocaleDateString()} · ${digest.counts.facts} fact(s) · ${digest.counts.items} item(s)`);
+  } else {
+    const digestLabel = subscription.lastDigestId
+      ? `last digest body withheld (authorization not current; ${view.authorization.state})`
+      : "no digest yet";
+    console.log(`    ${next} · ${digestLabel}`);
+  }
+  if (view.authorization.state !== "current" && view.authorization.reason) console.log(`    ${view.authorization.reason}`);
+  if (subscription.lastNote) console.log(`    ${subscription.lastNote}`);
+}
+
 function bytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
-}
-
-async function clawbotLogin(): Promise<void> {
-  const QRCode = (await import("qrcode")).default;
-  const qrPath = join(HOME, "weixin-bot-qr.png");
-  mkdirSync(HOME, { recursive: true, mode: 0o700 });
-  console.log("ClawBot: 正在获取微信登录二维码…");
-  const session = await loginWeixinBot({
-    async onQR(content) {
-      const image = await QRCode.toBuffer(content, { width: 520, margin: 2 });
-      const fd = openSync(qrPath, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-      try {
-        fchmodSync(fd, 0o600);
-        ftruncateSync(fd, 0);
-        writeFileSync(fd, image);
-      } finally {
-        closeSync(fd);
-      }
-      if (process.stdout.isTTY) process.stdout.write(await QRCode.toString(content, { type: "terminal", small: true }));
-      console.log(`\n二维码图片：${qrPath}`);
-    },
-    onStatus(status) {
-      console.log(`ClawBot: ${status}`);
-    },
-    async onVerifyCode(signal) {
-      if (!process.stdin.isTTY) throw new Error("请在终端运行 `vic clawbot login` 并输入微信显示的配对码");
-      const terminal = createInterface({ input: process.stdin, output: process.stdout });
-      try {
-        return (await terminal.question("请输入手机微信显示的配对码：", { signal })).trim();
-      } finally {
-        terminal.close();
-      }
-    },
-  });
-  console.log(`ClawBot: 登录成功${session.accountId ? ` (${session.accountId})` : ""}。`);
-  console.log("ClawBot: VicBot daemon 会在约 2 秒内自动开始收消息。");
-  if (session.userId) console.log(`ClawBot: 所有者 ID ${session.userId} 已自动加入白名单。`);
-}
-
-function clawbotStatus(): void {
-  const session = loadWeixinBotSession();
-  const cfg = weixinBotConfig();
-  if (!cfg) {
-    console.log("ClawBot: 未登录。运行 `vic clawbot login` 扫码。");
-    return;
-  }
-  const problem = weixinBotProblem(cfg);
-  console.log(`ClawBot: ${problem ? `配置有问题：${problem}` : "已配置"}`);
-  console.log(`account: ${session?.accountId ?? "(env token)"}`);
-  console.log(`owner: ${session?.userId ?? "(unknown)"}`);
-  console.log(`allowlist: ${cfg.open ? "open to all" : `${cfg.users.size} user(s)`}`);
-  console.log(`base: ${cfg.baseUrl}`);
-  console.log(`session: ${weixinBotSessionPath()}`);
 }
 
 const HELP = `vicbot — VicBot（也可用 vic）
@@ -97,6 +162,8 @@ const HELP = `vicbot — VicBot（也可用 vic）
   vicbot help                        查看命令帮助
   vic serve                          start the server and the web UI
   vic doctor [--json] [--out file]   read-only preflight: daemon, auth, harness, data, lock, logs, service
+  vic isolation [--json]             the OS boundary this host enforces for workers: backend,
+                                     self-test, and what each task policy would be narrowed to
   vic run <text> [--route r] [--effort e] [--cwd dir] [--snapshot|--no-snapshot] [--attach file] [--wait]
   vic say <text> [--task id] [--new] [--interrupt] [--snapshot|--no-snapshot] [--attach file]
                                      talk to the host (framed into a conversation), to a task, or start a new one
@@ -115,10 +182,22 @@ const HELP = `vicbot — VicBot（也可用 vic）
   vic usage [--json]                 recorded spend, with missing or rejected usage called out
   vic sources <id>                   source URLs in the conversation, including harness-reported fetches
   vic citations <id>                 claim sentences and whether each carries a citation
+  vic goals [list|history ID|apply FILE]  inspect or manage local long-running objectives
+  vic followup [off|low|standard|high]  view or set in-app proactive updates
+  vic followup due <task> <ISO-date|clear>  set a deadline
+  vic followup snooze <hours> | ego on|off  pause updates or authorize read-only browser fallback
   vic watch ls                       standing research checks and their next run
   vic watch add <question> --daily|--weekly [--at 09:00] [--weekday mon] [--telegram]
   vic watch sources <id>             cited-source memory across recent completed runs
   vic watch pause|resume|telegram|rm <id>
+  vic digest ls [--json]             local research digests; off until a local subscription exists
+  vic digest preview <weekly|monthly> [--at 09:00] [--weekday mon|--day 1] [--project id] [--zh] [--json]
+                                     show the exact subscription and its authorization digest
+  vic digest subscribe <weekly|monthly> ... --authorize <digest>
+                                     create one local subscription after confirming the preview
+  vic digest show <id> [--json]       one subscription, its recent local digests and record locators
+  vic digest generate <id> [--json]   build a digest now from the current grant; unchanged input is deduped
+  vic digest pause|resume|revoke <id> pause reminders, resume after rechecking, or revoke permanently
   vic library ls [query] [--tag tag]   saved sources, with provenance and retrieval status
   vic library find <DOI|title|author|topic|keywords|URL> [--add N]
                                      parse one box; show exact match or up to 3 candidates
@@ -134,6 +213,16 @@ const HELP = `vicbot — VicBot（也可用 vic）
   vic paper <post> [--cwd dir] [--effort e] [--save-only] [--read]
                                      forward a post with a paper link: save it, recall related
                                      records and notes, and start a briefing (--save-only: no task)
+  vic social collect <paste|link> [--pick 1,2] [--note n] [--tag t]
+                                     save the X posts and Xiaohongshu notes a forwarded message carries
+  vic social x read|save <link|id>   read one X post (saves nothing), or save it with its author
+                                     and original link; the same post always lands on one row
+  vic social x timeline [--limit n]  your recent posts, for an explicit pick
+  vic social x reply <link|id> --text t [--confirm CODE]
+                                     plan a reply and show its target; only --confirm sends it
+  vic social xhs save|read <link|paste>
+                                     save a shared Xiaohongshu note; read also asks the
+                                     independent reader for the page (save never does)
   vic market ls [query] [--discipline d]  domain packs: bots, skills, reading and tool links
   vic market show <id> | install <id> | rm <id> | enable|disable <id>
   vic market check <dir|pack.json>   validate a local pack without installing it
@@ -166,17 +255,25 @@ const HELP = `vicbot — VicBot（也可用 vic）
   vic telemetry [status|on|off|preview] [--json]
                                      anonymous daily usage statistics; off until you agree
   vic browser                        daemon-held browser sessions
-  vic browser <task> on|off|headful|headless
+  vic browser <task> on|off          enable or disable visible Ego-Lite browsing
                                      enable the browser for a task (trust decides act vs read)
   vic browser <task> <command> ...   drive that task's browser: open/snapshot/click/fill/press/
                                      select/wait/back/reload/screenshot/switch/status/close
+  vic plugins catalog [--json]        local VicBot and Pi plugins and skills
+  vic plugins list [--json]          installed plugins, configured sources and read-only actions
+  vic plugins resolve "<text>"       which plugin/source matches this request, or what is missing
+  vic plugins run <id> <action> ...  a bounded read-only plugin action; writes are person-only
+  vic plugins source add telegram <url>
+                                     store a public channel the person explicitly supplied
+  vic pro list|enable|disable <id>   opt-in local professional tools (latex, conference, documents)
+  vic pro latex inspect|compile|edit ...  safe LaTeX paths, no shell escape, useful diagnostics
+  vic pro conference schedule|export ...  preferences, walking time, conflicts and an .ics calendar
+  vic pro documents citations|compare ...  citation validation and document version comparison
   vic mail status|install|accounts|add|list|read|send ...  optional mailbox plugin (QQ, Gmail, Outlook)
   vic outlook status|login|logout     Microsoft 365 / Outlook connector
   vic outlook mail list|search|folders|read|mark|move|archive|send ...
   vic outlook calendar list|add ...    calendar window and new events; see: vic outlook help
-  vic clawbot login|status|logout    connect VicBot to WeChat ClawBot by QR; no public URL needed
   vicbot wecom-kf pair|status|unbind  微信客服扫码绑定、查看状态、解绑
-  vic clawbot allow <user id>        allow one WeChat user after their /id reply
   vic service print [--platform linux|macos|windows] [--out file]
                                      print a service unit/plist/task; registers nothing
   vic service install [--platform p] [--out file] [--yes] [--force-platform]
@@ -190,6 +287,7 @@ const HELP = `vicbot — VicBot（也可用 vic）
   vic templates reseed <role>        freeze templates/<role>.md as a new generation
   vic profile [text]                 show or set what every task knows about you
   vic memory [query]                 long-term memory index, or the exact recall for a query
+  vic memory forget <kind> <id>      preview a permanent forget; add --confirm <digest> to execute
   vic keeper                         run the keeper now
 
   VICBOT_URL and VICBOT_TOKEN point the CLI at a remote server.`;
@@ -669,6 +767,13 @@ async function main(argv: string[]): Promise<void> {
     runSnapshotChild();
     return;
   }
+  if (argv[0] === "__pi-worker") {
+    // The Pi SDK runs in its own process. In a compiled executable this is the same binary with a
+    // hidden entrypoint; in source it is `bun src/harness/pi-worker.ts`.
+    const { runPiWorker } = await import("./harness/pi-worker");
+    runPiWorker();
+    return;
+  }
   if (argv[0] === "mail") {
     const { mailCommand } = await import("./mailbox-cli");
     await mailCommand(argv.slice(1));
@@ -677,6 +782,21 @@ async function main(argv: string[]): Promise<void> {
   if (argv[0] === "outlook") {
     const { outlookCommand } = await import("./outlook-cli");
     await outlookCommand(argv.slice(1));
+    return;
+  }
+  if (argv[0] === "social") {
+    const { socialCommand } = await import("./social/cli");
+    await socialCommand(argv.slice(1));
+    return;
+  }
+  if (argv[0] === "plugins") {
+    const { pluginCommand } = await import("./plugin-cli");
+    await pluginCommand(argv.slice(1));
+    return;
+  }
+  if (argv[0] === "pro" || argv[0] === "professional") {
+    const { professionalCommand } = await import("./professional/cli");
+    await professionalCommand(argv.slice(1));
     return;
   }
   const { values, positionals } = parseArgs({
@@ -701,6 +821,10 @@ async function main(argv: string[]): Promise<void> {
       telegram: { type: "boolean" },
       at: { type: "string" },
       weekday: { type: "string" },
+      day: { type: "string" },
+      project: { type: "string" },
+      authorize: { type: "string" },
+      zh: { type: "boolean" },
       title: { type: "string" },
       note: { type: "string" },
       tag: { type: "string", multiple: true },
@@ -820,7 +944,7 @@ async function main(argv: string[]): Promise<void> {
       for (const t of await call<Task[]>("/v1/tasks")) console.log(line(t));
       return;
     case "show": {
-      const d = await call<{ task: Task; runs: { id: string; harness: string; purpose: string; outcome: string | null; templateHash: string; usage: { input: number; cacheRead: number }; snapshot?: SnapshotRef | null; snapshotError?: string | null }[]; checks: { checkId: string; ok: boolean; detail: string }[]; notes: { id: string; status: string; text: string }[] }>(`/v1/tasks/${rest[0]}`);
+      const d = await call<{ task: Task; runs: { id: string; harness: string; purpose: string; outcome: string | null; templateHash: string; usage: { input: number; cacheRead: number }; snapshot?: SnapshotRef | null; snapshotError?: string | null }[]; checks: { checkId: string; ok: boolean; detail: string }[]; notes: { id: string; status: string; text: string }[]; ledger?: { action: string; ts: number; detail: Record<string, unknown> }[] }>(`/v1/tasks/${rest[0]}`);
       console.log(line(d.task));
       console.log(`cwd ${d.task.cwd} · trust ${d.task.trust} · shape ${d.task.shape} · used ${d.task.used.toolCalls}/${d.task.budget.toolCalls} calls`);
       if (d.task.statusReason) console.log(`reason: ${d.task.statusReason}`);
@@ -833,6 +957,10 @@ async function main(argv: string[]): Promise<void> {
         console.log(`  run ${r.id} ${r.harness} ${r.purpose} → ${r.outcome ?? "running"} · template ${r.templateHash} · ${r.usage.input ? Math.round((r.usage.cacheRead / r.usage.input) * 100) : 0}% cached${snap}`);
       }
       for (const c of d.checks) console.log(`  check ${c.checkId} ${c.ok ? "ok" : "FAILED"}: ${c.detail.split("\n")[0]}`);
+      for (const entry of (d.ledger ?? []).filter((row) => row.action.startsWith("semantic.")).slice(-8)) {
+        const detail = entry.detail;
+        console.log(`  decision ${entry.action}: ${String(detail.action ?? detail.reason ?? "")} · relation ${String(detail.relation ?? "?")} · route ${String(detail.route ?? "?")}/${String(detail.effort ?? "?")} · capabilities ${Array.isArray(detail.capabilityIds) ? detail.capabilityIds.join(",") || "none" : "none"} · evidence ${Array.isArray(detail.answerEvidence) ? detail.answerEvidence.length : 0} · model ${String(detail.model ?? "unknown")} · ${String(detail.elapsedMs ?? "?")} ms`);
+      }
       for (const n of d.notes) console.log(`  note ${n.id} ${n.status}: ${n.text.slice(0, 80)}`);
       if (d.task.result) console.log(`\n${d.task.result}`);
       return;
@@ -1540,19 +1668,20 @@ async function main(argv: string[]): Promise<void> {
       const id = rest[0];
       if (!id) {
         const view = await call<{ enabled: boolean; maxSessions: number; sessions: { taskId: string; headful: boolean; url: string | null; lastUsed: number }[] }>("/v1/browser");
-        console.log(view.enabled ? `browser capability on · ${view.sessions.length}/${view.maxSessions} session(s)` : "browser capability is off (VICBOT_BROWSER=0)");
+        console.log(view.enabled ? `browser capability on · ${view.sessions.length}/${view.maxSessions} session(s)` : "Ego-Lite unavailable or browser capability disabled");
         for (const s of view.sessions) console.log(`  #${s.taskId} · ${s.headful ? "headful" : "headless"} · ${s.url ?? "no page yet"} · idle ${Math.round((Date.now() - s.lastUsed) / 1000)}s`);
         return;
       }
       const setting = rest[1];
-      if (setting === "on" || setting === "off" || setting === "headful" || setting === "headless") {
-        const enabled = setting === "on" || setting === "headful";
-        const mode = setting === "headful" ? "headful" : setting === "headless" ? "headless" : undefined;
+      if (setting === "headless") throw new Error("Ego-Lite is always visible. Use on or off.");
+      if (setting === "on" || setting === "off" || setting === "headful") {
+        const enabled = setting !== "off";
+        const mode = enabled ? "headful" : undefined;
         const r = await call<{ task: Task }>(`/v1/tasks/${id}/browser`, { enabled, ...(mode ? { mode } : {}) });
         console.log(`browser ${enabled ? "enabled" : "disabled"} for #${r.task.id}${mode ? ` (${mode})` : ""}`);
         return;
       }
-      if (!setting) throw new Error("usage: vic browser <task> on|off|headful|headless | <command> [args]");
+      if (!setting) throw new Error("usage: vic browser <task> on|off | <command> [args]");
       const r = await call<{ text?: string }>(`/v1/browser/${setting}`, { ...browserBody(setting, rest.slice(2)), taskId: id });
       console.log(r.text ?? "(done)");
       return;
@@ -1574,37 +1703,14 @@ async function main(argv: string[]): Promise<void> {
         const status = await call<{ bound: boolean }>(path, undefined, "DELETE", url);
         console.log(values.json ? JSON.stringify(status) : "微信客服已解绑，未使用的绑定链接已失效。");
       } else {
-        const status = await call<{ enabled: boolean; bound: boolean; expiresAt: number | null }>(path, undefined, "GET", url);
-        console.log(values.json ? JSON.stringify(status) : !status.enabled ? "微信客服尚未配置。" : status.expiresAt ? "等待微信扫码绑定。" : status.bound ? "微信客服已绑定。" : "尚未绑定。运行 vicbot wecom-kf pair 获取二维码。");
+        const status = await call<{ enabled: boolean; bound: boolean; expiresAt: number | null; syncProblem?: 95011 | 95012 | "unavailable" }>(path, undefined, "GET", url);
+        const pairing = !status.enabled ? "微信客服尚未配置。" : status.expiresAt ? "等待微信扫码绑定。" : status.bound ? "微信客服已绑定。" : "尚未绑定。运行 vicbot wecom-kf pair 获取二维码。";
+        const sync = status.syncProblem === 95011 ? "消息同步失败（95011），请检查企业微信中获授权自建应用的 Secret。"
+          : status.syncProblem === 95012 ? "消息同步失败（95012），请检查独立版微信客服 Secret。"
+          : status.syncProblem ? "消息同步失败，请检查网络、代理和客服配置。" : "";
+        console.log(values.json ? JSON.stringify(status) : pairing + sync);
       }
       return;
-    }
-    case "clawbot": {
-      const action = rest[0] ?? "status";
-      if (action === "login") {
-        if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"; usage: vic clawbot login`);
-        await clawbotLogin();
-        return;
-      }
-      if (action === "status") {
-        if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"; usage: vic clawbot status`);
-        clawbotStatus();
-        return;
-      }
-      if (action === "logout") {
-        if (rest.length > 1) throw new Error(`unexpected argument "${rest[1]}"; usage: vic clawbot logout`);
-        clearWeixinBotSession();
-        console.log("ClawBot: local login removed; the daemon will stop polling within a few seconds.");
-        return;
-      }
-      if (action === "allow") {
-        const id = rest[1];
-        if (!id || rest.length > 2) throw new Error("usage: vic clawbot allow <user id>");
-        const session = addWeixinBotUser(id);
-        console.log(`ClawBot: allowed ${id}; ${session.users.length} local user(s) now.`);
-        return;
-      }
-      throw new Error(`unknown clawbot command "${action}"; try login, status, logout or allow <user id>`);
     }
     case "service": {
       const sub = rest[0] ?? "print";
@@ -1824,6 +1930,32 @@ async function main(argv: string[]): Promise<void> {
       if (!report.summary.healthy) process.exitCode = 1;
       return;
     }
+    case "isolation": {
+      if (rest.length) throw new Error(`unexpected argument "${rest[0]}"`);
+      const { isolationReport } = await import("./harness/isolation");
+      const { piAgentDir } = await import("./harness/pi");
+      const report = isolationReport({ agentDir: piAgentDir() });
+      if (values.json) {
+        console.log(JSON.stringify(report, null, 2));
+        if (report.config.problem) process.exitCode = 1;
+        return;
+      }
+      console.log(`mode      ${report.config.mode} (VICBOT_ISOLATION) · network ${report.config.network} (VICBOT_ISOLATION_NETWORK) · backend ${report.config.backend} (VICBOT_ISOLATION_BACKEND)`);
+      console.log(`platform  ${report.platform}/${report.arch}`);
+      console.log(`backend   ${report.available ? `${report.backend} · ${report.detail} (${report.durationMs} ms)` : `unavailable · ${report.detail}`}`);
+      const egress = report.modelEgress.endpoints.length
+        ? `${report.modelEgress.endpoints.map((e) => `${e.host}:${e.port}`).join(", ")} (${report.modelEgress.source})`
+        : "none declared; outbound stays on port 443";
+      console.log(`egress    ${egress}`);
+      for (const row of report.policies) {
+        console.log(`${row.sandbox.padEnd(20)}enforced: ${row.enforced.join(", ") || "nothing"}${row.notEnforced.length ? ` · not enforced: ${row.notEnforced.join(", ")}` : ""}`);
+      }
+      if (report.config.problem) {
+        console.log(`problem   ${report.config.problem}`);
+        process.exitCode = 1;
+      }
+      return;
+    }
     case "version":
       console.log(`VicBot ${VERSION} · bun ${Bun.version} · ${process.platform}/${process.arch}`);
       return;
@@ -1835,6 +1967,30 @@ async function main(argv: string[]): Promise<void> {
         return;
       }
       for (const t of await call<TemplateRow[]>("/v1/templates")) console.log(`${t.role.padEnd(8)} v${t.version} ${t.hash} ${t.status.padEnd(9)} ${t.passes}/${t.runs} passed${t.note ? ` · ${t.note}` : ""}`);
+      return;
+    }
+    case 'goals': {
+      const [op='list',arg]=rest;
+      if(!daemonIsLocal(base()) || process.env.VICBOT_TASK_ID || process.env.VICBOT_RUN_ID) throw Error('Use the local host outside a worker');
+      if(op==='list')console.log(JSON.stringify(await call('/v1/objectives'),null,2));
+      else if(op==='history'&&arg)console.log(JSON.stringify(await call('/v1/objectives?history='+encodeURIComponent(arg)),null,2));
+      else if(op==='apply'&&arg)console.log(JSON.stringify(await call('/v1/objectives',JSON.parse(readFileSync(arg,'utf8'))),null,2));
+      else throw Error('Use vic goals list | history ID | apply FILE');
+      return;
+    }
+    case 'followup': {
+      const [cmd,value,time]=rest;
+      let patch:Record<string,unknown>|undefined;
+      if (cmd==='due' && value && time) {
+        const due=time==='clear'?null:Date.parse(time);
+        if(due!==null && !Number.isFinite(due)) throw Error('Invalid deadline');
+        patch={task:value,due};
+      } else if(cmd==='snooze' && value && Number.isFinite(Number(value)) && Number(value)>=0) {
+        patch={snoozeUntil:Number(value)?Date.now()+Math.round(Number(value)*3600000):0};
+      } else if(cmd==='ego' && ['on','off'].includes(value??'')) patch={egoFallback:value==='on'};
+      else if(cmd && ['off','low','standard','high'].includes(cmd)) patch={level:cmd};
+      else if(cmd && cmd!=='status') throw Error('See vic help for followup options');
+      console.log(JSON.stringify(await call('/v1/followups',patch,patch?'PUT':'GET'),null,2));
       return;
     }
     case "watch": {
@@ -1893,7 +2049,176 @@ async function main(argv: string[]): Promise<void> {
       }
       throw new Error("usage: vic watch ls|add|sources|pause|resume|telegram|rm");
     }
+    case "digest": {
+      const sub = rest[0] ?? "ls";
+      const digest = await import("./answer/research-digest");
+      if (sub === "ls" || sub === "list") {
+        const access = await digestAccess();
+        const views = await digestViews(access);
+        if (values.json) {
+          console.log(JSON.stringify(views, null, 2));
+          return;
+        }
+        if (!views.length) {
+          console.log("No local research digests. Preview one with: vic digest preview weekly --at 09:00");
+          return;
+        }
+        for (const view of views) printDigestView(view);
+        return;
+      }
+      if (sub === "show") {
+        const id = digestId(rest[1]);
+        const host = await digestAccess();
+        let read = digest.readResearchDigest(id, host);
+        // A project digest was authorized under its project conversation's grant, not the host
+        // grant. Re-read under that current project grant; digestAccess throws when the conversation
+        // is gone, cancelled or merged, so show fails closed instead of falling back to host scope.
+        if (read.subscription.project) {
+          const projectAccess = await digestAccess(read.subscription.project, read.subscription.contextTask);
+          read = digest.readResearchDigest(id, projectAccess);
+        }
+        const latest = read.digests[0];
+        if (values.json) {
+          console.log(JSON.stringify(read, null, 2));
+          return;
+        }
+        printDigestView({ subscription: read.subscription, authorization: read.authorization, due: false, lastDigest: latest ?? null });
+        if (!latest) {
+          if (read.subscription.lastDigestId) {
+            console.log("\nA digest exists, but its body is not readable under the current authorization. Preview and subscribe again after the grant is restored.");
+          } else {
+            console.log("\nNo digest has been generated for this subscription yet.");
+          }
+          return;
+        }
+        console.log(`\n#${latest.id} · ${latest.period} · ${new Date(latest.periodStart).toLocaleDateString()} → ${new Date(latest.periodEnd).toLocaleDateString()} · ${latest.counts.facts} fact(s) · ${latest.counts.items} item(s)`);
+        console.log(latest.text);
+        if (latest.evidenceIds.length) console.log(`\nEvidence refs: ${latest.evidenceIds.join(", ")}`);
+        if (latest.itemKeys.length) console.log(`Item refs: ${latest.itemKeys.join(", ")}`);
+        if (read.digests.length > 1) {
+          console.log(`\n${read.digests.length - 1} older digest(s) retained locally:`);
+          for (const older of read.digests.slice(1)) {
+            console.log(`- #${older.id} · ${older.period} · ${new Date(older.periodStart).toLocaleDateString()} → ${new Date(older.periodEnd).toLocaleDateString()} · ${older.counts.facts} fact(s)`);
+          }
+        }
+        return;
+      }
+      if (sub === "pause" || sub === "resume" || sub === "revoke" || sub === "rm") {
+        const id = digestId(rest[1]);
+        const host = await digestAccess();
+        const current = digest.readResearchDigest(id, host).subscription;
+        let readAccess = host;
+        if (sub === "pause" || sub === "revoke" || sub === "rm") {
+          // Management stays available through the host grant even after a permission change. Try
+          // the project grant only for a readable display, never for the management decision.
+          if (current.project) {
+            try {
+              readAccess = await digestAccess(current.project, current.contextTask);
+            } catch {}
+          }
+          if (sub === "pause") digest.pauseResearchDigest(id, host);
+          else digest.revokeResearchDigest(id, host);
+        } else {
+          const access = await digestAccess(current.project, current.contextTask);
+          digest.resumeResearchDigest(id, access);
+          readAccess = access;
+        }
+        const read = digest.readResearchDigest(id, readAccess);
+        if (values.json) {
+          console.log(JSON.stringify(read, null, 2));
+          return;
+        }
+        printDigestView({ subscription: read.subscription, authorization: read.authorization, due: false, lastDigest: read.digests[0] ?? null });
+        return;
+      }
+      if (sub === "preview" || sub === "subscribe") {
+        const access = await digestAccess(values.project ?? null);
+        const period = digestPeriod(rest[1]);
+        const input = {
+          period,
+          at: values.at ?? "09:00",
+          weekday: values.weekday,
+          day: values.day,
+          project: values.project ?? null,
+          language: values.zh ? ("zh" as const) : ("en" as const),
+        };
+        const preview = digest.previewResearchDigest(input, access);
+        if (sub === "subscribe" && values.authorize) {
+          const subscription = digest.subscribeResearchDigest(input, access, values.authorize);
+          const view = (await digestViews(access)).find((candidate) => candidate.subscription.id === subscription.id) ?? {
+            subscription,
+            authorization: { state: "current" as const, reason: null },
+            due: false,
+            lastDigest: null,
+          };
+          if (values.json) {
+            console.log(JSON.stringify({ subscription, view }, null, 2));
+            return;
+          }
+          console.log(`Subscribed locally as #${subscription.id}.`);
+          printDigestView(view);
+          console.log("\nScheduled reminders stay local. Generate with: vic digest generate " + subscription.id);
+          return;
+        }
+        if (values.json) {
+          console.log(JSON.stringify(preview, null, 2));
+          return;
+        }
+        printDigestPreview(preview);
+        console.log("\nNo subscription was created. Re-run with --authorize " + preview.authorization + " to create it on this host.");
+        return;
+      }
+      if (sub === "generate" || sub === "run") {
+        const id = digestId(rest[1]);
+        const host = await digestAccess();
+        const current = digest.readResearchDigest(id, host).subscription;
+        const access = await digestAccess(current.project, current.contextTask);
+        const generation: ResearchDigestGeneration = await digest.generateResearchDigest(id, access);
+        if (values.json) {
+          console.log(JSON.stringify(generation, null, 2));
+          return;
+        }
+        console.log(generation.deduped
+          ? `No change since digest #${generation.digest.id}; nothing new was written.`
+          : `Generated local digest #${generation.digest.id}. No message was sent.`);
+        console.log(`\n${generation.digest.text}`);
+        return;
+      }
+      throw new Error("usage: vic digest ls|preview|subscribe|show|generate|pause|resume|revoke");
+    }
     case "memory": {
+      const parts = text.trim().split(/\s+/).filter(Boolean);
+      if (parts[0] === "forget") {
+        const kinds = ["note", "knowledge-node", "knowledge-edge", "source", "wiki", "conversation"] as const;
+        const kind = parts[1];
+        const id = parts[2];
+        if (!kind || !id || !(kinds as readonly string[]).includes(kind)) {
+          throw new Error("usage: vic memory forget <note|knowledge-node|knowledge-edge|source|wiki|conversation> <id> [--confirm <digest>]");
+        }
+        const preview = await call<{ digest: string; notes: unknown[]; knowledge: unknown[]; invalidated: unknown[]; wiki: unknown[]; sessions: unknown[]; tasks: unknown[]; files: unknown[]; external: string[] }>(
+          `/v1/memory/forget?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`,
+        );
+        const confirmAt = parts.indexOf("--confirm");
+        if (confirmAt < 0) {
+          console.log(`Would remove ${preview.notes.length} note(s), ${preview.knowledge.length} knowledge object(s), ${preview.wiki.length} wiki page(s), ${preview.sessions.length} session(s); ${preview.invalidated.length} related object(s) would lose this source.`);
+          console.log(`Digest: ${preview.digest}`);
+          console.log("This cannot be undone. Re-run with --confirm <digest> to execute.");
+          for (const line of preview.external) console.log(`- external: ${line}`);
+          return;
+        }
+        const digest = parts[confirmAt + 1];
+        if (!digest) throw new Error("usage: vic memory forget ... --confirm <digest>");
+        const report = await call<{ removed: Record<string, number>; errors: string[]; external: string[] }>("/v1/memory/forget", {
+          kind,
+          id,
+          digest,
+          confirm: true,
+        });
+        console.log(`Removed ${report.removed.notes ?? 0} note(s), ${report.removed.knowledge ?? 0} knowledge object(s), ${report.removed.wiki ?? 0} wiki page(s), ${report.removed.sessions ?? 0} session(s), ${report.removed.files ?? 0} local path(s).`);
+        for (const error of report.errors) console.log(`warning: ${error}`);
+        for (const line of report.external) console.log(`- external: ${line}`);
+        return;
+      }
       if (text.trim()) {
         const r = await call<MemorySearchView>(`/v1/memory/search?q=${encodeURIComponent(text)}`);
         console.log(`Index ${r.index.status} · ${r.index.notes} note(s) · ${r.index.chunks} chunk(s)`);

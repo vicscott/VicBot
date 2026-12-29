@@ -13,9 +13,10 @@ import { Store, useStore } from "../src/store";
 
 const previousState = process.env.VICBOT_HARNESS_STATE;
 const roots: string[] = [];
-const manifests = ["pi", "codex"].map((id) =>
-  parseManifest(JSON.parse(readFileSync(join(import.meta.dir, "..", "harness", `${id}.json`), "utf8"))),
-);
+const manifests = [
+  parseManifest(JSON.parse(readFileSync(join(import.meta.dir, "..", "harness", "pi.json"), "utf8"))),
+  parseManifest(JSON.parse(readFileSync(join(import.meta.dir, "..", "plugins", "agents", "codex", "harness.json"), "utf8"))),
+];
 
 beforeEach(() => {
   useStore(new Store(":memory:"));
@@ -91,10 +92,12 @@ test("worker preferences beat manifest order but not designation, availability o
   setHarnesses(installed());
   setHarnessPreference("explore", "standard", "pi");
   expect(selectHarness({ route: "explore", effort: "standard", role: "worker" })?.manifest.id).toBe("pi");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "worker", web: true })?.manifest.id).toBe("codex");
+  // Pi is the default and declares no web search; the preference falls back to it, not to Codex.
+  expect(selectHarness({ route: "explore", effort: "standard", role: "worker", web: true })?.manifest.id).toBe("pi");
   expect(selectHarness({ route: "explore", effort: "standard", role: "worker", designated: "codex" })?.manifest.id).toBe("codex");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "verify" })?.manifest.id).toBe("codex");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "chair" })?.manifest.id).toBe("codex");
+  // Rows without a role preference keep the default runtime for that role.
+  expect(selectHarness({ route: "explore", effort: "standard", role: "verify" })?.manifest.id).toBe("pi");
+  expect(selectHarness({ route: "explore", effort: "standard", role: "chair" })?.manifest.id).toBe("pi");
 
   const unavailable = installed().map((item) => (item.manifest.id === "pi" ? { ...item, available: false } : item));
   setHarnesses(unavailable);
@@ -114,7 +117,7 @@ test("role defaults cover every role without leaking worker route preferences in
   expect(selectHarness({ route: "build", effort: "quick", role: "worker" })?.manifest.id).toBe("pi");
   expect(selectHarness({ route: "explore", effort: "standard", role: "verify" })?.manifest.id).toBe("pi");
   expect(selectHarness({ route: "explore", effort: "standard", role: "chair" })?.manifest.id).toBe("codex");
-  expect(selectHarness({ route: "explore", effort: "standard", role: "verify", web: true })?.manifest.id).toBe("codex");
+  expect(selectHarness({ route: "explore", effort: "standard", role: "verify", web: true })?.manifest.id).toBe("pi");
   expect(selectHarness({ route: "explore", effort: "standard", role: "verify", designated: "codex" })?.manifest.id).toBe("codex");
 
   const unavailable = installed().map((item) => (item.manifest.id === "pi" ? { ...item, available: false } : item));
@@ -215,7 +218,7 @@ test("OpenAPI documents paired reads, full-scope writes and the sparse route/eff
   });
   expect((schemas.HarnessSettings!.properties as Record<string, Record<string, unknown>>).rolePreferred!.propertyNames).toEqual({
     type: "string",
-    enum: ["worker", "chair", "verify", "tune"],
+    enum: ["worker", "chair", "verify", "tune", "plan"],
   });
   expect(schemas.HarnessRolePreferenceInput!.required).toEqual(["role", "id"]);
   expect((paths["/v1/harness/roles"]!.get as Record<string, unknown>)["x-vicbot-scope"]).toBe("paired");

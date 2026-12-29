@@ -168,10 +168,12 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `PUT /v1/harness/settings` | full | Set or clear one worker route/effort preference. |
 | `GET /v1/harness/roles` | paired | The same engine settings, including worker, chair, verify and tune role defaults. |
 | `PUT /v1/harness/roles` | full | Set or clear one role-level engine preference. |
-| `GET /v1/update` | standard | Channel, current and latest version, release notes and assets, plus `host` (what this machine could install, and why not) and `install` (the last attempt). |
+| `GET /v1/models` | paired | Per-bot and per-profile model choices, inherited sources, Pi's startup default and the provider/model ids in the deployment `models.json`. No credentials or endpoint headers. |
+| `PUT /v1/models` | full | Set or clear one bot/profile model (`provider/model` or a bare id). Invalid scope/id/reference is `400`; a broken state file is `500`. Budgets, tokens and network grants are unchanged. |
+| `GET /v1/update` | standard | Channel, current and latest version, release notes and assets (each with its published `sha256` when the feed names one), plus `host` (what this machine could install, and why not) and `install` (the last attempt). |
 | `POST /v1/update/check` | full | Force a network check now; returns the status and any blocking reason. |
 | `POST /v1/update/apply` | full | Git checkouts only: fast-forward the upstream branch and restart. A packaged install is never replaced this way. |
-| `POST /v1/update/install` | full | `{"action":"start"}` or `{"action":"cancel"}`. Installs the published release for this host: a compiled daemon verifies `SHA256SUMS`, proves the download reports the new version, swaps its own executable and restarts; a desktop bundle or Windows downloads the installer, opens it, and stops at `staged`. `409` while an attempt runs, `400` for an unknown action. Progress arrives on `GET /v1/update` and as an `update-install` SSE frame. |
+| `POST /v1/update/install` | full | `{"action":"start"}` or `{"action":"cancel"}`. Installs the published release for this host: a compiled daemon verifies the release digest or `SHA256SUMS`, proves the download reports the new version, swaps its own executable and restarts; a desktop bundle or Windows downloads the installer, opens it, and stops at `staged`. The native Android app uses the same published digest with its `VicBotInstaller` bridge instead of this route. `409` while an attempt runs, `400` for an unknown action. Progress arrives on `GET /v1/update` and as an `update-install` SSE frame. |
 | `GET /v1/stream` | paired | SSE; see above. |
 | `GET /v1/thread?after=` | paired | Up to 300 thread rows after a cursor. |
 | `GET /v1/thread/page?anchor=&before=&conversation=` | paired | One bounded page of older visible rows, oldest first; default 40, maximum 200. |
@@ -201,6 +203,8 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `POST /v1/library/lookup` | standard* | One-box paper lookup. *A non-URL query needs full. |
 | `GET /v1/library/:id/article` | paired | Saved article/paper metadata, candidates, exact evidence, structured understanding and bounded text. Read-only; never fetches. Missing id returns `404`. |
 | `POST /v1/library/:id/article/understand` | standard | Start or reuse the evidence-checked article-understanding task from saved excerpts. `force:true` starts fresh. Never fetches the page again. |
+| `GET /v1/library/reprocess` | paired | Saved links that still need the unified reading: unread, retryable, reading, incomplete, unsupported or blocked. Oldest first, at most 200. Opens no page and starts no task. |
+| `POST /v1/library/reprocess` | standard | Start the same durable reading task a share starts for up to 50 selected saved ids. Already-read rows are reported, active tasks joined, failed tasks retried in place, and finished tasks without evidence are not cloned. Repeated calls are idempotent. |
 | `GET /v1/library/export?format=` | paired | BibTeX/RIS attachment; never fetches. |
 | `POST /v1/library/import?name=` | full | Reference-manager import (`application/octet-stream`). Only with the Library import plugin installed; 64 MB cap. |
 | `POST /v1/library/:id/update` | standard | Edit fields; blank clears, metadata becomes manual. |
@@ -223,8 +227,13 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `POST /v1/market/:id/remove` | standard | Remove an install. |
 | `POST /v1/market/:id/enable` | standard | Enable/disable for future tasks. |
 | `GET /v1/market/telegram` · `PUT` · `POST` | paired / full | The Telegram plugin: view, install, and the `token`, `scan-*` and `chat-remove` actions. |
+| `GET /v1/market/telegram/sources` · `POST` | paired / full | Public channel sources; personal sources are included only for a full-scope device. |
+| `GET /v1/market/telegram/user` · `POST` | full / full | Personal account: save app credentials, QR login/password, list dialogs, select/read one source and disconnect. Standard/notify devices get 403. |
+| `GET /v1/market/telegram/source-watches` · `POST` | paired / full | Public monitors for standard/notify; full-scope adds personal monitors. Personal monitors never use Bot-chat delivery. |
 | `GET /v1/market/feishu` · `PUT` · `POST` | paired / full | The Feishu plugin: view, install, and `save-app`, `public-url`, `scan-*`, `bind-code`, `unbind`. |
 | `GET /v1/market/x` · `PUT` · `POST` | paired / full | The X plugin: view, install, and `save-client`, `public-url`, `scan-*`, `disconnect`, `post`, `timeline`. |
+| `GET /v1/content/policy` | paired | The default content-reading mode and every reader's override, effective value and source. See [content-policy.md](content-policy.md). |
+| `PUT /v1/content/policy` | full | Patch the default and/or named reader overrides (`inherit`, `auto`, `manual`, `disabled`). Unmentioned readers keep their value; unknown readers or modes are `400`. |
 | `POST /v1/feishu/event` | open | Feishu's event subscription. Closed at the content level: the verification token or encrypt key must match, and only a bound open id may start a task. |
 | `GET /v1/feishu/oauth/callback` | open | Where Feishu lands after a scan; binds the open id and returns a one-line HTML page. |
 | `GET /v1/x/oauth/callback` | open | Where X lands after a scan; exchanges the PKCE code, stores the tokens and returns a one-line HTML page. |
@@ -235,6 +244,14 @@ Scope is the minimum. "paired" means any paired device, including notify.
 | `POST /v1/memory/:id/correct` | standard | Replace a long note with corrected text, mark it person-authored, re-enable recall and preserve the previous local version. |
 | `POST /v1/memory/:id/control` | standard | Change `recall`, `visibility` (`project`/`global`) or `area` (`research`/`life`/`general`) without changing the note body. Omitted fields stay unchanged. |
 | `GET /v1/memory/:id/revisions` | paired | Read correction, recall, scope and area revisions, newest first. Historical bodies stay on the host and are not recalled. |
+| `GET /v1/memory/proposals?status=` | paired | Agent corrections and wiki page proposals, with any independent librarian recommendation. Nothing here is applied. |
+| `POST /v1/memory/proposals/:id/review` | standard | The person accepts or rejects one agent proposal. Accepting a correction rechecks `expectedVersion`; accepting a wiki page writes a person-approved revision. |
+| `GET /v1/knowledge/candidates?taskId=` | full | List proposed graph nodes and relations backed by readable evidence. |
+| `POST /v1/knowledge/candidates` | full | Approve or reject a proposal by kind, ID and version. Review both endpoints before approving a relation. |
+| `POST /v1/knowledge/extract` | full | Explicit entry to the optional model relation pass. `{kind, id}` runs one current source; `{limit, force?}` queues a bounded backfill. It only writes proposed candidates, needs the `VICBOT_KAG_LLM` opt-in, and does nothing when unconfigured. Review still happens through `/v1/knowledge/candidates`. |
+| `GET /v1/knowledge/source?kind=&id=` | paired | The deterministic ingest state plus the optional model queue row (`relations`), when enabled. |
+| `GET /v1/memory/forget?kind=&id=` | full | Preview a permanent forget: note ids, derived graph objects, wiki pages, sessions, local paths, a confirmation digest and the external copies this host cannot reach. Read-only. |
+| `POST /v1/memory/forget` | full | Permanently forget one record after a preview. Requires the preview digest and `confirm: true`; a changed scope returns 409. |
 | `GET /v1/watches` | paired | Watches plus report diffs. |
 | `POST /v1/watches` | full | Create a standing research watch. |
 | `GET /v1/watches/:id/sources` | paired | Bounded cited-source memory. |
@@ -273,6 +290,13 @@ decision over the complete message and the candidates' current state. An explici
 a message sent inside an open conversation, or an explicit new conversation wins. A locate response
 pins the offered candidates so the answer cannot select a conversation that was not shown. Old
 conversations remain eligible regardless of age; ordinary drafts do not need a guessed match score.
+
+A `say` is first decided by the unified semantic service: explicit slash commands and card answers keep
+their protocol path, while ordinary natural language chooses a conversation, a registered read-only
+capability, a clarification or a new task. If the model is unavailable, over budget, cancelled or
+returns an invalid/unknown-id answer, the request answers `503` and stores neither the delivery id nor
+a task; the same message can be retried. The decision and the failure are recorded in the ledger as
+`semantic.decide` and `semantic.fail`.
 
 Every variant accepts an optional `id`. Retrying with the same id from the same device returns the
 stored prior result without running the action again. Ids are kept without a TTL, so use a fresh UUID

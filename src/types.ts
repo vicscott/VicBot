@@ -7,7 +7,7 @@ export type Shape = (typeof SHAPES)[number];
 export const TRUSTS = ["read", "workspace", "full"] as const;
 export type Trust = (typeof TRUSTS)[number];
 export type Mode = "interactive" | "unattended";
-export type Role = "explore" | "build" | "operate" | "chat" | "triage" | "verify" | "chair" | "tune";
+export type Role = "explore" | "build" | "operate" | "chat" | "triage" | "verify" | "chair" | "tune" | "plan";
 
 export const STATUSES = [
   "needs_route",
@@ -53,7 +53,7 @@ export type Check =
   | { id: string; kind: "article-understanding" }
   | { id: string; kind: "article-brief" }
   | { id: string; kind: "capability"; capability: string; check: string }
-  | { id: string; kind: "judge"; rubric: string }
+  | { id: string; kind: "judge"; rubric: string; citationSupport?: boolean }
   | { id: string; kind: "human"; ask: string };
 
 export interface Contract {
@@ -232,6 +232,11 @@ export interface PlanItem {
   effort: Effort;
   dependsOn: string[];
   artifacts: string[];
+  /**
+   * The active requirement ids this part is responsible for. The engine assigns ids; a plan may not
+   * invent one. A strict delivery root must account for every active requirement across its parts.
+   */
+  covers?: number[];
   /** Whether this part needs live web search. Defaults to the parent task's setting. */
   web?: boolean;
   /** Whether this part needs the daemon-held browser (when enabled on the host). */
@@ -273,7 +278,7 @@ export interface MemoryControl {
 
 export interface MemoryRevision {
   id: string;
-  action: "correct" | "recall" | "scope" | "area";
+  action: "correct" | "recall" | "scope" | "area" | "delete" | "restore";
   at: number;
   device: string;
   before: string | null;
@@ -291,6 +296,7 @@ export interface ConversationState {
   objective: string;
   currentFocus: string;
   recentRequests: string[];
+  recentRequestIds?: number[];
   pending: string[];
   deliverable: string | null;
   facts: string;
@@ -484,6 +490,8 @@ export interface TriageDecision {
   browser?: boolean;
   research?: boolean;
   orchestrate?: boolean;
+  /** Request a structured discussion; the host requires an explicit cast or prior discussion. */
+  discussionRequired?: boolean;
   /** Candidate root conversation id chosen by triage; validated against the supplied list. */
   frameTarget?: string | null;
   frameCandidates?: string[];
@@ -496,6 +504,10 @@ export interface TriageDecision {
 }
 
 export interface Verdict {
+  stateProposal?: unknown;
+  /** One untrusted submission. The engine validates the full envelope before routing it. */
+  communication?: unknown;
+  coverage?: import('./engine/delivery-coverage').Coverage;
   decision: Decision;
   reason: string;
   ask?: string;
@@ -504,6 +516,8 @@ export interface Verdict {
   findings?: { title: string; severity: string; evidence: string }[];
   remember?: MemoryWrite[];
   wake?: { afterMinutes: number; note: string };
+  description?: {goal:string; requirements:string[]; assumptions:string[]; constraints:string[]; questions:string[]; deliverables:string[]; acceptance:string[]};
+  exchanges?: import('./workspace/exchanges').Exchange[];
   plan?: PlanItem[];
   /** Opt-in structured discussion among read-only participants after the DAG finishes. */
   cast?: DiscussionCast;
@@ -563,6 +577,8 @@ export interface Task {
   budget: Budget;
   used: Budget;
   result: string | null;
+  /** Presentation-only: the stored result was non-empty but contained no readable answer. */
+  resultInvalid?: boolean;
   tokens: number;
   cacheRead: number;
   inputTokens: number;
@@ -591,7 +607,7 @@ export interface TaskPause {
   createdAt: number;
 }
 
-export type RunPurpose = "work" | "continue" | "rework" | "verdict" | "verify" | "chair" | "tune";
+export type RunPurpose = "work" | "continue" | "rework" | "verdict" | "verify" | "chair" | "tune" | "plan";
 export type PromptKind = "bundle" | "delta" | "recovery";
 
 export type SnapshotEntryKind = "file" | "symlink";
@@ -681,6 +697,14 @@ export interface Usage {
 }
 
 export interface Run {
+  /** Host decision for this Talk turn. It can only narrow the agent tools. */
+  talkHistory?: { recall: boolean; overview: boolean; recordSearch?: true; noteLayout?: string };
+  /** Host and tool references for this run only. No bodies or prompt text. */
+  readRefs?: SessionRead[];
+  /** A private source was already present in the initial prompt, before tool dispatch. */
+  privateInputs?: true;
+  imageInputs?: {id:string;textSha256:string}[];
+  hostState?: import('./engine/host-state').StateLease;
   id: string;
   taskId: string;
   harness: string;
@@ -709,8 +733,22 @@ export interface Run {
   usageCostReported?: boolean;
   /** The model the harness said it used, from its usage reports; absent when it never said. */
   model?: string;
+  /** The model request after task/bot/profile precedence, before a harness limitation. */
+  requestedModel?: string;
+  /** Where the request came from: an explicit task choice, the bot, its profile, or no choice. */
+  modelSource?: "task" | "bot" | "profile" | "default";
+  /** The model this run asked the harness to use; absent when it kept the harness default. */
+  effectiveModel?: string;
+  /** Why an explicit or configured model was not applied (an engine without model selection, or a bad stored value). */
+  modelLimitation?: string;
   /** The execution attempt this run belongs to; absent on rows written before attempts existed. */
   attemptId?: string;
+  /**
+   * The branch Chair instance and generation that managed this run. Present only on management runs
+   * of a branch; a Host planning run records neither, because the Host has no per-branch generation.
+   */
+  chairInstanceId?: string;
+  chairGeneration?: number;
   templateRole: Role;
   templateVersion: number;
   templateHash: string;
@@ -726,6 +764,16 @@ export interface Run {
    */
   reservedCostUsd?: number;
   /**
+   * The dollars this run reported are a lower bound, not a settled amount.
+   *
+   * Set when the harness's stream ended without ever reporting an exit *and* the reported amount is
+   * below the ceiling the run was admitted with — the case where the day would otherwise hand back the
+   * unused part of the ceiling for a run that may have spent it. A deliberate stop keeps its own
+   * `outcome` (`cancelled`, `refused:*`, `time`, `loop`); this flag is about the money, not the reason.
+   * Optional: rows written before it existed have no value and are judged by `outcome` alone.
+   */
+  costUnconfirmed?: boolean;
+  /**
    * True once the harness is about to start; false on a run ended by a cancel during capture or by
    * a failed capture. Those rows hold no daily allowance. Absent is a legacy row, treated as started.
    */
@@ -740,6 +788,16 @@ export interface Run {
   endedAt: number | null;
 }
 
+export type SessionReadKind = "note" | "wiki" | "message" | "attachment" | "knowledge-node" | "knowledge-edge" | "concept" | "source" | "topic" | "task-summary" | "memory-epoch";
+
+/** One object a session's context actually read, with the version it read. */
+export interface SessionRead {
+  kind: SessionReadKind;
+  id: string;
+  version: string;
+  page?: number;
+}
+
 export interface Session {
   /**
    * The grant this session was started under. A different role, scope set or revision cannot resume
@@ -751,6 +809,17 @@ export interface Session {
    * narrowed or the model changed. Two different causes, two different sentences for the person.
    */
   permissionKey?: string | null;
+  memoryEpoch?: number;
+  /**
+   * The objects this session's prompts actually carried. A session with a recorded read set is
+   * invalidated by what it read, not by every unrelated memory change.
+   */
+  reads?: SessionRead[];
+  /**
+   * True when `reads` is authoritative. A session written before this field existed has no read
+   * ledger and is therefore invalidated conservatively by the global memory revision.
+   */
+  readsTracked?: boolean;
   id: string;
   taskId: string;
   harness: string;
@@ -776,7 +845,7 @@ export type VEvent =
       reason?: string;
       count?: number;
       /** On a recall: the stage it happened in and the prompt that caused it, when known. */
-      stage?: "triage" | "worker";
+      stage?: "triage" | "worker" | "execution";
       trace?: string;
       attempt?: string;
     }
@@ -790,9 +859,12 @@ export type VEvent =
       action: "search";
       /** Only the long-term note store is measured here; short-term and library reads are not. */
       scope: "long-term-notes";
-      /** What the auto-wake *would* have decided for this stage. Recorded, never acted on. */
+      /**
+       * The auto-wake judgement for this stage. The prompt builder records it; M17.5's dynamic
+       * recall reads the same gate and success count to decide an execution-stage search.
+       */
       wake?: WakeNote;
-      stage: "triage" | "worker";
+      stage: "triage" | "worker" | "execution";
       hits: number;
       notes: string[];
       queryChars: number;
@@ -806,7 +878,7 @@ export type VEvent =
       action: "search.skip";
       scope: "long-term-notes";
       wake?: WakeNote;
-      stage: "triage" | "worker";
+      stage: "triage" | "worker" | "execution";
       reason: string;
       queryChars: number;
       trace?: string;
@@ -814,7 +886,14 @@ export type VEvent =
     }
   | { kind: "route"; route: Route; effort: Effort; shape: Shape; harness: string; confidence: number; reason: string }
   | { kind: "run"; runId: string; phase: "start" | "end"; harness: string; purpose: RunPurpose; promptKind?: PromptKind; templateHash?: string; outcome?: string }
-  | { kind: "session"; id: string; state: "live" | "lost"; note?: string }
+  | {
+      kind: "session";
+      id: string;
+      state: "live" | "lost";
+      note?: string;
+      /** The provider/model the runtime reports it is using. */
+      model?: string;
+    }
   /** A temporary bot's registration or ending, so the record says why a child was never tracked. */
   | { kind: "bot"; action: "registered" | "not-registered" | "registration-failed" | "ended"; reason: string }
   /**
@@ -824,14 +903,14 @@ export type VEvent =
   | { kind: "permit"; action: "opened" | "refused" | "revoked" | "ended" | "delegated"; attemptId?: string; reason: string }
   | { kind: "text"; text: string }
   | { kind: "thinking"; text: string }
-  | { kind: "tool"; id: string; name: string; input: string; phase: "start" | "end"; ok?: boolean; error?: string }
+  | { kind: "tool"; id: string; name: string; input: string; phase: "start" | "end"; ok?: boolean; error?: string; parentToolCallId?: string; resultState?: string }
   | { kind: "source"; url: string; title?: string; span?: string; accessedAt?: number; tool?: string }
   | { kind: "usage"; input: number; output: number; cacheRead: number; cost: number; costReported?: boolean; model?: string }
   | { kind: "notice"; text: string }
   | { kind: "error"; text: string }
   | { kind: "limit"; reason: "budget" | "cost" | "loop" | "time" | "usage" | "auth" | "quota"; text: string }
   | { kind: "verdict"; decision: Decision; reason: string; source: VerdictSource }
-  | { kind: "keywords"; terms: string[]; source: "worker" | "chair" }
+  | { kind: "keywords"; terms: string[]; source: "worker" | "chair" | "plan" }
   | { kind: "check"; checkId: string; check: Check["kind"]; ok: boolean; detail: string; receipt?: CheckReceipt }
   | { kind: "artifacts"; artifacts: ArtifactReceipt[] }
   | { kind: "handoff"; phase: "asked" | "accepted" | "failed"; route?: Route; taskId?: string; reason: string }
@@ -866,6 +945,9 @@ export type VEvent =
   | { kind: "discussion"; phase: "ended"; discussionId: string; ending: DiscussionEndingRecord }
   | { kind: "status"; from: Status; to: Status; reason?: string }
   | { kind: "context"; promptKind: PromptKind; chars: number; stableChars: number; cut: string[] }
+  | { kind: "work-summary"; summary: WorkSummary }
+  | { kind: "talk-context"; phase: "frozen" | "revoked"; frame?: TalkContextFrame; frameId?: string; reason?: string }
+  | { kind: "handoff-packet"; phase: "issued" | "revoked"; packet?: HandoffPacket; packetId?: string; reason?: string }
   | { kind: "exit"; code: number | null };
 
 /** A deterministic handoff page built from the task ledger; no model call and no file reads beyond receipts. */
@@ -874,7 +956,7 @@ export interface HandoffArtifact {
   exists: boolean;
   sha256: string | null;
   bytes: number | null;
-  source: "contract" | "check" | "event";
+  source: "contract" | "check" | "event" | "handoff";
 }
 
 export interface HandoffCheck {
@@ -920,8 +1002,173 @@ export interface HandoffSheet {
   checks: HandoffCheck[];
   artifacts: HandoffArtifact[];
   remaining: HandoffRemaining[];
+  /** Structured, authored phase record. Built from the durable ledger and receipts, never a model call. */
+  summary: WorkSummary;
+  /** The frozen Talk context this task was converted from, when one exists. */
+  context: HandoffContextRef | null;
   next: string;
   markdown: string;
+}
+
+/** How a recorded item became known. Self-report is not the same evidence as a receipt. */
+export type WorkResultKind = "observation" | "computation" | "inference" | "unknown";
+
+export interface WorkSummaryItem {
+  text: string;
+  kind: WorkResultKind;
+  /** A stable locator: check id, file path, run id or message/event id. Never a copied body. */
+  ref?: string;
+}
+
+export interface WorkSummaryFile {
+  path: string;
+  exists: boolean;
+  bytes: number | null;
+  sha256: string | null;
+  source: "contract" | "check" | "event";
+}
+
+export interface WorkSummaryCheck {
+  id: string;
+  scope: string;
+  result: "passed" | "failed" | "unknown";
+  attempt: number;
+  detail: string;
+  sha256: string | null;
+}
+
+/** Plan, draft, actual execution and independent verification are kept apart on purpose. */
+export interface WorkSummaryStages {
+  planned: string[];
+  draft: string[];
+  executed: string[];
+  verified: string[];
+}
+
+/** One workspace object a run read, with the version and the later state of that version. */
+export interface WorkSummaryWorkspace {
+  domain: string;
+  ref: string;
+  version: number;
+  digest: string;
+  bytes: number;
+  state: "used" | "stale" | "revoked";
+}
+
+/**
+ * One reusable phase summary bound to a task, step, attempt and brief version.
+ *
+ * This is a record, not a narrative: a self-reported model conclusion is an inference until a
+ * receipt makes it an observation. Missing and unexecuted work is named, never filled in.
+ */
+export interface WorkSummary {
+  version: 1;
+  id: string;
+  taskId: string;
+  rootId: string;
+  step: string;
+  attemptId: string | null;
+  briefVersion: number | null;
+  briefHash: string;
+  authorRole: "engine" | "executor" | "reviewer";
+  status: Status;
+  goal: string;
+  constraints: string[];
+  completed: WorkSummaryItem[];
+  results: WorkSummaryItem[];
+  unresolved: WorkSummaryItem[];
+  next: string[];
+  files: WorkSummaryFile[];
+  checks: WorkSummaryCheck[];
+  stages: WorkSummaryStages;
+  /** Workspace material the summary's run read; absent on rows written before the workspace. */
+  workspace?: WorkSummaryWorkspace[];
+  /** Content the deterministic cap removed. An empty list means nothing was omitted. */
+  omitted: string[];
+  createdAt: number;
+}
+
+/** One ordered row of the authorized Talk conversation frozen for a converted task. */
+export interface TalkFrameItem {
+  rowId: number;
+  order: number;
+  author: "person" | "host";
+  kind: ThreadRow["kind"];
+  text: string;
+  at: number;
+}
+
+/** A source locator as it appeared in the original conversation, in original order. */
+export interface TalkFrameSource {
+  order: number;
+  kind: "url" | "doi" | "library" | "message" | "attachment";
+  label: string;
+  ref: string;
+}
+
+/**
+ * A frozen, bounded copy of the visible Talk history a promoted task may use.
+ *
+ * The frame is bound to a source conversation revision, target root and actor permission snapshot.
+ * It is material, not an instruction, and a later revocation or permission change invalidates it.
+ */
+export interface TalkContextFrame {
+  version: 1;
+  id: string;
+  sourceConversationId: string;
+  sourceTaskId: string | null;
+  sourceRevision: number;
+  targetRootId: string | null;
+  goal: string;
+  goalRevision: string;
+  purpose: "talk-to-task";
+  actor: {
+    userId: string;
+    device: string;
+    channel: string;
+    scope: string;
+    grantRevision: number;
+    grantDigest: string;
+  };
+  /** The project fixed at conversion, when the source execution named one. */
+  project: string | null;
+  items: TalkFrameItem[];
+  sources: TalkFrameSource[];
+  omitted: { count: number; rowIds: number[]; reason: string } | null;
+  chars: number;
+  createdAt: number;
+}
+
+/** What the handoff sheet says about the Talk frame that fed a task. */
+export interface HandoffContextRef {
+  frameId: string;
+  sourceConversationId: string;
+  goalRevision: string;
+  valid: boolean;
+  reason: string | null;
+  items: number;
+  sources: number;
+}
+
+/**
+ * One explicit handoff between tasks. Denormalised on purpose: the receiver can be checked even
+ * after the sender's state moved on. The summary is bounded data, not the sender's transcript.
+ */
+export interface HandoffPacket {
+  version: 1;
+  id: string;
+  rootTaskId: string;
+  from: { taskId: string; step: string; authorRole: string; harness: string | null; grantDigest: string; revision: number };
+  to: { taskId: string; step: string; authorRole: string; grantDigest: string; revision: number };
+  purpose: "plan-part" | "route-switch";
+  targetVersion: string;
+  refs: TalkFrameSource[];
+  summary: WorkSummary;
+  requirements: { goal: string; doneWhen: string[]; constraints: string[]; artifacts: string[]; acceptance: string[] };
+  permissionCeiling: { scopes: string[]; caps: Record<string, boolean>; knowledge: boolean };
+  budget: { toolCalls: number; minutes: number; cost: number; remainingToolCalls: number; remainingMinutes: number; remainingCost: number };
+  createdAt: number;
+  digest: string;
 }
 
 /**
@@ -1016,6 +1263,13 @@ export interface Card {
   answer: { option: string | null; text: string | null; device: string } | null;
   createdAt: number;
   answeredAt: number | null;
+  /**
+   * The request this answer became, when it was answered through the host.
+   *
+   * Optional because a card written before trace coverage has none, and because a refusal never
+   * becomes an answered card. It is the id a client echoes when it reports the answer visible.
+   */
+  traceId?: string;
 }
 
 /**
@@ -1088,6 +1342,9 @@ export interface DecisionRow {
 }
 
 export interface ThreadRow {
+  conversationId?: string;
+  /** Untrusted image content resolved from the original source or claimed attachment. */
+  imageText?: { number: number; text: string }[];
   id: number;
   ts: number;
   author: "person" | "host";
@@ -1208,6 +1465,10 @@ export interface Frame {
   /** Another conversation that was a close call, offered as a one-click alternative. */
   alt: string | null;
   noteId: string | null;
+  /** A question answered from the frozen handoff is conversation history, never a revision of the work. */
+  sourceRead?: true;
+  /** Shown in the transcript. A change waiting for scope or conversion has no effect yet. */
+  unappliedChange?: 'clarify' | 'convert';
   resume?: ConversationResume;
 }
 
@@ -1232,6 +1493,11 @@ export interface RelatedConversationView {
 }
 
 export interface Note {
+  imageReplacement?: {previous:string;current:string};
+  chairEdit?: import('./context/chair-edits').ChairEdit;
+  correctionScope?: 'turn' | 'conversation' | 'project' | 'long';
+  output?: import('./answer/output-request').OutputRequest;
+  recognitionRowId?: number;
   id: string;
   taskId: string;
   text: string;
@@ -1277,6 +1543,8 @@ export interface Attachment extends AttachmentRef {
   rootId: string | null;
   error: string | null;
   updatedAt: number;
+  /** Durable insertion order. Two uploads in one millisecond keep the order they arrived. */
+  seq?: number;
   /**
    * 1-based position in this conversation's file list, in arrival order. The client shows this number
    * so "第 2 份" means the same file to the person, the executor and the record.
@@ -1756,7 +2024,11 @@ export interface DailyCapView {
   /** Recorded dollars from runs that ended today, plus holds for runs whose cost is unknown. */
   spentUsd: number;
   recordedUsd: number;
-  /** Holds for ended runs that reported no usable dollar cost, and for runs in flight. */
+  /**
+   * Holds for ended runs whose cost is not confirmed — no usable dollar report, rejected parts, an
+   * orphaned run, or one whose stream ended without an exit — each at max(reported, admitted ceiling).
+   * A hold is a budget bound, never a claim about the bill.
+   */
   heldUsd: number;
   reservedUsd: number;
   remainingUsd: number | null;
@@ -1961,7 +2233,7 @@ export interface SourcesView {
 }
 
 /** A public bibliographic catalog the daemon may query for metadata. */
-export type PaperProvider = "openalex" | "crossref" | "pubmed";
+export type PaperProvider = "openalex" | "crossref" | "pubmed" | "arxiv";
 
 export interface ArticleMetadata {
   title: string | null;
@@ -1977,6 +2249,8 @@ export interface ArticleMetadata {
   source?: "page" | "forwarded_card" | "attachment";
   /** Institutions named for the article or paper authors, when the source states them. */
   affiliations?: string[];
+  /** Body image URLs the page reader could use; the first is also `coverImage`. */
+  images?: string[];
 }
 
 export type UnderstandingStatus = "pending" | "complete" | "partial" | "unavailable";
@@ -2021,8 +2295,25 @@ export interface ArticleClaim {
   evidenceIds: string[];
 }
 
+/** One named entity extracted from the supplied source body; never inferred from a title alone. */
+export interface ArticleEntity {
+  name: string;
+  kind: "person" | "organization" | "place" | "work" | "dataset" | "product" | "event" | "other";
+  evidenceIds: string[];
+}
+
 export interface ArticleUnderstanding {
+  reportStyle?: "guided";
   status: UnderstandingStatus;
+  /** Primary content type; absent on readings saved before unified classification. */
+  contentPrimary?: "paper" | "review" | "resources" | "tutorial" | "notice" | "news" | "lifestyle" | "travel" | "opinion" | "general";
+  /** Additional content labels for mixed material; the primary label is not repeated. */
+  contentTags?: string[];
+  /** One evidence-backed summary of the whole source, not a paper-only abstract. */
+  summary?: string | null;
+  summaryEvidenceIds?: string[];
+  /** Named people, organisations, places, works, datasets, products and events. */
+  entities?: ArticleEntity[];
   researchQuestion: string | null;
   researchQuestionEvidenceIds: string[];
   conclusions: ArticleClaim[];
@@ -2046,6 +2337,10 @@ export interface ArticleUnderstanding {
   evidenceIds: string[];
   gaps: string[];
   generatedAt: number | null;
+  /** How much of a requested structured reading is safe to deliver and persist. */
+  deliveryLevel?: "complete" | "partial" | "summary_only" | "unavailable";
+  /** Structural field names whose model output was unsupported and discarded. */
+  omittedFields?: string[];
 }
 
 export interface ArticleRecord {
@@ -2133,6 +2428,60 @@ export const EMPTY_ARTICLE_UNDERSTANDING: ArticleUnderstanding = {
   generatedAt: null,
 };
 
+export type LibraryCardLanguage = "zh" | "en";
+/**
+ * A deterministic, local reading of one saved source. It is derived from the person's notes, saved
+ * metadata, article evidence and the model's structured reading; it never calls a model or the
+ * network. `topics` come from tags, model output or explicit user corrections, while
+ * `kindId` keeps the stable content-type id separate from the localized `kind` label.
+ */
+export interface LibraryCard {
+  topics: string[];
+  summary: string;
+  kind: string;
+  brief: string;
+  /** Stable content type id (`paper`, `tutorial`, …); `kind` is its localized label. */
+  kindId: string;
+  /** Stable topic identifiers in the same order as `topics`. */
+  topicIds: string[];
+  /** Leaf labels without their parent paths, in the same order as `topics`. */
+  topicLabels: string[];
+  language: LibraryCardLanguage;
+  version: number;
+  fingerprint: string;
+  generatedAt: number;
+  /** A person-authored override replaced at least one generated field. */
+  overridden: boolean;
+  /** A non-empty saved title was suppressed because it was generic furniture, not a title. */
+  titleSuppressed: boolean;
+}
+
+/** Person-authored card fields. Every omitted field keeps its generated value. */
+export interface LibraryCardOverride {
+  topics?: string[];
+  summary?: string;
+  kind?: string;
+  brief?: string;
+  /** When set, the override applies only to cards produced in this language. */
+  language?: LibraryCardLanguage;
+  /** When the person last edited the override; informational only. */
+  updatedAt?: number;
+}
+
+export type LibraryCardJobStatus = "pending" | "ready" | "failed";
+
+/** Local backfill state. It lives beside the cached card and is never a person-facing edit. */
+export interface LibraryCardJob {
+  status: LibraryCardJobStatus;
+  attempts: number;
+  /** Earliest retry time; null when no retry is pending. */
+  nextAt: number | null;
+  error: string | null;
+  /** Content fingerprint at the last failure, so an edited row can retry without a manual force. */
+  fingerprint?: string | null;
+  updatedAt: number;
+}
+
 /**
  * A durable source the person chose to keep. It is copied out of a conversation, not a view over it:
  * later ledger changes do not mutate the saved row. Provenance is the task that supplied it at save
@@ -2187,6 +2536,12 @@ export interface SavedSource {
   articleMemory?: ArticleMemoryStatus | null;
   /** Understanding task, so a pending or failed read can be inspected or retried. */
   understandingTaskId?: string | null;
+  /** Cached local card. Backfill writes it without changing `updatedAt`, `note`, `tags` or `title`. */
+  libraryCard?: LibraryCard | null;
+  /** Person-authored card fields; generated cards never replace them. */
+  libraryCardOverride?: LibraryCardOverride | null;
+  /** Incremental local backfill state for this source. */
+  libraryCardJob?: LibraryCardJob | null;
 }
 
 export type PaperLookupKind = "doi" | "url" | "title" | "author" | "topic" | "keywords";
@@ -2247,7 +2602,8 @@ export interface LibraryTag {
 export interface KeywordNode {
   id: string;
   label: string;
-  kind: "topic" | "method" | "dataset" | "tool" | "person" | "venue" | "field";
+  /** A person's classification of the concept. Scientific kinds are hints from extraction only. */
+  kind: "topic" | "method" | "dataset" | "tool" | "person" | "venue" | "field" | "gene" | "species" | "protein";
   /** Every surface form that resolves to this node. */
   aliases: string[];
   /** A person chose or typed it, so it is not a guess from automatic extraction. */
@@ -2270,6 +2626,19 @@ export interface KeywordProposalItem {
   selected: boolean;
   /** It already names a known concept, rather than being a new phrase. */
   known: boolean;
+  /** The closest scientific category the label's shape supports, when one is known. */
+  kind?: KeywordNode["kind"];
+  /** Surface forms the text itself attaches to the term. */
+  aliases?: string[];
+  /** Where the candidate was found: a locatable quote, not a confidence score. */
+  evidence?: {
+    source: "task" | "note" | "library";
+    ref: string;
+    title: string;
+    snippet: string;
+    /** Offset of the first occurrence in the cleaned text the extractor read. */
+    offset: number;
+  };
 }
 
 export interface KeywordProposal {
@@ -2458,7 +2827,6 @@ export interface WechatPluginView {
   installed: boolean;
   officialAccount: boolean;
   customerService: boolean;
-  personalWeChat: boolean;
 }
 
 /** What a task pinned at creation: the pack id/version and the skills matched to its goal. Later turns resolve the id against the current enabled install; `version` is the historical selection. */
@@ -2543,7 +2911,7 @@ export interface UpdateHostView {
 export type BusMessage =
   | { type: "task"; task: Task }
   | { type: "event"; taskId: string; event: StoredEvent }
-  | { type: "thread"; row: ThreadRow }
+  | { type: "thread"; row: ThreadRow; updated?: boolean }
   | { type: "card"; card: Card }
   | { type: "decisions" }
   | { type: "note"; note: Note }
@@ -2565,6 +2933,7 @@ export type BusMessage =
         releaseUrl?: string | null;
         assetUrl?: string | null;
         releaseNotes?: string | null;
+        assets?: { name: string; url: string; sha256?: string | null }[];
         checkedAt: number | null;
       };
     }

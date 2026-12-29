@@ -1,12 +1,16 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { createTask } from "../src/engine/create";
+import { researchContract } from "../src/engine/research";
 import { parseRoutingKeywords } from "../src/engine/lexicon";
 import { openCard } from "../src/engine/host";
+import { bus } from "../src/bus";
 import { cancel, answerCard, intake, message, reframe, withdraw } from "../src/engine/tasks";
 import { live } from "../src/engine/live";
 import { team } from "../src/engine/team";
 import { harnesses, loadHarnesses, setHarnesses } from "../src/harness/registry";
 import { routes } from "../src/server";
+import { setSemanticServiceForTest } from "../src/semantics";
+import { SemanticService } from "../src/semantics/service";
 import { db, Store, useStore } from "../src/store";
 import { seedTemplates } from "../src/templates";
 import type { Run, Task } from "../src/types";
@@ -14,6 +18,7 @@ import { createWatch, watchTick } from "../src/watch";
 import { ensureMemory, facts, longNotes } from "../src/wake/memory";
 import { kick } from "../src/wake/kick";
 import { idle, startWorker, stopWorker } from "../src/wake/worker";
+import { semanticTestProvider, semanticTestService } from "./semantic-stub";
 
 const me = { device: "test", scope: "full" as const };
 
@@ -38,6 +43,42 @@ function say(text: string, opts: Parameters<typeof intake>[1] = {}): Task {
 }
 
 const get = (id: string) => db().task(id)!;
+
+test("parallel chat starts separate jobs and groups a related answer only after it finishes", async () => {
+  const first = say("compare the two energy scenarios", { parallel: "client", route: "explore", effort: "quick" });
+  const inView = { parallel: "client", context: first.id };
+  const other = intake("tell me the time #null:triage=reply", inView, me);
+  const follow = intake(`explain scenario B #null:triage=dispatch:explore:quick #null:triage-frame=${first.id}`, inView, me);
+  expect(new Set([first.id, other.task!.id, follow.task!.id]).size).toBe(3);
+  expect(db().threadRow(follow.row!.id)?.taskId).toBe(follow.task!.id);
+  expect(db().notes(first.id)).toHaveLength(0);
+  await idle(15000);
+  expect(get(other.task!.id).meta.mergedInto).toBeUndefined();
+  expect(get(follow.task!.id).status).toBe("done");
+  expect(get(follow.task!.id).meta.mergedInto).toBe(first.id);
+  expect(db().threadRow(follow.row!.id)?.taskId).toBe(first.id);
+  expect(db().threadFor([first.id]).filter(row => row.kind === "report")).toHaveLength(2);
+  expect(db().runs(first.id)).toHaveLength(1);
+});
+
+test("parallel reply merges once, never offers another WeChat user's conversation", async () => {
+  const first = say("Explain scenario alpha", { route: "explore", parallel: "kf:alice" });
+  const unrelated = say("Another customer", { route: "explore", parallel: "kf:bob" });
+  const sent: string[] = [];
+  const off = bus.on(m => {
+    if (m.type === "thread" && !m.updated && m.row.kind === "report") sent.push(m.row.taskId!);
+  });
+  try {
+    const follow = say(`Clarify alpha #null:triage=reply #null:triage-frame=${first.id}`, { parallel: "kf:alice", context: first.id });
+    await idle();
+    expect(get(follow.id).meta.mergedInto).toBe(first.id);
+    expect(JSON.parse(get(follow.id).meta.triageCandidates!)).not.toContain(unrelated.id);
+    expect(sent.filter(id => id === follow.id)).toHaveLength(1);
+    expect(sent.filter(id => id === first.id)).toHaveLength(1);
+  } finally {
+    off();
+  }
+});
 
 test("a quick task runs once, passes, and the host reports it", async () => {
   const t = say("explain quickly what a monad is", { route: "explore", effort: "quick" });
@@ -65,13 +106,18 @@ test("an accepted worker pass publishes its bounded topic terms to the conversat
   });
 });
 
-test("a chair pass publishes its bounded topic terms to the root conversation", async () => {
+test("a host planning pass publishes its bounded topic terms to the root conversation", async () => {
   const t = createTask({ goal: "orchestrate this #null:keywords=Chair Topic,Scope", route: "explore", effort: "quick", shape: "orchestrated" });
+  // A queued `chair: true` from an older release is a management request: the main Talk is planned by
+  // the Host, so the run and its keyword record name the plan role and never a Chair.
   db().enqueue(t.id, "start", { initiator: "person", chair: true }, `start:${t.id}`);
   kick();
   await idle(20_000);
   expect(get(t.id).status).toBe("done");
-  expect(db().events(t.id).some((row) => row.event.kind === "keywords" && row.event.source === "chair" && row.event.terms.includes("chair topic"))).toBe(true);
+  expect(db().runs(t.id)[0]!.purpose).toBe("plan");
+  expect(db().runs(t.id)[0]!.templateRole).toBe("plan");
+  expect(db().runs(t.id).some((run) => run.purpose === "chair")).toBe(false);
+  expect(db().events(t.id).some((row) => row.event.kind === "keywords" && row.event.source === "plan" && row.event.terms.includes("chair topic"))).toBe(true);
   expect(parseRoutingKeywords(get(t.id).meta)).toContain("scope");
 });
 
@@ -121,8 +167,23 @@ test("a deep-research request dispatched by triage runs scope, evidence and crit
   expect(db().events(t.id).some((e) => e.event.kind === "notice" && e.event.text === "research parts received")).toBe(true);
 });
 
-test("explicit sub-questions fan out the general evidence part and still synthesize under check", async () => {
-  const t = say("deep research the policy effect #null:triage=dispatch:explore:deep:web:research #null:cite:\n1. What changed in 2026?\n2. Who is affected?");
+test("stored sub-questions fan out the general evidence part and still synthesize under check", async () => {
+  const t = createTask({
+    goal: "deep research the policy effect #null:cite",
+    route: "explore",
+    effort: "deep",
+    shape: "orchestrated",
+    web: true,
+    contract: researchContract(),
+    meta: {
+      research: "1",
+      researchTurnActive: "1",
+      researchPlan: "general",
+      researchFanout: JSON.stringify(["What changed in 2026?", "Who is affected?"]),
+    },
+  });
+  db().enqueue(t.id, "start", { initiator: "person" }, `start:${t.id}`);
+  kick();
   await idle(20_000);
   const parent = get(t.id);
   expect(parent.meta.research).toBe("1");
@@ -141,7 +202,6 @@ test("explicit sub-questions fan out the general evidence part and still synthes
     ),
   ).toBe(true);
   expect(db().runs(t.id).map((r) => [r.templateRole, r.purpose])).toEqual([
-    ["triage", "work"],
     ["explore", "work"],
     ["verify", "verify"],
   ]);
@@ -152,7 +212,7 @@ test("explicit sub-questions fan out the general evidence part and still synthes
   ]);
 });
 
-test("four numbered sub-questions fall back to the ordinary general plan", async () => {
+test("a request list is not parsed by the host and stays a single-evidence general plan", async () => {
   const t = say(
     "deep research the policy effect #null:triage=dispatch:explore:deep:web:research #null:cite:\n1. What changed in 2026?\n2. Who is affected?\n3. When does it apply?\n4. How is it enforced?",
   );
@@ -168,8 +228,18 @@ test("four numbered sub-questions fall back to the ordinary general plan", async
   ]);
 });
 
-test("a comparison research request runs the comparison plan and still synthesizes under check", async () => {
-  const t = say("deep research compare React and Vue for a small team #null:triage=dispatch:explore:deep:web:research #null:cite");
+test("a stored comparison plan runs the comparison parts and still synthesizes under check", async () => {
+  const t = createTask({
+    goal: "deep research compare React and Vue for a small team #null:cite",
+    route: "explore",
+    effort: "deep",
+    shape: "orchestrated",
+    web: true,
+    contract: researchContract(),
+    meta: { research: "1", researchTurnActive: "1", researchPlan: "comparison" },
+  });
+  db().enqueue(t.id, "start", { initiator: "person" }, `start:${t.id}`);
+  kick();
   await idle(20_000);
   const parent = get(t.id);
   expect(parent.meta.researchPlan).toBe("comparison");
@@ -284,7 +354,9 @@ test("team: the discussion shows who said what to whom, and the board shares par
   expect(lines[0]).toStartWith("You → VicBot: research #null:review-fail options");
   expect(lines[1]).toStartWith("VicBot → Explore bot · null: Assigned: explore · standard");
   expect(discussion.some((s) => s.from === "Reviewer · null" && s.tone === "bad")).toBe(true);
-  expect(discussion.some((s) => s.from === "Chair · null" && s.text.startsWith("Plan in 2 parts"))).toBe(true);
+  // The main Talk is planned by the Host; only a branch is managed by a Chair.
+  expect(discussion.some((s) => s.from === "Host · null" && s.text.startsWith("Plan in 2 parts"))).toBe(true);
+  expect(discussion.some((s) => s.from.startsWith("Chair · "))).toBe(false);
   expect(discussion.some((s) => s.from === "Part a · null" && s.text.startsWith("Done."))).toBe(true);
   expect(discussion.some((s) => s.from === "VicBot" && s.to === "You" && s.tone === "ask")).toBe(true);
   expect(discussion.map((s) => s.ts)).toEqual([...discussion.map((s) => s.ts)].sort((a, b) => a - b));
@@ -329,6 +401,19 @@ test("the composer preview names the triage harness by default, and respects @ha
   const noweb = { ...base, manifest: { ...base.manifest, id: "noweb", name: "No web", rank: 1, capabilities: { ...base.manifest.capabilities, web: false } } };
   const withweb = { ...base, manifest: { ...base.manifest, id: "withweb", name: "With web", rank: 50, capabilities: { ...base.manifest.capabilities, web: true } } };
   const before = harnesses();
+  // The composer receives the semantic plan, so this fixture supplies the trusted structured
+  // execution instead of relying on the old router's word-based effort/web inference.
+  setSemanticServiceForTest(new SemanticService({ cacheTtlMs: 0, provider: {
+    ...semanticTestProvider,
+    id: "flow-preview-structured",
+    async run(call) {
+      const result = await semanticTestProvider.run(call);
+      if (call.request.operation !== "understand") return result;
+      const output = result.output as Record<string, unknown>;
+      const execution = output.execution as Record<string, unknown>;
+      return { ...result, output: { ...output, execution: { ...execution, route: "explore", effort: "standard", shape: "single", web: true, research: false, chat: false } } };
+    },
+  }}));
   setHarnesses([noweb, withweb]);
   try {
     const handler = (routes()["/v1/events"] as unknown as { POST: (req: Request, server: never) => Promise<Response> }).POST;
@@ -348,12 +433,13 @@ test("the composer preview names the triage harness by default, and respects @ha
       expect(res.status).toBe(200);
       return (await res.json()) as { route: string; effort: string; web: boolean; triage: boolean; harness: string | null };
     };
-    // Natural language previews front-desk triage on the fast harness; triage decides web at run time.
+    // Natural language previews the semantic plan on the fast harness; the old front-desk triage is
+    // not the production decision.
     const plain = await preview({ fresh: true, text: "What is the latest price for the Lite plan?" });
-    expect(plain.triage).toBe(true);
+    expect(plain.triage).toBe(false);
     expect(plain.route).toBe("explore");
-    expect(plain.effort).toBe("quick");
-    expect(plain.harness).toBe("noweb");
+    expect(plain.effort).toBe("standard");
+    expect(plain.harness).toBe("withweb");
     // Explicit @harness bypasses triage and names that harness.
     const designated = await preview({ fresh: true, text: "@withweb check the latest Lite plan price" });
     expect(designated.triage).toBe(false);
@@ -367,6 +453,7 @@ test("the composer preview names the triage harness by default, and respects @ha
     expect(quoted.harness).toBe("withweb");
   } finally {
     setHarnesses(before);
+    setSemanticServiceForTest(semanticTestService());
   }
 });
 
@@ -738,11 +825,11 @@ test("a new task citing an old paper recalls it without merging into its convers
   expect(get(original.id).status).toBe("done");
 });
 
-test("an explicit remember request commits before confirmation while model candidates stay staged", async () => {
+test("triage keeps model candidates staged and never turns a keyword into a person note", async () => {
   const started = intake("请记住我的实验模板是 QW-v2 #null:triage=dispatch:explore:quick:confirm #null:remember", {}, me);
   await idle(15_000);
   expect(get(started.task!.id).status).toBe("waiting_input");
-  expect(longNotes().some((note) => note.origin === "person" && note.text.includes("QW-v2"))).toBe(true);
+  expect(longNotes().some((note) => note.origin === "person" && note.text.includes("QW-v2"))).toBe(false);
   const staged = JSON.parse(get(started.task!.id).meta.pendingMemory ?? "{}");
   expect(staged.writes).toEqual([expect.objectContaining({ key: "null-fact", text: "remembered after the gate" })]);
   expect(longNotes().some((note) => note.key === "null-fact")).toBe(false);

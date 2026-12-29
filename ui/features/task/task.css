@@ -1,0 +1,697 @@
+/* ── ledger ───────────────────────────────────────────────────────────── */
+
+.task-home {
+  height: 100%;
+  overflow-y: auto;
+  padding: 0 32px 48px;
+}
+.task-home > * {
+  max-width: 1080px;
+  margin-inline: auto;
+}
+.task-home > .bar {
+  min-height: 96px;
+  padding: 0;
+}
+.task-home h1 {
+  font-size: 24px;
+}
+.task-starters { margin-bottom: 24px; }
+.task-starters summary { width:fit-content; cursor:pointer; font-size:14px; color:var(--ink-2); }
+.task-presets { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr)); gap:10px; margin-top:12px; }
+.task-presets .btn { flex-direction:column; align-items:start; justify-content:start; white-space:normal; gap:6px; text-align:left; padding:16px; }
+.task-presets small { color:var(--ink-2); font-weight:400; line-height:1.5; }
+.task-create.sheet { width:min(620px, 96vw); }
+.task-create .task-options { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr)); }
+.task-create label { min-width:0; }
+.task-create .field { width:100%; min-width:0; }
+.task-create .task-folder:not([hidden]) { display:grid; gap:10px; }
+.task-create textarea { resize:vertical; }
+.objective-list:not(:empty) {margin-bottom:22px;}
+.objective-list .bar {padding:0;min-height:36px;display:flex;gap:8px;flex-wrap:wrap;}
+.objective-item {margin-top:10px;border:1px solid var(--line);padding:14px;overflow-wrap:anywhere;}
+.objective-item summary {cursor:pointer;}
+.objective-item summary span,.objective-stage span {margin-left:12px;color:var(--ink-2);font-size:13px;}
+.objective-item p {margin:6px 0 0;}
+.objective-stage {display:grid;gap:8px;min-width:0;padding:14px 0;border-top:1px solid var(--line);}
+.objective-stage ul {margin:0;padding-left:20px;}
+.objective-stage span {margin:0;}
+.objective-item .review-actions {display:flex;gap:8px;flex-wrap:wrap;margin-block:10px;}
+.saved-workflows:not(:empty) { margin-bottom:24px; }
+.saved-workflows h3 { font-size:15px; margin-bottom:8px; }
+.task-create .workflow-toggle { display:flex; align-items:center; gap:10px; padding:8px 0; cursor:pointer; }
+.workflow-toggle input { flex:none; width:17px; height:17px; }
+.workflow-fields:not([hidden]) { display:grid;gap:8px;padding:12px;background:var(--well); }
+.workflow-fields .hint {white-space:pre-wrap;overflow-wrap:anywhere;max-height:9em;overflow:auto;}
+.workflow-toggle small { display:block; }
+.workflow-choices { overflow-y:auto; max-height:28vh; }
+.workflow-options { border-block:1px solid var(--line); padding:8px 0; }
+.task-create footer { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.task-create .form-error:empty { display:none; }
+.ledger-group {
+  display: flex;
+  justify-content: space-between;
+  padding: 18px 16px 7px;
+  color: var(--ink-2);
+  font: 500 12px/1.6 var(--mono);
+}
+.ledger-group b {
+  font-weight: 500;
+}
+.ledger-row {
+  display: grid;
+  align-items: center;
+  color: var(--ink);
+  text-decoration: none;
+  transition: background var(--quick);
+}
+.ledger-row strong,
+.ledger-last {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ledger-row strong {
+  font-weight: 600;
+}
+.ledger-last {
+  color: var(--ink-2);
+  font-size: 13px;
+}
+.ledger-row time {
+  color: var(--ink-3);
+  font: 12px var(--mono);
+  text-align: right;
+}
+.task-home {
+  --columns: 104px minmax(0, 1fr) 84px 92px 88px;
+}
+.ledger-heads {
+  display: grid;
+  grid-template-columns: var(--columns);
+  gap: 18px;
+  padding: 0 17px 7px;
+  color: var(--ink-2);
+  font: 500 12px/1.6 var(--mono);
+}
+.ledger-heads :last-child {
+  text-align: right;
+}
+.task-home .ledger {
+  background: var(--raised);
+  border: 1px solid var(--line-2);
+}
+.ledger-used {
+  display: grid;
+  gap: 4px;
+  color: var(--ink-2);
+  font: 500 12px/1.4 var(--mono);
+}
+.ledger-used .gauge {
+  height: 5px;
+}
+.task-home .ledger-group {
+  border-bottom: 1px solid var(--line-2);
+  background: var(--well);
+  padding-block: 7px;
+}
+.task-home .ledger-group:not(:first-child) {
+  border-top: 1px solid var(--line-2);
+  margin-top: -1px;
+}
+.task-home .ledger-row {
+  grid-template: "status title parts used time" auto "status last parts used time" auto "status strip strip strip strip" auto / var(--columns);
+  gap: 0 18px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--line);
+}
+.task-home .ledger-row .status {
+  grid-area: status;
+}
+.task-home .ledger-row strong {
+  grid-area: title;
+  font-size: 15px;
+}
+.task-home .ledger-last {
+  grid-area: last;
+}
+.task-home .ledger-row .progress {
+  grid-area: parts;
+}
+.task-home .ledger-used {
+  grid-area: used;
+}
+.task-home .ledger-row time {
+  grid-area: time;
+}
+.task-home .ledger-row .unread {
+  grid-area: status;
+  justify-self: end;
+}
+.strip {
+  display: none;
+}
+.task-home .strip {
+  grid-area: strip;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  margin-top: 12px;
+  border: 1px solid var(--line-2);
+}
+.strip > span {
+  --tone: var(--line-2);
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 10px 7px;
+  box-shadow: inset 0 2px 0 var(--tone);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.strip > span + span {
+  border-left: 1px solid var(--line-2);
+}
+.strip span span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.strip code {
+  color: var(--ink);
+  font-weight: 600;
+}
+.strip .ok {
+  --tone: var(--ok);
+}
+.strip .run {
+  --tone: var(--run);
+  color: var(--ink);
+}
+.strip :is(.ask, .warn) {
+  --tone: var(--warn);
+  color: var(--ink);
+}
+.strip .bad {
+  --tone: var(--bad);
+}
+.ledger-row:hover {
+  background: var(--accent-soft);
+}
+.rail .ledger-row {
+  grid-template: "title time" auto "status parts" auto / minmax(0, 1fr) auto;
+  gap: 3px 10px;
+  padding: 10px 16px 11px;
+  border-bottom: 1px solid var(--line);
+}
+.rail .ledger-row strong {
+  grid-area: title;
+  font-size: 13.5px;
+}
+.rail .ledger-row time {
+  grid-area: time;
+}
+.rail .ledger-row .status {
+  grid-area: status;
+  font-size: 12px;
+}
+.rail .ledger-row .progress {
+  grid-area: parts;
+  justify-self: end;
+}
+.rail .ledger-last,
+.rail .ledger-used,
+.rail .ledger-row .unread {
+  display: none;
+}
+.rail .ledger-row[aria-current] {
+  background: var(--sheet);
+  box-shadow: inset 3px 0 0 var(--ink);
+}
+
+/* One tick per part, like the graduations of a scale rule. */
+.progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.progress b {
+  color: var(--ink-2);
+  font: 500 12px var(--mono);
+}
+.ticks {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 4px;
+  height: 14px;
+}
+.ticks i {
+  width: 2px;
+  height: 8px;
+  background: var(--line-2);
+}
+.ticks i.ok {
+  height: 14px;
+  background: var(--ok);
+}
+.ticks i.run {
+  height: 14px;
+  background: var(--run);
+  animation: pulse 1.2s steps(2, jump-none) infinite;
+}
+.ticks i.ask,
+.ticks i.warn {
+  height: 11px;
+  background: var(--warn);
+}
+.ticks i.bad {
+  height: 11px;
+  background: var(--bad);
+}
+@keyframes pulse {
+  to {
+    opacity: 0.35;
+  }
+}
+
+.marks {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.marks b {
+  margin-left: 4px;
+  font: 500 12px var(--mono);
+}
+.box {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border: 1px solid var(--ink-3);
+}
+.box.ok {
+  border-color: var(--ok);
+  background: var(--ok);
+}
+.box.bad {
+  border-color: var(--bad);
+  background: linear-gradient(45deg, transparent 38%, var(--bad) 38% 62%, transparent 62%), linear-gradient(-45deg, transparent 38%, var(--bad) 38% 62%, transparent 62%);
+}
+.owner {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  color: var(--ink-2);
+}
+.owner .icon {
+  align-self: center;
+  width: 14px;
+  height: 14px;
+  stroke-width: 1.7;
+}
+.gauge {
+  display: block;
+  height: 7px;
+  border-bottom: 1px solid var(--line-2);
+  background: repeating-linear-gradient(90deg, var(--line-2) 0 1px, transparent 1px 10%);
+}
+.gauge i {
+  display: block;
+  height: 100%;
+  background: var(--ink);
+}
+.gauge.near i {
+  background: var(--warn);
+}
+
+/* ── one task ─────────────────────────────────────────────────────────── */
+
+.task-view {
+  height: 100%;
+  display: grid;
+  grid-template: "block block" auto "chat tabs" auto "chat needs" auto "chat panel" minmax(0, 1fr) / minmax(0, 1fr) clamp(340px, 48%, 760px);
+}
+/* The header is the title block of a drawing: every cell is named, ruled and true. */
+.title-block {
+  grid-area: block;
+  display: flex;
+  min-width: 0;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--raised);
+}
+.cell {
+  display: grid;
+  align-content: center;
+  gap: 1px;
+  min-width: 84px;
+  padding: 9px 18px 10px;
+  border-left: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+}
+.cell small {
+  color: var(--ink-3);
+  font: 11px/1.5 var(--mono);
+}
+.cell > span {
+  display: flex;
+  align-items: center;
+  min-height: 22px;
+  font: 500 13px/1.4 var(--mono);
+}
+.cell.name {
+  flex: 1;
+  min-width: 0;
+  border-left: 0;
+}
+.cell h1 {
+  overflow: hidden;
+  font-size: 16px;
+  text-overflow: ellipsis;
+}
+/* The rule under the cell is the scale itself. */
+.cell.usage {
+  position: relative;
+}
+.cell.usage .gauge {
+  position: absolute;
+  inset: auto 0 0;
+  height: 5px;
+  border: 0;
+}
+button.cell:hover {
+  background: var(--accent-soft);
+}
+.title-block .stop {
+  align-self: center;
+  margin: 0 16px;
+}
+.title-block > .stop {
+  border-color: var(--line-2);
+}
+.panel-nav {
+  grid-area: tabs;
+  display: flex;
+  min-width: 0;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--sheet);
+}
+.panel-nav.editing::before {
+  content: attr(data-title);
+  align-self: center;
+  padding-left: 16px;
+  font-weight: 600;
+}
+.panel-nav .editor-switch {
+  flex: none;
+  margin-left: auto;
+  min-height: 42px;
+  padding: 0 12px;
+  border: 0;
+  border-left: 1px solid var(--line-2);
+  border-radius: 0;
+  font-size: 13px;
+}
+.panel-tabs {
+  position: relative;
+  flex: 1;
+  display: flex;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.panel-tabs[hidden], .task-view .panel[hidden] { display: none; }
+.tab {
+  position: relative;
+  min-width: max-content;
+  flex: 1 0 auto;
+  white-space: nowrap;
+  height: 42px;
+  padding: 0 5px;
+  border-right: 1px solid var(--line);
+  color: var(--ink-2);
+  font-weight: 500;
+}
+.tab:hover {
+  color: var(--ink);
+}
+.tab[aria-current] {
+  color: var(--accent);
+}
+.tab[aria-current]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 2px;
+  background: var(--accent);
+  animation: extend var(--settle) var(--ease);
+}
+@keyframes extend {
+  from {
+    transform: scaleX(0);
+  }
+}
+.panel {
+  grid-area: panel;
+  min-width: 0;
+  overflow: auto;
+}
+/* What waits for the person stays in sight whichever view is open. */
+.needs {
+  grid-area: needs;
+  min-width: 0;
+  background: var(--raised);
+}
+.need {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 42px;
+  padding: 6px 20px 6px 24px;
+  border-bottom: 1px solid var(--line-2);
+  text-align: left;
+}
+.need > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.need-go {
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+.need:hover {
+  background: var(--accent-soft);
+}
+.dialogue {
+  grid-area: chat;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-right: 1px solid var(--line-2);
+  background: var(--raised);
+}
+.dialogue > .thread-scroll {
+  flex: 1;
+}
+.dialogue > .bar {
+  min-height: 42px;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--sheet);
+}
+.dialogue > .bar h2 {
+  font-size: 14px;
+}
+.dialogue > .bar h2 code {
+  margin-right: 8px;
+  padding: 1px 6px;
+  border: 1px solid var(--line-2);
+  color: var(--accent);
+}
+.dialogue > .bar .icon-only {
+  width: 30px;
+  min-height: 30px;
+  margin-left: -8px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.about dl {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr);
+  gap: 6px 14px;
+  max-height: 34vh;
+  overflow-y: auto;
+  padding: 12px 16px 14px;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--well);
+  font-size: 13px;
+}
+.about dt {
+  color: var(--ink-2);
+}
+.about dd {
+  overflow-wrap: anywhere;
+}
+.about code {
+  margin-right: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--line-2);
+}
+.about li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.about li code {
+  display: block;
+  width: fit-content;
+  margin-top: 2px;
+  color: var(--bad);
+}
+
+@media (min-width: 901px) {
+  .tab-chat {
+    display: none;
+  }
+}
+@media (max-width: 1180px) {
+  .cell.usage {
+    display: none;
+  }
+}
+@media (max-width: 900px) {
+  .task-view {
+    grid-template: "block" auto "tabs" auto "needs" auto "panel" minmax(0, 1fr) / minmax(0, 1fr);
+  }
+  .need {
+    padding-inline: 16px;
+  }
+  .title-block {
+    display: grid;
+    grid-template-columns: auto repeat(4, minmax(0, 1fr));
+    align-items: stretch;
+  }
+  .title-block .back {
+    align-self: center;
+    margin: 0;
+  }
+  .cell {
+    min-width: 0;
+    padding: 7px 0 8px 14px;
+    border-top: 1px solid var(--line);
+  }
+  .cell.name {
+    grid-column: 2 / -1;
+    padding-left: 4px;
+    border-top: 0;
+  }
+  .cell.state {
+    grid-column: 1 / 3;
+    border-left: 0;
+    padding-left: 16px;
+  }
+  /* Armed, the button grows to the left over the name instead of pushing the cells apart. */
+  .title-block .stop {
+    grid-area: 1 / -2;
+    z-index: 1;
+    justify-self: end;
+    margin: 0 12px 0 0;
+  }
+  .title-block:has(.stop) .cell.name {
+    grid-column: 2 / -2;
+  }
+  /* The tab above already says this is the conversation. */
+  .dialogue > .bar:not(:has(.icon-only)) {
+    display: none;
+  }
+  .panel-tabs {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(max-content, 1fr);
+  }
+  .tab {
+    min-width: 0;
+    height: 44px;
+    padding: 0 6px;
+  }
+  .panel-nav .editor-switch { padding-inline: 9px; }
+  .panel-nav .editor-switch .icon { display: none; }
+  .tab:last-child {
+    border-right: 0;
+  }
+  .dialogue,
+  .panel {
+    grid-area: panel;
+    border-right: 0;
+  }
+  .task-view:not(.on-chat) .dialogue,
+  .task-view.on-chat .panel {
+    display: none;
+  }
+  .task-home {
+    padding: 0 0 24px;
+  }
+  .task-home > .bar {
+    min-height: 72px;
+    padding: 0 16px;
+  }
+  .task-home .empty {
+    padding-inline: 16px;
+  }
+  .task-home .ledger {
+    border-inline: 0;
+  }
+  .ledger-heads,
+  .ledger-used {
+    display: none;
+  }
+  .task-home .ledger-row {
+    grid-template: "title time" auto "last last" auto "status parts" auto / minmax(0, 1fr) auto;
+    gap: 3px 12px;
+    padding: 13px 16px 14px;
+  }
+  .task-home .strip {
+    display: none;
+  }
+  .task-home .ledger-row .progress {
+    justify-self: end;
+  }
+  .task-home .ledger-row .status {
+    margin-top: 3px;
+  }
+}
+
+/* A Waiting row is a button only when there is something to press. */
+.need-read {
+  background: none;
+  cursor: default;
+}
+.need-read:hover {
+  background: none;
+}
+.need-meta {
+  display: block;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 12px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.need-read .need-go {
+  color: var(--ink-2);
+  font-weight: 500;
+  white-space: nowrap;
+}
+a.need-go {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}

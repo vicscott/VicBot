@@ -208,20 +208,25 @@ export function runKeeper(now = Date.now()): KeeperReport {
     }
     if (FINAL.includes(task.status) && now - mtime > ARCHIVE_AFTER_MS && archiveShort(taskId)) report.archived.push(taskId);
   }
-  const bySubject = new Map<string, { key: string; text: string }[]>();
-  for (const n of longNotes()) bySubject.set(n.subject, [...(bySubject.get(n.subject) ?? []), { key: n.key, text: n.text }]);
+  const bySubject = new Map<string, ReturnType<typeof longNotes>>();
+  for (const n of longNotes()) {
+    if (!n.recall || !n.subject.trim()) continue;
+    const group = JSON.stringify([n.visibility, n.project, n.area, n.subject]);
+    bySubject.set(group, [...(bySubject.get(group) ?? []), n]);
+  }
   const openTitles = new Set(store.cards({ open: true }).map((c) => c.title));
-  for (const [subject, notes] of bySubject) {
-    if (notes.length < 2 || new Set(notes.map((n) => n.text)).size < 2) continue;
-    const title = `Memory disagrees about "${subject}"`;
+  for (const notes of bySubject.values()) {
+    const { subject, projectLabel, visibility, area } = notes[0]!;
+    if (notes.length < 2 || new Set(notes.map((n) => n.text.trim().replace(/\s+/g, " "))).size < 2) continue;
+    const title = `Memory disagrees about "${subject}"` + (visibility === "project" ? ` (${projectLabel}, ${area})` : "");
     report.contradictions.push(subject);
     if (openTitles.has(title)) continue;
     openCard({
       taskId: null,
       kind: "contradiction",
       title,
-      body: `${notes.map((n) => `- ${n.key}: ${n.text.slice(0, 200)}`).join("\n")}\nKeep one; the others move to archive/.\n${JSON.stringify(notes.map((n) => n.key))}`,
-      options: notes.map((n) => ({ id: n.key, label: `Keep ${n.key}` })),
+      body: `${notes.map((n) => `- ${n.key}: ${n.text.slice(0, 200)}`).join("\n")}\nKeep one; the others move to archive/.\n${JSON.stringify(notes.map((n) => n.id))}`,
+      options: notes.map((n) => ({ id: n.id, label: `Keep ${n.key}` })),
       allowText: false,
     });
   }

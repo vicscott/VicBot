@@ -1,3 +1,7 @@
+import { currentState } from './host-state';
+import { hostInputs, formatFailure, calculationFailure } from './host-interpretation';
+import { resolveTalkFrame } from '../context/talk-frame';
+import { objectiveProblem } from '../objectives';
 import { db } from "../store";
 import { attemptById, currentAttempt, endAttemptById, permissionProblem, revokeAttempt, submissionProblem } from "./attempt";
 import { onInstanceClose } from "../bots/ephemeral";
@@ -5,11 +9,21 @@ import { FINAL, type Status, type Task } from "../types";
 import { kick } from "../wake/kick";
 import { appendProgress } from "../wake/memory";
 import { humanizeSourcePaths } from "../references";
-import { report } from "./host";
+import { hasDeliverableContent, requestMentionsProtocol, sanitizeDeliveredText } from "../answer/presentation";
+import { noteTopic, openCard, report } from "./host";
+import { resolveTriageTarget } from "./triage";
 import { allOpenTracesForTask, consumedTracesForAttempt, endTrace, linkAnswerRow, markTrace, restingTracesForTask, traceById, withTrace } from "../trace";
 import { cancelReservedAdmission } from "./spend";
+import { dependencyState } from '../workspace/dependencies';
+import { executionEvidence } from './tool-receipts';
 import { recordWorkspaceFiles } from "./workspace-index";
+import { recordStepResult } from "../autonomy/steps";
 import { settleChild } from "../bots/child";
+import { captureBrief } from './brief';
+import { emptyResultProblem, handoffCompletionGate, outlineResultProblem, recordHostAcceptance, registerCompletedHandoffs, resultHash, reviewedPlanDraft } from "./acceptance";
+import { readRequirementState, requirementStateDigest } from './delivery-coverage';
+import { registerHandoffArtifacts } from "../reviewer/handoff-record";
+import { markRequestDelivery, recordRequestFailure, producerRequestKey, requestEvidenceForAttempt, requestEvidenceProblem } from "../continuity/request-evidence";
 
 /**
  * Moves a task to a resting status and does everything that follows from it: the host report,
@@ -26,6 +40,8 @@ export interface SettleOptions {
    * from writing a result, publishing a finding or notifying the parent.
    */
   attemptId?: string | null;
+  /** Provenance only. This never grants permission to submit an answer. */
+  answerRunId?: string;
   /**
    * Who is asking. The two kinds are not the same question:
    *
@@ -82,6 +98,22 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
     const denied = current ? permissionProblem(current) : "the task no longer exists";
     if (denied) return refuse(denied);
   }
+  // Publication is the last place the request's own authority and read versions can be checked. A
+  // result assembled under a revoked permission, a changed source or an incomplete read is not a
+  // task decision to report: it is a candidate that can no longer be delivered.
+  let blockedEvidence: { key: string; why: string } | null = null;
+  if (to === "done" && existing) {
+    const key = named && producerRequestKey(taskId, named);
+    if (key) {
+      const check = requestEvidenceProblem(existing, key, { attemptId: named, stage: "delivery" });
+      if (!check.ok) {
+        blockedEvidence = { key, why: check.reasons[0] ?? "request evidence could not be revalidated" };
+        to = "blocked";
+        reason = `request evidence could not be revalidated: ${blockedEvidence.why}`;
+        patch = { ...patch, result: null };
+      }
+    }
+  }
   // The same terminal status twice is one completion. The second call changes nothing and publishes
   // nothing: no new result, no second report, no second notification to the parent, no second finding
   // and no second memory write. The review's probe delivered "done" twice and watched the accepted
@@ -114,7 +146,44 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
       return existing;
     }
   }
-  const basePatch = to === "done" && typeof patch.result === "string" ? { ...patch, result: humanizeSourcePaths(patch.result) } : { ...patch };
+  // Publication can happen after execution, verification or a human approval. Recheck
+  // the live source before staging any result, including the failed-acceptance path.
+  const root = existing?.parentId ? store.task(existing.rootId) : existing;
+  const frameId = root?.meta.talkFrameId;
+  const hostState = existing && readRequirementState(existing)?.host;
+  const basis=options.answerRunId ? store.run(options.answerRunId)?.hostState : undefined;
+  const staleFrame = () => (to==='done' && !!basis && (basis.owner!==taskId || !currentState(basis))) || (!!root && !!frameId && resolveTalkFrame(root.id).frame?.id !== frameId) ||
+    (!!hostState && !!existing && (store.task(taskId)?.meta.deliveryRequirements !== existing.meta.deliveryRequirements || hostInputs(existing,hostState) === null));
+  if ((to === 'done' || to === 'blocked') && staleFrame()) {
+    // Neither publish nor retain an unverified draft from a withdrawn handoff.
+    // A generic review retry would only replay the same invalid source.
+    to = 'blocked';
+    reason = 'talk-source-invalid';
+    patch = {result:null};
+  }
+  const asksProtocol = (() => {
+    try {
+      const latest = store.threadFor([existing?.rootId || existing?.id || taskId], 20).filter((row) => row.author === "person").at(-1)?.text ?? "";
+      return requestMentionsProtocol([latest, existing?.goal ?? "", existing?.title ?? ""].join("\n"));
+    } catch {
+      return requestMentionsProtocol([existing?.goal ?? "", existing?.title ?? ""].join("\n"));
+    }
+  })();
+  const cleanResult = (value: string): string => sanitizeDeliveredText(humanizeSourcePaths(value), {
+    preserveProtocol: asksProtocol,
+    preserveCode: true,
+    root: existing?.cwd ?? null,
+  });
+  const basePatch = to === "done" && typeof patch.result === "string" ? { ...patch, result: cleanResult(patch.result) } : { ...patch };
+  if (to === "done" && typeof patch.result === "string") {
+    const nextMeta = { ...(basePatch.meta ?? existing?.meta ?? {}) };
+    if (patch.result.trim() && !hasDeliverableContent(basePatch.result ?? "", { allowProtocol: asksProtocol })) {
+      nextMeta.deliveryInvalid = "1";
+    } else {
+      delete nextMeta.deliveryInvalid;
+    }
+    basePatch.meta = nextMeta;
+  }
   if (to === "done") {
     const meta = basePatch.meta ?? existing?.meta;
     if (meta?.researchTurnActive === "1" || meta?.strictPlanReview === "1" || meta?.synthesized === "1") {
@@ -127,10 +196,116 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
     }
   }
   const clean = basePatch;
+  const refuseTemplate = (
+    task: Task,
+    reason: string,
+    result: string | null,
+    meta: Record<string, string> | undefined,
+    gate?: ReturnType<typeof handoffCompletionGate>,
+  ): Task | null => {
+    recordHostAcceptance(task, "blocked", reason, gate, result);
+    store.event(task.id, null, { kind: "notice", text: `Completion refused: ${reason}` });
+    const blocked = settle(task.id, "blocked", `completion refused: ${reason}`, { result: result ?? undefined, ...(meta ? { meta } : {}) }, {
+      attemptId: options.attemptId,
+      answerRunId: options.answerRunId,
+      actor: options.actor,
+    });
+    if (blocked?.status === "blocked") {
+      try {
+        if (!store.cards({ taskId: task.id, open: true }).some((card) => card.kind === "blocked")) {
+          openCard({
+            taskId: task.id,
+            kind: "blocked",
+            title: `#${task.id} was not delivered`,
+            body: `${reason}\n\nThe result is kept on the record, but it does not count as finished. Reply with the missing content or start a retry.`,
+            options: [{ id: "retry", label: "Try again" }, { id: "close", label: "Close it" }],
+            allowText: true,
+          });
+        }
+      } catch {
+        // The block is the decision; a card failure must not turn it back into a pass.
+      }
+    }
+    return blocked;
+  };
+  // A finished task must not publish a template. The reviewer may honestly describe what it cannot
+  // see, and that honest gap still is not the deliverable the person asked for. The completion path
+  // checks this before verification too; this is the last write-side guard for callers that settle
+  // directly.
+  if (to === "done" && existing) {
+    const result = typeof clean.result === "string" ? clean.result : existing.result ?? null;
+    const dependencies=dependencyState(existing);
+    const changedObjective=objectiveProblem(existing);
+    if(changedObjective)return refuseTemplate(existing,changedObjective,result,clean.meta);
+    if(dependencies.problem)return refuseTemplate(existing,dependencies.problem,result,clean.meta);
+    const team = executionEvidence(existing, named);
+    const requirementState = readRequirementState(existing);
+    const format = formatFailure(result ?? '',requirementState?.host) ?? calculationFailure(existing,result ?? '',requirementState?.host);
+    if (format) return refuseTemplate(existing,format,result,clean.meta);
+    const outline = existing.meta.deliveryCoverage === '1' && !existing.parentId ? outlineResultProblem(result) : null;
+    if (outline) return refuseTemplate(existing, outline, result, clean.meta);
+    const template = emptyResultProblem(result);
+    const requirementDigest = requirementState ? requirementStateDigest(requirementState) : null;
+    const deliveryChecks = existing.meta.deliveryCoverage === '1' && !existing.parentId
+      ? existing.contract.acceptance.filter(check=>check.kind==='judge') : [];
+    const returningHandoff = existing.status === 'waiting_child' && store.children(existing.id).some(child => !child.planKey && child.status === 'done');
+    const needsReceipt = deliveryChecks.length > 0 && !returningHandoff && actor !== 'person';
+    if (needsReceipt) {
+      const hash = resultHash(patch.result ?? existing.result);
+      const brief = captureBrief(existing).hash;
+      const receipts = store.ledgerRows(existing.id,200).filter(row=>named && row.action==='verify.coverage' && row.initiator==='engine' &&
+        (!team || row.detail.teamHash===resultHash(team)) && (!dependencies.hash || row.detail.dependencyHash===dependencies.hash) &&
+        row.detail.version === 2 && row.detail.resultHash===hash && row.detail.brief===brief && row.detail.attemptId===named &&
+        (!requirementState || (row.detail.items===requirementState.items.length && row.detail.requirementsHash===requirementDigest)) &&
+        (!template || row.detail.form==='requested-template'));
+      if (!deliveryChecks.every(check=>receipts.some(row=>row.detail.checkId===check.id))) {
+        return refuseTemplate(existing,'No current verification evidence for this deliverable.',result,clean.meta);
+      }
+    } else if (template && !reviewedPlanDraft(existing)) return refuseTemplate(existing, template, result, clean.meta);
+    // A planned parent also delivers files its parts produced. Register those real receipts before the
+    // completion is shown; this adds paths only, never a child's passing check.
+    let parentNow = existing;
+    try {
+      if (store.children(existing.id).some((child) => child.status === "done")) {
+        registerCompletedHandoffs(existing);
+        parentNow = store.task(existing.id) ?? existing;
+      }
+    } catch {
+      // A missing delivery index must not erase a completion; the review will report the gap.
+    }
+    // A handoff parent has one non-plan child. Its child's pass is not the parent's pass: require the
+    // parent's own acceptance checks to run before calling it done.
+    const handoffParent = !parentNow.parentId && store.children(parentNow.id).some((child) => !child.planKey && child.status === "done");
+    if (handoffParent && (parentNow.status === 'waiting_child' || parentNow.meta.handoffAwaiting === '1')) {
+      const gate = handoffCompletionGate(parentNow, result);
+      if (gate.action === "blocked") return refuseTemplate(parentNow, gate.reason ?? "the handoff did not satisfy the parent goal", result, clean.meta, gate);
+      if (gate.action === 'verify' && parentNow.status !== 'waiting_child') {
+        return refuseTemplate(parentNow, gate.reason ?? 'Missing parent check', result, clean.meta, gate);
+      }
+      if (gate.action === "verify") {
+        recordHostAcceptance(parentNow, "verify", gate.reason, gate, result);
+        const meta = { ...(clean.meta ?? parentNow.meta), pendingResult: result ?? '', handoffAwaiting: '1',
+          handoffCheckFloor: String(store.checks(taskId).at(-1)?.id ?? 0) };
+        store.patchTask(taskId, { result, meta });
+        const moved = store.transition(taskId, ["waiting_child"], "queued", { statusReason: "handoff returned; verifying the parent goal" }, "handoff returned; verifying the parent goal");
+        if (!moved) return existing;
+        store.enqueue(taskId, "verify", { initiator: "engine" }, `handoff-verify:${taskId}`);
+        store.event(taskId, null, { kind: "notice", text: "The handoff returned real files. The parent goal is being checked against its own acceptance, not the child's verdict." });
+        kick();
+        return store.task(taskId);
+      }
+      if (parentNow.meta.handoffAwaiting === '1') {
+        const meta = { ...(clean.meta ?? parentNow.meta) };
+        delete meta.handoffCheckFloor;
+        delete meta.handoffAwaiting;
+        clean.meta = meta;
+      }
+    }
+  }
   // Identity and state in one write. The gate above answered for the moment it ran; the transaction
   // answers for the moment the row changes, which is the only moment that decides whether a late
   // submission still had a permission. Nothing is modified before this point.
-  const written = store.tx((): { task: Task | null; refused?: string } => {
+  const written = store.tx((): { task: Task | null; refused?: string; staleFrame?: boolean } => {
     if (named) {
       const problem = submissionProblem(taskId, named);
       if (problem) return { task: null, refused: problem };
@@ -140,6 +315,7 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
       const denied = current ? permissionProblem(current) : "the task no longer exists";
       if (denied) return { task: null, refused: denied };
     }
+    if (to === 'done' && staleFrame()) return {task:null,staleFrame:true};
     const changed = store.transition(taskId, ["needs_route", "queued", "working", "waiting_approval", "waiting_input", "waiting_child", "waiting_timer", "verifying", "done", "blocked", "failed"], to, clean, reason);
     if (!changed) return { task: null };
     // The attempt ends with the status, and only the attempt that was named: a newer try belongs to its
@@ -148,13 +324,35 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
     if (FINAL.includes(to) && named) endAttemptById(named, to === "done" ? "succeeded" : "failed", reason ?? null);
     return { task: changed };
   });
+  if (written.staleFrame) return settle(taskId,'blocked','talk-source-invalid',{result:null},options);
   if (!written.task) return written.refused ? refuse(written.refused) : null;
   const task = written.task;
+  if (blockedEvidence) {
+    recordRequestFailure(task, blockedEvidence.key, {
+      kind: "rejected", check: "request-evidence", code: blockedEvidence.why,
+      attemptId: named, runId: options.answerRunId ?? null,
+    });
+    markRequestDelivery(task, blockedEvidence.key, {
+      status: "blocked", attemptId: named, runId: options.answerRunId ?? null, reason: blockedEvidence.why,
+    });
+  } else if (to === "done") {
+    const record = requestEvidenceForAttempt(task.id, named);
+    if (record) markRequestDelivery(task, record.key, {
+      status: "delivered", attemptId: named, runId: options.answerRunId ?? null,
+    });
+  }
   // The highest row before this ending writes its report. `null` is "no row was read", which is not
   // the same as "the table was empty": a fresh database's first row has id 1, and treating a mark of 0
   // as "no mark" left the very first answer unattributed on every new install.
   let threadMark: number | null = null;
   if (to === "done") recordWorkspaceFiles(task);
+  if (to === "done") {
+    try {
+      recordHostAcceptance(task, "done", null, undefined, typeof clean.result === "string" ? clean.result : task.result);
+    } catch {
+      // The status is already chosen; a missing audit row must not turn a completed task back into work.
+    }
+  }
   appendProgress(task.id, `${to}${reason ? `: ${reason}` : ""}`);
   // A temporary bot ends when its task does, and its result is offered before the instance closes.
   if (task.parentId && FINAL.includes(to)) {
@@ -162,6 +360,20 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
       settleChild(task, to, reason ?? null);
     } catch {
       // Classification of a finished child is bookkeeping; the task status is already the truth.
+    }
+    if (to === "done") {
+      try {
+        const parent = store.task(task.parentId);
+        const registration = parent ? registerHandoffArtifacts(task, parent) : null;
+        if (parent && registration?.record?.rejected.length) {
+          store.event(parent.id, null, {
+            kind: "notice",
+            text: `The handoff from #${task.id} recorded ${registration.record.artifacts.length} file(s); ${registration.record.rejected.length} path(s) were not accepted because they were missing, empty, changed or outside the working folder.`,
+          });
+        }
+      } catch {
+        // A handoff record is evidence for the parent, not a condition of the child's completion.
+      }
     }
   }
   if (FINAL.includes(to)) {
@@ -180,7 +392,13 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
     // Everything the ending writes is after this mark, so the reply row can be found even when the
     // attempt that named the request has already been closed.
     threadMark = Number((store.db.query("SELECT COALESCE(MAX(id), 0) AS id FROM thread").get() as { id: number }).id);
-    report(task);
+    const producer = actor === "executor" && named && options.answerRunId
+      ? { runId: options.answerRunId, attemptId: named } : undefined;
+    report(task, producer);
+    // Records which version of the input this delivered result was computed from. That stamp is what
+    // lets a later correction make the result readable as stale, and keeps a dependent step from
+    // running on a version the person has not decided on. It writes no message of its own.
+    if (to === "done") recordStepResult(task);
     if (task.parentId) store.enqueue(task.parentId, "child", { childId: task.id, status: to });
     // A finished task delivers a note that arrived while it was finishing. A blocked or failed task
     // must not: the same step that just failed would run again, and queueing the note here turns
@@ -244,8 +462,30 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
   // far as consuming it (a refusal at the gate, a capability that failed to prepare). That request is
   // answered by the status, so it is closed with it — once, and only if the loop above did not do it.
   if (trace && !answered.some((entry) => entry.traceId === trace)) endTrace(trace, to);
+  if (to === "done" && replyRow && task.meta.mergeAfterReply) mergeAnsweredTurn(task, replyRow.id);
   kick();
   return task;
+}
+
+/** Group only the completed exchange. Keep its job, evidence and trace under their original id. */
+function mergeAnsweredTurn(task: Task, reportId: number): void {
+  const store = db();
+  const target = resolveTriageTarget(task, task.meta.mergeAfterReply);
+  if (!task.meta.personRowId || !task.meta.parallel || task.meta.mergedInto) return;
+  const question = store.threadRow(Number(task.meta.personRowId));
+  const answer = store.threadRow(reportId);
+  if (!target || !question || question.taskId !== task.id || question.author !== "person" ||
+      !answer || answer.taskId !== task.id || answer.kind !== "report" || answer.delivery !== "sent") return;
+  // A manual move, extra turn or pending decision wins over automatic grouping.
+  if (question.attachments?.length || store.notes(task.id, "queued").length ||
+      store.threadFor([task.id]).some(row => row.author === "person" && row.id !== question.id) ||
+      store.cards({ open: true }).some(card => card.taskId === task.id)) return;
+  store.tx(() => {
+    store.reframeRow(question.id, target.id, { decision: "continue", taskId: target.id, reason: "merged", confidence: 0.9, alt: null, noteId: null });
+    store.reframeRow(answer.id, target.id, answer.frame);
+    store.patchTask(task.id, { meta: { ...store.task(task.id)!.meta, mergedInto: target.id } });
+  });
+  noteTopic(target.id, `merged:${question.id}:${answer.id}`);
 }
 
 /**

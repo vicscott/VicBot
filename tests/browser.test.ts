@@ -426,19 +426,15 @@ test("manual handoff pauses a visible browser until the paired person resumes it
   revokeBrowserRun("r_handoff");
 });
 
-test("manual handoff refuses a headless session and says how to make it visible", async () => {
-  const driver = useFake();
+test("Ego-Lite sessions are visible and support manual handoff by default", async () => {
+  useFake();
   const t = task();
-  const issued = grantBrowser({ taskId: t.id, runId: "r_headless_handoff", act: true, limit: 4 })!;
-  const grant = grantFor(issued.token);
-  const ctx = (action: string, input: Record<string, unknown>) => ({ action, input, task: db().task(t.id)!, runId: "r_headless_handoff", act: true, grant, origin: "grant" as const });
-
+  const runId = "r_visible_handoff";
+  const grant = grantFor(grantBrowser({ taskId: t.id, runId, act: true, limit: 4 })!.token);
+  const ctx = (action: string, input: Record<string, unknown>) => ({ action, input, task: db().task(t.id)!, runId, act: true, grant, origin: "grant" as const });
   await runBrowserAction(ctx("open", { url: "https://example.com" }));
-  await expect(runBrowserAction(ctx("handoff", { reason: "mfa" }))).rejects.toThrow(new RegExp(`vic browser ${t.id} headful`));
-  const status = await runBrowserAction(ctx("status", {}));
-  expect(status.text).not.toContain("Manual handoff:");
-  expect(driver.calls).not.toContain("click 0:0");
-  revokeBrowserRun("r_headless_handoff");
+  expect((await runBrowserAction(ctx("handoff", { reason: "mfa" }))).handoff?.reason).toBe("mfa");
+  revokeBrowserRun(runId);
 });
 
 test("the paired handoff button answers the waiting card and wakes the same task once", async () => {

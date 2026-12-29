@@ -246,7 +246,7 @@ describe("what a recollection says when the record holds an unconfirmed report",
     expect(text).toContain("本报告写 n=41，已定为 n=44");
   });
 
-  test("the same report without the mark would have been the headline", () => {
+  test("the same report without the mark is still not the conclusion", () => {
     const text = recallAnswer(
       topic({
         decisions,
@@ -254,8 +254,14 @@ describe("what a recollection says when the record holds an unconfirmed report",
       }),
       { lang: "zh" },
     );
-    // Recorded, not desired: this is what the mark prevents, and the test says so out loud.
-    expect(text).toContain("结论：队列甲主分析改用 的样本量是 n=41。");
+    // This assertion used to read `toContain("结论：…n=41")` and said out loud that it recorded a defect
+    // rather than a wish: the mark was the only thing keeping a contradicting report out of the conclusion
+    // slot. The defect is repaired at the ordering, not at the mark — a decision is the state whether or not
+    // some run was ever checked — so the same fixture now has to show the decision first and the report as
+    // a disagreement.
+    expect(text).not.toMatch(/结论：[^\n]*n=41/);
+    expect(text).toContain("已定：更正：队列甲主分析改用 n=44");
+    expect(text).toContain("报告（与已定不一致）：队列甲主分析改用 的样本量是 n=41。");
   });
 
   test("a person's question is never quoted as the conclusion", () => {

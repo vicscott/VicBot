@@ -1,7 +1,8 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, basename } from "node:path";
+import { join } from "node:path";
 import type { Driver, RawFrame, RawSnapshot, RawStatus, RefTarget } from "./browser";
 import { CAPTURE_SOURCE } from "./browser-capture";
 import { assertBrowserUrl, BrowserError } from "./browser-url";
@@ -13,12 +14,7 @@ import { BROWSER } from "./config";
  * ego lite is a Chromium browser a person and their agents share. Agents drive it through the
  * `ego-browser` CLI: each call is a short Node.js program on stdin that resumes a named TaskSpace and
  * runs one Page operation. Spaces keep an agent's pages away from the person's own tabs, but they are
- * not separate logins: every Space reads the same profile cookies, so a task sees whatever the person
- * is signed in to. VicBot's per-task profile isolation applies to the Playwright engine only.
- *
- * Cross-origin iframes are out of reach: the in-page capture can only read same-origin documents.
- * The adapter refuses nothing the URL policy allows, but it also cannot abort subresources the way
- * the Playwright route handler does.
+ * not separate logins when using the same profile. Capture is limited to same-origin frames.
  */
 
 const MARK = "VICRESULT ";
@@ -27,15 +23,21 @@ const FIRST_PAGE = "p1";
 
 /** The CLI installed by ego lite. An explicit VICBOT_EGO_BROWSER wins; otherwise PATH, then ~/.local/bin. */
 export function egoBinary(): string | null {
+  const executable = (path: string) => {
+    try {
+      accessSync(path, constants.X_OK);
+      return statSync(path).isFile();
+    } catch { return false; }
+  };
   const explicit = process.env.VICBOT_EGO_BROWSER?.trim();
-  if (explicit) return explicit;
+  if (explicit) return executable(explicit) ? explicit : null;
   for (const dir of (process.env.PATH ?? "").split(":")) {
     if (!dir) continue;
     const candidate = join(dir, "ego-browser");
-    if (existsSync(candidate)) return candidate;
+    if (executable(candidate)) return candidate;
   }
   const local = join(homedir(), ".local", "bin", "ego-browser");
-  return existsSync(local) ? local : null;
+  return executable(local) ? local : null;
 }
 
 export function egoAvailable(): boolean {
@@ -46,7 +48,7 @@ interface Ran {
   result: Record<string, unknown>;
 }
 
-function run(bin: string, script: string, timeoutMs: number): Promise<Ran> {
+export function runEgo(bin: string, script: string, timeoutMs: number, privateErrors = false): Promise<Ran> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, ["nodejs"], { stdio: ["pipe", "pipe", "pipe"] });
     let out = "";
@@ -89,10 +91,12 @@ function run(bin: string, script: string, timeoutMs: number): Promise<Ran> {
             return;
           }
         }
+        if (privateErrors) return reject(new BrowserError("Ego-Lite operation failed"));
         const detail = (err || out).trim().split("\n").slice(-3).join(" ");
         reject(new BrowserError(`ego lite failed${code ? ` (exit ${code})` : ""}: ${detail || "no output"}`));
       });
     });
+    child.stdin.on("error", () => {}); // Spawn and exit handlers report failures.
     child.stdin.end(script);
   });
 }
@@ -135,31 +139,33 @@ const CAPTURE_ALL = `(() => {
   return frames;
 })()`;
 
-export async function createEgoDriver(opts: { profileDir: string; headful: boolean }): Promise<Driver> {
+export async function createEgoDriver(opts: { taskId: string }, lookupHost?: Parameters<typeof assertBrowserUrl>[1]): Promise<Driver> {
   const bin = egoBinary();
   if (!bin) {
-    throw new BrowserError("ego lite is not installed. Install ego lite and load its ego-browser CLI, or set VICBOT_BROWSER_ENGINE=playwright.");
+    throw new BrowserError("ego lite is not installed. Install ego lite and load its ego-browser CLI.");
   }
   const actionMs = BROWSER.actionMs;
   const callMs = actionMs + 20_000;
-  const taskId = basename(opts.profileDir) || "task";
-  const space = `${SPACE_PREFIX}${taskId}`.slice(0, 64);
+  const taskId = opts.taskId;
+  let handedOff = false;
+  const space = `${SPACE_PREFIX}${taskId.slice(0, 18)}-${randomUUID()}`;
+  let createdSpace = false;
   let active = FIRST_PAGE;
 
   const script = (body: string): string =>
     [
       `const log = (value) => console.log(${quote(MARK)} + JSON.stringify(value));`,
-      `const task = await taskSpace(${quote(space)});`,
+      `const task = await ${createdSpace ? "useTaskSpace" : "createTaskSpace"}(${quote(space)});`,
       `const page = task.page(${quote(active)});`,
       body,
     ].join("\n");
 
   const runOp = async (body: string, ms = callMs): Promise<Record<string, unknown>> => {
-    const { result } = await run(bin, script(body), ms);
+    const { result } = await runEgo(bin, script(body), ms);
     return result;
   };
 
-  // Create (or resume) the Space before the first action so a browser that cannot start fails at
+  // Create the Space before the first action so a browser that cannot start fails at
   // session time with the person's browser setup, not in the middle of a task. A Space whose first
   // page the person closed gets a fresh page instead of failing every later action.
   const created = await runOp(
@@ -172,11 +178,12 @@ export async function createEgoDriver(opts: { profileDir: string; headful: boole
       `log({ spaceId: task.spaceId, page: fresh ? fresh.label : page.label, url: ready.url, title: ready.title });`,
     ].join("\n"),
   );
+  createdSpace = true;
   active = String(created.page ?? active);
 
   return {
     async goto(url) {
-      const target = await assertBrowserUrl(url);
+      const target = await assertBrowserUrl(url, lookupHost);
       await runOp(
         [
           `await page.goto(${quote(target.href)}, { timeout: ${actionMs}, waitUntil: "domcontentloaded" });`,
@@ -312,9 +319,19 @@ export async function createEgoDriver(opts: { profileDir: string; headful: boole
       );
       active = String(result.label ?? active);
     },
+    async handOff() {
+      await runEgo(bin, `const task = await useTaskSpace(${quote(space)}); await task.handOff(); console.log("VICRESULT {}");`, callMs, true);
+      handedOff = true;
+    },
+    async resume() {
+      if (!handedOff) return;
+      await runEgo(bin, `await takeOverTaskSpace(${quote(space)}); console.log("VICRESULT {}");`, callMs, true);
+      handedOff = false;
+    },
     async close() {
+      if (handedOff) return;
       // A Space the person already closed is not an error; the session is gone either way.
-      await runOp([`await task.finish({ keep: [] });`, `log({ ok: true });`].join("\n")).catch(() => {});
+      await runEgo(bin, `const task = await useTaskSpace(${quote(space)}); await task.finish({ keep: [] }); console.log("VICRESULT {}");`, callMs, true).catch(() => {});
     },
   };
 }

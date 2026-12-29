@@ -3,6 +3,24 @@ import { bus } from "./bus";
 import { longNotes } from "./wake/memory";
 import { db } from "./store";
 import type { KeywordDetail, KeywordListView, KeywordNode, KeywordProposal, KeywordProposalItem, KeywordSource } from "./types";
+import { conceptGraphStates, invalidConceptMentions, mirrorLegacyConcept, resetLegacyConceptGraph, syncLegacyConcepts, touchKnowledgeEpoch } from "./knowledge/graph";
+import { cleanKnowledgeText } from "./knowledge/text";
+import {
+  CJK_TECHNICAL_EXACT,
+  GENERIC,
+  GENERIC_ANY,
+  LATIN_STOP,
+  classifyConceptLabel,
+  cjkTechnical,
+  conceptLabelRejected,
+  conceptRoundIsReview,
+  latinTechnical,
+  type RawConcept,
+  rankConceptCandidates,
+  sanitizeConceptText,
+  type ConceptKind,
+} from "./knowledge/concepts";
+import { knowledgeForgottenNorm } from "./governance/tombstones";
 
 /**
  * The concept graph over what this person has saved and discussed.
@@ -115,55 +133,6 @@ function numberAfter(text: string, at: number): boolean {
   return near === " " && /[0-9]/.test(text[at + 1] ?? "");
 }
 
-/** Two-character phrases that carry no information on their own. Longer ones are kept. */
-const GENERIC = new Set([
-  "我们", "你们", "他们", "它们", "这个", "那个", "这些", "那些", "可以", "需要", "如果", "因为",
-  "所以", "但是", "而且", "然后", "就是", "也是", "还是", "只是", "这样", "那样", "什么", "怎么",
-  "一个", "一下", "一些", "进行", "通过", "根据", "关于", "对于", "以及", "同时", "目前", "现在",
-  "之后", "之前", "时候", "问题", "方法", "结果", "内容", "部分", "情况", "方面", "过程", "作用",
-  "影响", "研究", "分析", "数据", "论文", "文章", "实验", "工作", "东西", "事情", "地方", "时间",
-  "今天", "昨天", "明天", "第一", "第二", "第三", "最后", "另外", "此外", "因此", "于是", "或者",
-  "连接", "关系", "意义", "背景", "重点", "核心", "目标", "结论", "局限", "展望",
-  // Verbs that pass the edge test. "决定" and "看" are what a sentence does with a concept, not the
-  // concept; on a list of ten they read as if the assistant had not finished the thought.
-  "决定", "一起", "显示", "包括", "取决", "意味", "认为", "发现", "提到", "指出", "看到", "看出",
-]);
-
-/**
- * Longer phrases that are furniture rather than concepts. Every WeChat article carries "公众号",
- * "原文", "点击" and "关注"; offering them would make the first chip a label for the page.
- */
-const GENERIC_ANY = new Set([
-  "公众号", "微信", "原文", "作者", "编辑", "审核", "来源", "阅读", "关注", "点击", "图片", "视频",
-  "参考", "文献", "正文", "标题", "摘要", "关键词", "编译", "排版", "责编", "转自", "版权",
-  // Who said it and how, rather than what it was about: every news round would open with 新华网 and
-  // close with 发表重要讲话.
-  "新华网", "新浪", "澎湃", "央视", "记者", "报道", "发表", "讲话", "出席", "主持", "致辞", "表示",
-  // Abstract nouns. A concept is a thing you would put on a card; "结构" and "水平" are what is said
-  // about the thing, and on a list of ten they crowd out the two real terms beside them.
-  "组织", "信息", "结构", "功能", "机制", "系统", "状态", "变化", "水平", "程度", "方式", "特征",
-  "条件", "情况", "过程", "结果", "差异", "趋势", "范围", "概念", "框架",
-  // "综述" is the genre of the thing, not the thing: every literature round would offer it.
-  "综述", "评论", "简介", "概述", "导语", "编者",
-  // What the brief says when it does not know. A chip reading 未说明 is the record admitting a gap,
-  // and it is not a concept anybody chose.
-  "未说明", "未提及", "未提供", "不明确", "暂无", "待定", "未知",
-]);
-
-const LATIN_STOP = new Set([
-  "the", "and", "for", "with", "that", "this", "from", "were", "was", "are", "has", "have", "had",
-  "but", "not", "you", "our", "its", "can", "will", "would", "could", "should", "may", "might",
-  "also", "than", "then", "them", "they", "there", "here", "what", "when", "where", "which", "who",
-  "how", "why", "all", "any", "both", "each", "few", "more", "most", "some", "such", "only", "own",
-  "same", "very", "just", "into", "over", "under", "about", "between", "through", "during", "before",
-  "after", "above", "below", "out", "off", "again", "once", "used", "using", "use", "get", "got",
-  "make", "made", "does", "did", "done", "one", "two", "three", "new", "see", "says", "said", "like",
-  "http", "https", "www", "com", "org", "pdf", "html", "doi",
-  "status", "page", "try", "error", "file", "text", "code", "done", "work", "task", "note", "line",
-  "item", "list", "table", "level", "case", "time", "step", "part", "type", "name", "value", "point",
-  "form", "call", "set", "add", "run", "sent", "send", "check", "ready", "start", "stop", "next",
-]);
-
 const CJK_RUN = /[\p{Script=Han}]+/gu;
 const LATIN_WORD = /[A-Za-z][A-Za-z0-9+#]*(?:-[A-Za-z0-9]+)*/g;
 
@@ -175,6 +144,12 @@ export interface Candidate {
   score: number;
   /** The sentence it first appeared in, trimmed. */
   snippet: string;
+  /** The closest scientific category the label's shape supports. */
+  kind: ConceptKind;
+  /** Surface forms the text itself attaches to the term. */
+  aliases: string[];
+  /** Offset of the first occurrence in the cleaned concept text. */
+  offset: number;
 }
 
 function sentenceAt(text: string, index: number): string {
@@ -214,7 +189,7 @@ function badEdge(term: string): boolean {
  * a longer phrase: "单细胞测序" five times should not also report "细胞测序" five times. The
  * same-frequency test drops a substring that never appears without its longer form.
  */
-function cjkCandidates(text: string): Candidate[] {
+function cjkCandidates(text: string): RawConcept[] {
   const counts = new Map<string, number>();
   // How many occurrences of each window are followed (or preceded) by another Han character inside the
   // same run. A window that is *always* continued is not a word: it was cut one character too early.
@@ -264,21 +239,24 @@ function cjkCandidates(text: string): Candidate[] {
   }
   if (!counts.size) return [];
   const terms = [...counts.keys()].sort((a, b) => b.length - a.length);
-  const out: Candidate[] = [];
+  const out: RawConcept[] = [];
   for (const term of terms) {
     if (GENERIC.has(term) || GENERIC_ANY.has(term)) continue;
     if (PREDICATE.some((verb) => term.startsWith(verb))) continue;
     if (badEdge(term)) continue;
     if (MEASURE.has(term[0]!) && MEASURE.has(term[term.length - 1]!)) continue;
     const count = counts.get(term)!;
+    // A one-off phrase is admitted only when its shape is a term. Recurrence is the other, stronger
+    // signal: one occurrence is otherwise a slice of the sentence it sits in.
+    const singleTechnical = count === 1 && cjkTechnical(term);
     // One occurrence is not a term, it is a slice of the sentence it sits in: every six-character
     // window of a paragraph occurs exactly once, so without this the longest window always wins and
     // the offer reads "学证据显示皮". A concept comes back; a clause does not.
-    if (count < 2) continue;
+    if (count < 2 && !singleTechnical) continue;
     // A short window is cheap to repeat by accident: "京举行" comes from 北京举行 and 记者会, and "经济"
     // from 经济工作和 经济定调. Two of those is a coincidence; three starts to be a topic. A longer
     // phrase carries its own evidence, so twice is enough for it.
-    if (term.length <= 3 && count < 3) continue;
+    if (term.length <= 3 && count < 3 && !singleTechnical) continue;
     // A phrase that is always preceded and followed by the same characters was not used twice, it was
     // copied twice — a brief quotes its article's title, and the whole title line then looks like a
     // recurring concept while "路需要重新绘" is exactly as common as "经典环路需要重新绘制了".
@@ -286,8 +264,10 @@ function cjkCandidates(text: string): Candidate[] {
     // 总参谋长埃森科 is a window cut one character short: every occurrence runs on into the same 特.
     // Only the right side can be judged this way. On the left the same test would refuse every compound
     // of a fixed modifier — 经济工作会议 is always preceded by 央 — which is a word, not a cut.
-    if (continues.get(term) === count && !nextVaries.has(term)) continue;
-    const longer = terms.filter((other) => other.length > term.length && other.includes(term));
+    if (!singleTechnical && continues.get(term) === count && !nextVaries.has(term)) continue;
+    // Only a longer window that could itself be offered may absorb this one. A one-off tail such as
+    // "泛基因组分析" is a slice of the sentence, not evidence that "泛基因组" is part of a longer term.
+    const longer = terms.filter((other) => other.length > term.length && other.includes(term) && (counts.get(other)! >= 2 || cjkTechnical(other)));
     // Never a unit on its own: every occurrence belongs to a longer phrase that is at least as common.
     if (longer.some((other) => counts.get(other)! >= count)) continue;
     const nested = longer.length ? longer.reduce((sum, other) => sum + counts.get(other)!, 0) / longer.length : 0;
@@ -303,7 +283,7 @@ function cjkCandidates(text: string): Candidate[] {
   return out;
 }
 
-function latinCandidates(text: string): Candidate[] {
+function latinCandidates(text: string): RawConcept[] {
   const words = [...text.matchAll(LATIN_WORD)].map((m) => ({ word: m[0], at: m.index ?? 0 }));
   const counts = new Map<string, { label: string; count: number; at: number }>();
   const add = (label: string, at: number): void => {
@@ -325,29 +305,36 @@ function latinCandidates(text: string): Candidate[] {
     if (!usable(word.word)) continue;
     add(word.word, word.at);
     const next = words[i + 1];
-    const gap = next ? next.at - (word.at + word.word.length) : 99;
-    if (next && usable(next.word) && gap <= 2) add(word.word + " " + next.word, word.at);
+    const gapText = next ? text.slice(word.at + word.word.length, next.at) : "";
+    // A line break is a clause boundary, not a space between the words of one term. Pairing across
+    // it is how a title and the next question became "sequencing benchmark Perturb-seq".
+    const adjacent = gapText.length <= 2 && !/[\r\n]/.test(gapText);
+    if (next && adjacent && usable(next.word)) add(word.word + " " + next.word, word.at);
     const third = words[i + 2];
-    if (next && third && usable(next.word) && usable(third.word) && gap <= 2 && third.at - (next.at + next.word.length) <= 2 && word.word.length + next.word.length >= 9) {
+    const thirdGap = third && next ? text.slice(next.at + next.word.length, third.at) : "";
+    const thirdAdjacent = thirdGap.length <= 2 && !/[\r\n]/.test(thirdGap);
+    if (next && third && adjacent && thirdAdjacent && usable(next.word) && usable(third.word) && word.word.length + next.word.length >= 9) {
       add(word.word + " " + next.word + " " + third.word, word.at);
     }
   }
-  const best = new Map<string, Candidate>();
+  const best = new Map<string, RawConcept>();
   for (const entry of counts.values()) {
     const lower = entry.label.toLowerCase();
     const acronym = /^[A-Z0-9]{2,8}$/.test(entry.label);
+    const technical = latinTechnical(entry.label);
     const words = entry.label.split(" ");
     // A single lowercase word seen once is almost always part of a sentence ("compares", "approach"),
-    // while an acronym seen once is exactly what a reader wants to keep.
-    if (!acronym && entry.count < 2) continue;
+    // while an acronym seen once is exactly what a reader wants to keep. A domain-shaped word is the
+    // same: "pangenome" and "pan-genome" are terms even on their first appearance.
+    if (!acronym && entry.count < 2 && !technical) continue;
     // Two or three words in a row are only a term when something marks them as one: they recur, the
     // first word is hyphenated ("single-cell sequencing"), or every word is capitalised as a name.
     // A run of words seen once is a slice of a sentence, exactly like a character window seen once:
     // "cortico-basal ganglia thalamic" and "ganglia thalamic network" are the same four words cut at
     // two different places. A name that matters says itself twice in a brief — once in the title, once
     // in the body — and a name that does not can still be typed by hand.
-    if (words.length >= 2 && entry.count < 2) continue;
-    const score = (acronym ? 6 : 0) + entry.label.length * (words.length > 1 ? 1.4 : 1) * entry.count;
+    if (words.length >= 2 && entry.count < 2 && !technical) continue;
+    const score = (acronym ? 6 : technical ? 4 : 0) + entry.label.length * (words.length > 1 ? 1.4 : 1) * entry.count;
     if (score < 4) continue;
     best.set(lower, { label: entry.label, score, snippet: sentenceAt(text, entry.at) });
   }
@@ -379,26 +366,47 @@ function latinCandidates(text: string): Candidate[] {
   return [...best.values()];
 }
 
-/** The best candidates from one text, best first. Deterministic: same text, same list. */
-export function extractKeywords(text: string, limit = 10): Candidate[] {
+/**
+ * The best candidates from one text, best first. Deterministic: same text, same list.
+ *
+ * `topic` is the round's subject (the person's words and title). It is used for relevance and for
+ * the review/chatter gate; it is never counted as a second mention. The extraction itself is
+ * unchanged — C-value over Han n-grams and paired Latin words — while `concepts.ts` removes the
+ * record's own furniture and ranks what is left by evidence, completeness, domain shape, relevance
+ * and novelty.
+ */
+export function extractKeywords(text: string, limit = 10, opts: { topic?: string; authority?: "person" | "original" | "host" } = {}): Candidate[] {
+  const sanitized = sanitizeConceptText(text);
   // A URL, a DOI suffix, a checksum or an address is not a concept, and every one of them looks
   // like a term to a tokenizer: they are long, they recur, and they are all punctuation to a reader.
-  const clean = text
-    .replace(/\r\n/g, "\n")
-    // An en dash or em dash between two words is a compound name, not a sentence break: the paper
-    // writes "cortico-basal ganglia–thalamic network", and splitting there offered the two halves of
-    // one title as two separate chips.
-    .replace(/[–—]/g, "-")
-    .replace(/https?:\/\/\S+/gi, " ")
-    .replace(/\b[\w.+-]+@[\w-]+\.[\w.]+\b/g, " ")
+  const clean = sanitized
     .replace(/\b\d{4,9}-\d{3,5}-\d{3,5}-[\w-]+\b/g, " ")
-    .replace(/\b[0-9a-f]{12,}\b/gi, " ")
-    .slice(0, MAX_TEXT);
-  if (clean.trim().length < 8) return [];
-  const all = [...cjkCandidates(clean), ...latinCandidates(clean)].sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+    .replace(/\b[0-9a-f]{12,}\b/gi, " ");
+  const bounded = boundedConceptText(clean);
+  if (!bounded.trim()) return [];
+  if (bounded.trim().length < 8 && !CJK_TECHNICAL_EXACT.has(bounded.trim()) && !latinTechnical(bounded.trim())) return [];
+  // A known technical name has a real boundary even when embedded in a long Han run.
+  // Do not let an arbitrary eight-character window or a repeated English adjective displace it.
+  const exact = [...CJK_TECHNICAL_EXACT].filter(label => label.length >= 3 && bounded.includes(label));
+  // A short field word inside a longer name is the same term offered twice ("测序" under
+  // "单细胞测序"). A substantial core inside a longer compound is not: a graph pangenome is a kind
+  // of pangenome, and both are useful nodes. Keep a nested name only when it is at least four
+  // characters and the longer one adds a real modifier.
+  const names = exact.filter(label => !exact.some(other => other !== label && other.includes(label) && (label.length < 4 || other.length - label.length < 2)));
+  const all = [
+    ...names.map(label => ({label,score: 24 + label.length, snippet:sentenceAt(bounded,bounded.indexOf(label))})),
+    ...cjkCandidates(bounded).filter(c => !names.some(name => c.label.includes(name) || name.includes(c.label))),
+    ...latinCandidates(bounded).map(c => latinTechnical(c.label) ? {...c,score:c.score+16} : c),
+  ].sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+  const ranked = rankConceptCandidates(all, {
+    text: bounded,
+    topic: opts.topic,
+    authority: opts.authority,
+    limit: Math.max(1, Math.min(limit, 20)),
+  });
   const out: Candidate[] = [];
   const seen = new Set<string>();
-  for (const candidate of all) {
+  for (const candidate of ranked) {
     const norm = normalize(candidate.label);
     if (!norm || seen.has(norm)) continue;
     // Do not offer a phrase and its own extension: "sequencing" under "single-cell sequencing" adds
@@ -415,10 +423,33 @@ export function extractKeywords(text: string, limit = 10): Candidate[] {
       continue;
     }
     seen.add(norm);
-    out.push(candidate);
-    if (out.length >= limit) break;
+    out.push({
+      label: candidate.label,
+      score: candidate.score,
+      snippet: candidate.snippet,
+      kind: candidate.kind,
+      aliases: candidate.aliases,
+      offset: candidate.offset,
+    });
   }
   return out;
+}
+
+/**
+ * Cut a long text at a sentence or word boundary.
+ *
+ * A hard `slice` can end a Latin word in the middle; the fragment is then extracted as if it were a
+ * name. Ending on the last complete sentence keeps the tail truthful even when the body is long.
+ */
+function boundedConceptText(text: string): string {
+  if (text.length <= MAX_TEXT) return text;
+  const head = text.slice(0, MAX_TEXT);
+  const breakAt = Math.max(head.lastIndexOf("\n"), head.lastIndexOf("。"), head.lastIndexOf("！"), head.lastIndexOf("？"), head.lastIndexOf("；"), head.lastIndexOf(". "));
+  if (breakAt > MAX_TEXT * 0.6) return head.slice(0, breakAt + 1);
+  const space = head.lastIndexOf(" ");
+  if (space > MAX_TEXT * 0.6) return head.slice(0, space);
+  // No boundary at all: at least do not end on half a Latin word.
+  return head.replace(/[A-Za-z][A-Za-z0-9-]*$/u, "").trimEnd();
 }
 
 /** Matching key: case, spacing, underscores and hyphens are not meaning. */
@@ -489,29 +520,59 @@ function nodeByNorm(norm: string): NodeRow | null {
 }
 
 /**
+ * The node an alias already names.
+ *
+ * An alias is a surface form the text itself attached to a term, so a later round that writes the
+ * English gloss must land on the same node as the Chinese label. The comparison mirrors `normalize`
+ * for the two separators an alias can carry.
+ */
+function nodeByAlias(norm: string): NodeRow | null {
+  if (!norm) return null;
+  return (handle()
+    .query("SELECT * FROM kg_node WHERE EXISTS (SELECT 1 FROM json_each(kg_node.aliases) WHERE lower(trim(replace(replace(json_each.value, '-', ' '), '_', ' '))) = ?) LIMIT 1")
+    .get(norm) as NodeRow | null) ?? null;
+}
+
+function nodeForLabel(label: string): NodeRow | null {
+  const norm = normalize(label);
+  return nodeByNorm(norm) ?? nodeByAlias(norm);
+}
+
+/**
  * The node a phrase belongs to, created on first sight.
  *
  * Only a person's choice confirms a node; automatic extraction leaves it unconfirmed so the list can
  * keep guesses out of the way until a phrase recurs on its own.
  */
-export function ensureNode(label: string, opts: { confirmed?: boolean; kind?: KeywordNode["kind"] } = {}): KeywordNode | null {
+export function ensureNode(label: string, opts: { confirmed?: boolean; kind?: KeywordNode["kind"]; aliases?: string[] } = {}): KeywordNode | null {
   const clean = label.replace(/\s+/g, " ").trim().slice(0, 120);
   const norm = normalize(clean);
   if (!norm) return null;
+  // A permanent forget blocks automatic re-extraction. The raw material may still contain the
+  // phrase; that does not make it a memory the person asked to keep.
+  if (knowledgeForgottenNorm(norm)) return null;
   const now = Date.now();
-  const existing = nodeByNorm(norm);
+  const existing = nodeForLabel(clean);
+  if (existing && knowledgeForgottenNorm(existing.norm)) return null;
+  const provided = (opts.aliases ?? []).map((alias) => alias.replace(/\s+/g, " ").trim()).filter((alias) => alias.length >= 2 && alias.length <= 120 && normalize(alias) !== norm);
   if (existing) {
+    // A confirmed node belongs to the person. Classification and aliases learned by a later
+    // automatic pass may fill in an unconfirmed node, but they never rewrite a human decision.
     const aliases = safeJson<string[]>(existing.aliases, []);
     const next = existing.confirmed === 1 || opts.confirmed ? 1 : 0;
-    const merged = aliases.includes(clean) || clean === existing.label ? aliases : [...aliases, clean].slice(-24);
-    handle().query("UPDATE kg_node SET confirmed = ?, aliases = ?, updated_at = ? WHERE id = ?").run(next, JSON.stringify(merged), now, existing.id);
-    return toNode({ ...existing, confirmed: next, aliases: JSON.stringify(merged), updated_at: now });
+    const candidates = existing.confirmed === 1 ? [] : [clean, ...provided];
+    const merged = [...new Set([...aliases, ...candidates])].filter(Boolean).slice(-24);
+    const kind = existing.confirmed === 1 ? existing.kind : opts.kind && existing.kind === "topic" ? opts.kind : existing.kind;
+    handle().query("UPDATE kg_node SET kind = ?, confirmed = ?, aliases = ?, updated_at = ? WHERE id = ?").run(kind, next, JSON.stringify(merged), now, existing.id);
+    return toNode({ ...existing, kind, confirmed: next, aliases: JSON.stringify(merged), updated_at: now });
   }
   const id = "kg_" + randomBytes(6).toString("hex");
+  const kind = opts.kind ?? "topic";
+  const aliases = [...new Set([clean, ...provided])].slice(-24);
   handle()
     .query("INSERT INTO kg_node (id, label, norm, kind, aliases, confirmed, pinned, hidden, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)")
-    .run(id, clean, norm, opts.kind ?? "topic", JSON.stringify([clean]), opts.confirmed ? 1 : 0, now, now);
-  return toNode({ id, label: clean, norm, kind: opts.kind ?? "topic", aliases: JSON.stringify([clean]), confirmed: opts.confirmed ? 1 : 0, pinned: 0, hidden: 0, created_at: now, updated_at: now });
+    .run(id, clean, norm, kind, JSON.stringify(aliases), opts.confirmed ? 1 : 0, now, now);
+  return toNode({ id, label: clean, norm, kind, aliases: JSON.stringify(aliases), confirmed: opts.confirmed ? 1 : 0, pinned: 0, hidden: 0, created_at: now, updated_at: now });
 }
 
 interface MentionInput {
@@ -570,7 +631,14 @@ function proposalView(row: ProposalRow): KeywordProposal {
   return {
     id: row.id,
     status: row.status,
-    items: safeJson<KeywordProposalItem[]>(row.data, []).map((item) => ({ label: item.label, selected: item.selected !== false, known: item.known === true })),
+    items: safeJson<KeywordProposalItem[]>(row.data, []).map((item) => ({
+      label: item.label,
+      selected: item.selected !== false,
+      known: item.known === true,
+      ...(item.kind ? { kind: item.kind } : {}),
+      ...(item.aliases?.length ? { aliases: item.aliases } : {}),
+      ...(item.evidence ? { evidence: item.evidence } : {}),
+    })),
   };
 }
 
@@ -582,31 +650,86 @@ function personText(taskId: string, limit = 3): string {
   return rows.reverse().map((r) => r.text).join("\n");
 }
 
+interface KeywordRoundText {
+  text: string;
+  topic: string;
+  authority: "person" | "original";
+}
+
+/**
+ * The text an offer and its fallback defaults both read. One source, so they cannot disagree.
+ *
+ * A reading entry supplies `articleText` already built from authorized original evidence; the title
+ * still leads it because the title is the round's subject. A normal round reads the person's words
+ * and the answer, with the answer's read-back of the question removed.
+ */
+function keywordRound(task: { title: string; result?: string | null }, asked: string, articleText?: string): KeywordRoundText {
+  if (articleText !== undefined) {
+    const body = task.title && !articleText.includes(task.title) ? task.title + "\n" + articleText : articleText;
+    return { text: body, topic: task.title, authority: "original" };
+  }
+  const topic = asked.includes(task.title) ? asked : task.title + "\n" + asked;
+  // The title is what the round was about, so its words belong to the offer even when the answer
+  // drifts to something narrower — but only when it says something the message did not. A title carved
+  // out of the message is the message, and counting it twice turns any phrase in it into a recurrence.
+  const answer = withoutEcho(boundedConceptText(sanitizeConceptText(task.result ?? "")), task.title, asked);
+  return { text: topic + "\n" + answer, topic, authority: "person" };
+}
+
 /**
  * Offers up to ten keywords for a finished round, attached to the answer it belongs to.
  *
  * The candidates come from the person's own message and the answer together, and a phrase that already
  * names a known concept is marked `known` so the picker shows it as recognition rather than a new guess.
+ * A round that is only an acknowledgement, a review or small talk gets no card: there is nothing new to
+ * name, and a picker that always appears is a picker people learn to dismiss.
  */
-export function proposeKeywordsFor(taskId: string, threadId: number): KeywordProposal | null {
+export function proposeKeywordsFor(taskId: string, threadId: number, articleText?: string): KeywordProposal | null {
   const task = db().task(taskId);
   if (!task) return null;
+  const row = db().threadRow(threadId);
+  if (row?.pointer?.startsWith("topic:") || task.meta.memorySources || task.meta.triageMode === "ack") return null;
+  // An article round is offered from its captured evidence by `indexReading`, never from the brief a
+  // model wrote about it. Offering the brief first would fill the card with field labels before the
+  // original text even arrives.
+  if (articleText === undefined && task.meta.articleReading === "1") return null;
   const asked = personText(taskId);
-  const answer = (task.result ?? "").slice(0, MAX_TEXT);
-  // The title is what the round was about, so its words belong to the offer even when the answer
-  // drifts to something narrower — but only when it says something the message did not. A title carved
-  // out of the message is the message, and counting it twice turns any phrase in it into a recurrence.
-  const lead = asked.includes(task.title) ? asked : task.title + "\n" + asked;
-  const text = lead + "\n" + withoutEcho(answer, task.title, asked);
-  const candidates = extractKeywords(text, 10);
+  const latest = personText(taskId, 1);
+  const round = keywordRound(task, asked, articleText);
+  const current = articleText === undefined ? latest + "\n" + (task.result ?? "") : round.text;
+  if (conceptRoundIsReview(current)) return null;
+  const candidates = extractKeywords(round.text, 10, { topic: round.topic, authority: round.authority });
   if (!candidates.length) return null;
   const items: KeywordProposalItem[] = [];
   for (const candidate of candidates) {
-    const node = nodeByNorm(normalize(candidate.label));
+    const node = nodeForLabel(candidate.label);
     if (node && node.hidden === 1) continue;
-    items.push({ label: node ? node.label : candidate.label, selected: true, known: !!node && node.confirmed === 1 });
+    items.push({
+      label: node ? node.label : candidate.label,
+      selected: true,
+      known: !!node && node.confirmed === 1,
+      kind: candidate.kind,
+      ...(candidate.aliases.length ? { aliases: candidate.aliases } : {}),
+      evidence: {
+        source: "task",
+        ref: taskId,
+        title: task.title,
+        snippet: candidate.snippet,
+        offset: candidate.offset,
+      },
+    });
   }
   if (!items.length) return null;
+  // Nothing new to confirm: a round that only repeats what the person already saved does not need a
+  // card. Known labels stay available in the concept list; they are not offered again as a guess.
+  if (items.every((item) => item.known)) return null;
+  const prior = articleText ? proposalForRow(threadId) : null;
+  if (prior) {
+    if (prior.status !== "open") return prior;
+    handle().query("UPDATE kg_proposal SET data=? WHERE id=? AND status='open'").run(JSON.stringify(items),prior.id);
+    emitRowWithOffer(threadId);
+    return { ...prior, items };
+  }
   const id = "kp_" + randomBytes(6).toString("hex");
   handle()
     .query("INSERT INTO kg_proposal (id, thread_id, task_id, created_at, status, data) VALUES (?, ?, ?, ?, 'open', ?)")
@@ -622,7 +745,7 @@ function emitRowWithOffer(threadId: number): void {
   const row = db().threadRow(threadId);
   if (!row) return;
   const proposal = proposalForRow(threadId);
-  bus.emit({ type: "thread", row: proposal ? { ...row, keywords: proposal } : row });
+  bus.emit({ type: "thread", updated: true, row: proposal ? { ...row, keywords: proposal } : row });
 }
 
 /**
@@ -641,6 +764,7 @@ export function backfillKeywordOffers(limit = 5): number {
          FROM thread th JOIN tasks k ON k.id = th.task_id
         WHERE th.author = 'host' AND th.kind = 'report' AND k.status = 'done'
           AND th.delivery <> 'suppressed'
+          AND COALESCE(json_extract(k.data, '$.meta.articleReading'), '') <> '1'
           AND th.id = (SELECT MAX(x.id) FROM thread x WHERE x.task_id = th.task_id)
           AND NOT EXISTS (SELECT 1 FROM kg_proposal p WHERE p.thread_id = th.id)
           AND NOT EXISTS (SELECT 1 FROM kg_proposal p WHERE p.task_id = th.task_id)
@@ -656,6 +780,248 @@ export function backfillKeywordOffers(limit = 5): number {
 export function proposalForRow(threadId: number): KeywordProposal | null {
   const row = handle().query("SELECT * FROM kg_proposal WHERE thread_id = ? ORDER BY created_at DESC LIMIT 1").get(threadId) as ProposalRow | null;
   return row ? proposalView(row) : null;
+}
+
+/* ── default keywords for an unanswered offer ───────────────────────────── */
+
+/** A default is weaker evidence than a rebuild's automatic mention: it rides on one answer alone. */
+const DEFAULT_KEYWORD_WEIGHT = 1.0;
+const DEFAULT_KEYWORD_LIMIT = 6;
+
+interface DefaultKeywordRow {
+  task_id: string;
+  node_id: string;
+  norm: string;
+  label: string;
+  weight: number;
+  mention_origin: string | null;
+}
+
+
+
+function defaultKeywordRows(taskId: string, threadId?: number): DefaultKeywordRow[] {
+  const scope = threadId === undefined ? "" : " AND d.thread_id = ?";
+  return handle()
+    .query(
+      "SELECT d.task_id, d.node_id, d.norm, d.label, d.weight, m.origin AS mention_origin " +
+        "FROM kg_default_keyword d LEFT JOIN kg_mention m ON m.node_id = d.node_id AND m.source = 'task' AND m.ref = d.task_id " +
+        "WHERE d.task_id = ?" + scope,
+    )
+    .all(...(threadId === undefined ? [taskId] : [taskId, threadId])) as DefaultKeywordRow[];
+}
+
+function deleteDefaultMarker(taskId: string, nodeId: string): void {
+  handle().query("DELETE FROM kg_default_keyword WHERE task_id = ? AND node_id = ?").run(taskId, nodeId);
+}
+
+/** A default mention is removed only while it is still automatic; a person's later choice wins. */
+function removeDefaultMention(row: DefaultKeywordRow): void {
+  const current = handle()
+    .query("SELECT origin FROM kg_mention WHERE node_id = ? AND source = 'task' AND ref = ?")
+    .get(row.node_id, row.task_id) as { origin?: string } | null;
+  if (!current || current.origin === "person") return;
+  handle().query("DELETE FROM kg_mention WHERE node_id = ? AND source = 'task' AND ref = ?").run(row.node_id, row.task_id);
+}
+
+/** Removes the marker rows for one report (or one thread), and optionally the auto mentions they created. */
+function clearDefaultKeywords(taskId: string, threadId?: number, removeMentions = true): string[] {
+  const rows = defaultKeywordRows(taskId, threadId);
+  const labels: string[] = [];
+  for (const row of rows) {
+    if (removeMentions) removeDefaultMention(row);
+    deleteDefaultMarker(taskId, row.node_id);
+    labels.push(row.label);
+  }
+  return labels;
+}
+
+function removeDefaultForNode(nodeId: string): void {
+  const rows = handle()
+    .query(
+      "SELECT d.task_id, d.node_id, d.norm, d.label, d.weight, m.origin AS mention_origin " +
+        "FROM kg_default_keyword d LEFT JOIN kg_mention m ON m.node_id = d.node_id AND m.source = 'task' AND m.ref = d.task_id " +
+        "WHERE d.node_id = ?",
+    )
+    .all(nodeId) as DefaultKeywordRow[];
+  for (const row of rows) {
+    removeDefaultMention(row);
+    deleteDefaultMarker(row.task_id, row.node_id);
+  }
+}
+
+export interface DefaultKeywordResult {
+  taskId: string;
+  threadId: number;
+  status: "added" | "kept" | "chosen" | "skipped" | "excluded" | "empty";
+  /** Defaults active after this call. */
+  labels: string[];
+  added: string[];
+  removed: string[];
+}
+
+/**
+ * Adds the fallback keywords for a finished conversation report nobody answered.
+ *
+ * The person still owns the offer. A default is written as an automatic, unconfirmed mention plus a
+ * `kg_default_keyword` marker, so the graph can say "inferred from this answer" without presenting it
+ * as something the person confirmed. `answerProposal` deletes the defaults that were not kept, turns
+ * the kept ones into person mentions, and a skip removes them all. Calling this twice changes nothing.
+ */
+export function recordDefaultKeywords(taskId: string, threadId: number, opts: { now?: number; limit?: number; articleText?: string } = {}): DefaultKeywordResult | null {
+  const task = db().task(taskId);
+  const row = db().threadRow(threadId);
+  if (!task || !row) return null;
+  const empty: DefaultKeywordResult = { taskId, threadId, status: "empty", labels: [], added: [], removed: [] };
+  // The legacy automatic index is personal. Project terms stay in their scoped graph.
+  if (task.meta.projectBound==='1')return {...empty,status:'excluded'};
+  const excluded =
+    row.author !== "host" || row.taskId !== taskId || row.delivery !== "sent" || task.parentId || task.meta.mergedInto ||
+    (!opts.articleText && (row.kind !== "report" || task.status !== "done" || task.meta.articleReading === "1")) ||
+    !!row.pointer?.startsWith("topic:") || !!task.meta.memorySources || task.meta.triageMode === "ack" ||
+    !!task.meta.continuityBrief || task.meta.actorScope === "notify";
+  if (excluded) return { ...empty, status: "excluded" };
+  const proposal = proposalForRow(threadId);
+  if (proposal?.status === "skipped" || proposal?.status === "saved") {
+    const removed = clearDefaultKeywords(taskId, threadId);
+    return { ...empty, status: proposal.status === "skipped" ? "skipped" : "chosen", removed };
+  }
+  // A fallback is still an offer. A review, an acknowledgement or small talk has nothing new to
+  // name, so it gets no defaults even when a report row exists for it.
+  const round = keywordRound(task, personText(taskId), opts.articleText);
+  const current = opts.articleText === undefined ? personText(taskId, 1) + "\n" + row.text : round.text;
+  if (conceptRoundIsReview(current)) return empty;
+  let items: KeywordProposalItem[];
+  if (proposal && !opts.articleText) items = proposal.items;
+  else {
+    const created = proposeKeywordsFor(taskId, threadId, opts.articleText);
+    if (!created) return empty;
+    items = created.items;
+  }
+  if (!items.some((item) => !item.known)) return empty;
+  const limit = Math.max(1, Math.min(opts.limit ?? DEFAULT_KEYWORD_LIMIT, 10));
+  const now = opts.now ?? row.ts;
+  const activeByNorm = new Map<string, DefaultKeywordRow>();
+  for (const existing of defaultKeywordRows(taskId)) {
+    // A person's choice or a deleted mention has already replaced this marker; do not keep a stale one.
+    if (existing.mention_origin !== "auto") {
+      deleteDefaultMarker(taskId, existing.node_id);
+      continue;
+    }
+    activeByNorm.set(existing.norm, existing);
+  }
+  const added: string[] = [];
+  const removed: string[] = [];
+  const wanted = new Set<string>();
+  for (const item of items.slice(0, limit)) {
+    const norm = normalize(item.label);
+    if (!norm || conceptLabelRejected(item.label)) continue;
+    const node = nodeForLabel(item.label);
+    const canonicalNorm = node?.norm ?? norm;
+    wanted.add(canonicalNorm);
+    if (node?.hidden === 1) {
+      // Hiding or deleting a concept is a decision the fallback may not undo, including an older
+      // default that is still sitting on this report.
+      removeDefaultForNode(node.id);
+      continue;
+    }
+    if (node?.confirmed === 1) {
+      // A confirmed node does not need an inferred source, and the fallback must not relabel it.
+      const marked = activeByNorm.get(canonicalNorm);
+      if (marked) deleteDefaultMarker(taskId, marked.node_id);
+      continue;
+    }
+    // Classification and aliases are candidate metadata; `ensureNode` only applies them to a node a
+    // person has not confirmed, so a later automatic pass cannot rewrite a human decision.
+    const target = node ?? ensureNode(item.label, { kind: item.kind, aliases: item.aliases });
+    if (!target || target.hidden) continue;
+    const active = activeByNorm.get(canonicalNorm);
+    if (active) {
+      // The same term said again in a later round belongs to that round. Leaving the old thread id
+      // here would make the graph attribute the default to an answer that no longer contains it.
+      const label = node?.label ?? active.label;
+      const currentNorm = node?.norm ?? active.norm;
+      handle()
+        .query("UPDATE kg_default_keyword SET thread_id = ?, norm = ?, label = ?, created_at = ? WHERE task_id = ? AND node_id = ?")
+        .run(threadId, currentNorm, label, now, taskId, active.node_id);
+      continue;
+    }
+    const mention = handle()
+      .query("SELECT origin FROM kg_mention WHERE node_id = ? AND source = 'task' AND ref = ?")
+      .get(target.id, taskId) as { origin?: string } | null;
+    // An older automatic mention is already in the source chain and is not a new default. A person's
+    // mention is the stronger statement and must not be relabelled by this fallback.
+    if (mention) continue;
+    addMention(target.id, "task", taskId, {
+      title: task.title,
+      snippet: item.evidence?.snippet ?? "",
+      weight: DEFAULT_KEYWORD_WEIGHT,
+      origin: "auto",
+      ts: now,
+    });
+    handle()
+      .query("INSERT OR REPLACE INTO kg_default_keyword (task_id, thread_id, node_id, norm, label, weight, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(taskId, threadId, target.id, normalize(target.label), target.label, DEFAULT_KEYWORD_WEIGHT, now);
+    added.push(target.label);
+  }
+  // A default that the current offer no longer names (the node was hidden, the offer was trimmed) is
+  // not allowed to linger in the source chain.
+  for (const existing of defaultKeywordRows(taskId, threadId)) {
+    if (wanted.has(existing.norm)) continue;
+    if (existing.mention_origin === "auto") {
+      handle().query("DELETE FROM kg_mention WHERE node_id = ? AND source = 'task' AND ref = ?").run(existing.node_id, taskId);
+      removed.push(existing.label);
+    }
+    deleteDefaultMarker(taskId, existing.node_id);
+  }
+  const labels = defaultKeywordRows(taskId, threadId).filter((entry) => entry.mention_origin === "auto").map((entry) => entry.label);
+  return {
+    taskId,
+    threadId,
+    status: added.length ? "added" : labels.length ? "kept" : "empty",
+    labels,
+    added,
+    removed,
+  };
+}
+
+export interface DefaultKeywordBackfill {
+  reports: number;
+  added: number;
+  kept: number;
+  skipped: number;
+}
+
+/**
+ * Catches up finished conversation reports that have no settled keyword offer.
+ *
+ * Server startup calls this after `backfillKeywordOffers()`. Like that function it is bounded and
+ * insert-once: a restart adds no second set of defaults, and a report the person saved or skipped is
+ * never touched. The function itself creates an offer when one is missing, so the person can still
+ * replace or remove what the fallback wrote.
+ */
+export function backfillDefaultKeywords(limit = 20, opts: { now?: number } = {}): DefaultKeywordBackfill {
+  const rows = handle()
+    .query(
+      `SELECT th.id AS threadId, th.task_id AS taskId
+         FROM thread th JOIN tasks k ON k.id = th.task_id
+        WHERE th.author = 'host' AND th.kind = 'report' AND k.status = 'done'
+          AND COALESCE(th.delivery, 'sent') <> 'suppressed'
+          AND COALESCE(th.pointer, '') NOT LIKE 'topic:%'
+          AND th.id = (SELECT MAX(x.id) FROM thread x WHERE x.task_id = th.task_id)
+          AND NOT EXISTS (SELECT 1 FROM kg_proposal p WHERE p.task_id = th.task_id AND p.status IN ('saved', 'skipped'))
+        ORDER BY th.id DESC LIMIT ?`,
+    )
+    .all(Math.max(1, Math.min(limit, 200))) as { threadId: number; taskId: string }[];
+  const out: DefaultKeywordBackfill = { reports: 0, added: 0, kept: 0, skipped: 0 };
+  for (const row of rows) {
+    const result = recordDefaultKeywords(row.taskId, row.threadId, opts);
+    if (!result || result.status === "excluded" || result.status === "empty") continue;
+    out.reports += 1;
+    out.added += result.added.length;
+    if (result.status === "kept") out.kept += 1;
+    if (result.status === "skipped") out.skipped += 1;
+  }
+  return out;
 }
 
 export interface ProposalAnswer {
@@ -682,19 +1048,37 @@ export function answerProposal(id: string, input: ProposalAnswer): KeywordPropos
   const task = db().task(row.task_id);
   const asked = personText(row.task_id, 6);
   const answer = task?.result ?? "";
-  const text = asked + "\n" + answer;
+  const text = sanitizeConceptText(asked + "\n" + answer);
+  const offered = new Map(proposalView(row).items.map((item) => [normalize(item.label), item]));
   const now = Date.now();
   if (input.skipped) {
-    handle().query("UPDATE kg_proposal SET status = 'skipped' WHERE id = ?").run(id);
+    clearDefaultKeywords(row.task_id, row.thread_id ?? undefined);
+    const items = proposalView(row).items.map(item => ({...item,selected:false}));
+    handle().query("UPDATE kg_proposal SET status = 'skipped', data=? WHERE id = ?").run(JSON.stringify(items),id);
   } else {
     const explicit = new Set((input.explicit ?? []).map((label) => normalize(label)));
     const kept = new Map<string, string>();
     for (const label of [...(input.selected ?? []), ...(input.custom ?? [])]) {
-      const clean = label.replace(/\s+/g, " ").trim().slice(0, 120);
+      const clean = cleanKnowledgeText(label).replace(/\s+/g, " ").trim().slice(0, 120);
       if (clean) kept.set(normalize(clean), clean);
     }
+    // A default the person did not keep leaves the source chain with the marker. A default they kept
+    // is converted by the person mention below; the marker goes either way, so the graph stops calling
+    // it inferred once the person has spoken.
+    for (const fallback of defaultKeywordRows(row.task_id, row.thread_id ?? undefined)) {
+      if (!kept.has(fallback.norm)) removeDefaultMention(fallback);
+      deleteDefaultMarker(row.task_id, fallback.node_id);
+    }
+    // A person's kept term is no longer inferred anywhere in this conversation, even when a later
+    // round had already taken ownership of the same default.
+    for (const norm of kept.keys()) {
+      for (const marked of defaultKeywordRows(row.task_id)) {
+        if (marked.norm === norm) deleteDefaultMarker(row.task_id, marked.node_id);
+      }
+    }
     for (const [norm, label] of kept) {
-      const node = ensureNode(label, { confirmed: true });
+      const item = offered.get(norm);
+      const node = ensureNode(label, { confirmed: true, kind: item?.kind, aliases: item?.aliases });
       if (!node) continue;
       const inPersonWords = normalize(asked).includes(norm);
       const base = inPersonWords ? 3 : 1.5;
@@ -708,8 +1092,13 @@ export function answerProposal(id: string, input: ProposalAnswer): KeywordPropos
         ts: now,
       });
     }
-    handle().query("UPDATE kg_proposal SET status = 'saved' WHERE id = ?").run(id);
+    const items = proposalView(row).items.map(item => ({...item,selected:kept.has(normalize(item.label))}));
+    for (const [norm,label] of kept) {
+      if (!items.some(item => normalize(item.label) === norm)) items.push({label,selected:true,known:true});
+    }
+    handle().query("UPDATE kg_proposal SET status = 'saved', data=? WHERE id = ?").run(JSON.stringify(items),id);
   }
+  touchKnowledgeEpoch("keyword.review");
   const updated = proposalRow(id)!;
   // Other devices hold the same row; the bus is how a settled offer stops being draggable everywhere.
   // The row goes out with its offer attached, or the settled receipt would be replaced by a bare
@@ -748,7 +1137,7 @@ const DEFAULT_HAVING = "mentions > 0 AND n.confirmed = 1";
  * acronym, expressed in SQL because the list is filtered before it is paged.
  */
 const NAME_LIKE = "n.label GLOB '[A-Z0-9][A-Z0-9]*' OR instr(n.label, '-') > 0 OR substr(n.label, 2) GLOB '*[A-Z]*'";
-const CANDIDATE_HAVING = "mentions > 0 AND (n.confirmed = 1 OR mentions > 1 OR " + NAME_LIKE + ")";
+const CANDIDATE_HAVING = "mentions > 0 AND (n.confirmed = 1 OR mentions > 1 OR EXISTS (SELECT 1 FROM kg_default_keyword d WHERE d.node_id=n.id) OR " + NAME_LIKE + ")";
 
 export function kgList(opts: { q?: string; sort?: "recent" | "count" | "label"; kind?: string; all?: boolean; limit?: number } = {}): KeywordListView {
   const sort = opts.sort ?? "recent";
@@ -769,7 +1158,25 @@ export function kgList(opts: { q?: string; sort?: "recent" | "count" | "label"; 
   const rows = handle()
     .query(COUNTS + " " + where + " GROUP BY n.id HAVING " + having + " ORDER BY n.pinned DESC, " + order + " LIMIT ?")
     .all(...params, Math.min(opts.limit ?? LIST_LIMIT, LIST_LIMIT)) as CountRow[];
-  const total = (handle().query("SELECT COUNT(*) AS n FROM (" + COUNTS + " " + where + " GROUP BY n.id HAVING " + having + ")").get(...params) as { n: number } | null)?.n ?? rows.length;
+  // The graph is the governance record. A concept revoked, invalidated or deleted there must leave
+  // the old list too; a node the graph has never seen stays visible (RAG fallback).
+  let hiddenByGraph = 0;
+  let visible = rows;
+  try {
+    syncLegacyConcepts();
+    const states = conceptGraphStates(rows.map((row) => row.id));
+    visible = rows.filter((row) => {
+      const state = states.get(row.id);
+      // `pending_review` is exactly what `all: true` exists to show; the graph only removes objects
+      // that a lifecycle decision has taken out of even the candidate list.
+      if (!state || state.status === "active" || state.status === "pending_review") return true;
+      hiddenByGraph += 1;
+      return false;
+    });
+  } catch {
+    visible = rows;
+  }
+  const total = Math.max(visible.length, ((handle().query("SELECT COUNT(*) AS n FROM (" + COUNTS + " " + where + " GROUP BY n.id HAVING " + having + ")").get(...params) as { n: number } | null)?.n ?? rows.length) - hiddenByGraph);
   // The number the empty state reports and the toggle reveals must match what the toggle actually
   // shows, so it counts under the same rule as the list rather than counting every unconfirmed row.
   const single =
@@ -779,14 +1186,15 @@ export function kgList(opts: { q?: string; sort?: "recent" | "count" | "label"; 
       )
       .get() as { n: number } | null)?.n ?? 0;
   const generated = Number(meta("rebuilt_at") ?? 0) || null;
-  return { nodes: rows.map((r) => toNode(r)), total, truncated: total > rows.length, single, generated };
+  return { nodes: visible.map((r) => toNode(r)), total, truncated: total > visible.length, single, generated };
 }
 
-function sourcesFor(nodeId: string, source: KeywordSource["source"], limit: number): KeywordSource[] {
+function sourcesFor(nodeId: string, source: KeywordSource["source"], limit: number, stale: Set<string>): KeywordSource[] {
   const rows = handle()
     .query("SELECT source, ref, title, snippet, weight, origin, ts FROM kg_mention WHERE node_id = ? AND source = ? ORDER BY weight DESC, ts DESC LIMIT ?")
     .all(nodeId, source, limit) as { source: string; ref: string; title: string; snippet: string; weight: number; origin: string; ts: number }[];
-  return rows.map((r) => ({
+  // A source that was corrected or withdrawn must not put its old quote back on the detail page.
+  return rows.filter((r) => r.weight > 0 && !stale.has(`${nodeId}\u0000${source}\u0000${r.ref}`)).map((r) => ({
     source: r.source as KeywordSource["source"],
     ref: r.ref,
     title: r.title || r.ref,
@@ -814,9 +1222,13 @@ export function kgDetail(id: string, limit = 12): KeywordDetail | null {
   const row = handle().query(COUNTS + " WHERE n.id = ? GROUP BY n.id").get(id) as CountRow | null;
   if (!row) return null;
   const node = toNode(row);
-  const notes = sourcesFor(id, "note", limit);
-  const tasks = sourcesFor(id, "task", limit);
-  const library = sourcesFor(id, "library", limit);
+  try {
+    syncLegacyConcepts();
+  } catch {}
+  const stale = invalidConceptMentions();
+  const notes = sourcesFor(id, "note", limit, stale);
+  const tasks = sourcesFor(id, "task", limit, stale);
+  const library = sourcesFor(id, "library", limit, stale);
   const relatedRows = handle()
     .query(
       "SELECT b.node_id AS id, n.label AS label, COUNT(*) AS together, n.confirmed AS confirmed " +
@@ -867,7 +1279,7 @@ export function kgUpdate(id: string, patch: { label?: string; pinned?: boolean; 
   const label = (patch.label ?? row.label).trim().slice(0, 120);
   const norm = patch.label ? normalize(label) : row.norm;
   if (!norm) return toNode(row);
-  const clash = nodeByNorm(norm);
+  const clash = nodeByNorm(norm) ?? (patch.label ? nodeByAlias(norm) : null);
   if (clash && clash.id !== id) throw new Error("a concept with that name already exists; open it instead");
   const aliases =
     patch.label && patch.label !== row.label
@@ -888,7 +1300,14 @@ export function kgUpdate(id: string, patch: { label?: string; pinned?: boolean; 
       Date.now(),
       id,
     );
-  return toNode(handle().query("SELECT * FROM kg_node WHERE id = ?").get(id) as NodeRow);
+  const updated = toNode(handle().query("SELECT * FROM kg_node WHERE id = ?").get(id) as NodeRow);
+  // Hiding is a person's decision. The fallback keywords for this node leave with it, and a later
+  // backfill sees `hidden = 1` and does not recreate them.
+  if (updated.hidden) removeDefaultForNode(id);
+  // A person's action here is binding on the graph too: extraction may not later restore a hidden
+  // concept or undo a rename.
+  mirrorLegacyConcept(id, { label: updated.label, kind: updated.kind, hidden: updated.hidden, confirmed: updated.confirmed });
+  return updated;
 }
 
 /* ── rebuilding from the record ──────────────────────────────────────────── */
@@ -905,18 +1324,18 @@ export function kgRebuild(): { artifacts: number; mentions: number; nodes: numbe
   const store = db();
   let artifacts = 0;
   let mentions = 0;
-  const touch = (label: string, source: KeywordSource["source"], ref: string, title: string, snippet: string, weight: number, ts: number): void => {
-    const node = ensureNode(label);
+  const touch = (candidate: { label: string; kind?: ConceptKind; aliases?: string[] }, source: KeywordSource["source"], ref: string, title: string, snippet: string, weight: number, ts: number): void => {
+    const node = ensureNode(candidate.label, { kind: candidate.kind, aliases: candidate.aliases });
     if (!node) return;
     addMention(node.id, source, ref, { title, snippet, weight, origin: "auto", ts });
     mentions += 1;
   };
-  const take = (text: string, limit = MAX_PER_ARTIFACT): Candidate[] => extractKeywords(text.slice(0, MAX_TEXT), limit);
+  const take = (text: string, limit = MAX_PER_ARTIFACT, opts: { topic?: string; authority?: "person" | "original" | "host" } = {}): Candidate[] => extractKeywords(text, limit, opts);
 
   for (const task of store.tasks(2000)) {
     if (task.parentId) continue;
     const text = task.title + "\n" + (task.goal ?? "");
-    for (const candidate of take(text, 4)) touch(candidate.label, "task", task.id, task.title, candidate.snippet, 2, task.updatedAt);
+    for (const candidate of take(text, 4, { topic: text, authority: "person" })) touch(candidate, "task", task.id, task.title, candidate.snippet, 2, task.updatedAt);
     artifacts += 1;
   }
 
@@ -927,19 +1346,21 @@ export function kgRebuild(): { artifacts: number; mentions: number; nodes: numbe
     if (!row.task_id) continue;
     const title = store.task(row.task_id)?.title ?? "";
     // The person's own words weigh most: this is the only text that is unambiguously theirs.
-    for (const candidate of take(row.text, 5)) touch(candidate.label, "task", row.task_id, title, candidate.snippet, 3, row.ts);
+    for (const candidate of take(row.text, 5, { topic: row.text, authority: "person" })) touch(candidate, "task", row.task_id, title, candidate.snippet, 3, row.ts);
   }
 
   const answers = handle()
-    .query("SELECT task_id, text, ts FROM thread WHERE kind = 'report' AND task_id IS NOT NULL AND delivery <> 'suppressed' AND id IN (SELECT MAX(id) FROM thread WHERE kind = 'report' AND task_id IS NOT NULL GROUP BY task_id) LIMIT 4000")
+    .query("SELECT task_id, text, ts FROM thread WHERE COALESCE(pointer, '') NOT LIKE 'topic:%' AND kind = 'report' AND task_id IS NOT NULL AND delivery <> 'suppressed' AND id IN (SELECT MAX(id) FROM thread WHERE kind = 'report' AND task_id IS NOT NULL GROUP BY task_id) LIMIT 4000")
     .all() as { task_id: string; text: string; ts: number }[];
   for (const row of answers) {
+    if (store.task(row.task_id)?.meta.memorySources) continue;
     const title = store.task(row.task_id)?.title ?? "";
-    for (const candidate of take(row.text, MAX_PER_ARTIFACT)) touch(candidate.label, "task", row.task_id, title, candidate.snippet, 1.2, row.ts);
+    for (const candidate of take(row.text, MAX_PER_ARTIFACT, { topic: title, authority: "host" })) touch(candidate, "task", row.task_id, title, candidate.snippet, 1.2, row.ts);
   }
 
   const saved = handle().query("SELECT id, data, updated_at FROM library").all() as { id: string; data: string; updated_at: number }[];
   for (const row of saved) {
+    if (store.savedSource(row.id)?.articleMemory?.status === "disabled") continue;
     let item: { title?: string | null; note?: string; tags?: string[]; authors?: string | null; venue?: string | null } = {};
     try {
       item = JSON.parse(row.data) as typeof item;
@@ -949,25 +1370,32 @@ export function kgRebuild(): { artifacts: number; mentions: number; nodes: numbe
     // A tag the person wrote is a concept by naming, not a guess.
     for (const tag of item.tags ?? []) {
       const clean = tag.trim();
-      if (clean.length >= 2) touch(clean, "library", row.id, title, "tag: " + clean, 2.5, row.updated_at);
+      if (clean.length >= 2 && !conceptLabelRejected(clean)) touch({ label: clean, kind: classifyConceptLabel(clean) }, "library", row.id, title, "tag: " + clean, 2.5, row.updated_at);
     }
-    for (const candidate of take(text, MAX_PER_ARTIFACT)) touch(candidate.label, "library", row.id, title, candidate.snippet, 2, row.updated_at);
+    for (const candidate of take(text, MAX_PER_ARTIFACT, { topic: item.title ?? "", authority: "original" })) touch(candidate, "library", row.id, title, candidate.snippet, 2, row.updated_at);
     artifacts += 1;
   }
 
   for (const note of longNotes()) {
+    if (!note.recall) continue;
     const text = note.title + "\n" + note.subject + "\n" + note.text;
     const ts = Date.parse(note.updated) || Date.now();
-    for (const candidate of take(text, MAX_PER_ARTIFACT)) touch(candidate.label, "note", note.id, note.title, candidate.snippet, 3, ts);
+    for (const candidate of take(text, MAX_PER_ARTIFACT, { topic: note.title, authority: "person" })) touch(candidate, "note", note.id, note.title, candidate.snippet, 3, ts);
     artifacts += 1;
   }
 
   touchMeta("rebuilt_at", String(Date.now()));
+  try {
+    syncLegacyConcepts();
+  } catch {}
   const nodes = (handle().query("SELECT COUNT(*) AS n FROM kg_node").get() as { n: number } | null)?.n ?? 0;
   return { artifacts, mentions, nodes, ms: Date.now() - started };
 }
 
 /** Drops every node, mention and offer. The records they were derived from are untouched. */
 export function kgReset(): void {
-  handle().exec("DELETE FROM kg_proposal; DELETE FROM kg_mention; DELETE FROM kg_node; DELETE FROM kg_meta;");
+  handle().exec("DELETE FROM kg_proposal; DELETE FROM kg_mention; DELETE FROM kg_node; DELETE FROM kg_meta; DELETE FROM kg_default_keyword; DELETE FROM kg_article_index;");
+  try {
+    resetLegacyConceptGraph();
+  } catch {}
 }

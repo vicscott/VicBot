@@ -111,7 +111,8 @@ export function installed(): Installed {
 /** The role a prompt asks for, decided by the same markers the engine's own templates use. */
 export function roleOf(prompt: string, system: string | null): MockRun["role"] {
   const text = `${prompt}\n${system ?? ""}`;
-  if (/^ROLE: chair$/m.test(text)) return "chair";
+  // Both management templates: a branch Chair and the Host planning role produce a plan.
+  if (/^ROLE: (?:chair|plan)$/m.test(text)) return "chair";
   if (/^ROLE: verify$/m.test(text)) return "verify";
   if (/## Final synthesis/.test(text)) return "synthesis";
   if (/\[\[PART:[a-z0-9]+\]\]/.test(text)) return "part";

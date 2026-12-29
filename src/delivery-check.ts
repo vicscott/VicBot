@@ -15,6 +15,7 @@ export function hashAnswer(text: string): string {
 }
 
 export interface DeliveryObservation {
+  answerHash: string;
   runId: string | null;
   verdict: "consistent" | "conflict" | "not-applicable" | "unknown";
   /** The figure the record held as current, and the one the answer asserted instead. */
@@ -54,18 +55,29 @@ function parseDetail(row: LedgerRow): Record<string, unknown> | null {
  * named, several runs that produced identical words cannot be told apart and are recorded as unknown
  * rather than guessed.
  */
-export function linkDeliveredAnswer(input: { threadId: number; taskId: string; answer: string; children?: readonly string[] }): void {
+export function linkDeliveredAnswer(input: {
+  threadId: number; taskId: string; answer: string; children?: readonly string[];
+  producer?: { runId: string; attemptId: string };
+}): void {
   try {
     const hash = hashAnswer(input.answer);
+    // An executor knows which attempt produced the answer. Do not guess from matching prose
+    // or fall back to another run if the named execution cannot be verified.
+    const producer = input.producer;
+    const run = producer ? db().run(producer.runId) : null;
     const scope = [input.taskId, ...(input.children ?? [])];
     const marks = scope.map(() => "?").join(", ");
-    const candidates = db()
-      .db.query(`SELECT run_id, detail FROM ledger WHERE action = 'answer.consistency' AND task_id IN (${marks}) ORDER BY id DESC LIMIT 60`)
-      .all(...scope) as LedgerRow[];
+    const candidates = (producer
+      ? db().db.query("SELECT run_id, detail FROM ledger WHERE action = 'answer.consistency' AND task_id = ? AND run_id = ? ORDER BY id DESC LIMIT 4")
+          .all(input.taskId, producer.runId)
+      : db().db.query(`SELECT run_id, detail FROM ledger WHERE action = 'answer.consistency' AND task_id IN (${marks}) ORDER BY id DESC LIMIT 60`)
+          .all(...scope)) as LedgerRow[];
     const runs = new Set<string>();
     for (const row of candidates) {
       const detail = parseDetail(row);
       if (detail?.answerHash !== hash) continue;
+      if (producer && (run?.id !== producer.runId || run.taskId !== input.taskId || run.status !== "ended" ||
+          run.attemptId !== producer.attemptId || detail.attribution !== "this-run")) continue;
       if (row.run_id) runs.add(row.run_id);
     }
     // Zero runs: the check never saw this text (an old record, or a run that skipped the check). One
@@ -114,6 +126,7 @@ export function observationForReport(taskId: string, threadId: number): Delivery
       const asserted = findings.find((finding) => ASSERTED.has(String(finding.kind)));
       return {
         runId,
+        answerHash: hash,
         verdict: (detail.verdict as DeliveryObservation["verdict"]) ?? "unknown",
         current,
         stated: asserted ? figureIn(String(asserted.quote ?? ""), current) : null,

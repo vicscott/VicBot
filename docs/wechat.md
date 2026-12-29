@@ -165,10 +165,9 @@ message the person outside the account's rules.
   active conversation.
 - **`/new <message>`.** With `VICBOT_WECHAT_CHAT=1`, starts a separate conversation instead of
   continuing the current one.
-- **Anything else.** In paper-inbox mode this gets a short help reply. In chat mode it is framed
-  like the web composer: a follow-up becomes a note on the current conversation, an unrelated
-  message starts a new task, and a plain URL or forwarded link card is conversation input, not an
-  implicit paper save.
+- **Anything else.** In paper-inbox mode this gets a short help reply. In chat mode, ordinary messages can run independently alongside up to four other jobs.
+  Clear follow-ups join the earlier conversation after the answer is ready. A plain URL or
+  forwarded link card goes to chat. Use `/paper` to save a paper.
 
 Chat mode is a deliberate widening of what the callback can do. It is still standard scope and
 cannot pair devices, grant full trust or answer full-only card options. Turn it off when the
@@ -249,8 +248,7 @@ see.
 
 ## Limits
 
-- No unofficial personal-WeChat protocol, hook, injected client or password login. For the separate
-  Tencent ClawBot / iLink QR session, see [clawbot.md](clawbot.md).
+- No unofficial personal-WeChat protocol, hook, injected client or password login.
 - No WeCom path in this adapter. WeCom's self-built app and 微信客服 APIs need an enterprise and
   their own callback/credential setup; they are a separate adapter, not a personal substitute.
 - No card answering, attachments, voice notes, images or group messages. General text chat is opt-in

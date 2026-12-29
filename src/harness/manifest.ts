@@ -1,7 +1,7 @@
 import { EFFORTS, ROUTES } from "../types";
 import type { Manifest } from "./types";
 
-const ROLES = ["worker", "verify", "chair", "tune"];
+const ROLES = ["worker", "verify", "chair", "tune", "plan"];
 
 function fail(id: string, msg: string): never {
   throw new Error(`manifest ${id}: ${msg}`);
@@ -64,6 +64,8 @@ export function parseManifest(raw: unknown): Manifest {
       images: caps.images === true,
       system: caps.system === "append" ? "append" : "preamble",
       web: caps.web === true,
+      hostTools: caps.hostTools === true,
+      model: caps.model === true,
       usage: caps.usage === "per-request" ? "per-request" : caps.usage === "per-run" ? "per-run" : "none",
     },
     routes: routes as Manifest["routes"],

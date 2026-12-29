@@ -7,6 +7,8 @@ import { telegramReady } from "./telegram-config";
 import { FINAL } from "./types";
 import { logEvent } from "./log";
 import { kick } from "./wake/kick";
+import { researchDigestTick } from "./answer/research-digest";
+import { sweepMedia } from "./media/store";
 
 export const WATCH_GOAL_CHARS = 2000;
 /** A prior report travels as one untrusted context envelope, which caps at 4,000 characters. */
@@ -394,6 +396,20 @@ export function watchTick(now = Date.now()): number {
       console.error(`watch ${watch.id}:`, err);
       logEvent("error", "watch.start_failed", { watchId: String(watch.id), error: message });
     }
+  }
+  // Digests share the daemon's existing timer but own no task and no delivery channel. The tick
+  // only claims the next occurrence and records a local due marker (see answer/research-digest.ts).
+  try {
+    researchDigestTick(now);
+  } catch (err) {
+    console.error("research digest tick:", err);
+  }
+  // Temporary media references expire; a user attachment is never touched by this sweep. Running
+  // it on the daemon's existing timer means an idle install also releases stale source bytes.
+  try {
+    sweepMedia(now);
+  } catch (err) {
+    console.error("media sweep:", err);
   }
   if (fired) kick();
   return fired;

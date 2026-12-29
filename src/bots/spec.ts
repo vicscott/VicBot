@@ -1,6 +1,7 @@
 import { available, harnesses } from "../harness/registry";
 import type { Installed } from "../harness/registry";
 import type { Effort, Route, Shape } from "../types";
+import type { ServeRole } from "../harness/types";
 import type { Capability, Grant, RoleScope } from "../context/scope";
 
 /**
@@ -31,38 +32,57 @@ export interface BotSpec {
 }
 
 /**
- * The six resident bots.
+ * The five resident bots.
  *
  * Their grants come from `context/scope.ts`; this table only says what each is for, which routes it
  * may take, and what sort of model it wants. "Host" is what the old chat/triage/chair roles became;
- * "reviewer" is what `verify` became.
+ * The legacy `reviewer` model-selection key configures verify runs only. The
+ * independent activity recorder in activity.ts never resolves a model or tools.
  */
 export const RESIDENT_BOTS: readonly BotSpec[] = [
   { id: "host", name: "Host", role: "host", routes: ["explore"], route: "explore", skills: ["converse", "recall", "dispatch"], profile: "fast", knowledge: true },
-  { id: "researcher", name: "Researcher", role: "researcher", routes: ["explore"], route: "explore", skills: ["read", "analyse", "cite"], profile: "reasoning", knowledge: true },
+  { id: "researcher", name: "Researcher", role: "researcher", routes: ["explore"], route: "explore", skills: ["read", "analyse", "cite", "tidy", "link"], profile: "reasoning", knowledge: true },
   { id: "coder", name: "Coder", role: "coder", routes: ["build"], route: "build", skills: ["edit", "test", "build"], profile: "coding", knowledge: false },
   { id: "operator", name: "Operator", role: "operator", routes: ["operate"], route: "operate", skills: ["run", "send", "external"], profile: "fast", knowledge: false },
-  { id: "librarian", name: "Librarian", role: "librarian", routes: ["explore"], route: "explore", skills: ["tidy", "link", "write-wiki"], profile: "extraction", knowledge: true },
-  { id: "reviewer", name: "Reviewer", role: "reviewer", routes: ["explore", "build", "operate"], route: "explore", skills: ["judge", "verify"], profile: "verification", knowledge: false },
+  { id: "reviewer", name: "Verifier", role: "reviewer", routes: ["explore", "build", "operate"], route: "explore", skills: ["judge", "verify"], profile: "verification", knowledge: false },
 ];
 
 export function bot(id: string): BotSpec {
-  return RESIDENT_BOTS.find((spec) => spec.id === id) ?? RESIDENT_BOTS[1]!;
+  const spec = RESIDENT_BOTS.find(s => s.id === (id === 'librarian' ? 'researcher' : id));
+  if (!spec) throw Error('unknown bot');
+  return spec;
 }
 
 /**
  * The bot that serves an existing task's role.
  *
  * The conversion layer for old rows: `chat`/`triage`/`chair` are the host, `verify` is the reviewer,
- * `tune` is internal maintenance and runs as the librarian's profile.
+ * `tune` uses the extraction preference for read-only analysis.
  */
 export function botForRole(role: string): BotSpec {
-  if (role === "chat" || role === "triage" || role === "chair") return bot("host");
+  if (role === "chat" || role === "triage" || role === "chair" || role === "plan") return bot("host");
   if (role === "verify") return bot("reviewer");
   if (role === "build") return bot("coder");
   if (role === "operate") return bot("operator");
-  if (role === "tune") return bot("librarian");
-  return bot("researcher");
+  if (role === 'tune' || role === 'librarian') return {...bot('researcher'),profile:'extraction'};
+  return bot(role === 'explore' ? 'researcher' : role);
+}
+
+/**
+ * The bot that actually performs one run.
+ *
+ * A review is the reviewer's work and a chair turn is the host's, whatever role the task itself
+ * carries. Using the task role for those runs would attribute a reviewer's model choice to the
+ * worker's bot and silently apply the wrong selection.
+ */
+export function botForRun(role: string, serve: ServeRole): BotSpec {
+  if (serve === "verify") return bot("reviewer");
+  // A Chair is a branch-local manager; host planning is the Host itself. Both use the host bot's
+  // model configuration, but the run records its own identity and cost owner.
+  if (serve === "chair") return bot("host");
+  if (serve === "plan") return bot("host");
+  if (serve === 'tune') return botForRole('tune');
+  return botForRole(role);
 }
 
 export interface ExecutionRequest {

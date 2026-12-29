@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { bus } from "./bus";
 import { COMPILED, ROOT, VERSION } from "./config";
 import { hostSay, openCard } from "./engine/host";
+import { CHECKSUM_ASSET_NAME, MAX_CHECKSUM_MANIFEST_BYTES, normalizeSha256, parseChecksumManifest } from "./release-manifest";
+import { compareSemver } from "./release-version";
 import { db } from "./store";
 import { busy } from "./wake/worker";
 
@@ -97,32 +99,65 @@ export function updateCheckEnabled(): boolean {
 }
 
 /** Compares two semver strings (`v1.2.0` vs `1.1.0`). Returns >0 if `a > b`, <0 if `a < b`, 0 if equal. */
-export function compareSemver(a: string, b: string): number {
-  const parse = (raw: string) => {
-    const clean = raw.trim().replace(/^v/i, "");
-    const [core = "", pre = ""] = clean.split("-", 2);
-    const nums = core.split(".").map((n) => Number.parseInt(n, 10) || 0);
-    return { maj: nums[0] ?? 0, min: nums[1] ?? 0, pat: nums[2] ?? 0, pre };
-  };
-  const x = parse(a);
-  const y = parse(b);
-  if (x.maj !== y.maj) return x.maj - y.maj;
-  if (x.min !== y.min) return x.min - y.min;
-  if (x.pat !== y.pat) return x.pat - y.pat;
-  if (x.pre === y.pre) return 0;
-  if (!x.pre) return 1;
-  if (!y.pre) return -1;
-  return x.pre.localeCompare(y.pre);
-}
+export { compareSemver } from "./release-version";
 
 export interface ReleaseAsset {
   name?: string;
+  /** GitHub Releases spelling. */
   browser_download_url?: string;
+  /** A custom release manifest spelling. */
+  url?: string;
+  /** GitHub's per-asset digest, written as `sha256:<hex>`. */
+  digest?: string;
+  /** A custom feed can name the digest directly. */
+  sha256?: string;
 }
 
 export interface UpdateAsset {
   name: string;
   url: string;
+  /** The release's published SHA-256 for this file, when the feed or its checksum manifest names one. */
+  sha256?: string | null;
+}
+
+/**
+ * Attaches the release's published SHA-256 to every asset.
+ *
+ * GitHub's release API already carries a `digest` per asset. Older or custom feeds can publish a
+ * `SHA256SUMS` file instead; reading it once here means a phone that receives the update can verify
+ * a direct download without a second, differently-shaped request of its own.
+ */
+async function assetsWithDigests(
+  data: { assets?: ReleaseAsset[] },
+  doFetch: typeof fetch,
+  userAgent: string,
+): Promise<UpdateAsset[]> {
+  if (!Array.isArray(data.assets)) return [];
+  const assets: UpdateAsset[] = data.assets
+    .filter((a): a is ReleaseAsset & { name: string; browser_download_url: string } => typeof a.name === "string" && typeof (a.browser_download_url ?? a.url) === "string" && /^https?:\/\//i.test(String(a.browser_download_url ?? a.url)))
+    .map((a) => {
+      const digest = normalizeSha256(a.digest ?? a.sha256);
+      return { name: a.name, url: String(a.browser_download_url ?? a.url), ...(digest ? { sha256: digest } : {}) };
+    });
+  if (!assets.some((asset) => !CHECKSUM_ASSET_NAME.test(asset.name) && !asset.sha256)) return assets;
+  const sumsAsset = assets.find((asset) => CHECKSUM_ASSET_NAME.test(asset.name));
+  if (!sumsAsset) return assets;
+  try {
+    const res = await doFetch(sumsAsset.url, {
+      headers: { Accept: "text/plain", "User-Agent": userAgent },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) return assets;
+    const declared = Number(res.headers.get("content-length") ?? "");
+    if (Number.isFinite(declared) && declared > MAX_CHECKSUM_MANIFEST_BYTES) return assets;
+    const text = await res.text();
+    if (text.length > MAX_CHECKSUM_MANIFEST_BYTES) return assets;
+    const sums = parseChecksumManifest(text);
+    return assets.map((asset) => (asset.sha256 ? asset : { ...asset, ...(sums.get(asset.name) ? { sha256: sums.get(asset.name) } : {}) }));
+  } catch {
+    // A digest is an improvement, not a reason to fail a check that already has a version.
+    return assets;
+  }
 }
 
 /** Picks the best matching installer/binary download URL for the current platform and CPU architecture. */
@@ -131,7 +166,7 @@ export function pickReleaseAsset(
   platform: string = process.platform,
   arch: string = process.arch,
 ): string | null {
-  const valid = assets.filter((a) => typeof a.name === "string" && typeof a.browser_download_url === "string" && /^https?:\/\//i.test(a.browser_download_url));
+  const valid = assets.filter((a) => typeof a.name === "string" && typeof (a.browser_download_url ?? a.url) === "string" && /^https?:\/\//i.test(String(a.browser_download_url ?? a.url)));
   if (!valid.length) return null;
   const score = (name: string): number => {
     const lower = name.toLowerCase();
@@ -154,7 +189,7 @@ export function pickReleaseAsset(
     return s;
   };
   const ranked = valid
-    .map((a) => ({ url: a.browser_download_url!, s: score(a.name!) }))
+    .map((a) => ({ url: String(a.browser_download_url ?? a.url), s: score(a.name!) }))
     .filter((x) => x.s > 0)
     .sort((a, b) => b.s - a.s);
   return ranked[0]?.url ?? null;
@@ -177,7 +212,8 @@ function releaseFeedUrl(): string | null {
 
 /**
  * Checks a GitHub Releases endpoint or custom JSON release feed for a newer packaged version.
- * Supports `{ tag_name, html_url, body, assets }` (GitHub Releases) and `{ version, url, assetUrl, notes }`.
+ * Supports `{ tag_name, html_url, body, assets }` (GitHub Releases) and
+ * `{ version, url, assetUrl, notes, assets }` (a custom manifest; each asset may carry `sha256`).
  */
 export async function checkReleaseFeed(opts: { feedUrl?: string | null; currentVersion?: string; fetch?: typeof fetch } = {}): Promise<UpdateStatus> {
   const url = opts.feedUrl ?? releaseFeedUrl();
@@ -213,11 +249,7 @@ export async function checkReleaseFeed(opts: { feedUrl?: string | null; currentV
           .slice(0, 8)
       : [];
     const releaseUrl = (data.html_url ?? data.url ?? null) && /^https?:\/\//i.test(String(data.html_url ?? data.url)) ? String(data.html_url ?? data.url) : null;
-    const assets = Array.isArray(data.assets)
-      ? data.assets
-          .filter((a): a is ReleaseAsset & { name: string; browser_download_url: string } => typeof a.name === "string" && typeof a.browser_download_url === "string" && /^https?:\/\//i.test(a.browser_download_url))
-          .map((a) => ({ name: a.name, url: a.browser_download_url }))
-      : [];
+    const assets = await assetsWithDigests(data, doFetch, `VicBot/${cur}`);
     const assetUrl =
       (data.assetUrl && /^https?:\/\//i.test(data.assetUrl) ? data.assetUrl : null) ??
       (Array.isArray(data.assets) ? pickReleaseAsset(data.assets) : null);

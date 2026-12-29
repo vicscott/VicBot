@@ -1,7 +1,11 @@
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { cases, type EvalCase, type Split, type Turn } from "./corpus";
+import { bioinfoStartup, describeVerdict, hardLimitExecutors, planMismatch, type ManifestFact } from "../budget/preflight";
+import { admitRequestThroughGate } from "../budget/gate";
+import { openExperimentLedger } from "../budget/ledger";
+import { reconcileBills } from "../budget/reconcile";
 import { hardChecks, type AssertionResult, type EvalCaseFiles, type EvalCaseResult, type EvalRow } from "./checks";
 
 const REPO = resolve(import.meta.dir, "../..");
@@ -13,6 +17,10 @@ interface Args {
   only: Set<string> | null;
   out: string | null;
   cap: string;
+  /** The experiment's total in dollars. Offline cases reserve zero; the total is the paid path's budget. */
+  budget: number;
+  /** Continue an experiment whose output directory already holds its ledger. */
+  resume: boolean;
 }
 
 function parseArgs(argv: string[]): Args {
@@ -21,8 +29,14 @@ function parseArgs(argv: string[]): Args {
   let only: Set<string> | null = null;
   let out: string | null = null;
   let cap = "2";
+  let budget = "1";
+  let resume = false;
   for (const raw of argv) {
     if (raw === "--") continue;
+    if (raw === "--resume") {
+      resume = true;
+      continue;
+    }
     if (!raw.startsWith("--") && !raw.includes("=")) {
       if (["fixture", "pi", "codex", "omp"].includes(raw)) mode = raw;
       else if (raw === "dev" || raw === "holdout" || raw === "all") split = raw;
@@ -35,10 +49,13 @@ function parseArgs(argv: string[]): Args {
     else if (name === "case") only = new Set(value.split(",").map((s) => s.trim()).filter(Boolean));
     else if (name === "out") out = value;
     else if (name === "cap") cap = value;
+    else if (name === "budget") budget = value;
     else throw new Error(`unknown flag --${name}`);
   }
   if (!["fixture", "pi", "codex", "omp"].includes(mode)) throw new Error(`unknown mode ${mode}`);
-  return { mode, split: split ?? (mode === "fixture" ? "all" : "dev"), only, out, cap };
+  const total = Number(budget);
+  if (!Number.isFinite(total) || total <= 0) throw new Error(`--budget must be a positive dollar amount, not ${budget}`);
+  return { mode, split: split ?? (mode === "fixture" ? "all" : "dev"), only, out, cap, budget: total, resume };
 }
 
 const args = parseArgs(process.argv.slice(2));
@@ -48,9 +65,43 @@ if (!selected.length) {
   process.exit(2);
 }
 
+// Admission before any side effect: no directory, no port, no daemon, no probe, no model. The request is
+// built from the mode the parser accepted, the split and the cases the selection actually holds.
+const startup = bioinfoStartup({ mode: args.mode, split: args.split, cases: selected.length, execPath: process.execPath, repoRoot: REPO });
+if (!startup.verdict.allowed) {
+  console.error(describeVerdict(startup.verdict));
+  console.error(`run.ts refused ${args.mode}: this runner starts no paid experiment until a verifiable hard limit exists.`);
+  process.exit(2);
+}
+// The admitted plan, and the effects it permits. Nothing below runs on a refusal, and nothing outside
+// this list is part of the experiment.
+const plan = startup.execution;
+if (!plan || !startup.effects.includes("create-output")) {
+  console.error("the fixture plan could not be built for this process; refusing to start");
+  process.exit(2);
+}
+
 const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
 const out = resolve(args.out ?? join(REPO, "evals", "runs", `${args.mode}-${args.split}-${stamp}`));
+// A reused output directory is a different experiment: it can carry an older database and manifests this
+// run did not write. The runner only ever starts into a directory it created itself; a resumed run is the
+// one exception, and only when this runner's own ledger is what is already there.
+const ledgerPath = join(out, "experiment.sqlite");
+const occupied = existsSync(out) && readdirSync(out).length > 0;
+if (occupied && !(args.resume && existsSync(ledgerPath))) {
+  console.error(`--out ${out} already holds files: the runner needs a fresh directory (or --resume with this runner's own ledger) so a reused one cannot add manifests or an old database to this experiment`);
+  process.exit(2);
+}
 mkdirSync(out, { recursive: true });
+// The experiment's total, taken before the first case can start. Every case is a request in it, so a
+// repeat cannot run twice and the recorded spend is read back after a restart instead of being guessed.
+const ledger = openExperimentLedger(ledgerPath, { totalUsd: args.budget });
+const requestIdFor = (entry: EvalCase): string => `${args.mode}:${entry.id}`;
+/**
+ * Requests the ledger already knows and will not authorise again: a settled case is read, a held one is
+ * refused. Neither needs a daemon. A released request never ran, so it is the one that may start.
+ */
+const blocked = new Set(ledger.requests().filter((row) => row.state !== "released").map((row) => row.requestId));
 const home = join(out, "home");
 const tracePath = join(out, "fixture-turns.jsonl");
 const transcriptPath = join(out, "turns.jsonl");
@@ -101,21 +152,56 @@ async function start(): Promise<void> {
       );
     }
   }
+  if (args.mode === "fixture") {
+    // The manifests directory is the execution plan: it must hold exactly the plan's five ids, each
+    // entry the plan's interpreter and the plan's fixture file. A file left by an earlier run would be a
+    // different plan, so the runner refuses instead of starting something it did not ask for.
+    const found: ManifestFact[] = readdirSync(manifests)
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => {
+        const manifest = JSON.parse(readFileSync(join(manifests, name), "utf8")) as { id?: unknown; entry?: { kind?: unknown; cmd?: unknown } };
+        return {
+          id: String(manifest.id ?? name),
+          entry: { kind: String(manifest.entry?.kind ?? ""), cmd: Array.isArray(manifest.entry?.cmd) ? (manifest.entry!.cmd as string[]).map(String) : [] },
+        };
+      });
+    if (!plan) throw new Error("the fixture plan was not built; refusing to start");
+    const mismatch = planMismatch(plan, found);
+    if (mismatch) throw new Error(`the manifests directory is not the admitted plan: ${mismatch}`);
+  }
   const log = Bun.file(join(out, `daemon-${restartCount++}.log`));
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? "",
-    HOME: process.env.HOME ?? "",
+    // The daemon gets this run's home, not the operator's: a user plugin or an old profile must not join
+    // the experiment through ~/.vicbot or a personal HOME.
+    HOME: home,
     USER: process.env.USER ?? "",
     TMPDIR: process.env.TMPDIR ?? "",
     LANG: "en_US.UTF-8",
     VICBOT_HOME: home,
+    VICBOT_MEMORY_DIR: join(home, "memory"),
     VICBOT_PORT: String(port),
     VICBOT_TELEMETRY: "0",
     VICBOT_UPDATE_CHECK: "0",
     VICBOT_LOCAL_TRUST: "1",
   };
-  if (args.mode === "fixture") env.VICBOT_HARNESS_DIR = manifests;
-  else {
+  if (args.mode === "fixture") {
+    env.VICBOT_HARNESS_DIR = manifests;
+    // The fixture measures the engine and the record, not a model. Its message entry still runs the
+    // semantic decision, so it uses the same deterministic provider as the integration tests.
+    env.VICBOT_SEMANTIC_FIXTURE = "1";
+    // The restart/reuse case exercises the plan engine itself. Give its fixture daemon an explicit
+    // structured workload instead of letting the retired text router choose one.
+    if (selected.length === 1 && selected[0]!.id === "L2") {
+      env.VICBOT_SEMANTIC_FIXTURE_EXECUTION = JSON.stringify({
+        route: "explore", effort: "standard", shape: "orchestrated",
+        web: false, research: false, chat: false,
+      });
+    }
+    // An explicit allowlist, not "whatever the directory happens to hold": the loader only admits these
+    // five ids, so a user plugin elsewhere on the machine cannot be selected for this experiment.
+    env.VICBOT_HARNESSES = (plan?.plan.harnesses ?? []).map((harness) => harness.id).join(",");
+  } else {
     env.VICBOT_HARNESSES = args.mode;
     env.VICBOT_DAILY_CAP = args.cap;
   }
@@ -258,13 +344,41 @@ async function upload(): Promise<string> {
 }
 
 const results: EvalCaseResult[] = [];
+/** What the ledger did for each case, so the report says which ran and which were only read. */
+const budgetLog: { case: string; requestId: string; action: "executed" | "reused" | "refused"; detail: string }[] = [];
 
 async function execute(entry: EvalCase): Promise<void> {
   let focus: string | undefined;
   const identities = new Set<string>();
   const rows: EvalRow[] = [];
   const caseDir = join(out, `${args.mode}-${entry.id}`);
+  const requestId = requestIdFor(entry);
+  const recordedPath = join(caseDir, "result.json");
+  // The boundary: the gate decides before this case touches the filesystem, the daemon or a harness.
+  // On a refusal nothing here runs — no directory, no sample, no event — and a replay only reads the
+  // result the first attempt wrote.
+  const gate = admitRequestThroughGate({ ledger, verdict: startup.verdict, requestId, maxUsd: 0 });
+  if (!gate.allowed) {
+    const recorded = gate.reason === "settled" && gate.mayReadResult ? readRecordedCase(recordedPath, entry) : null;
+    if (recorded) {
+      results.push(recorded);
+      budgetLog.push({ case: entry.id, requestId, action: "reused", detail: gate.detail });
+      console.log(`${args.mode} ${entry.id} reused ${gate.reason} ${recorded.rows.length} rows`);
+      return;
+    }
+    unhealthy = true;
+    budgetLog.push({ case: entry.id, requestId, action: "refused", detail: gate.detail });
+    console.error(`${args.mode} ${entry.id} refused ${gate.reason}: ${gate.detail}`);
+    results.push({
+      id: entry.id,
+      split: entry.split,
+      rows: [{ case: entry.id, number: 0, ask: "(not executed)", error: `refused by the experiment budget: ${gate.reason}` }],
+      files: { inputHashBefore: "", inputHashAfter: "", outputHashBefore: null, outputHashAfter: null },
+    });
+    return;
+  }
   mkdirSync(caseDir, { recursive: true });
+  if(args.mode==='fixture') mkdirSync(join(caseDir,'.vicbot'),{recursive:true});
   const samplePath = join(caseDir, "synthetic-samples.csv");
   const outputPath = join(caseDir, "qc-summary.tsv");
   await Bun.write(samplePath, sampleCsv);
@@ -291,7 +405,9 @@ async function execute(entry: EvalCase): Promise<void> {
         type: "say",
         id,
         text: turn.ask,
-        ...(explicit ? { fresh: true, cwd: caseDir } : { context: focus }),
+        // L2 exercises amendments and restart of one specific plan. A client context alone
+        // is a view hint and intentionally allows parallel work on a different root.
+        ...(explicit ? { fresh: true, cwd: caseDir } : entry.id === "L2" ? { taskId: focus } : { context: focus }),
         ...(turn.how === "attachment" ? { attachments: [await upload()] } : {}),
         ...((entry.id === "L2" || entry.id === "S7") && explicit ? { mode: "unattended" } : {}),
       };
@@ -329,7 +445,28 @@ async function execute(entry: EvalCase): Promise<void> {
     outputHashBefore,
     outputHashAfter: hashFile(outputPath),
   };
-  results.push({ id: entry.id, split: entry.split, rows, files });
+  const caseResult: EvalCaseResult = { id: entry.id, split: entry.split, rows, files };
+  results.push(caseResult);
+  // The result is written before the settlement, so a crash in between leaves a result the next run may
+  // read and a hold the ledger still counts: the worst case is a hold, never a second execution.
+  await Bun.write(recordedPath, JSON.stringify(caseResult));
+  // Each turn includes earlier runs. Use the same run-id deduplication as the report.
+  const { cost, errors, timeouts } = metricsFor(caseResult);
+  const complete = errors === 0 && timeouts === 0;
+  const settled = ledger.settle({ requestId, reportedUsd: cost, complete });
+  budgetLog.push({ case: entry.id, requestId, action: "executed", detail: settled.detail });
+}
+
+/** A previous attempt's recorded result, read back instead of running the case again. */
+function readRecordedCase(path: string, entry: EvalCase): EvalCaseResult | null {
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as EvalCaseResult;
+    if (parsed?.id !== entry.id || parsed.split !== entry.split || !Array.isArray(parsed.rows) ||
+        parsed.rows.length !== entry.turns.length || !parsed.files) return null;
+    return parsed.rows.every((row, i) => row?.case === entry.id && row.number === i + 1 && row.ask === entry.turns[i]?.ask) ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 const metricsFor = (entry: EvalCaseResult) => {
@@ -371,20 +508,40 @@ const metricsFor = (entry: EvalCaseResult) => {
 };
 
 let unhealthy = false;
+// A resumed experiment whose every case is already settled needs no daemon: the cases are read from
+// their recorded results and nothing is executed. Starting one anyway would be a side effect this run
+// was not authorised to take.
+const pending = selected.filter((entry) => !blocked.has(requestIdFor(entry)));
+if (!pending.length) console.log(`every selected case is already recorded in this experiment (settled or in flight); nothing will execute`);
+if (pending.length) {
+  try {
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    port = probe.port ?? 0;
+    probe.stop(true);
+    if (!args.resume || !existsSync(tracePath)) await Bun.write(tracePath, "");
+    if (!args.resume || !existsSync(transcriptPath)) await Bun.write(transcriptPath, "");
+    await start();
+    await event({ type: "profile", text: "中文回答。清楚区分输入、推论、未验证事项。只操作模拟数据，未经明确要求不发送外部消息。", id: "scoped-profile" });
+  } catch (error) {
+    unhealthy = true;
+    console.error(String(error));
+  }
+}
 try {
-  const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  port = probe.port ?? 0;
-  probe.stop(true);
-  await Bun.write(tracePath, "");
-  await Bun.write(transcriptPath, "");
-  await start();
-  await event({ type: "profile", text: "中文回答。清楚区分输入、推论、未验证事项。只操作模拟数据，未经明确要求不发送外部消息。", id: "scoped-profile" });
-  for (const entry of selected) await execute(entry);
+  if (!unhealthy) for (const entry of selected) await execute(entry);
 } catch (error) {
   unhealthy = true;
   console.error(String(error));
 } finally {
   await stop();
+  // The controlled harness writes only its own protocol directory. The runner
+  // collects the actual rows after shutdown, including those from earlier boots.
+  if(args.mode==='fixture') {
+    const traces = new Bun.Glob('**/.vicbot/fixture-turns.jsonl');
+    const rows = [...traces.scanSync({cwd:out, dot:true, onlyFiles:true})].flatMap(file=>readFileSync(join(out,file),'utf8').split('\n').filter(Boolean));
+    rows.sort((a,b)=>JSON.parse(a).at-JSON.parse(b).at);
+    await Bun.write(tracePath,rows.map(row=>row+'\n').join(''));
+  }
 }
 
 const assertions: { case: string; split: Split; results: AssertionResult[] }[] = results.map((entry) => ({
@@ -422,6 +579,20 @@ const report = {
   failures,
   skipped,
   files: { out, transcript: transcriptPath, fixtureTrace: args.mode === "fixture" ? tracePath : null },
+  // The experiment's ledger, as it stands after the last settlement. `executed` and `reused` are the
+  // answer to "did a repeat run again"; `reconciliation` compares what was recorded against bills
+  // (there are none offline, so it is the recorded total checked against the same total).
+  budget: {
+    totalUsd: ledger.state().totalUsd,
+    state: ledger.state(),
+    log: budgetLog,
+    executed: budgetLog.filter((row) => row.action === "executed").map((row) => row.case),
+    reused: budgetLog.filter((row) => row.action === "reused").map((row) => row.case),
+    refused: budgetLog.filter((row) => row.action === "refused").map((row) => row.case),
+    reconciliation: reconcileBills({ totalUsd: ledger.state().totalUsd, requests: ledger.requests(), bills: ledger.bills() }),
+  },
+  // The paid entrance was closed for the whole run, not just at the start.
+  paidRefused: hardLimitExecutors.size === 0,
 };
 await Bun.write(join(out, "report.json"), JSON.stringify(report, null, 2) + "\n");
 
@@ -444,6 +615,17 @@ const lines = [
     entry.results.map((a) => `| ${entry.case} | ${a.id} | ${a.ok === null ? "skip" : a.ok ? "pass" : "FAIL"} | ${a.detail.replace(/\|/g, "\\|").slice(0, 240)} |`),
   ),
 ];
+const budgetState = ledger.state();
+lines.push(
+  "",
+  "## Experiment budget",
+  "",
+  `total **$${budgetState.totalUsd.toFixed(4)}** · spent **$${budgetState.spentUsd.toFixed(4)}** · held **$${budgetState.heldUsd.toFixed(4)}** · remaining **$${budgetState.remainingUsd.toFixed(4)}** · requests **${budgetState.requests}**`,
+  "",
+  `executed: ${budgetLog.filter((row) => row.action === "executed").map((row) => row.case).join(", ") || "(none)"} · reused: ${budgetLog.filter((row) => row.action === "reused").map((row) => row.case).join(", ") || "(none)"} · refused: ${budgetLog.filter((row) => row.action === "refused").map((row) => row.case).join(", ") || "(none)"}`,
+  "",
+  `paid entrance closed: **${hardLimitExecutors.size === 0 ? "yes" : "no"}** · reconciled within total: **${report.budget.reconciliation.withinTotal ? "yes" : "no"}**`,
+);
 if (failures.length) {
   lines.push("", "## Failures", "", ...failures.map((f) => `- **${f.case}** ${f.id}: ${f.detail}`));
 }
