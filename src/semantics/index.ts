@@ -9,6 +9,7 @@ import { PiSemanticProvider } from "./pi-provider";
 import { SemanticService } from "./service";
 
 let shared: SemanticService | null = null;
+let testOverride = false;
 
 /**
  * The production service. It has one provider by default and no local fallback: if the real Pi
@@ -25,4 +26,10 @@ export function semanticService(): SemanticService {
 /** Tests and a deliberate provider swap. Production code never calls this. */
 export function setSemanticServiceForTest(service: SemanticService | null): void {
   shared = service;
+  testOverride = service !== null;
+}
+
+/** True only when a test injected a mock semantic service or enabled the deterministic fixture. */
+export function hasTestSemanticOverride(): boolean {
+  return testOverride || process.env.VICBOT_SEMANTIC_FIXTURE === "1";
 }

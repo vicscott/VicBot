@@ -1,9 +1,6 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { extractPdf } from "./attachments";
+import { readLink, readerMarkup, readableBody } from './link-reader';
 import { articleConversationLanguage } from "./article-brief";
 import { articleReadingGoal, articleReadingMeta, articleReadingRequest, type ArticleReadingRequest } from "./article-reading";
-import { ARTICLE_DIR } from "./config";
 import { articleEvidenceContext, articleUnderstandingContract, recordFromSource } from "./article-understanding";
 import { ARTICLE_LIMITS, emptyArticleRecord, makeArticleEvidence, mergeArticleEvidence, readArticleArtifact, storeArticleContent } from "./article-store";
 import { parseArticleContent } from "./article-parser";
@@ -35,7 +32,9 @@ import { IMAGE_BYTES } from "./reading-images";
 import { appendImageEvidence, collectReadingImageEvidence, isReadingImageEvidence, readingImageLabel, readingImageSummary, type ReadingImageCoverage, type ReadingImageFailure } from "./reading-images";
 import { supplementalEvidence } from "./article-supplement";
 import { paperClues } from "./paper-identity";
-import { addReadingAbstract } from "./reading-abstract";
+import { startReadingLookup, articleLookupAllowed } from './reading-abstract';
+import { previewConnections } from './reading-connections';
+import { branchAccessProblem } from './engine/research-access';
 import { quickReading } from "./reading-quick";
 import { acquireStudy } from "./reading-acquire";
 import { academicTarget } from "./academic-target";
@@ -54,6 +53,7 @@ export function paperUrlFromArticleText(text: string): string | null {
 }
 
 export interface ArticlePreparationDeps {
+  traceId?: string | null;
   vision?: import("./reading-images").ImageVision;
   page?: typeof fetchPage;
   image?: (url: string) => Promise<Uint8Array | { bytes: Uint8Array; mime?: string | null }>;
@@ -202,14 +202,9 @@ export async function fetchPublicBytes(url: string, maxBytes: number, deps: Publ
 }
 
 async function readPdf(url: string, title: string | null = null, known: ArticleRecord["paper"] = null): Promise<ArticleRecord> {
-  const { bytes } = await fetchPublicBytes(url, 20 * 1024 * 1024);
-  const dir = join(ARTICLE_DIR, `pdf-${process.pid}-${Date.now()}`);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const path = join(dir, "reading-input.pdf");
-  writeFileSync(path, bytes, { mode: 0o600 });
-  try {
-    const pdf = await extractPdf(path);
-    if (!pdf.text?.trim()) throw new Error("the PDF had no extractable text");
+  const pdf = await readLink(url, { maxBytes: 2_000_000 });
+  if (!pdf.text) throw Error(pdf.error ?? '获取失败');
+  {
     const record = emptyArticleRecord();
     record.metadata = { ...record.metadata, title: known?.title ?? title, source: "page" };
     record.paper = {
@@ -221,11 +216,9 @@ async function readPdf(url: string, title: string | null = null, known: ArticleR
       correspondingAuthors: known?.correspondingAuthors ?? [],
       affiliations: known?.affiliations ?? [], firstAffiliation: known?.firstAffiliation ?? null,
     };
-    record.content = { textChars: pdf.text.length, htmlChars: 0, excerpt: pdf.text.slice(0, ARTICLE_LIMITS_EXCERPT), truncated: pdf.truncated === true };
+    record.content = { textChars: pdf.text.length, htmlChars: 0, excerpt: pdf.text.slice(0, ARTICLE_LIMITS_EXCERPT), truncated: pdf.text.length > ARTICLE_LIMITS_EXCERPT };
     record.evidence = makeArticleEvidence([{ section: "paper", text: pdf.text }], url);
     return record;
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -266,8 +259,11 @@ function signedWechatUrl(task: Task, source: SavedSource): string | null {
 
 async function readHtml(source: SavedSource, deps: ArticlePreparationDeps = {}, acquisition?: { active: () => boolean; stage: (name: string) => void }): Promise<FetchedArticle> {
   const wechat = isWechatArticleUrl(source.url);
-  const load = () => (deps.page ?? fetchPage)(source.url, { maxBytes: 2_000_000, ...(wechat ? { userAgent: WECHAT_PAGE_UA, timeoutMs: 15_000 } : {}) });
-  const page = acquisition ? await articleNetwork.run(load, acquisition.active) : await load();
+  const load = () => deps.page ? deps.page(source.url, { maxBytes: 2_000_000,
+    ...(wechat ? { userAgent: WECHAT_PAGE_UA, timeoutMs: 15_000 } : {}) })
+    : readLink(source.url, { maxBytes: 2_000_000, active: acquisition?.active });
+  const result = acquisition ? await articleNetwork.run(load, acquisition.active) : await load();
+  const page = { ...result, html: readerMarkup(result) };
   if (!page.html) throw new Error(page.error ?? "the page had no readable HTML content");
   const finalUrl = page.finalUrl ?? source.url;
   const parsed = parseArticleContent(page.html, finalUrl);
@@ -418,7 +414,7 @@ async function readWithBrowser(task: Task, source: SavedSource): Promise<Article
     await runBrowserAction(context);
     const result = await runBrowserAction({ ...context, action: "snapshot", input: {}, snapshotChars: 100_000 });
     const text = result.text.split("## Page text\n")[1]?.split("\n\n## Interactive elements")[0]?.trim();
-    if (!text || text.length < 80 || PAGE_WALL.test(text)) throw new Error("the browser fallback did not expose a readable article body");
+    if (!text || !readableBody(text, result.title ?? '') || PAGE_WALL.test(text)) throw new Error("the browser fallback did not expose a readable article body");
     const record = emptyArticleRecord();
     record.metadata = { ...record.metadata, title: result.title ?? source.title, description: source.articleMetadata?.description ?? null, source: "page" };
     record.content = { textChars: text.length, htmlChars: 0, excerpt: text.slice(0, ARTICLE_LIMITS_EXCERPT), truncated: result.truncated };
@@ -548,6 +544,9 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
   if (!current || current.status === "cancelled" || current.meta.articleRequestId !== requestId) throw new Error("the article request was replaced before preparation finished");
   // Capture the attempt this run measures. Reading it back after I/O would let a concurrent retry
   // stamp this run's evidence with another attempt's number.
+  const lookupDenied = task.meta.articleLookup === '0' || (task.meta.articleLookup === '1' && !articleLookupAllowed(task));
+  const scoped = task.meta.articleLookup !== undefined;
+  if (scoped && (!current.web || current.meta.actorScope === 'notify' || branchAccessProblem(current))) throw Error('Article reading permission changed');
   const initialAttempt = current.meta.readingAttempts?.trim() ?? "";
   let readingAttempt = /^\d+$/.test(initialAttempt) ? Number(initialAttempt) : null;
   if (requestId) {
@@ -570,7 +569,9 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
   if (!source) source = db().savedSources(2000).find((item) => item.url === request.url || item.articleUrl === request.url) ?? null;
   const active = (): boolean => {
     const latest = db().task(task.id);
-    if (!latest || latest.status === "cancelled" || latest.meta.articleRequestId !== requestId) return false;
+    if (!latest || latest.status === 'cancelled' || latest.meta.articleRequestId !== requestId ||
+        (scoped && (!latest.web || latest.meta.actorScope !== current.meta.actorScope || latest.meta.actorDevice !== current.meta.actorDevice ||
+          latest.meta.articleLookup !== current.meta.articleLookup || branchAccessProblem(latest)))) return false;
     if (!source) return true;
     const saved = db().savedSource(source.id);
     // Another request may already have saved newer evidence while this one awaited I/O.
@@ -596,6 +597,10 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
     : "Content reading is disabled in Settings, so the page was not read.";
   if (!source?.articleEvidence?.length && requestedKind && !resolveContentReading(requestedKind).allowed) {
     throw new Error(disabledReason(request.language));
+  }
+  if (!source && scoped && !isWechatArticleUrl(request.url)) {
+    // Register just the requested document. Catalogue resolution belongs to the second round.
+    source = saveSource({url:request.url,articleUrl:request.url,taskId:task.id}, {device:task.meta.actorDevice ?? 'local'}).item;
   }
   if (!source) source = await saveArticleForReading(request, { device: task.meta.actorDevice ?? "local", scope: task.meta.actorScope === "full" || task.meta.actorScope === "notify" ? task.meta.actorScope : "standard" }, { cwd: task.cwd, effort: task.effort, lookup: deps.lookup });
   if (!active()) throw new Error("the article request was replaced before preparation finished");
@@ -723,12 +728,10 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
     const signedUrl = isPdf ? null : signedWechatUrl(task, source);
     const readSource = signedUrl ? { ...source, url: signedUrl, articleUrl: signedUrl } : source;
     try {
-      // Every HTML page is read directly first, a WeChat article included: the page the intake just
-      // took this article's title from was read that way a moment ago, and a headless browser is
-      // exactly what WeChat meets with a captcha. The browser below stays the fallback for a body that
-      // only appears after scripts run.
+      // A public reader gets only the canonical address. A private share
+      // reference is reserved for the already authorized local browser.
       if (!isPdf) {
-        fetched = await readHtml(readSource, deps, { active, stage });
+        fetched = await readHtml(deps.page ? readSource : source, deps, { active, stage });
         record = fetched.record;
       } else {
         stage("pdf");
@@ -736,8 +739,14 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
       }
     } catch (err) {
       failure = redactSensitiveText((err as Error).message);
-      if (isPdf) throw err;
+      if (failure.includes('地址安全检查未通过')) throw Error(failure);
       if (!active()) throw new Error("the article request was replaced before preparation finished");
+      if (scoped && (db().task(task.id)?.meta.browser !== '1' || task.meta.actorScope !== 'full')) {
+        const reason = /address is private, loopback or link-local/iu.test(failure)
+          ? (request.language === 'zh' ? '本机将域名解析到非公网地址，已停止访问' : 'This device resolved the domain to a non-public address, so access stopped')
+          : failure.replace(/https?:\/\/\S+/giu, '[link]');
+        throw Error(request.language === 'zh' ? `获取失败。没能读到这篇文章的正文。${reason}。未获浏览器授权，可粘贴正文或上传文件。` : `获取失败。I couldn't read the article body. ${reason}. Browser access was not granted. Paste the text or upload the document.`);
+      }
       try {
         stage("browser");
         record = await articleBrowser.run(() => (deps.browser ?? readWithBrowser)(task, readSource), active);
@@ -747,8 +756,8 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
         // messages are redacted before they reach a stored error or a reply.
         const browser = redactSensitiveText((browserErr as Error).message);
         throw new Error(request.language === "zh"
-          ? `没能读到这篇文章的正文。直接抓取失败：${failure}；浏览器兜底也失败：${browser}。可以把正文粘贴过来，或稍后重试。`
-          : `The article body could not be read. The direct fetch failed: ${failure}; the browser fallback failed too: ${browser}. Paste the text in, or try again later.`);
+          ? `获取失败。没能读到这篇文章的正文。Agent-Reach：${failure}；Ego-Lite 浏览器兜底也失败：${browser}。`
+          : `获取失败。The article body could not be read. Agent-Reach: ${failure}; Ego-Lite: ${browser}.`);
       }
     }
     if (!active()) throw new Error("the article request was replaced before preparation finished");
@@ -762,6 +771,7 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
     // both freshly read and previously saved WeChat evidence exactly once.
     if (isWechat) {
       const plan = await planContentSemantic(record, task, request.language);
+      if (!active()) throw new Error('The reading request changed during classification');
       if (!plan.searchPaper || (plan.primary === "review" && !record.paper?.title)) record.paper = null;
       // Keep the first validated classification on the task so the preview/deep pass does not
       // reclassify a source whose excerpt was not persisted.
@@ -770,14 +780,14 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
         db().patchTask(task.id, { meta: { ...latest.meta, contentPrimary: plan.primary, contentTags: JSON.stringify(plan.tags), readingSearch: plan.searchPaper ? "1" : "0" } });
         task = { ...latest, meta: { ...latest.meta, contentPrimary: plan.primary, contentTags: JSON.stringify(plan.tags), readingSearch: plan.searchPaper ? "1" : "0" } };
       }
-    } else if (fetched && record.paper) {
+    } else if (!scoped && fetched && record.paper) {
       const linked = await articleNetwork.run(() => readLinkedPaper(record, deps, fetched), active);
       if (linked.record) {
         record = { ...linked.record, metadata: linked.record.metadata.title ? linked.record.metadata : record.metadata };
       }
       preparationNotice = linked.notice;
     }
-    if (!isWechat && needsArticleRecovery(record) && (task.meta.actorScope === "full" || task.meta.actorScope === "notify")) {
+    if (!scoped && !isWechat && needsArticleRecovery(record) && (task.meta.actorScope === "full" || task.meta.actorScope === "notify")) {
       record.recovery = await articleNetwork.run(() => recoverArticlePaper(record, deps.lookup), active);
     }
     if (!active()) throw new Error("the article request was replaced before preparation finished");
@@ -846,21 +856,26 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
     const pageText = fetched?.text;
     const citationRecord = pageText ? { ...article, evidence: [{ id: "page", sourceUrl: source.articleUrl || source.url, section: "body", text: pageText }] } : article;
     const semanticPlan = await planContentSemantic(article, task, request.language);
-    const quick = quickReading(article, citationRecord, semanticPlan);
+    const quick = quickReading(article, citationRecord, semanticPlan, request.language);
+    if (!active()) throw Error('The article changed while preparing the preview');
     const latest = db().task(task.id)!;
     const next = db().patchTask(task.id, {
       title: source.articleMetadata?.title || source.title || task.title,
       meta: { ...latest.meta, readingTitle: quick.title || "", contentPrimary: quick.primary, readingSearch: quick.search ? "1" : "0", contentCoverage: "source" },
     })!;
-    const waiting = pauseReading(next, "choice", quick.summary);
-    if (quick.search || (source.articlePaper && ["paper", "news", "general"].includes(quick.primary))) {
-      void addReadingAbstract(waiting, citationRecord, deps.lookup).catch(() => {
-        // The optional abstract must never fail the preview or reopen an answered card.
-      });
-    }
+    const zh = request.language === 'zh';
+    const figures = article.evidence.filter(e => isReadingImageEvidence(e) && !/^paper:/iu.test(e.section) && isWechatArticleUrl(e.sourceUrl)).slice(0, 3)
+      .map(e => `${zh ? '配图摘录' : 'Image excerpt'} (${e.section}) ${e.text.slice(0, 180)}`);
+    const summary = [quick.summary, ...figures, readingImageLabel(source, request.language),
+      previewConnections(next, source), `${zh ? '原文' : 'Source'} ${canonicalWechatArticleUrl(source.url) || source.url}`].filter(Boolean).join('\n\n');
+    const waiting = pauseReading(next, 'choice', summary, deps.traceId);
+    if (waiting.meta.readingAbstractStatus === 'pending') startReadingLookup(waiting, citationRecord, deps.lookup);
     return paused(waiting);
   }
-  if (isWechat && ["deep", "retry", "abstract"].includes(phase ?? "") && (task.meta.academicLoginRequest || task.meta.readingSearch !== "0")) {
+  // A paired user's confirmed institutional login authorizes the one pinned DOI.
+  // acquireStudy returns from its confirmation branch before any catalogue search.
+  const confirmedPaper = phase === 'deep' && task.meta.academicLoginMode === 'confirm' && !!task.meta.academicLoginRequest;
+  if (isWechat && (confirmedPaper || (!lookupDenied && ['deep', 'retry', 'abstract'].includes(phase ?? '') && task.meta.readingSearch !== '0'))) {
     stage("lookup");
     const acquired = await acquireStudy(task, source, recordFromSource(source), deps, active, record => readLinkedPaper(record, deps));
     source = acquired.source;
@@ -883,14 +898,15 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
         readingSearch: plan.searchPaper ? "1" : "0", contentCoverage: coverage.level,
         readingCoverage: coverage.label, readingCoverageLevel: coverage.level, readingImageNote: imageNote },
     })!;
-    return paused(pauseReading(next, "choice", summary));
+    return paused(pauseReading(next, 'choice', summary, deps.traceId));
   }
   const followUp = contentFollowUp(plan.primary, original.content.excerpt ?? "");
   const focus = phase === "question" ? "Answer the latest user question directly using the message and image evidence." : ["deep", "analysis"].includes(phase ?? "") && plan.primary !== "paper" && plan.primary !== "review"
     ? contentFocusPrompt(followUp, plan.primary, request.language)
     : "";
   // A review can reference many papers. Do not promote its first bibliography entry.
-  const searchPaper = sourceKind !== "xiaohongshu" && sourceKind !== "x" && !phase && !task.meta.articleSupplement && (!isWechat || (plan.searchPaper && (plan.primary !== "review" || !!original.paper?.title)));
+  const deferAuthorizedLookup = task.meta.articleLookup === "1" && articleLookupAllowed(task) && !phase;
+  const searchPaper = !lookupDenied && !deferAuthorizedLookup && sourceKind !== "xiaohongshu" && sourceKind !== "x" && !phase && !task.meta.articleSupplement && (!isWechat || (plan.searchPaper && (plan.primary !== "review" || !!original.paper?.title)));
   const sourceId = source.id;
   if (isWechat && !phase && requestId && !task.meta.articleSupplement && request.delivery !== "save") {
     const preview = contentPreview(original, plan.primary, request.language);
@@ -935,7 +951,7 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
       };
     }
   }
-  if (hadEvidence && !isWechat && sourceKind !== "x" && sourceKind !== "xiaohongshu" && record.paper && needsPaperPdf(record) && !record.evidence.some((item) => item.id.startsWith("paper-p"))) {
+  if (!scoped && hadEvidence && !isWechat && sourceKind !== "x" && sourceKind !== "xiaohongshu" && record.paper && needsPaperPdf(record) && !record.evidence.some((item) => item.id.startsWith("paper-p"))) {
     const linked = await articleNetwork.run(() => readLinkedPaper(record, deps, fetched), active);
     if (!active()) throw new Error("the article request was replaced before preparation finished");
     if (linked.record) {

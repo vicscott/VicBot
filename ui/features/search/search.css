@@ -1,9 +1,10 @@
 /* High on the page, so results grow downwards and the field never moves under the hand. */
 .sheet.search {
-  width: min(640px, calc(100vw - 32px));
+  width: min(640px, calc(100vw - var(--vb-space-8)));
   margin-top: 9vh;
   max-height: 80vh;
   overflow: hidden;
+  border-radius: var(--vb-radius-stage);
 }
 .search .sheet-body {
   grid-template-rows: auto auto auto minmax(0, 1fr);
@@ -37,11 +38,12 @@
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr) auto;
   align-items: baseline;
-  gap: 0 12px;
+  gap: 0 var(--vb-space-3);
   width: 100%;
-  padding: 9px 14px;
-  border-radius: var(--r2);
+  padding: 10px var(--vb-space-4);
+  border-radius: var(--vb-radius-sm);
   text-align: left;
+  transition: background-color var(--quick) var(--vb-ease-out);
 }
 .hit .icon {
   width: 17px;

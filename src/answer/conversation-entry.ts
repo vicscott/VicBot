@@ -201,10 +201,13 @@ function diagnosisPlan(plan: SemanticPlan, resolution: ResolvedConversationReque
   // A conversation target has no source of its own; the reading task still names the source it read.
   const sourceId = target.sourceId ?? task?.meta.articleSourceId ?? null;
   const source = sourceId ? db().savedSource(sourceId) : null;
+  const isReading = Boolean(source || task?.meta.articleReading === "1");
   const reply = conversationDiagnosisReply(
     resolution.action === "status" ? "status" : "diagnose",
     readingDiagnosisFacts({
       status: task?.status ?? null,
+      statusReason: task?.statusReason ?? null,
+      subject: isReading ? "reading" : "task",
       meta: task?.meta ?? null,
       source: source ?? null,
       sourceVersion: source ? mediaSourceVersion(source) : null,

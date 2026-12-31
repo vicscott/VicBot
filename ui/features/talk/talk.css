@@ -1,188 +1,304 @@
-/* ── home ─────────────────────────────────────────────────────────────── */
+/* ── home  ────────────── */
 
-.talk-home {
-  --top: 25vh;
+.talk-home.focus-studio {
   position: relative;
   height: 100%;
-  overflow-y: auto;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  align-content: start;
-  padding: calc(var(--top) + 56px) 0 40px;
+  display: flex;
+  flex-direction: column;
 }
-.talk-home > :not(.sky) {
+
+.focus-pane {
   position: relative;
-  width: min(100%, 680px);
-  margin-inline: auto;
-  padding-inline: 28px;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-stage);
+  background: var(--sheet);
+  box-shadow: var(--lift);
 }
-.talk-home > .corner {
+.focus-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  width: 100%;
+  max-width: var(--vb-measure-prose);
+  margin-inline: auto;
+  padding: var(--vb-space-12) var(--vb-gutter-desktop) var(--vb-space-10);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.focus-pane > .corner {
   position: absolute;
-  top: 6px;
-  right: 14px;
+  top: var(--vb-space-2);
+  right: var(--vb-space-3);
+  z-index: 2;
   width: auto;
   margin: 0;
   padding: 0;
 }
-.talk-home header {
-  margin-bottom: 28px;
+.home-head {
+  display: grid;
+  justify-items: center;
+  margin-bottom: var(--vb-space-6);
   text-align: center;
 }
+
+/* Matte Architectural 3D Focus Prism — quiet stacked research planes, zero spin/bob/parallax */
+.focus-prism {
+  position: relative;
+  width: 84px;
+  height: 76px;
+  margin-bottom: var(--vb-space-5);
+  display: grid;
+  place-items: center;
+  perspective: 720px;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.prism-stack {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  transform-style: preserve-3d;
+  transform: rotateX(56deg) rotateZ(-40deg);
+  transition: transform var(--vb-dur-slow) var(--vb-ease-out);
+}
+.prism-plane {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--vb-radius-sm);
+  border: 1px solid var(--line-2);
+  transform-style: preserve-3d;
+  transition:
+    transform var(--vb-dur-slow) var(--vb-ease-out),
+    border-color var(--vb-dur-base) var(--vb-ease-out),
+    background-color var(--vb-dur-base) var(--vb-ease-out);
+}
+.prism-plane.p1 {
+  background: var(--well);
+  transform: translateZ(-12px);
+}
+.prism-plane.p2 {
+  background: var(--sheet);
+  transform: translateZ(0px);
+}
+.prism-plane.p3 {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--line-2));
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--sheet));
+  transform: translateZ(12px);
+}
+.prism-line {
+  position: absolute;
+  left: 10px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--line-2);
+}
+.prism-line.l1 {
+  top: 16px;
+  width: 24px;
+}
+.prism-line.l2 {
+  top: 24px;
+  width: 16px;
+}
+.prism-pin {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.prism-shadow {
+  position: absolute;
+  bottom: 4px;
+  width: 48px;
+  height: 12px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  filter: blur(4px);
+  transition: transform var(--vb-dur-slow) var(--vb-ease-out), opacity var(--vb-dur-slow) var(--vb-ease-out);
+}
+.focus-studio:has(.composer textarea:focus) .prism-stack {
+  transform: rotateX(52deg) rotateZ(-36deg);
+}
+.focus-studio:has(.composer textarea:focus) .prism-plane.p1 {
+  transform: translateZ(-8px);
+}
+.focus-studio:has(.composer textarea:focus) .prism-plane.p2 {
+  transform: translateZ(2px);
+}
+.focus-studio:has(.composer textarea:focus) .prism-plane.p3 {
+  border-color: var(--accent);
+  transform: translateZ(16px);
+}
+.focus-studio:has(.composer textarea:focus) .prism-shadow {
+  transform: scaleX(0.92);
+  opacity: 0.7;
+}
+
 .talk-home h1 {
-  font-size: 36px;
-  font-weight: 400;
-  line-height: 1.3;
-  letter-spacing: 0.04em;
+  font-size: var(--vb-text-xl);
+  font-weight: var(--vb-weight-semibold);
+  line-height: var(--vb-leading-tight);
+  letter-spacing: var(--vb-tracking-tight);
 }
-.talk-home header p {
-  margin-top: 4px;
+.home-head p {
+  max-width: 34em;
+  margin-top: var(--vb-space-2);
   color: var(--ink-2);
+  font-size: var(--vb-text-sm);
 }
+
 .talk-home .composer {
-  padding: 10px;
-  border-radius: 34px;
+  padding: var(--vb-space-2) var(--vb-space-2) var(--vb-space-2) var(--vb-space-3);
+  border: 1px solid var(--line-2);
+  border-radius: var(--vb-radius-md);
+  background: var(--well);
+  box-shadow: none;
+  transition:
+    border-color var(--quick) var(--vb-ease-out),
+    background-color var(--quick) var(--vb-ease-out);
+}
+.talk-home .composer:focus-within {
+  border-color: var(--accent);
+  background: var(--raised);
 }
 .talk-home .composer textarea {
-  min-height: 44px;
-  padding-block: 9px;
-  font-size: 17px;
+  min-height: 40px;
+  padding-block: var(--vb-space-2);
+  font-size: var(--vb-text-base);
 }
 html .talk-home .composer > :is(.primary, span .btn) {
-  width: 44px;
-  min-height: 44px;
+  width: 40px;
+  min-height: 40px;
+  border-radius: var(--vb-radius-sm);
 }
-.talk-home .talk-shortcuts { display:flex; flex-wrap:wrap; justify-content:center; gap:4px 12px; margin:10px auto; }
-.talk-shortcuts .btn { background:transparent; color:var(--ink-2); }
-.idea-sheet, .idea-result:not(:empty) { display:grid; gap:12px; min-width:0; }
-.idea-sheet .field, .idea-sheet label { min-width:0; width:100%; }
-.idea-sheet label:has(input[type=checkbox]) { display:flex; gap:10px; align-items:center; }
-.idea-sheet input[type=checkbox] { width:17px; height:17px; flex:none; }
-.idea-result { scroll-margin-top:18px; }
-.idea-result { overflow-wrap:anywhere; }
-.idea-result p { white-space:pre-line; line-height:1.65; }
-.idea-result summary { cursor:pointer; color:var(--ink-2); }
-.idea-result details { border-top:1px solid var(--line); }
+
+.home-extras {
+  display: grid;
+  justify-items: center;
+  gap: var(--vb-space-3);
+  margin-top: var(--vb-space-4);
+}
 .talk-sparks {
   display: flex;
-  gap: 6px;
+  gap: var(--vb-space-2);
   justify-content: center;
   flex-wrap: wrap;
-  margin-top: 16px;
 }
-.talk-sparks .btn { background: transparent; border-color: var(--line-2); color: var(--ink-2); }
-.talk-sparks .btn:hover { color: var(--ink); background: var(--well); }
-.talk-sparks .spark-next { border-color: transparent; }
-.spark-drawer { color: var(--ink-2); font-size: 14px; padding: 6px 8px; }
+.talk-sparks .btn {
+  border-color: var(--line);
+  border-radius: var(--vb-radius-sm);
+  background: var(--well);
+  color: var(--ink-2);
+}
+@media (hover: hover) and (pointer: fine) {
+  .talk-sparks .btn:hover {
+    border-color: var(--line-2);
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+}
+.talk-sparks .spark-next {
+  background: transparent;
+  border-color: transparent;
+  color: var(--ink-3);
+}
+.talk-home .talk-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--vb-space-2);
+}
+.talk-shortcuts .btn {
+  padding-inline: var(--vb-space-2);
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-weight: var(--vb-weight-regular);
+}
+@media (hover: hover) and (pointer: fine) {
+  .talk-shortcuts .btn:hover {
+    border-color: transparent;
+    background: var(--well);
+    color: var(--accent);
+  }
+}
+
+.spark-drawer { color: var(--ink-2); font-size: var(--vb-text-sm); padding: var(--vb-space-1) var(--vb-space-2); }
 .spark-drawer summary { cursor: pointer; width: fit-content; }
-.spark-drawer .talk-sparks { justify-content: start; margin: 8px 0 2px; }
-@media(max-width:760px){
-  .talk-home .dock { display:flex; flex-direction:column-reverse; }
-  .talk-sparks { margin: 0 0 8px; gap:4px; }
-  .talk-sparks .btn.small { font-size:13px; padding-inline:8px; min-height:34px; }
-  .talk-home:has(.composer textarea:focus) .talk-sparks { display:none; }
+.spark-drawer .talk-sparks { justify-content: start; margin: var(--vb-space-2) 0 var(--vb-space-1); }
+@media (max-width: 760px) {
+  .home-extras { gap: var(--vb-space-2); margin-top: var(--vb-space-3); }
+  .talk-sparks { gap: var(--vb-space-2); }
+  .talk-sparks .btn.small { font-size: var(--vb-text-sm); padding-inline: var(--vb-space-3); min-height: 36px; }
+  .talk-home:has(.composer textarea:focus) .home-extras { display: none; }
 }
 .home-outbox:empty {
   display: none;
 }
 
-/*
- * Sheets of paper cut to one wide arc, with the sun, or after dark the moon, coming up behind the front
- * one. `--climb` runs from -1 to 1 over its twelve hours, so a glance at the page tells the time of day.
- */
 .sky {
-  --orb: 96px;
-  --band: 48px;
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-  pointer-events: none;
+  display: none;
 }
-.sky::before,
-.sky::after,
-.sky i {
-  position: absolute;
-  top: var(--top);
-  left: 50%;
-  width: max(1500px, 136%);
-  aspect-ratio: 1;
-  border-radius: 50%;
-  translate: -50%;
-}
-.sky::before {
-  content: "";
-  box-shadow: 0 0 0 var(--band) var(--arc-2), 0 0 0 calc(var(--band) * 2.2) var(--arc-1);
-  animation: unroll 900ms var(--ease) both;
-}
-.sky::after {
-  content: "";
-  background: var(--sheet);
-}
-.sky i {
-  rotate: calc(var(--climb) * 22deg);
-  animation: climb 1.4s 120ms cubic-bezier(0.2, 0.7, 0.2, 1) both;
-}
-.sky.moon i::before {
-  background: var(--moon);
-}
-.sky i::before {
-  content: "";
-  position: absolute;
-  top: calc(var(--orb) * -0.6);
-  left: calc(50% - var(--orb) / 2);
-  width: var(--orb);
-  height: var(--orb);
-  border-radius: 50%;
-  background: var(--flame);
-}
-@keyframes unroll {
-  from {
-    opacity: 0;
-    scale: 0.985;
-  }
-}
-@keyframes climb {
-  from {
-    rotate: calc(var(--climb) * 22deg - 9deg);
-    transform: translateY(70px);
-  }
-}
+
+.idea-sheet, .idea-result:not(:empty) { display: grid; gap: var(--vb-space-3); min-width: 0; }
+.idea-sheet .field, .idea-sheet label { min-width: 0; width: 100%; }
+.idea-sheet label:has(input[type=checkbox]) { display: flex; gap: var(--vb-space-2); align-items: center; }
+.idea-sheet input[type=checkbox] { width: 17px; height: 17px; flex: none; }
+.idea-result { scroll-margin-top: var(--vb-space-4); overflow-wrap: anywhere; }
+.idea-result summary { cursor: pointer; color: var(--ink-2); }
+.idea-result details { border-top: 1px solid var(--line); padding-top: var(--vb-space-2); }
 
 /* The rail already lists recent talks on a desktop. A phone has no rail, so its home carries them. */
 .home-recent {
   display: none;
 }
 
-/* Keep scheduling separate from the scrolling conversation list and the composer. */
+/* Quiet top-right schedule links */
 .schedule-tools {
   position: absolute;
   z-index: 1;
-  top: 20px;
-  right: 22px;
+  top: var(--vb-space-4);
+  right: var(--vb-space-5);
   display: flex;
   align-items: center;
-  padding: 4px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--raised);
-  box-shadow: var(--lift);
+  gap: var(--vb-space-1);
 }
 .schedule-tools[hidden] { display: none; }
 .schedule-tools a {
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-height: 38px;
-  padding: 0 14px;
-  border-radius: inherit;
-  font-size: 14px;
-  color: var(--ink-2);
+  gap: var(--vb-space-2);
+  min-height: var(--vb-control-sm);
+  padding: 0 var(--vb-space-3);
+  border-radius: var(--pill);
+  font-size: var(--vb-text-sm);
+  color: var(--ink-3);
   text-decoration: none;
+  transition:
+    background-color var(--quick) var(--vb-ease-out),
+    color var(--quick) var(--vb-ease-out);
 }
-.schedule-tools a:hover, .schedule-tools a:focus-visible {
-  background: var(--well);
-  color: var(--accent);
+@media (hover: hover) and (pointer: fine) {
+  .schedule-tools a:hover,
+  .schedule-tools a:focus-visible {
+    background: var(--well);
+    color: var(--accent);
+  }
 }
-.schedule-tools .icon { color: var(--accent); width: 19px; height: 19px; }
+.schedule-tools .icon { color: currentColor; width: 16px; height: 16px; }
 .sheet.schedule-sheet {
   inset: 18px 18px 18px auto;
   margin: 0;
@@ -225,67 +341,70 @@ html .talk-home .composer > :is(.primary, span .btn) {
   .schedule-body .form label:has(select[name="effort"]) { grid-column: auto; }
 }
 @media (max-width: 760px) {
-  .schedule-tools { top: 6px; right: auto; left: 12px; padding: 1px; }
-  .schedule-tools a { font-size: 13px; min-height: 42px; padding: 0 10px; gap: 4px; }
-  .schedule-tools .icon { width: 17px; height: 17px; }
+  .schedule-tools { top: var(--vb-space-2); right: auto; left: var(--vb-space-3); padding: 0; }
+  .schedule-tools a { font-size: var(--vb-text-sm); min-height: 40px; padding: 0 var(--vb-space-3); gap: var(--vb-space-1); }
+  .schedule-tools .icon { width: 16px; height: 16px; }
   .sheet.schedule-sheet {
     inset: auto 0 0;
     width: 100%;
     max-width: none;
     height: min(88dvh, var(--height, 88dvh));
-    border-radius: 28px 28px 0 0;
+    border-radius: var(--vb-radius-lg) var(--vb-radius-lg) 0 0;
   }
   .sheet.schedule-sheet[open] { animation-name: rise; }
-  .schedule-body { padding: 16px 18px calc(20px + var(--safe-b)); }
+  .schedule-body { padding: var(--vb-space-4) var(--vb-space-4) calc(var(--vb-space-5) + var(--safe-b)); }
 }
 
 @media (max-width: 360px) {
-  .schedule-tools { left: 8px; }
-  .schedule-tools a { padding-inline: 6px; }
+  .schedule-tools { left: var(--vb-space-2); }
+  .schedule-tools a { padding-inline: var(--vb-space-2); }
 }
 
 /* ── list ─────────────────────────────────────────────────────────────── */
 
 .talk-bucket {
-  padding: 16px 14px 4px;
+  padding: var(--vb-space-4) var(--vb-space-3) var(--vb-space-1);
   color: var(--ink-3);
-  font-size: 12.5px;
+  font-size: var(--vb-text-xs);
 }
 .talk-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-content: center;
   align-items: center;
-  min-height: 38px;
-  padding: 7px 14px;
-  border-radius: 19px;
+  min-height: var(--vb-control-md);
+  padding: var(--vb-space-2) var(--vb-space-3);
+  border-radius: var(--vb-radius-sm);
   color: var(--ink);
-  font-size: 14.5px;
+  font-size: var(--vb-text-sm);
   text-decoration: none;
-  transition: background var(--quick) var(--ease);
+  transition: background-color var(--quick) var(--vb-ease-out);
 }
 .talk-row strong {
   overflow: hidden;
-  font-weight: 400;
+  font-weight: var(--vb-weight-regular);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .talk-row:has(.unread) strong {
-  font-weight: 600;
+  font-weight: var(--vb-weight-semibold);
 }
 .talk-row > :is(.ember, .unread) {
-  margin-left: 10px;
+  margin-left: var(--vb-space-2);
 }
 /* Under the title, so waiting for an answer never costs the title its words. */
 .talk-row .status {
   grid-column: 1 / -1;
-  font-size: 12.5px;
+  font-size: var(--vb-text-xs);
 }
-.rail .talk-row:hover {
-  background: color-mix(in srgb, var(--sheet) 55%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .rail-list .talk-row:hover {
+    background: var(--well);
+  }
 }
-.rail .talk-row[aria-current] {
-  background: var(--sheet);
+.rail-list .talk-row[aria-current] {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 /* ── conversation ─────────────────────────────────────────────────────── */
@@ -298,34 +417,34 @@ html .talk-home .composer > :is(.primary, span .btn) {
 }
 /* The rail and the title bar are the way in and the way out; between them there are only words. */
 .talk-view > .bar {
-  min-height: 64px;
-  padding: 0 18px;
+  min-height: 56px;
+  padding: 0 var(--vb-space-5);
 }
 .talk-view > .bar h1 {
   /* As wide on the left as the button is on the right, so the title sits in the middle. */
-  padding-left: 48px;
+  padding-left: var(--vb-space-12);
   color: var(--ink-2);
-  font: 500 15px/1.4 var(--font);
+  font: var(--vb-weight-medium) var(--vb-text-sm) / 1.4 var(--font);
   text-align: center;
 }
 .bar-tools {
-  min-width: 38px;
+  min-width: var(--vb-control-md);
 }
 .bar-tools .icon-only:not(:hover) {
+  border-color: transparent;
   background: transparent;
 }
-/* The composer stands on a low hill, the same one the phone's tabs stand on. */
 .talk-view > .dock {
   position: relative;
   width: 100%;
-  padding: 0 max(28px, 50% - 384px) 26px;
+  padding: var(--vb-space-3) max(24px, 50% - 384px) var(--vb-space-6);
 }
 .talk-view > .dock::before {
   content: "";
   position: absolute;
-  inset: 26px -4% 0;
-  border-radius: 50% 50% 0 0 / 52px 52px 0 0;
-  background: var(--arc-1);
+  inset: 0;
+  background: linear-gradient(transparent, var(--sheet) 28%);
+  pointer-events: none;
 }
 .talk-view > .dock > * {
   position: relative;
@@ -333,94 +452,82 @@ html .talk-home .composer > :is(.primary, span .btn) {
 .drawer {
   position: absolute;
   z-index: 2;
-  top: 14px;
-  right: 14px;
-  bottom: 14px;
+  top: var(--vb-space-3);
+  right: var(--vb-space-3);
+  bottom: var(--vb-space-3);
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  width: min(400px, calc(100% - 28px));
-  border-radius: 30px;
+  width: min(400px, calc(100% - var(--vb-space-6)));
+  border: 1px solid var(--line-2);
+  border-radius: var(--vb-radius-lg);
   background: var(--raised);
   box-shadow: var(--lift-2);
-  animation: slide var(--settle) var(--ease);
+  animation: slide var(--settle) var(--vb-ease-out);
 }
 .drawer-body {
   overflow-y: auto;
-  padding: 0 20px 20px;
+  padding: 0 var(--vb-space-5) var(--vb-space-5);
 }
 @keyframes slide {
   from {
     opacity: 0;
-    transform: translateX(36px);
+    transform: translateX(24px);
   }
 }
 
 @media (max-width: 760px) {
-  .talk-home {
-    --top: 104px;
-    grid-template-rows: auto auto minmax(0, 1fr) auto;
-    align-content: stretch;
-    overflow: hidden;
-    padding: calc(var(--top) + 26px) 0 0;
+  .focus-pane {
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
   }
-  /* Only the top of the arc: on a screen this tall its lower half would come back behind the composer. */
-  .talk-home .sky {
-    --orb: 64px;
-    --band: 28px;
-    bottom: 50%;
+  .focus-scroll {
+    justify-content: flex-start;
+    padding: 56px var(--vb-gutter-mobile) calc(96px + var(--safe-b));
   }
-  .sky::before,
-  .sky::after,
-  .sky i {
-    width: 172%;
+  .focus-prism {
+    width: 68px;
+    height: 64px;
+    margin-bottom: var(--vb-space-4);
   }
-  .talk-home > :not(.sky) {
-    padding-inline: 20px;
-  }
-  .talk-home header {
-    margin-bottom: 10px;
+  .prism-stack {
+    width: 40px;
+    height: 40px;
   }
   .talk-home h1 {
-    font-size: 30px;
+    font-size: var(--vb-text-xl);
   }
-  .talk-home header p {
-    font-size: 15px;
+  .home-head p {
+    font-size: var(--vb-text-sm);
   }
-  /* The thumb reaches the bottom first, so the way to start talking lives there. */
   .talk-home .dock {
-    grid-row: 4;
-    padding: 8px 14px 14px;
+    padding: 0;
   }
-  .home-outbox {
-    grid-row: 2;
-  }
-  .talk-home > .home-recent {
+  .talk-home > .home-recent,
+  .focus-scroll > .home-recent {
     display: block;
-    grid-row: 3;
-    padding-inline: 10px;
-    overflow-y: auto;
-    mask-image: linear-gradient(transparent, #000 14px calc(100% - 20px), transparent);
+    margin-top: var(--vb-space-6);
   }
   .home-recent .talk-list {
-    padding: 4px 0 16px;
+    padding: var(--vb-space-1) 0 var(--vb-space-4);
   }
   .home-recent .talk-row {
-    min-height: 48px;
-    border-radius: 24px;
-    font-size: 16px;
+    min-height: 44px;
+    border-radius: var(--vb-radius-sm);
+    font-size: var(--vb-text-base);
   }
   .home-recent .talk-row:active {
     background: var(--well);
   }
   .talk-view > .bar {
     min-height: 56px;
-    padding: 0 8px 0 16px;
+    padding: 0 var(--vb-space-2) 0 var(--vb-gutter-mobile);
   }
   .talk-view > .bar h1 {
     padding: 0;
   }
   .talk-view > .dock {
-    padding: 0 14px calc(14px + var(--safe-b));
+    padding: 0 var(--vb-space-3) calc(var(--vb-space-3) + var(--safe-b));
   }
   .talk-view > .dock::before {
     inset: 20px -6% 0;
@@ -430,7 +537,7 @@ html .talk-home .composer > :is(.primary, span .btn) {
     inset: auto 0 0;
     width: 100%;
     height: 78%;
-    border-radius: 34px 34px 0 0;
+    border-radius: var(--vb-radius-stage) var(--vb-radius-stage) 0 0;
     animation-name: rise;
   }
 }

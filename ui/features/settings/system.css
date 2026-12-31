@@ -10,5 +10,5 @@
   overflow: auto;
   border-radius: var(--r2);
   background: var(--well);
-  font: 12.5px/1.6 var(--mono);
+  font: var(--vb-text-xs)/1.6 var(--mono);
 }

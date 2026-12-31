@@ -2,6 +2,7 @@ import { db } from '../store';
 import type { PlanItem, Task } from '../types';
 import {
   PLAN_REQUIREMENT_MAP_META,
+  planHandoffs,
   readRequirementState,
   requirementStateDigest,
   strictDeliveryRoot,
@@ -131,6 +132,15 @@ export function planCoverageProblem(plan: readonly PlanItem[], state: ActiveRequ
     }
     const missing = state.items.map((item) => item.id).filter((id) => !covered.has(id));
     if (missing.length) return `${PLAN_COVERAGE_ERROR}(s): ${missing.join(', ')}. Map every active id in "covers" before dispatch.`;
+    const owners=(id:number)=>plan.filter(part=>part.covers?.includes(id));
+    for (const {producer,consumer} of planHandoffs(state)) {
+      if (!producer || !consumer) return `${PLAN_COVERAGE_ERROR} for a handoff whose requirements changed. Refresh the active duties.`;
+      const senders=owners(producer), recipients=owners(consumer);
+      if (senders.length!==1 || recipients.length!==1 || recipients[0]===senders[0] || !recipients[0]!.dependsOn.includes(senders[0]!.key)) {
+        const keys=(parts:PlanItem[])=>parts.map(part=>part.key).join(', ');
+        return `${PLAN_COVERAGE_ERROR} for the required handoff. Found ${producer} in [${keys(senders)}], ${consumer} in [${keys(recipients)}]. Keep ${producer} only in the producer's covers and ${consumer} only in a different consumer's covers. Remove duplicate assignments. The consumer's dependsOn must include that producer key.`;
+      }
+    }
   }
   return null;
 }
@@ -183,11 +193,28 @@ export function selectTargetedRework(
     if (owners.length !== 1) return null;
     const owner = owners[0]!;
     const child = byKey.get(owner.planKey);
-    if (!child || child.status !== 'done' || child.parentId !== task.id) return null;
+    if (!child || child.id !== owner.taskId || child.status !== 'done' || child.parentId !== task.id) return null;
     const row = selected.get(child.id) ?? { task: child, requirementIds: [] };
     row.requirementIds.push(id);
     selected.set(child.id, row);
   }
+  // A corrected input invalidates its consumers, even when they own different
+  // checks. Walk the existing DAG in either declaration order. Only the named
+  // owners have failed checks, the other parts need to refresh their inputs.
+  const changed = new Set([...selected.values()].map(part => part.task.planKey!));
+  for (const key of changed) {
+    for (const child of children) {
+      if (!child.dependsOn.includes(key) || selected.has(child.id)) continue;
+      selected.set(child.id, { task: child, requirementIds: [] });
+      changed.add(child.planKey!);
+    }
+  }
+  // Do not replay actions, communications, nested plans or privileged runs
+  // as a side effect of a text review. Leave those to the parent repair path.
+  if (task.meta.teamExchanges || state.host?.parallel || task.meta.discussionId ||
+      [...selected.values()].some(({task: child}) => child.status !== 'done' || child.rootId !== task.rootId ||
+        child.meta.mergedInto || child.route !== 'explore' || child.trust !== 'read' || child.web || child.meta.browser === '1' ||
+        child.contract.artifacts.length || db().children(child.id).length || db().runs(child.id).some(run => run.toolCalls || run.trust !== 'read'))) return null;
   const parts = [...selected.values()].map((part) => ({ ...part, requirementIds: part.requirementIds.sort((a, b) => a - b) }));
   if (!parts.length) return null;
   return { requirementIds: ids, parts, state };
@@ -199,6 +226,7 @@ export function selectTargetedRework(
  * smaller contract.
  */
 export function targetedReworkInstruction(state: ActiveRequirementState, ids: readonly number[]): string {
+  if (!ids.length) return 'A dependency was repaired. Recheck your assigned work using the new upstream results supplied here. Replace all conclusions derived from the earlier version.';
   const selected = ids.flatMap((id) => {
     const item = state.items.find((entry) => entry.id === id);
     return item ? [item] : [];

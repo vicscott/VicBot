@@ -131,13 +131,22 @@ export function planWorkHeadroom(task: Task): Budget | undefined {
   if (!task.planKey || !task.parentId || task.meta[DISCUSSION_META.participant]) return;
   const parent = db().task(task.parentId);
   const state = parent && planDiscussion(parent);
-  if (!state || state.status !== "running") return;
-  const runs = state.cast.length + 1;
-  const closing = discussionClosingHeadroom(parent);
+  if (state && state.status === "running") {
+    const runs = state.cast.length + 1;
+    const closing = discussionClosingHeadroom(parent);
+    return {
+      toolCalls: closing.toolCalls + runs * BOUNDS.quick.toolCalls,
+      minutes: closing.minutes + runs * BOUNDS.quick.minutes,
+      cost: closing.cost + runs * BOUNDS.quick.cost,
+    };
+  }
+  // Each ordinary plan worker admits against the same root pool. Hold one quick run for the final
+  // synthesis plus the existing per-check review allowance before any worker can claim that pool.
+  const review = planReviewHeadroom(parent ?? task);
   return {
-    toolCalls: closing.toolCalls + runs * BOUNDS.quick.toolCalls,
-    minutes: closing.minutes + runs * BOUNDS.quick.minutes,
-    cost: closing.cost + runs * BOUNDS.quick.cost,
+    toolCalls: BOUNDS.quick.toolCalls + review.toolCalls,
+    minutes: BOUNDS.quick.minutes + review.minutes,
+    cost: BOUNDS.quick.cost + review.cost,
   };
 }
 

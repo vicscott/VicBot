@@ -1,4 +1,5 @@
 import { indexReading } from "./knowledge/backfill";
+import { endTrace, markTrace, setTraceAnswerRow, traceById, withTrace } from './trace';
 import { sourcePoints } from "./source-points";
 import { deferBus } from "./bus";
 import { db } from "./store";
@@ -11,6 +12,7 @@ import { parseReadingReply, readingAction, readingFollowUpLabel, readingOptions,
 import { contentFollowUp, contentPrimaryOf } from "./content-plan";
 import { academicTarget } from "./academic-target";
 import { academicStatus, cancelAcademic } from "./academic-browser";
+import { resumePendingReadingAbstracts, pinReadingLookup } from './reading-abstract';
 import type { Card, SavedSource, Task } from "./types";
 
 export function waitingReading(task: Task): boolean {
@@ -50,6 +52,7 @@ export function refreshReadingAccessCards() {
         data: { readingStage: "failed", readingRequest: task.meta.articleRequestId!, readingPrompt: prompt } });
     }
   }));
+  resumePendingReadingAbstracts();
 }
 
 /** Only a full local session or a paired device may confirm or cancel an interactive academic login. */
@@ -58,7 +61,7 @@ export function readingLoginActor(actor: Actor): boolean {
 }
 
 /** The preview, question and durable pause become visible together, before any catalogue request. */
-export function pauseReading(task: Task, stage: ReadingStage, summary?: string): Task {
+export function pauseReading(task: Task, stage: ReadingStage, summary?: string, traceId?: string | null): Task {
   return deferBus(() => db().tx(() => {
     const store = db();
     const current = store.task(task.id);
@@ -78,8 +81,18 @@ export function pauseReading(task: Task, stage: ReadingStage, summary?: string):
     }, stage === "choice" ? "速览已完成，等待选择" : stage === "upload" ? "等待补充论文 PDF" : stage === "login" ? "等待机构登录完成" : "未获取论文全文，等待选择");
     if (!paused) throw new Error("阅读任务已变化。");
     if (summary) {
-      const row = hostSay(summary, current.id, "say", current.meta.articleSourceId);
-      store.patchTask(current.id, { meta: { ...meta, previewRowId: String(row.id), previewRequestId: current.meta.articleRequestId!, readingSummary: summary } });
+      // The synchronous intake scope ended during acquisition. Bind the first
+      // readable message to its own request, never to a newer turn or the card.
+      const trace = traceId && traceById(traceId);
+      const owner = trace && trace.taskId === current.id && !trace.endedAt ? traceId : null;
+      const row = withTrace(owner, () => hostSay(summary, current.id, 'say', current.meta.articleSourceId));
+      if (owner) {
+        setTraceAnswerRow(owner,row.id);
+        markTrace(owner,'answer',row.ts);
+        endTrace(owner,'waiting_input',row.ts);
+      }
+      const saved = store.patchTask(current.id, { result:row.text, meta: { ...meta, previewRowId: String(row.id), previewRequestId: current.meta.articleRequestId!, readingSummary: row.text } });
+      if (saved && stage === 'choice') pinReadingLookup(saved, row.id);
       indexReading(current.id);
     }
     const target = stage === "login" ? academicTarget(current.meta.readingDoi ?? "") : null;
@@ -244,5 +257,7 @@ export function routeReading(text: string, actor: Actor, owns: (id: string) => b
   if (!action) return { id: task.id, reply: card.data!.readingPrompt! };
   answerReading(card, action, actor);
   const practical = !!task.meta.contentPrimary && !["paper", "review"].includes(contentPrimaryOf(task.meta.contentPrimary) ?? "general");
+  if (task.meta.articleLookup === '0' && action === 'deep' && !practical && task.meta.readingSourceKind !== 'xiaohongshu')
+    return { id:task.id, reply:'正在根据已有正文继续解读，不会另行查找原文。' };
   return { id: task.id, reply: ({ remember: `已记住${previewName(task)}，未继续检索。`, deep: practical || task.meta.readingSourceKind === "xiaohongshu" ? "正在按内容类型继续整理。" : "正在核对论文信息并查找原文，找到后会继续解读。", retry: "正在重新检索公开来源。", upload: "", stop: "已停止检索，保留公众号速览。", abstract: "将仅根据作者摘要解读。", institution: "正在准备机构登录，请在已配对的客户端完成。", confirmed: "", "cancel-login": "" })[action] };
 }

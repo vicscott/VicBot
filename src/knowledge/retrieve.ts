@@ -2,6 +2,8 @@ import { linkEvidence, type Evidence, type EvidenceLink } from "./evidence";
 import { db } from "../store";
 import { sampleChange } from "../sample-correction";
 import { matchesSelectedProject } from './note-scope';
+import { historyAccess } from '../context/history-access';
+import { memoryOwner } from '../memory/owner';
 import { talkAllowsRoot } from '../context/talk-history';
 import { allows, type Grant } from "../context/scope";
 import {CHANGE_VERBS} from '../change-verbs';
@@ -832,10 +834,16 @@ function messageHits(query: string, grant: Grant, terms: string[], candidates: n
   };
   // Never let a pending or withdrawn edit affect matching, including verbatim
   // searches and follow-up rows that did not match the query themselves.
+  const own=grant.taskId ? memoryOwner(grant.taskId) : null;
+  let access:ReturnType<typeof historyAccess>|undefined;
   const eligible = (row: (typeof rows)[number]) => {
     if (!readableScope(row.convId)) return false;
     const original = db().threadRow(row.id);
     if (!original || original.delivery !== 'sent' || db().withdrawnBeforeDelivery([original]).has(row.id)) return false;
+    // The semantic Home reader has no talkRecall flag. Scopes alone do not
+    // establish that the transcript is still available for other conversations.
+    const owner=original.conversationId ?? (row.taskId && memoryOwner(row.taskId));
+    if(owner && owner!==own && !(access??=historyAccess()).readable(owner))return false;
     return grant.talkRecall === undefined || (row.author==='person' ? original.kind==='say' : original.kind==='report');
   };
   const readable = rows.filter(eligible);

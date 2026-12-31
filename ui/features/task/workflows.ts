@@ -51,7 +51,7 @@ export function savedWorkflows(host: HTMLElement, use: (w: Workflow) => void) {
     view.destroy();
   };
 }
-export function toolPicker(saved: Workflow | undefined, source: HTMLSelectElement) {
+export function toolPicker(saved: Workflow | undefined, source: HTMLInputElement, temporary:HTMLInputElement, web: HTMLInputElement) {
   const manual = h("input");
   manual.type = "checkbox";
   manual.checked = Array.isArray(saved?.choices);
@@ -78,9 +78,9 @@ export function toolPicker(saved: Workflow | undefined, source: HTMLSelectElemen
   let choices: Choice[] | undefined;
   let loading = false;
   const reason = (c: Choice) =>
-    c.personal && source.value === "folder"
+    c.personal && (source.value.trim() || temporary.checked)
       ? tr("私有目录不可用", "Unavailable in private folders")
-      : c.web && source.value !== "web"
+      : c.web && !web.checked
         ? tr("需要联网", "Requires web access")
         : "";
   const draw = () => {
@@ -149,7 +149,9 @@ export function toolPicker(saved: Workflow | undefined, source: HTMLSelectElemen
     );
   };
   manual.onchange = draw;
-  source.addEventListener("change", draw);
+  web.addEventListener('change', draw);
+  temporary.addEventListener('change',draw);
+  source.addEventListener('input', draw);
   draw();
   return {
     group,

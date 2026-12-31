@@ -73,6 +73,10 @@ export function workItems(tasks: Task[]) {
       return {
         key: t.planKey,
         childTaskId: t.id,
+        parentId: t.parentId,
+        resultChars: t.status === 'done' && !t.resultInvalid ? Array.from(t.result ?? '').length : 0,
+        reusedFrom: t.meta.planReuseSource || null,
+        withheldAccess: t.meta.withheldAccess || null,
         conversationId: binding?.conversationId,
         paused: !!binding?.paused,
         dependsOn: t.dependsOn,

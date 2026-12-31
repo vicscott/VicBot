@@ -1,4 +1,4 @@
-import type { Attachment, Quote } from "../../src/types";
+import type { Attachment, Quote, Task, ThreadRow } from "../../src/types";
 import { createOutboxItem, EVENT_TIMEOUT_MS, normalizeOutbox, OUTBOX_SENDING_STALE_MS, outboxRetryAllowed, type OutboxItem } from "../outbox";
 import { openOutboxStore, type OutboxStore } from "../outbox-store";
 import { api, token } from "./connection";
@@ -25,6 +25,50 @@ const openers = new Map<string, (conversationId: string) => void>();
 const inFlight = new Set<string>();
 /** Messages this device could not store, which the person chose to send all the same. */
 const unsaved = new Set<string>();
+/**
+ * Conversations whose latest person message was accepted by intake and is waiting for the
+ * worker to start or deliver a reply. Bridges the gap between outbox drop and task `working`.
+ */
+const AWAITING_TTL_MS = 90_000;
+const ACTIVE_TASK_STATUSES = new Set<Task["status"]>(["queued", "working", "verifying", "waiting_child"]);
+const awaiting = new Map<string, { sinceRowId: number; sinceUpdatedAt: number; at: number; timer: Timer }>();
+
+function clearAwaiting(conversationId: string): void {
+  const entry = awaiting.get(conversationId);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  awaiting.delete(conversationId);
+}
+
+function markAwaiting(conversationId: string, sinceRowId: number, sinceUpdatedAt = 0): void {
+  clearAwaiting(conversationId);
+  const timer = setTimeout(() => {
+    awaiting.delete(conversationId);
+    changed();
+  }, AWAITING_TTL_MS);
+  awaiting.set(conversationId, { sinceRowId, sinceUpdatedAt, at: Date.now(), timer });
+}
+
+/** True while a conversation is waiting for a reply right after intake accepted a message. */
+export function awaitingReply(conversationId: string, rows: readonly ThreadRow[], task?: Task, taskBusy = false): boolean {
+  const entry = awaiting.get(conversationId);
+  if (!entry) return false;
+  if (rows.some((row) => row.id > entry.sinceRowId && row.author === "host" && row.kind !== "status")) {
+    clearAwaiting(conversationId);
+    return false;
+  }
+  const serverAdvanced = entry.sinceUpdatedAt > 0 ? (task?.updatedAt ?? 0) > entry.sinceUpdatedAt : true;
+  if (!taskBusy && task && serverAdvanced &&
+      (task.status === "blocked" || task.status === "failed" || task.status === "cancelled" || task.status === "waiting_input")) {
+    clearAwaiting(conversationId);
+    return false;
+  }
+  if (Date.now() - entry.at > AWAITING_TTL_MS) {
+    clearAwaiting(conversationId);
+    return false;
+  }
+  return true;
+}
 
 const disk: Promise<OutboxStore | null> = openOutboxStore().catch(() => null);
 let later: Timer | undefined;
@@ -38,6 +82,7 @@ async function reread(): Promise<void> {
   // A window that closed in the middle of sending leaves its claim behind, which then runs out.
   clearTimeout(later);
   if (items.some((item) => item.state === "sending" && !inFlight.has(item.id))) later = setTimeout(() => void reread(), OUTBOX_SENDING_STALE_MS + 1000);
+  for (const item of items) reconcile(item);
   changed();
 }
 void reread().catch(() => {});
@@ -53,6 +98,8 @@ function placeOf(item: OutboxItem): string | null {
 /** Messages waiting in one conversation, or with null, those that have no conversation yet. */
 export const waiting = (conversationId: string | null): OutboxItem[] => items.filter((item) => placeOf(item) === conversationId);
 export const sending = (item: OutboxItem): boolean => inFlight.has(item.id);
+/** True while an outbox item is actively in flight or saved on server awaiting intake completion. */
+export const pendingActive = (item: OutboxItem): boolean => inFlight.has(item.id) || (!!item.receipt && item.receipt.state !== "failed");
 
 function keep(next: OutboxItem): OutboxItem {
   items = items.some((item) => item.id === next.id) ? items.map((item) => (item.id === next.id ? next : item)) : [...items, next];
@@ -78,16 +125,26 @@ async function save(next: OutboxItem): Promise<OutboxItem | null> {
 // Messages in one conversation leave in the order they were written.
 const lines = new Map<string, Promise<unknown>>();
 
+const checks = new Map<string, Timer>();
+function reconcile(item: OutboxItem) {
+  if (!item.receipt || item.receipt.state==='failed' || checks.has(item.id) || !outboxRetryAllowed(item)) return;
+  checks.set(item.id,setTimeout(() => {
+    checks.delete(item.id);
+    void attempt(item.id,performance.now()).catch(() => void reread());
+  }, item.error ? 4000 : 1000));
+}
+export function cancelSaved(id:string) { return attempt(id,performance.now(),'cancel'); }
+
 export function retry(id: string, onOpen?: (conversationId: string) => void): Promise<void> {
   if (onOpen) openers.set(id, onOpen);
   const from = performance.now();
   const line = placeOf(items.find((item) => item.id === id)!) ?? id;
-  const turn = (lines.get(line) ?? Promise.resolve()).then(() => attempt(id, from));
+  const turn = (lines.get(line) ?? Promise.resolve()).then(() => attempt(id, from, 'retry'));
   lines.set(line, turn.catch(() => {}));
   return turn;
 }
 
-async function attempt(id: string, from: number): Promise<void> {
+async function attempt(id: string, from: number, action?: 'cancel'|'retry'): Promise<void> {
   const item = items.find((entry) => entry.id === id);
   if (!item || inFlight.has(id) || !outboxRetryAllowed(item)) return;
   inFlight.add(id);
@@ -96,7 +153,10 @@ async function attempt(id: string, from: number): Promise<void> {
   const post = <T>(body: unknown) => api<T>("/v1/events", { body, credential, signal: AbortSignal.timeout(EVENT_TIMEOUT_MS) });
   try {
     const reply = await deliver(item, {
-      device: async () => (await api<Meta>("/v1/meta", { credential, signal: AbortSignal.timeout(10_000) })).you.device,
+      // Parallel Task tabs keep streams open. The identity check can queue
+      // behind another send on HTTP/1.1. Keep the credential pinned and give
+      // it the same bounded window as the event it authorizes.
+      device: async () => (await api<Meta>("/v1/meta", { credential, signal: AbortSignal.timeout(EVENT_TIMEOUT_MS) })).you.device,
       post,
       save,
       opened(conversationId) {
@@ -108,15 +168,23 @@ async function attempt(id: string, from: number): Promise<void> {
         if (!unsaved.has(id)) await (await disk)?.deleteIfRevision(id, claimed.revision);
         drop(id);
       },
-    });
-    if (!reply) return;
-    if (reply.traceId) sent(reply.traceId, from);
+    }, action);
+    if (!reply || reply.receipt) return;
+    if (reply.traceId) sent(reply.traceId, item.receipt ? performance.now() - (Date.now()-item.createdAt) : from);
     const conversationId = homeOf(item, opened.get(id), conversationOfTask) ?? undefined;
     if (reply.task) addTask(reply.task);
     for (const row of [reply.row, reply.answer]) if (row) addRow({ ...row, conversationId: row.conversationId ?? conversationId });
+    const taskActive = !!reply.task && ACTIVE_TASK_STATUSES.has(reply.task.status);
+    if (conversationId && reply.row?.author === "person" && (!reply.answer || (reply.answer.kind === "status" && taskActive))) {
+      markAwaiting(conversationId, reply.row.id, reply.task?.updatedAt ?? 0);
+    } else if (conversationId && reply.answer) {
+      clearAwaiting(conversationId);
+    }
     if (conversationId) await refreshConversation(conversationId).catch(() => {});
   } finally {
     inFlight.delete(id);
+    const current=items.find(entry=>entry.id===id);
+    if (current) reconcile(current);
     openers.delete(id);
     changed();
   }
@@ -137,7 +205,7 @@ export async function say({ text, quote, files = [], more, id = crypto.randomUUI
         type: "say",
         text,
         ...(conversationId ? { conversationId } : { newTalk: true }),
-        ...(quote && { quote: { rowId: quote.rowId, text: quote.text } }),
+        ...(quote && { quote: { rowId: quote.rowId, text: quote.text, ...(quote.revision && {revision:quote.revision}) } }),
         ...(files.length > 0 && { attachments: files.map((file) => file.id) }),
       },
       target: conversationId ?? tr("新的对话", "New talk"),

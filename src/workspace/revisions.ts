@@ -2,7 +2,8 @@ import { revokeReference } from './comm/revoke';
 import { createHash } from "node:crypto";
 import { db } from "../store";
 import { assertWorkspaceName, bytesOf, decode, WORKSPACE_LIMITS, workspaceObjectLimit } from "./limits";
-import { ensureWorkspaceSchema, WorkspaceError, workspaceEvent } from "./schema";
+import { digestContent, memoryObjectId, publishMemoryRevision, revokeMemoryObject } from "../memory/core";
+import { workspaceEvent, WorkspaceError, ensureWorkspaceSchema } from "./schema";
 
 /**
  * Immutable versioned objects and the grants that make them readable.
@@ -183,6 +184,16 @@ export function publishRevision(input: PublishRevisionInput): WorkspaceRevision 
         markArtifactsStale(input.rootId, workspaceRefKey(input.domain, input.ref, head.version), "a newer workspace version was published");
         invalidateCitations(input.rootId,input.domain,input.ref,head.version,'a newer version was published',now);
       }
+      publishMemoryRevision({
+        id: `${input.rootId}:${input.domain}:${input.ref}`,
+        kind: "workspace",
+        retention: "short",
+        scope: `workspace:${input.rootId}`,
+        version,
+        digest,
+        locator: `workspace_object:${digest}`,
+        recordedAt: now,
+      });
       handle
         .query("INSERT INTO workspace_event (root_id, run_id, kind, detail, created_at) VALUES (?, NULL, 'publish', ?, ?)")
         .run(input.rootId, JSON.stringify({ domain: input.domain, ref: input.ref, version, digest, bytes: bytes.byteLength }), now);
@@ -475,6 +486,11 @@ export function revokeRevision(input: RevokeRevisionInput): number {
     handle.query("UPDATE workspace_run SET status='stale', updated_at=? WHERE run_id IN (SELECT run_id FROM workspace_read WHERE root_id=? AND domain=? AND ref=? AND delivered=1)").run(now, input.rootId, input.domain, input.ref);
     for (const row of rows) markArtifactsStale(input.rootId, workspaceRefKey(input.domain, input.ref, row.version), `workspace object ${input.domain}:${input.ref} was withdrawn`);
     invalidateCitations(input.rootId,input.domain,input.ref,Math.max(...rows.map(row=>row.version)),reason,now);
+    revokeMemoryObject(memoryObjectId("workspace", `${input.rootId}:${input.domain}:${input.ref}`), {
+      status: "withdrawn",
+      reason,
+      now,
+    });
     if (input.purge !== false) {
       for (const digest of new Set(rows.map((row) => row.digest))) {
         const live = handle.query("SELECT 1 FROM workspace_revision WHERE digest=? AND status<>'revoked' LIMIT 1").get(digest);

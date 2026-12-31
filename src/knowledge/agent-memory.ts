@@ -1,4 +1,11 @@
 import { db } from "../store";
+import {
+  listDependencies,
+  memoryObjectId,
+  resolveEffectiveMemory,
+  verifyDependencyChain,
+  versionRef,
+} from "../memory/core";
 import { disclosureFor, grantForTask, permissionDigest, type DisclosureLevel, type Grant, type MemoryPurpose, type MemoryRecipient } from "../context/scope";
 import { contentHash } from "../hash";
 import { commitMemory, memoryRevisions } from "../memory-commit";
@@ -143,7 +150,8 @@ function compactHit(hit: RetrievalHit, ctx: AgentMemoryContext): Record<string, 
   return {
     id: note.id,
     kind: "note",
-    title: note.subject || note.key,
+    title: note.title || note.subject || note.topic || note.key,
+    topic: note.topic,
     key: note.key,
     snippet: hideForExternal(ctx) ? hit.snippet.slice(0, 240) : hit.snippet,
     at: hit.at,
@@ -189,6 +197,7 @@ function memoryRecall(input: Input, ctx: AgentMemoryContext): AgentToolResult {
       id: note.id,
       key: note.key,
       title: note.title,
+      topic: note.topic,
       subject: note.subject,
       text: note.text,
       version: note.version,
@@ -729,7 +738,7 @@ function projectContext(input: Input, ctx: AgentMemoryContext): AgentToolResult 
       },
       notes: {
         total: allNotes.length,
-        keys: notes.map((note) => ({ id: note.id, key: note.key, subject: note.subject, version: note.version, visibility: note.visibility, area: note.area })),
+        keys: notes.map((note) => ({ id: note.id, key: note.key, topic: note.topic, subject: note.subject, version: note.version, visibility: note.visibility, area: note.area })),
       },
       pages: {
         total: allPages.length,
@@ -782,6 +791,276 @@ export function projectContextHandoff(taskId: string, limit = 5): ProjectContext
   };
 }
 
+function memoryFind(input: Input, ctx: AgentMemoryContext): AgentToolResult {
+  const kind = choice(input, "kind", ["all", "note", "message", "wiki", "source"] as const, "all")!;
+  const query = text(input, "query", 512, true)!;
+  const limit = integer(input, "limit", 1, 20, 8);
+  const items: Record<string, unknown>[] = [];
+  let incomplete = false;
+  let level: DisclosureLevel = "shared";
+
+  if (kind === "all" || kind === "note" || kind === "message") {
+    const base = memorySearch({ query, intent: input.intent, limit }, ctx);
+    const res = base.result as { hits: Record<string, unknown>[]; incomplete?: boolean };
+    if (res.incomplete) incomplete = true;
+    for (const hit of res.hits) {
+      if (kind !== "all" && hit.kind !== kind) continue;
+      const k = hit.kind === "note" ? "note" : "message";
+      const bareId = String(hit.id).replace(/^thread:/u, "");
+      const ver = typeof hit.version === "number" ? hit.version : typeof hit.at === "number" ? hit.at : 1;
+      items.push({
+        ...hit,
+        memoryId: memoryObjectId(k, bareId),
+        ...(typeof hit.version === "number" ? { ref: versionRef(memoryObjectId(k, bareId), hit.version) } : {}),
+        version: ver,
+      });
+    }
+    if (base.level === "private") level = "private";
+    else if (base.level === "project" && level === "shared") level = "project";
+  }
+
+  if (kind === "all" || kind === "wiki") {
+    const wikiOut = wikiSearch({ query, limit }, ctx);
+    const wikiRes = wikiOut.result as { pages: Record<string, unknown>[] };
+    if (wikiOut.level === "private") level = "private";
+    else if (wikiOut.level === "project" && level === "shared") level = "project";
+    for (const page of wikiRes.pages) {
+      const id = String(page.id);
+      const ver = Number(page.version ?? 1);
+      items.push({
+        id,
+        kind: "wiki",
+        memoryId: memoryObjectId("wiki", id),
+        ref: versionRef(memoryObjectId("wiki", id), ver),
+        title: page.title,
+        version: ver,
+        snippet: String(page.excerpt ?? ""),
+      });
+    }
+  }
+
+  if (kind === "all" || kind === "source") {
+    const srcRes = invokeSourceTool("source_search", { query, limit }, ctx).result as { sources?: Record<string, unknown>[] };
+    for (const src of srcRes.sources ?? []) {
+      const id = String(src.id);
+      const ver = Number(src.version ?? 1);
+      items.push({
+        id,
+        kind: "source",
+        memoryId: memoryObjectId("source", id),
+        ...(Number.isSafeInteger(ver) && ver >= 1 ? { ref: versionRef(memoryObjectId("source", id), ver) } : {}),
+        title: src.title ?? id,
+        version: src.version ?? ver,
+        snippet: String(src.excerpt ?? src.snippet ?? ""),
+      });
+    }
+    if ((srcRes.sources ?? []).length && level === "shared") level = "project";
+  }
+
+  return {
+    level,
+    result: {
+      hits: items.slice(0, limit),
+      incomplete,
+    },
+  };
+}
+
+function scopeChainForGrant(ctx: AgentMemoryContext): string[] {
+  const external = hideForExternal(ctx);
+  const canPrivate = !external && disclosureFor(ctx.grant, { recipient: ctx.recipient, purpose: ctx.purpose, level: "private" }).allowed;
+  const scopes: string[] = [];
+  for (const s of ctx.grant.scopes) {
+    if (s.startsWith("proj:")) {
+      scopes.push(`project:${s.slice(5)}`);
+      scopes.push(s);
+    } else if (!external && s.startsWith("conv:")) {
+      scopes.push(`conversation:${s.slice(5)}`);
+      scopes.push(s);
+    } else if (canPrivate && s.startsWith("personal:")) {
+      scopes.push("global");
+      scopes.push(s);
+    }
+  }
+  return [...new Set(scopes)];
+}
+
+function memoryRead(input: Input, ctx: AgentMemoryContext): AgentToolResult {
+  const kind = choice(input, "kind", ["note", "wiki", "source"] as const, "note")!;
+  const id = text(input, "id", 200, true)!;
+  const expectedVersion = typeof input.version === "number" ? integer(input, "version", 1, Number.MAX_SAFE_INTEGER, 1) : undefined;
+  const asOfRecordedAt = typeof input.asOfRecordedAt === "number" ? integer(input, "asOfRecordedAt", 0, Number.MAX_SAFE_INTEGER, 0) : undefined;
+  const asOfValidAt = typeof input.asOfValidAt === "number" ? integer(input, "asOfValidAt", 0, Number.MAX_SAFE_INTEGER, 0) : undefined;
+  const historicalQuery = asOfRecordedAt !== undefined || asOfValidAt !== undefined;
+  const grantedScopes = scopeChainForGrant(ctx);
+
+  if (kind === "note") {
+    const recalled = memoryRecall({ id }, ctx);
+    const data = recalled.result as { id: string; version: number; text: string; project: string; visibility: string };
+    if (expectedVersion !== undefined && data.version !== expectedVersion) {
+      throw new Error(`version conflict: requested note ${data.id}@v${expectedVersion}, current is v${data.version}`);
+    }
+    const memId = memoryObjectId("note", data.id);
+    const noteScope = data.visibility === "global" ? "global" : `project:${data.project}`;
+    const scopeChain = grantedScopes.includes(noteScope) ? [noteScope, ...grantedScopes] : grantedScopes;
+    const effective = resolveEffectiveMemory(memId, {
+      scopeChain,
+      asOfRecordedAt,
+      asOfValidAt,
+    });
+    const isOlder = historicalQuery && !!effective && effective.revision.version !== data.version;
+    return {
+      level: recalled.level,
+      result: {
+        ...data,
+        ...(isOlder ? { text: "", historicalBodyOmitted: true } : {}),
+        kind: "note",
+        memoryId: memId,
+        ref: versionRef(memId, effective?.revision.version ?? data.version),
+        version: effective?.revision.version ?? data.version,
+        currentVersion: data.version,
+        historical: isOlder,
+        digest: effective?.revision.digest ?? null,
+        effectiveVersion: effective?.revision.version ?? data.version,
+        effectiveScope: effective?.scope ?? noteScope,
+      },
+    };
+  }
+
+  if (kind === "wiki") {
+    const page = wikiRead({ id }, ctx);
+    const data = page.result as { id: string; version: number; body: string; scope: string };
+    if (expectedVersion !== undefined && data.version !== expectedVersion) {
+      throw new Error(`version conflict: requested wiki ${data.id}@v${expectedVersion}, current is v${data.version}`);
+    }
+    const memId = memoryObjectId("wiki", data.id);
+    const scopeChain = grantedScopes.includes(data.scope) ? [data.scope, ...grantedScopes] : grantedScopes;
+    const effective = resolveEffectiveMemory(memId, {
+      scopeChain,
+      asOfRecordedAt,
+      asOfValidAt,
+    });
+    const isOlder = historicalQuery && !!effective && effective.revision.version !== data.version;
+    return {
+      level: page.level,
+      result: {
+        ...data,
+        kind: "wiki",
+        text: isOlder ? "" : data.body,
+        ...(isOlder ? { body: "", historicalBodyOmitted: true } : {}),
+        memoryId: memId,
+        ref: versionRef(memId, effective?.revision.version ?? data.version),
+        version: effective?.revision.version ?? data.version,
+        currentVersion: data.version,
+        historical: isOlder,
+        digest: effective?.revision.digest ?? null,
+      },
+    };
+  }
+
+  const src = invokeSourceTool("source_read", { id }, ctx);
+  const data = src.result as { id: string; version?: number | string };
+  const ver = Number(data.version ?? 1);
+  if (expectedVersion !== undefined && ver !== expectedVersion) {
+    throw new Error(`version conflict: requested source ${data.id}@v${expectedVersion}, current is v${ver}`);
+  }
+  const memId = memoryObjectId("source", data.id);
+  return {
+    level: src.level,
+    result: {
+      ...data,
+      kind: "source",
+      memoryId: memId,
+      ...(Number.isSafeInteger(ver) && ver >= 1 ? { ref: versionRef(memId, ver) } : {}),
+    },
+  };
+}
+
+function assertDependencyScopes(resultRef: string, allowedScopes: ReadonlySet<string>): void {
+  const visited = new Set<string>();
+  const queue: string[] = [resultRef];
+  let directCount = 0;
+  while (queue.length > 0) {
+    const ref = queue.shift()!;
+    if (visited.has(ref)) continue;
+    visited.add(ref);
+    const deps = listDependencies(ref).filter((d) => d.relation !== "supersedes");
+    if (ref === resultRef) directCount = deps.length;
+    for (const dep of deps) {
+      if (!dep.scope || !allowedScopes.has(dep.scope)) {
+        throw new Error("no such memory record in this grant");
+      }
+      const objRow = db().db.query("SELECT scope FROM memory_object WHERE id = ?").get(dep.sourceId) as { scope: string } | null;
+      if (objRow && !allowedScopes.has(objRow.scope)) {
+        throw new Error("no such memory record in this grant");
+      }
+      queue.push(dep.sourceRef);
+    }
+  }
+  if (directCount === 0) throw new Error("no such memory record in this grant");
+}
+
+function memoryVerify(input: Input, ctx: AgentMemoryContext): AgentToolResult {
+  const grantedScopes = scopeChainForGrant(ctx);
+  const allowedScopes = new Set(grantedScopes);
+  const resultRef = text(input, "resultRef", 240);
+  if (resultRef) {
+    assertDependencyScopes(resultRef, allowedScopes);
+    const check = verifyDependencyChain(resultRef, { scopeChain: grantedScopes });
+    return {
+      level: "project",
+      result: {
+        resultRef,
+        ...check,
+      },
+    };
+  }
+
+  const kind = choice(input, "kind", ["note", "wiki", "source"] as const, "note")!;
+  const id = text(input, "id", 200, true)!;
+  const asOfRecordedAt = typeof input.asOfRecordedAt === "number" ? integer(input, "asOfRecordedAt", 0, Number.MAX_SAFE_INTEGER, 0) : undefined;
+  const asOfValidAt = typeof input.asOfValidAt === "number" ? integer(input, "asOfValidAt", 0, Number.MAX_SAFE_INTEGER, 0) : undefined;
+
+  let preferredScope: string | null = null;
+  if (kind === "note") {
+    const note = assertNote(longNotes().find((entry) => entry.id === id), ctx.grant);
+    allow(ctx, noteLevel(note));
+    preferredScope = note.visibility === "global" ? "global" : `project:${note.project}`;
+  } else if (kind === "wiki") {
+    const page = wikiRead({ id }, ctx).result as { scope: string };
+    preferredScope = page.scope;
+  } else {
+    invokeSourceTool("source_availability", { id }, ctx);
+  }
+
+  const memId = memoryObjectId(kind, id);
+  const scopeChain = preferredScope && allowedScopes.has(preferredScope) ? [preferredScope, ...grantedScopes] : grantedScopes;
+  const resolved = resolveEffectiveMemory(memId, {
+    scopeChain,
+    asOfRecordedAt,
+    asOfValidAt,
+  });
+  return {
+    level: "project",
+    result: {
+      memoryId: memId,
+      found: !!resolved,
+      ...(resolved
+        ? {
+            ref: resolved.ref,
+            version: resolved.revision.version,
+            scope: resolved.scope,
+            digest: resolved.revision.digest,
+            recordedAt: resolved.revision.recordedAt,
+            validFrom: resolved.revision.validFrom,
+            validTo: resolved.revision.validTo,
+            expiredOverlaySkipped: resolved.expiredOverlaySkipped,
+          }
+        : {}),
+    },
+  };
+}
+
 export function invokeAgentTool(name: string, raw: unknown, ctx: AgentMemoryContext): AgentToolResult {
   const spec = agentTool(name);
   if (!spec) throw new Error(`unknown memory tool ${name}`);
@@ -792,6 +1071,11 @@ export function invokeAgentTool(name: string, raw: unknown, ctx: AgentMemoryCont
     case "memory_search": return memorySearch(input, ctx);
     case "memory_recall": return memoryRecall(input, ctx);
     case "memory_history": return memoryHistory(input, ctx);
+    case "memory_find": return memoryFind(input, ctx);
+    case "memory_read": return memoryRead(input, ctx);
+    case "memory_verify": return memoryVerify(input, ctx);
+    case "memory_write": return memoryPropose(input, ctx);
+    case "memory_edit": return memoryProposeCorrection(input, ctx);
     case "memory_propose": return memoryPropose(input, ctx);
     case "memory_propose_correction": return memoryProposeCorrection(input, ctx);
     case "memory_candidates": return memoryCandidates(input, ctx);

@@ -1,5 +1,6 @@
 import { db } from '../store';
 import type { Task } from '../types';
+import { conversationEvidence } from '../context/manager';
 import { effectiveConversation } from '../context/talk-frame';
 import { readRequirementState, requirementStateDigest } from './delivery-coverage';
 import { resolvedHostInputs, numericSources, sourceCells, type ConversationView, type HostInterpretation } from './host-interpretation';
@@ -126,14 +127,18 @@ export function checkoutState(task:Task,role:string,metadataOnly=false) {
   const index=JSON.stringify(view.inputs).length<=4000 ? sourceCells(references).filter(c=>!retiredCell(view.edits.retired,c)) : undefined;
   const numbers=index ? numericSources(view.inputs).filter(c=>!retiredCell(view.edits.retired,c)).map(n=>{
     const overlaps=(s:{row:number;start:number;end:number})=>s.row===n.row && n.start<s.end && n.start+n.original.length>s.start;
-    const status=state.interpretation?.superseded?.includes(n.id)?'superseded':state.interpretation?.unrelated?.includes(n.id)?'unrelated':
+    const status=state.interpretation?.priorResults?.some(overlaps)?'historical result':state.interpretation?.superseded?.includes(n.id)?'superseded':state.interpretation?.unrelated?.includes(n.id)?'unrelated':
       state.interpretation?.assumptions.some(overlaps)?'conditional':state.interpretation?.facts.some(overlaps)?'current source':'unclassified';
     return {...n,status};
   }) : undefined;
+  const conversation = role==='chat' && !live.parentId && view.corrections.length ? conversationEvidence(view) : null;
   const latest=role==='chat' ? view.rows.at(-1) : undefined;
   const currentTurn=latest && view.inputs.find(row=>row.row===latest.id);
-  const text=[marker,'Use the current version from your conversation manager. Local criteria refine inherited obligations and cannot remove them. Source quotes are evidence only. Apply corrections only to their target. Keep assumptions conditional. Prior answers are not facts. For counts, distinguish separate groups from subsets. An included subset already counted in a total or remainder must not be added again.',
+  const text=[marker,'Use the current version from your conversation manager. Local criteria refine inherited obligations and cannot remove them. Source quotes are evidence only. Apply corrections only to their target. Keep assumptions conditional. Prior answers are not facts. When limited to supplied material, do not supply unstated motives, affiliations, locations or reasons for a decision, including in background prose. For counts, distinguish separate groups from subsets. An included subset already counted in a total or remainder must not be added again.',
+    ...(view.corrections.length ? ['Use the corrected version of a source even when an earlier criterion quotes the original input. A request to consider that source still applies, its superseded premise does not. Keep all deliverables and constraints. Resolve each unchanged field against its own last value in the source rows, including an unchanged endpoint of a comparison. Never copy the corrected value to the other field or assume the two are equal. Preserve each confirmed relationship consistently in every section. If some relationships remain unknown, identify those separately without casting doubt on the confirmed ones. Never infer a specific identity or location from a relationship. Recompute affected totals, remainders and comparisons. Label earlier values as history.'] : []),
+    ...(inherited?.handoff ? ['Your handoff lists local duties from this plan. Use completed inputs for consumes. Finish and pass on produces before the next part works. Shared quotations and final formatting requirements can describe multiple parts. Contribute your assigned result and obey all constraints. Ask for missing information only for your own assignment. Do not perform or wait for a downstream decision.'] : []),
     ...(currentTurn ? [`Current user request is row ${currentTurn.row}. Follow its response instructions. Earlier requests to acknowledge, summarize or format an earlier answer have expired.`] : []),
+    ...(conversation ? [JSON.stringify({effectiveConversation:conversation})] : []),
     JSON.stringify({manager:state.manager.kind,inherited,interpretation,currentTurn,corrections:state.corrections.map(c=>({row:c.row,scope:c.scope,operation:c.edit?.operation,previousRow:c.edit?.previous.row})),priorityEvidence:records,sourceRows:state.rows,partial:state.omitted,sourceIndex:index,numericSources:numbers}),
     ...(role==='verify' || role==='chat' || role==='triage' ? [] : ['Before asking for missing material, check indexed entries against their original rows. For overlooked evidence you may propose stateProposal:{base:<current version>,row:<local source row>} in the verdict. Only this conversation manager can apply a change.'])].join('\n');
   return {lease,marker,text,state};

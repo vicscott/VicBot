@@ -1,5 +1,6 @@
 import { LIBRARY, saveSource } from "./library";
 import { lookupPapers, normalizeDoi, type LookupDeps } from "./lookup";
+import { readLink } from './link-reader';
 import { assertPublicUrl, fetchPage, type FetchDeps } from "./retrieval";
 import { db } from "./store";
 import type { PaperCandidate, PaperProvider, SavedSource } from "./types";
@@ -231,7 +232,7 @@ export async function enrichSavedSource(id: string, deps?: EnrichDeps): Promise<
         ...(opts.request ? { request: opts.request } : {}),
         ...(opts.lookupHost ? { lookupHost: opts.lookupHost } : {}),
       };
-      const page = await fetchPage(initial.url, fetchDeps);
+      const page = await (opts.request ? fetchPage : readLink)(initial.url, fetchDeps);
       if (page.doi) {
         try {
           const fromHtmlDoi = await resolveByDoi(page.doi, opts);

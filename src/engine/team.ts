@@ -107,6 +107,7 @@ export interface Board {
   /** Installed domain packs pinned on the root conversation, with the skills matched to its goal. */
   packs: { id: string; name: string; version: string; selectedVersion: string; skills: string[] }[];
   budget: { used: Budget; limit: Budget };
+  timing?: ReturnType<typeof taskTiming>;
   kind?: string;
   language?: string;
   progress?: { done: number; total: number; percent: number };
@@ -267,6 +268,35 @@ function cardSays(card: Card, task: Task): Say[] {
   return out;
 }
 
+// Overlap is elapsed time with at least two active runs. It is not a charge.
+// First output measures observed waiting (including harness startup), never a
+// fabricated provider latency for runs with no recorded output.
+export function taskTiming(root: Task, runs: Run[], firstOutput: Map<string, number>, now = Date.now()) {
+  const edges: [number, number][] = [];
+  let waitingMs = 0, measured = 0;
+  for (const run of runs) {
+    if (run.harnessStarted === false || run.status === 'queued') continue;
+    const end = run.endedAt ?? (run.status === 'running' ? now : null);
+    if (!end || end < run.startedAt) continue;
+    edges.push([run.startedAt, 1], [end, -1]);
+    const first = firstOutput.get(run.id);
+    if (first !== undefined && first >= run.startedAt && first <= end) {
+      waitingMs += first - run.startedAt;
+      measured++;
+    }
+  }
+  let overlapMs = 0, active = 0, last = 0;
+  for (const [at, delta] of edges.sort((a, b) => a[0] - b[0])) {
+    if (active > 1) overlapMs += at - last;
+    active += delta;
+    last = at;
+  }
+  const until = ['working','queued','verifying'].includes(root.status) || runs.some(r => r.status === 'running')
+    ? now : Math.max(root.updatedAt, last);
+  return { elapsedMs: Math.max(0, until - root.createdAt), overlapMs, waitingMs: measured ? waitingMs : null, measured,
+    missingCost: runs.some(r => r.harnessStarted !== false && (r.costUnconfirmed || r.usageCostReported === false)) };
+}
+
 export function team(id: string): Team {
   const store = db();
   const start = store.task(id);
@@ -285,6 +315,8 @@ export function team(id: string): Team {
   const needs: Need[] = [];
   /** Runs still in flight anywhere in the tree; the Board counts them before they are charged. */
   const runningRuns: Run[] = [];
+  const observedRuns: Run[] = [];
+  const firstOutput = new Map<string, number>();
   // A question answer that is queued or claimed was already sent by the person. The task stays
   // `waiting_input` until the worker consumes it; that is not a need waiting on the person.
   const answered = store.tasksWithQueuedAnswer();
@@ -297,6 +329,10 @@ export function team(id: string): Team {
         : root.meta.articleReading === "1" ? Number(root.meta.articleEventOffset ?? "0") : 0
       : 0;
     const runs = store.runs(task.id);
+    observedRuns.push(...runs);
+    for (const { runId, event, ts } of evs) {
+      if (runId && !firstOutput.has(runId) && ((event.kind === 'text' && event.text.trim()) || event.kind === 'tool')) firstOutput.set(runId, ts);
+    }
     const cards = store.cards({ taskId: task.id });
     // A queued steer line is the person's message on its way in. If it was withdrawn, it never
     // reached the bot, so the discussion must not present it as delivered.
@@ -501,6 +537,7 @@ export function team(id: string): Team {
       checks,
       packs: packSummary(root),
       budget: { used, limit: root.budget },
+      timing: taskTiming(root, observedRuns, firstOutput),
       ...(capabilityView ? {
         kind: capabilityView.kind,
         language: capabilityView.language,

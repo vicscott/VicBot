@@ -27,6 +27,7 @@ export interface LaneCounts {
 
 // Claimed preparation jobs retain their cwd lease, but do not consume a model slot.
 const preparing = new Set<string>();
+import { foregroundBusy, scheduleBackgroundPump, whenIdle } from './background';
 const running = new Map<string, Lane>();
 let timer: Timer | null = null;
 let scheduled = false;
@@ -107,12 +108,14 @@ function clearRecoveredCapPauses(store: ReturnType<typeof db>): void {
 export function tick(): void {
   scheduled = false;
   if (stopped) return;
+  // Startup recovery and resumption after a foreground lane held the previous timer.
+  scheduleBackgroundPump();
   // The optional KAG model pass rides the existing scheduler. It is a no-op when no endpoint is
   // configured, and it never blocks a task turn: the promise is not awaited here.
   if (process.env.VICBOT_KAG_LLM === "1") {
     try {
       const { pumpKnowledgeRelations } = require("../knowledge/relations") as typeof import("../knowledge/relations");
-      void pumpKnowledgeRelations().catch((err) => console.error("VicBot: knowledge relation extraction failed:", err instanceof Error ? err.message : String(err)));
+      void whenIdle(()=>pumpKnowledgeRelations({limit:1})).catch((err) => console.error("VicBot: knowledge relation extraction failed:", err instanceof Error ? err.message : String(err)));
     } catch (err) {
       console.error("VicBot: could not start knowledge relation extraction:", err instanceof Error ? err.message : String(err));
     }
@@ -153,9 +156,11 @@ export function tick(): void {
     }
     pending.push({ task, lane: laneOf(task) });
   }
-  const priority = (item: typeof pending[number]) => item.task.meta.articleReading === "1" ? 2 : item.lane === "quick" ? 0 : 1;
+  const isBackgroundTask = (t: Task) => t.role === "tune" || t.meta.kind === "self-review" || t.meta.knowledgeMaintenance === "1";
+  const priority = (item: typeof pending[number]) => isBackgroundTask(item.task) ? 3 : item.task.meta.articleReading === "1" ? 2 : item.lane === "quick" ? 0 : 1;
   const ordered = pending.sort((a, b) => priority(a) - priority(b));
   for (const { task, lane } of ordered) {
+    if (isBackgroundTask(task) && (foregroundBusy() || running.size > 0)) continue;
     const article = task.meta.articleReading === "1" && !!task.meta.articleRequestId;
     const acquisition = article && task.meta.articlePrepared !== "1" && task.meta.capabilityPrepared !== "1";
     if (running.size >= LIMITS.concurrency) break;
@@ -318,12 +323,20 @@ function reconcileDeadRunsOfTask(taskId: string): number {
  * Boot settles what the last process left behind: its jobs are gone, its running runs ended as orphans,
  * and tasks that were mid-run get a recover event so they continue from the recovery block.
  */
+import { abandonIntakeTask } from '../engine/intake';
+
 export function settleOrphans(): number {
   const store = db();
   store.clearJobs();
   store.requeueClaimed();
   const now = Date.now();
   for (const run of store.runsWhere("running")) reconcileDeadRun(store, run, now);
+  // An interrupted intake owns only a model decision. The pending message
+  // owns recovery. Retain the old run and its charge without scheduling it again.
+  for (const draft of store.tasksIn(['queued','working'])) {
+    if (draft.meta.kind === 'semantic-intake' && !draft.meta.mergedInto &&
+        store.runs(draft.id).some(run => run.outcome === 'orphaned')) abandonIntakeTask(draft.id);
+  }
   const stuck = store.tasksIn(["working", "verifying"]);
   const boot = Date.now();
   for (const t of stuck) {

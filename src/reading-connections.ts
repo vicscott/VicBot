@@ -80,6 +80,27 @@ function relatedTasks(task: Task, clues: readonly string[], projectAllowed: bool
   return out.sort((left, right) => right.shared - left.shared || left.id.localeCompare(right.id)).slice(0, 3);
 }
 
+// The local inventory never enters an external lookup. Use only the subject
+// of an opted-in, still-live note visible to this full, local Talk.
+export function previewConnections(task: Task, source: SavedSource): string {
+  if (task.meta.actorScope !== 'full' || task.meta.articleDelivery === 'save' || task.meta.workspaceOnly ||
+      !/^(?:local|d_[\w-]+)$/u.test(task.meta.actorDevice ?? '') || task.meta.articleLookup !== '1') return '';
+  try {
+    const grant = grantForTask(task, 'full');
+    if (!grant.knowledge || !grant.caps.read || !grant.caps.retrieve) return '';
+    const project = projectForTask(task);
+    const personal = grant.scopes.includes(personalScope(ownerId()));
+    const allowedProject = !!task.meta.project && grant.scopes.includes(projectScope(task.meta.project));
+    const query = [source.articleMetadata?.title, source.title, source.articleEvidence?.[0]?.text.slice(0,160)].filter(Boolean).join(' ');
+    if (!query) return '';
+    const hits = searchMemory(query, { project, limit: 2, areas: memoryAreas(source), allow: n => !!n.recall && !n.deleted &&
+      n.sourceRef !== `library:${source.id}` && (n.visibility === 'global' ? personal : allowedProject && n.project === project.id) });
+    const names = hits.map(({note}) => clip(oneLine(note.subject), 92)).filter(Boolean);
+    const label = task.meta.articleLanguage === 'en' ? 'Related local notes for comparison' : '相关本地记忆（供对照）';
+    return names.length ? `${label} ${names.join(' · ')}` : '';
+  } catch { return ''; }
+}
+
 export function readingConnections(task: Task, source: SavedSource): string {
   const reading = source.articleUnderstanding;
   const scope = task.meta.actorScope;

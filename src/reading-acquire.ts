@@ -8,7 +8,7 @@ import { locateStudy } from "./reading-paper";
 import { academicTarget } from "./academic-target";
 import { finishAcademic } from "./academic-browser";
 import { academicPaper } from "./academic-paper";
-import { fetchPage } from "./retrieval";
+import { readLink, readerMarkup } from './link-reader';
 import { isWechatArticleUrl } from "./wechat-identity";
 import type { ArticlePreparationDeps } from "./article-intake";
 import type { ArticleRecord, SavedSource, Task } from "./types";
@@ -84,10 +84,12 @@ export async function acquireStudy(task: Task, source: SavedSource, record: Arti
   let evidence: ArticleRecord["evidence"] = [];
   let paperPath = "";
   if (pmcUrl) {
-    const page = await articleNetwork.run(() => (deps.page ?? fetchPage)(pmcUrl, { maxBytes: 2_000_000, timeoutMs: 10_000 }), active).catch(() => null);
+    const page = await articleNetwork.run(() => deps.page ? deps.page(pmcUrl, { maxBytes: 2_000_000, timeoutMs: 10_000 })
+      : readLink(pmcUrl, { active, maxBytes: 2_000_000, timeoutMs: 10_000 }), active).catch(() => null);
     guard();
-    if (page?.html && !page.blocked && page.status === 200 && (page.finalUrl || pmcUrl).replace(/\/$/, "") === pmcUrl.replace(/\/$/, "")) {
-      const parsed = parseArticleContent(page.html, pmcUrl);
+    const html = page && readerMarkup(page);
+    if (html && page && !page.blocked && (page.reader || page.status === 200) && (page.finalUrl || pmcUrl).replace(/\/$/, "") === pmcUrl.replace(/\/$/, "")) {
+      const parsed = parseArticleContent(html, pmcUrl);
       const meta = parsed.record.paper;
       if (meta?.doi?.toLowerCase() === c.doi?.toLowerCase() && key(meta?.title ?? "") === key(c.title) && parsed.record.evidence.some(e => bodySection.test(e.section))) {
         evidence = parsed.record.evidence;

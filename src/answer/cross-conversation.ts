@@ -1,3 +1,4 @@
+import { matchTerms } from '../continuity/intent';
 import type { Grant } from "../context/scope";
 import { readableConversation } from '../context/talk-history';
 import { db } from "../store";
@@ -26,7 +27,7 @@ import type { SemanticCandidate } from "../semantics/types";
  * model recalls nothing rather than falling back to shared words.
  */
 
-/** How many recent conversations are considered. Older ones are outside this bounded window. */
+/** Maximum roots offered on one relevance call, after authorization and ranking. */
 export const PRIOR_ROOTS = 12;
 /** The task rows read to find those conversations. A cap on the load, not on the recall. */
 const TASK_SCAN = 120;
@@ -71,6 +72,8 @@ export interface PriorRecallRequest {
   singleRecord?: boolean;
   query: string;
   limit?: number;
+  /** Stable keyset for the next page. Reauthorize every root on every page. */
+  cursor?: {updatedAt:number;id:string};
   now?: number;
   /** The task that spends this read's permission; the current conversation when omitted. */
   taskId?: string;
@@ -80,6 +83,7 @@ export interface PriorRecallRequest {
 
 export interface PriorRecallOutcome {
   hits: PriorConversationHit[];
+  coverage?: {scanned:number;offered:number;next?:PriorRecallRequest['cursor']};
   state: "ok" | "skipped" | "failed";
   /** Set only when `state` is "failed": the semantic decision was unavailable. */
   reason?: string;
@@ -166,34 +170,62 @@ function rowCandidates(roots: readonly Task[]): RowCandidate[] {
  * their ids. A reply is not trusted to widen that set: an id the candidates did not offer is an
  * unknown-id failure from the service, and an omitted decision recalls nothing.
  */
+import { historyAccess } from '../context/history-access';
+
+function recallPage(input:PriorRecallRequest,now:number) {
+  const access=historyAccess();
+  let cursor=input.cursor;
+  const terms=[...matchTerms(input.query)].slice(0,32);
+  const ranked:{root:Task;score:number;entries:RowCandidate[]}[]=[];
+  let scanned=0;
+  // Search additional local pages before paying for relevance. Keep the same
+  // model input bound. An explicit cursor requests exactly one further page.
+  const pages=input.cursor ? 1 : 4;
+  for(let n=0;n<pages;n++) {
+    const page=db().db.query(`SELECT id,updated_at FROM tasks WHERE parent_id IS NULL
+      AND (updated_at,id)<(?,?) ORDER BY updated_at DESC,id DESC LIMIT ?`)
+      .all(cursor?.updatedAt??Number.MAX_SAFE_INTEGER,cursor?.id??'',TASK_SCAN+1) as {id:string;updated_at:number}[];
+    scanned+=Math.min(TASK_SCAN,page.length);
+    const last=page[TASK_SCAN-1];
+    cursor=last && page.length>TASK_SCAN ? {updatedAt:last.updated_at,id:last.id} : undefined;
+    for(const ref of page.slice(0,TASK_SCAN)) {
+      const root=db().task(ref.id);
+      if(!root || !readableConversation(root,input,access)) continue;
+      const entries=rowCandidates([root]);
+      if(!entries.length) continue;
+      const doc=entries.map(e=>e.candidate.text).join(' ').toLowerCase();
+      const score=terms.filter(t=>doc.includes(t)).length;
+      const pinned=entries.some(e=>input.previous?.some(p=>String(e.row.id)===p.id));
+      ranked.push({root,entries,score:pinned ? Infinity : score+(now-root.updatedAt<HORIZON_MS ? 0.25 : 0)});
+    }
+    ranked.sort((a,b)=>b.score-a.score).splice(PRIOR_ROOTS);
+    if(!cursor) break;
+  }
+  const candidates=ranked.flatMap(item=>item.entries).slice(0,CANDIDATE_LIMIT);
+  const coverage={scanned,offered:candidates.length,...(cursor ? {next:cursor} : {})};
+  return {candidates,coverage};
+}
+
 export async function priorConversationRecall(input: PriorRecallRequest): Promise<PriorRecallOutcome> {
   if (!input.grant.knowledge || input.grant.role !== "host") return { hits: [], state: "skipped" };
   if (input.actor.scope === "notify") return { hits: [], state: "skipped" };
   const now = input.now ?? Date.now();
   const limit = Math.max(1, Math.min(input.limit ?? PRIOR_LIMIT, PRIOR_LIMIT));
-  let roots: Task[] = [];
-  let candidates: RowCandidate[] = [];
+  let coverage:PriorRecallOutcome['coverage'];
+  let candidates: RowCandidate[];
   try {
-    // The newest rows, not the whole task table: a recall is a convenience on a chat turn and must
-    // not read every conversation the install ever had.
-    roots = db()
-      .tasks(TASK_SCAN)
-      .filter((row) => !row.parentId)
-      .slice(0, PRIOR_ROOTS)
-      .filter((root) => now - root.updatedAt < HORIZON_MS && readableConversation(root, input));
-    candidates = rowCandidates(roots);
+    ({candidates,coverage}=recallPage(input,now));
   } catch {
-    // A recall that cannot read is "nothing recalled". It is never a reason to fail the turn.
-    return { hits: [], state: "skipped" };
+    return {hits:[],state:'failed',reason:'history-unavailable'};
   }
-  if (!candidates.length) return { hits: [], state: "skipped" };
+  if (!candidates.length && !input.previous?.length) return { hits: [], state: 'skipped',coverage };
 
   // Reuse only a complete selection that remains among the live authorized rows.
   // Material is hydrated from the record, never from a cached snippet or a tool argument.
   if(input.previous?.length && input.previous.length<=limit){
     const selected=input.previous.map(ref=>candidates.find(c=>String(c.row.id)===ref.id && String(c.row.ts)===ref.version));
-    if(selected.every((row):row is RowCandidate=>!!row)) return {hits:selected.map(priorHit),state:'ok'};
-    return {hits:[],state:'failed',reason:'prior-selection-changed'};
+    if(selected.every((row):row is RowCandidate=>!!row)) return {hits:selected.map(priorHit),state:'ok',coverage};
+    return {hits:[],state:'failed',reason:'prior-selection-changed',coverage};
   }
   const scope = input.actor.scope === "full" || input.actor.scope === "notify" ? input.actor.scope : "standard";
   const result = await semanticService().relevance({
@@ -207,7 +239,7 @@ export async function priorConversationRecall(input: PriorRecallRequest): Promis
       requestId: input.requestId ?? null,
       kinds: ["answer"],
       scope,
-      allowedSourceIds: roots.map((root) => root.id),
+      allowedSourceIds: [...new Set(candidates.map(c=>c.root.id))],
     },
   });
   if (!result.ok) return { hits: [], state: "failed", reason: result.reason };
@@ -219,12 +251,17 @@ export async function priorConversationRecall(input: PriorRecallRequest): Promis
     .filter((entry): entry is RowCandidate => !!entry)
     .sort((a, b) => b.row.ts - a.row.ts || b.row.id-a.row.id);
 
+  for(const entry of relevant) {
+    const live=db().task(entry.root.id);
+    if(!live || !readableConversation(live,input) || !conversationRows(live).some(row=>row.id===entry.row.id && row.ts===entry.row.ts && row.text===entry.row.text))
+      return {hits:[],state:'failed',reason:'prior-selection-changed',coverage};
+  }
   if (input.singleRecord && relevant.length) {
     // A correction can change one field without repeating the other inputs.
     const same=relevant.filter(entry=>entry.root.id===relevant[0]!.root.id);
     const primary=same.filter(entry=>isPersonView(rowStanding(entry.row)));
     const selected=primary.length ? primary : same.slice(0,1);
-    return {hits:selected.slice(0,limit).map(priorHit),state:'ok'};
+    return {hits:selected.slice(0,limit).map(priorHit),state:'ok',coverage};
   }
 
   // One row per conversation: the same words in three messages is one recall, and the reader does
@@ -237,7 +274,7 @@ export async function priorConversationRecall(input: PriorRecallRequest): Promis
     hits.push(priorHit(candidate));
     if (hits.length >= limit) break;
   }
-  return { hits, state: "ok" };
+  return { hits, state: "ok",coverage };
 }
 
 function priorHit({root,row}:RowCandidate):PriorConversationHit {

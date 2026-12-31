@@ -21,6 +21,8 @@ export const RETRIEVAL = {
 };
 
 export interface FetchedPage {
+  /** A reader's success does not imply an observed origin HTTP status. */
+  reader?: 'agent-reach' | 'ego-lite';
   url: string;
   finalUrl: string | null;
   status: number | null;
@@ -58,6 +60,8 @@ export interface FetchDeps {
   request?: (url: string, init: RequestInit) => Promise<Response>;
   timeoutMs?: number;
   maxBytes?: number;
+  /** Fixed catalogue endpoints only. Never follow redirects carrying the query. */
+  catalogueJson?: boolean;
   /**
    * Who to say we are. The default names this program honestly; a caller that knows the page is walled
    * to anything but a browser (a WeChat article is) may ask for the browser the page is written for.
@@ -331,7 +335,7 @@ export async function fetchPage(raw: string, deps: FetchDeps = {}): Promise<Fetc
       let res: Response;
       try {
         res = await request(u.toString(), {
-          redirect: "manual",
+          redirect: deps.catalogueJson ? 'error' : 'manual',
           signal: controller.signal,
           headers: { "user-agent": deps.userAgent ?? "VicBot/1.0 (local research check)", accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1" },
         });
@@ -351,6 +355,7 @@ export async function fetchPage(raw: string, deps: FetchDeps = {}): Promise<Fetc
       const status = res.status;
       const contentType = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase() || null;
       if (status >= 300 && status < 400) {
+        if (deps.catalogueJson) return { url: raw, finalUrl: null, status, contentType, bytes: 0, text: null, error: 'catalogue redirected', blocked: true };
         const location = res.headers.get("location");
         if (!location) return { url: raw, finalUrl: u.toString(), status, contentType, bytes: 0, text: null, error: `HTTP ${status} without a Location header`, blocked: false };
         if (hop === RETRIEVAL.maxRedirects) return { url: raw, finalUrl: u.toString(), status, contentType, bytes: 0, text: null, error: "too many redirects", blocked: false };
@@ -360,13 +365,14 @@ export async function fetchPage(raw: string, deps: FetchDeps = {}): Promise<Fetc
       if (status < 200 || status >= 300) {
         return { url: raw, finalUrl: u.toString(), status, contentType, bytes: 0, text: null, error: `HTTP ${status}`, blocked: false };
       }
-      if (!contentType || !(READABLE.test(contentType) || TEXT_ANY.test(contentType))) {
+      const readable = deps.catalogueJson ? contentType === 'application/json' : contentType && (READABLE.test(contentType) || TEXT_ANY.test(contentType));
+      if (!readable) {
         return { url: raw, finalUrl: u.toString(), status, contentType, bytes: 0, text: null, error: null, blocked: false };
       }
       const body = await readCapped(res, maxBytes);
-      const isHtml = contentType.includes("html");
+      const isHtml = contentType?.includes('html');
       const metadata = isHtml ? extractHtmlMetadata(body.text) : null;
-      const text = (isHtml ? htmlToText(body.text) : body.text.replace(/\s+/g, " ").trim()).slice(0, RETRIEVAL.maxTextChars);
+      const text = (deps.catalogueJson ? body.text : isHtml ? htmlToText(body.text) : body.text.replace(/\s+/g, ' ').trim()).slice(0, RETRIEVAL.maxTextChars);
       return {
         url: raw,
         finalUrl: u.toString(),

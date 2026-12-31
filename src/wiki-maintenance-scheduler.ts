@@ -4,6 +4,7 @@ import { runWikiMaintenance } from './wiki-maintenance';
 import { grantForTask } from './context/scope';
 import { pageById } from './wiki';
 import { checkWikiPage } from './wiki-sources';
+import { foregroundBusy } from './wake/background';
 
 interface ScanState {
   lastProject: string;
@@ -25,6 +26,7 @@ function state() {
 /** Only explicit full-scope Wiki organization tasks establish a project for periodic review. */
 export function wikiMaintenanceTick() {
   if (process.env.VICBOT_WIKI_AUTO_MAINTENANCE !== '1' || !flag('wiki.write')) return null;
+  if (foregroundBusy()) return null;
   const scan = state();
   const task = db().db.query(`WITH eligible AS (
     SELECT id, updated_at, json_extract(data,'$.meta.project') AS project FROM tasks

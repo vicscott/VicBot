@@ -1,13 +1,16 @@
-import { piThinking } from "./pi-thinking";
+import { promptProfile, withoutSemanticDirectory } from './prompt-profile';
+import { observedEffort, piThinking } from "./pi-thinking";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
+import { realpath, stat } from 'node:fs/promises';
 import { createInterface } from "node:readline";
-import {parameters,outputSchema,SCRIPT_NAME,SCRIPT_MS} from './pi-contract';
+import {nestedFailure,parameters,outputSchema,SCRIPT_NAME,scriptDeadline} from './pi-contract';
 import {sameNames} from './pi-protocol';
 import {
   createAgentSession,
+  createReadTool, createCodingTools, createReadOnlyTools,
   convertToLlm,
   DEFAULT_COMPACTION_SETTINGS,
   DefaultResourceLoader,
@@ -38,7 +41,7 @@ import { agentTool } from "../knowledge/agent-tools";
  * directory, not the user's shell environment.
  */
 
-import { Type } from 'typebox';
+import { Value } from 'typebox/value';
 import { researchTool } from './research-tools';
 const KNOWLEDGE_TIMEOUT_MS = 30_000;
 
@@ -133,6 +136,13 @@ export function piSdkEvents(event: AgentSessionEvent, budget?: PiToolBudget): VE
   switch (event.type) {
     case 'compaction_end':
       return event.result?.usage ? [sdkUsage({...event.result.usage})] : [];
+    case 'message_update': {
+      const sub = (event as { assistantMessageEvent?: { type?: string; delta?: unknown } }).assistantMessageEvent;
+      if (sub?.type === 'text_delta' && typeof sub.delta === 'string' && sub.delta.length > 0) {
+        return [{ kind: 'text_delta', delta: sub.delta }];
+      }
+      return [];
+    }
     case "message_end": {
       const message = event.message as unknown as Record<string, unknown>;
       if (message.role !== "assistant") return [];
@@ -181,12 +191,12 @@ export function piSdkEvents(event: AgentSessionEvent, budget?: PiToolBudget): VE
 const fingerprint=(value:unknown)=>'sha256:'+createHash('sha256').update(JSON.stringify(value)??'').digest('hex').slice(0,24);
 type PendingHostTool = { resolve: (value: string, state?:string) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
 
-function bridge(pending:Map<string,PendingHostTool>, v2:boolean) {
+function bridge(pending:Map<string,PendingHostTool>, v2:boolean, duration:number) {
   return (name:string,input:unknown,callId:string,signal?:AbortSignal,parent?:string) => new Promise<{text:string;state?:string}>((resolve,reject)=>{
     signal?.throwIfAborted();
     const id=randomUUID();
     const cancel=()=>finish(new Error('Host tool cancelled'));
-    const timer=setTimeout(()=>finish(new Error('Host tool timed out')),parent?SCRIPT_MS:researchTool(name)?60_000:KNOWLEDGE_TIMEOUT_MS);
+    const timer=setTimeout(()=>finish(new Error('Host tool timed out')),parent?duration:researchTool(name)?60_000:KNOWLEDGE_TIMEOUT_MS);
     function finish(err?:Error,text='',state?:string){
       pending.delete(id);
       clearTimeout(timer);
@@ -207,28 +217,6 @@ interface WorkerState {
   accept:()=>void;
 }
 
-function knowledgeTool(pending: Map<string, PendingHostTool>): ToolDefinition {
-  let sequence = 0;
-  return defineTool({
-    name: PI_KNOWLEDGE_TOOL,
-    label: "Knowledge",
-    description: "Ask the VicBot host for authorised knowledge. Use it for remembered facts, project context and citable evidence. The host applies the task's grant; this tool cannot widen it.",
-    promptSnippet: "knowledge_query: ask the host for authorised remembered knowledge and evidence",
-    parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 16_000 }) }),
-    async execute(_toolCallId, params): Promise<AgentToolResult<unknown>> {
-      const id = `k${++sequence}`;
-      const answer = await new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error("the host did not answer knowledge_query in time"));
-        }, KNOWLEDGE_TIMEOUT_MS);
-        pending.set(id, { resolve, reject, timer });
-        write({ t: "knowledge_request", id, query: params.query });
-      });
-      return { content: [{ type: "text", text: answer }], details: {} };
-    },
-  });
-}
 
 /**
  * One host tool definition. The input schema is generated from the same table the host uses, so the
@@ -286,6 +274,22 @@ function resourceLoader(spec: PiWireSpec, settingsManager: SettingsManager, agen
   // prompt path as a no-tools run. The knowledge instruction itself is supplied in `spec.system`.
   const noTools = spec.policy.tools === "none" || (spec.policy.tools === "knowledge" && !spec.knowledge);
   const budget = noTools ? null : toolBudgetInstruction(spec.policy.maxToolCalls);
+  if (spec.hostDirect && spec.system) {
+    return new DefaultResourceLoader({
+      cwd: spec.cwd,
+      agentDir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      systemPrompt: "",
+      appendSystemPrompt: [],
+      systemPromptOverride: () => spec.system!,
+      appendSystemPromptOverride: () => [],
+    });
+  }
   return new DefaultResourceLoader({
     cwd: spec.cwd,
     agentDir,
@@ -305,7 +309,7 @@ function resourceLoader(spec: PiWireSpec, settingsManager: SettingsManager, agen
         parts.push('Use tools only for the requested work. Once you have enough evidence, stop calling tools. If the protocol asks for a verdict, put it in a <verdict> JSON tag at the end of your final message. Never send a verdict, status or internal protocol data to a tool. Do not look for or create a verdict file in this read-only run.');
       }
       if (spec.gateway?.noteLayout) parts.push('The codemode tool runs await tools.memory_search({query}) and arithmetic in a single script. Use the exact title for query. For expressions use v[0], v[1], ... as labeled in the note layout. Example for a sum and a ratio: ["v[0]+v[1]", "100*v[0]/(v[0]+v[1])"]. Derive the formulas from the requested fields. Do not read separately or include internal IDs in the reply.');
-      else if (spec.gateway?.readers.length) parts.push('Choose a direct answer, direct reads, or an isolated script according to the task, available evidence and tool budget. Honor explicit method constraints. For an explicit single-script request (tools.NAME inside codemode), the script must perform both the read and the actual arithmetic on the returned values. Write one complete program before calling. Never return just snippets, hits or raw inputs in place of computing the answer. Return the computed values, source ID and version, or a gap if parsing failed. In memory_search use default intent for notes, even exact titles. Verbatim excludes notes. Never substitute your own input message for evidence.');
+      else if (spec.gateway?.readers.length) parts.push('Answer directly when possible. For any operation use only codemode, including one read. Discover signatures with api(name) inside the script.' + ' Honor explicit method constraints. For an explicit single-script request (tools.NAME inside codemode), the script must perform both the read and the actual arithmetic on the returned values. Write one complete program before calling. Never return just snippets, hits or raw inputs in place of computing the answer. Return the computed values, source ID and version, or a gap if parsing failed. In memory_search use default intent for notes, even exact titles. Verbatim excludes notes. Never substitute your own input message for evidence.');
       if (budget) parts.push(budget);
       return parts;
     },
@@ -401,6 +405,24 @@ export function summaryInPayload(payload:unknown,summary:string,prompt:string):s
   })) return createHash('sha256').update(summary).digest('hex');
 }
 
+async function workspaceText(cwd:string,id:string,input:{path:string;offset?:number;limit?:number},signal:AbortSignal) {
+  if (isAbsolute(input.path)) throw Error('Use a workspace-relative path');
+  const root=await realpath(cwd);
+  const path=await realpath(join(root,input.path));
+  const rel=relative(root,path);
+  if (!rel || rel==='..' || rel.startsWith('..'+sep) || isAbsolute(rel)) throw Error('Outside workspace');
+  const before=await stat(path);
+  if (!before.isFile() || before.size>8*1024*1024) throw Error('Expected a small regular text file');
+  const result=await createReadTool(root).execute(id,{...input,path,limit:input.limit??200},signal);
+  signal.throwIfAborted();
+  const after=await stat(path);
+  if (before.ino!==after.ino || before.ctimeMs!==after.ctimeMs || before.size!==after.size) throw Error('Source changed');
+  if(result.content.some(c=>c.type!=='text')) throw Error('Only text is supported');
+  const text=result.content.map(c=>c.type==='text'?c.text:'').join('\n');
+  if(text.length>32768) throw Error('Request fewer lines');
+  return {ok:true,tool:'read',result:{text,path:rel,version:`${before.ino}:${before.ctimeMs}:${before.size}`,truncated:!!result.details?.truncation}};
+}
+
 async function run(spec: PiWireSpec, state: WorkerState, pending: Map<string, PendingHostTool>, privateDir: string): Promise<number> {
   // An abort may arrive between the start line and session creation.
   if (state.aborting) return 0;
@@ -418,20 +440,38 @@ async function run(spec: PiWireSpec, state: WorkerState, pending: Map<string, Pe
   if (state.aborting) return 0;
   mkdirSync(spec.sessionDir, { recursive: true });
   const opened = spec.images ? { manager: SessionManager.inMemory(spec.cwd), resumed: false, recovered: undefined } : await openSession(spec);
-  const settingsManager = SettingsManager.inMemory({ compaction: { enabled: true }, retry: { enabled: true } });
-  const noTools = spec.policy.tools === "none" || (spec.policy.tools === "knowledge" && !spec.knowledge);
-  const toolNames = spec.tools ?? (spec.knowledge ? [PI_KNOWLEDGE_TOOL] : []);
-  const tools = piToolNames(spec.policy.tools, toolNames);
+  if (spec.requireHistory && (!opened.resumed || !opened.manager.buildSessionContext().messages.length)) {
+    throw Error('The native session changed after preparation. Cannot send a delta without its history.');
+  }
+  const settingsManager = SettingsManager.inMemory({
+    compaction: { enabled: true },
+    retry: {
+      enabled: true,
+      maxRetries: 1,
+      baseDelayMs: 1_000,
+      maxAgentDelayMs: 2_000,
+      provider: { timeoutMs: 90_000, maxRetries: 1, maxRetryDelayMs: 2_000 },
+    },
+  });
+  const readers=spec.gateway?.readers??[];
+  const noTools=!readers.length;
+  const tools:string[]=[];
   const customTools: ToolDefinition[] = [];
-  const request=bridge(pending,!!spec.gateway);
-  // `tools: "none"` is absolute. A wire field cannot register a host tool behind it.
-  if (spec.policy.tools !== "none") for (const name of toolNames) {
-    const tool = spec.tools ? hostTool(name,request,!!spec.gateway) : knowledgeTool(pending);
-    if (tool) customTools.push(tool);
+  const request=bridge(pending,true,scriptDeadline(readers));
+  const native=new Map<string,ReturnType<typeof createCodingTools>[number]>();
+  const adapters=new Map<string,{description:string;parameters:object}>();
+  if(!spec.gateway?.host && readers.length){
+    const available=spec.policy.tools==='read'?createReadOnlyTools(spec.cwd):spec.policy.tools==='knowledge'?[]:createCodingTools(spec.cwd);
+    for(const item of [...available,...(spec.policy.tools==='edit'||spec.policy.tools==='all'?createReadOnlyTools(spec.cwd):[])]){
+      if(readers.includes(item.name)){native.set(item.name,item);adapters.set(item.name,item);}
+    }
+    for(const name of ['workspace_read','team_send','team_inbox'])if(readers.includes(name)){
+      const item=hostTool(name,request,true);
+      if(item)adapters.set(name,item);
+    }
   }
   const budget = piToolBudget(spec.policy.maxToolCalls);
-  const readers=spec.gateway?.readers??[];
-  const callable=[...tools];
+  const callable:string[]=[];
   if(readers.length){
     const {codeTool}=await import('./pi-codemode');
     tools.push(SCRIPT_NAME);
@@ -446,19 +486,37 @@ async function run(spec: PiWireSpec, state: WorkerState, pending: Map<string, Pe
       emit({...base,phase:'start',input:fingerprint(args)});
       try {
         const answer=await request(name,args,id,signal,parent);
-        const structured=JSON.parse(answer.text);
+        const item=native.get(name);
+        let structured;
+        if(item){
+          signal.throwIfAborted();
+          if(!Value.Check(item.parameters,args))throw Error('Invalid tool arguments');
+          const response=await item.execute(id,args as never,signal);
+          if(response.content.some(c=>c.type!=='text'))throw Error('Only text supported');
+          const text=response.content.map(c=>c.type==='text'?c.text:'').join('\n');
+          if(text.length>64000)throw Error('Result too large');
+          structured={ok:true,tool:name,result:{text}};
+        }else structured=name==='read' && spec.gateway?.host
+          ? await workspaceText(spec.cwd,id,args as {path:string;offset?:number;limit?:number},signal)
+          : JSON.parse(answer.text);
         emit({...base,phase:'end',input:'',ok:true,resultState:answer.state});
         return structured;
       } catch(error) {
-        emit({...base,phase:'end',input:'',ok:false,error:'Local read failed'});
-        throw error;
+        const reason=`${name}: ${nestedFailure(error)}`;
+        emit({...base,phase:'end',input:'',ok:false,error:reason});
+        throw Error(reason);
       }
-    },spec.gateway?.noteLayout));
+    },spec.gateway?.noteLayout,adapters));
   }
   // The SDK initializes only its own default loader. A supplied loader otherwise
   // silently loses both the task contract and the system prompt overrides.
   const loader = resourceLoader(spec, settingsManager, agentDir);
   await loader.reload();
+  const decision = spec.policy.modelDecision;
+  if (decision?.fixed && decision.limitation) {
+    emit({kind:'error', text:decision.limitation});
+    return 1;
+  }
   const { session, modelFallbackMessage } = await createAgentSession({
     cwd: spec.cwd,
     agentDir: process.env.PI_CODING_AGENT_DIR,
@@ -467,10 +525,18 @@ async function run(spec: PiWireSpec, state: WorkerState, pending: Map<string, Pe
     sessionManager: opened.manager,
     modelRuntime,
     ...(selectedModel ? { model: selectedModel } : {}),
-    thinkingLevel: piThinking(agentDir, spec.model, spec.policy.tools === "none" ? "off" : spec.policy.thinking),
+    thinkingLevel: decision ? decision.thinking ?? undefined : piThinking(agentDir, spec.model, spec.policy.thinking),
     ...(noTools ? { noTools: "all" as const, tools: [] as string[] } : { tools }),
     customTools,
   });
+  if (decision?.thinking && session.thinkingLevel !== decision.thinking) {
+    session.setThinkingLevel(decision.thinking);
+    if (decision.fixed && session.thinkingLevel !== decision.thinking) {
+      session.dispose();
+      emit({kind:'error',text:'Pi cannot apply the fixed reasoning level'});
+      return 1;
+    }
+  }
   if (opened.resumed && session.model) {
     const settings=chatCompactionSettings(spec,session.model.contextWindow);
     if (settings) settingsManager.applyOverrides({compaction:{enabled:true,...settings}});
@@ -493,17 +559,31 @@ async function run(spec: PiWireSpec, state: WorkerState, pending: Map<string, Pe
   session.agent.onPayload = async (payload, model) => {
     if(spec.gateway && (!sameNames(session.getActiveToolNames(),tools) || !sameNames(session.getCallableToolNames(),callable))) throw Error('Pi tool directory changed');
     const result = await priorPayload?.(payload, model);
+    const raw=result === undefined ? payload : result;
+    const body=noTools && spec.policy.tools==='none' && !spec.resume && spec.sessionDir.endsWith('-semantics')
+      ? withoutSemanticDirectory(raw,spec.cwd) : raw;
+    // Observe the final provider request, including retries. Never persist the
+    // payload, tool arguments, reasoning text or provider-specific settings.
+    try {
+      const profile = promptProfile(body);
+      if (profile) write({ t: 'prompt_profile', profile });
+    } catch { /* Diagnostics cannot change the request. */ }
+    const level=observedEffort(decision,body);
+    if (body && typeof body === 'object' && 'model' in body && body.model===model.id) {
+      emit({kind:'notice',text:`Pi request: ${model.provider}/${model.id} effort=${level}`});
+    } else if(decision) {
+      emit({kind:'notice',text:'Pi request: model=unobserved effort=unobserved'});
+    }
     if (!checked) {
       checked = true;
       try {
-        const body=result === undefined ? payload : result;
         const prior=session.messages.findLast(message=>message.role==='compactionSummary');
         const summarySha256=prior?.role==='compactionSummary' ? summaryInPayload(body,prior.summary,spec.prompt) : undefined;
         write({t:'prompt_check',state:promptCheck(body,spec.prompt),summarySha256});
       }
       catch { /* Fail open for diagnostics only. Never log payloads. */ }
     }
-    return result;
+    return body===raw ? result : body;
   };
   const priorBefore = session.agent.beforeToolCall;
   session.agent.beforeToolCall = async (context, signal) => {
@@ -539,6 +619,10 @@ async function run(spec: PiWireSpec, state: WorkerState, pending: Map<string, Pe
     return 2;
   }
   session.subscribe((event) => {
+    if (event.type === 'message_end' && event.message.role === 'assistant') {
+      const value = event.message.usage?.cacheWrite;
+      if (Number.isSafeInteger(value) && value >= 0) write({t:'cache_write', tokens:value});
+    }
     for (const mapped of piSdkEvents(event, budget)) emit(mapped);
   });
   let final: string | undefined;

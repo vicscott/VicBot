@@ -4,7 +4,7 @@ import { hostSay, openCard } from "../engine/host";
 import { logEvent } from "../log";
 import { db } from "../store";
 import type { Card } from "../types";
-import { harnessDirs, hotReload, type HotReload, type PendingPlugin } from "./registry";
+import { hotReload, type HotReload, type PendingPlugin } from "./registry";
 import { approve } from "./state";
 
 /**
@@ -44,7 +44,7 @@ function schedule(): void {
 }
 
 /** Hot-reloads, records what changed and opens a card for each plugin waiting for the person. */
-export async function refreshHarnesses(initiator: "watch" | "person", device: string | null = null, dirs = harnessDirs()): Promise<HotReload> {
+export async function refreshHarnesses(initiator: "watch" | "person", device: string | null = null, dirs?: string[]): Promise<HotReload> {
   const result = await hotReload(dirs);
   const store = db();
   if (result.added.length || result.removed.length) {

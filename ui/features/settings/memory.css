@@ -21,7 +21,7 @@
   flex-wrap: wrap;
   gap: 0 14px;
   color: var(--ink-3);
-  font-size: 13px;
+  font-size: var(--vb-text-xs);
 }
 .memory-conflict {
   color: var(--warn);

@@ -142,6 +142,7 @@ export function egoFallbackAllowed(t: Task) {
   const p = preferences();
   return (
     p.egoFallback &&
+    !t.planKey &&
     t.web &&
     t.meta.actorScope === "full" &&
     !t.meta.workspaceOnly &&

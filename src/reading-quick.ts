@@ -7,7 +7,8 @@ import { isWechatArticleUrl } from "./wechat-identity";
 import type { ArticleRecord } from "./types";
 
 /** Source-only extractive summary. Never use publisher excerpts from an earlier deep reading. */
-export function quickReading(record: ArticleRecord, citationRecord?: ArticleRecord, semanticPlan?: ContentPlan) {
+export function quickReading(record: ArticleRecord, citationRecord?: ArticleRecord, semanticPlan?: ContentPlan, language: 'zh' | 'en' = 'zh') {
+  const zh = language === 'zh';
   const evidence = record.evidence.filter(item => isWechatArticleUrl(item.sourceUrl) && !/^paper:/i.test(item.section));
   if (!evidence.length) throw new Error("没有可读取的公众号正文，请补充正文或重新发送链接。");
   const shared = { ...record, evidence, paper: null };
@@ -22,7 +23,7 @@ export function quickReading(record: ArticleRecord, citationRecord?: ArticleReco
   // still make this a paper reading; otherwise the stored label is the truth.
   const primary = study && search ? "paper" : plan.primary;
   const body = evidence.map(e => e.text).join("\n").split(/(?:^|\n)\s*(?:参考资料|参考文献|references?\b|\[1\])/i)[0]!;
-  const preview = contentPreview({ ...shared, evidence: [{...evidence[0]!, text: body}] }, primary, "zh");
+  const preview = contentPreview({ ...shared, evidence: [{...evidence[0]!, text: body}] }, primary, language);
   const lines = (preview?.split("\n").slice(1) ?? []).map(line => line.replace(/^-\s*/, "").replace(/^[^：]{1,14}：/, "").replace(/\s+([，。？！])/g, "$1").trim())
     .filter(line => line && !/^\[\d+\]|^参考(?:文献|资料)/.test(line));
   const practical = !search && ["general", "tutorial", "resources"].includes(primary) ? sourcePoints({articleEvidence:evidence}, "", 3) : [];
@@ -38,8 +39,8 @@ export function quickReading(record: ArticleRecord, citationRecord?: ArticleReco
     if (caveat && !points.some(p => p.includes(caveat))) points.splice(2, 1, caveat);
   }
   const source = [...new Set([record.metadata.accountName, record.metadata.author].filter(Boolean))].join(" · ");
-  const header = ["公众号速览", source.slice(0, 28), record.metadata.publishedAt?.slice(0, 10)].filter(Boolean).join(" · ");
-  const citation = title && search ? ["文中论文", title.slice(0, 180), study && `${study.author} 等 · ${study.venue} · ${study.year}${/rxiv/i.test(study.venue) ? "（预印本）" : ""}`].filter(Boolean).join("\n") : "";
+  const header = [zh ? '公众号速览' : 'WeChat article overview', source.slice(0, 28), record.metadata.publishedAt?.slice(0, 10)].filter(Boolean).join(' · ');
+  const citation = title && search ? [zh ? '文中论文' : 'Study cited in the article', title.slice(0, 180), study && `${study.author} ${zh ? '等' : 'et al.'} · ${study.venue} · ${study.year}${/rxiv/i.test(study.venue) ? (zh ? '（预印本）' : ' (preprint)') : ''}`].filter(Boolean).join('\n') : '';
   const bullets: string[] = [];
   const seen = new Set<string>();
   for (const point of new Set(points)) {

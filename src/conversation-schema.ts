@@ -19,6 +19,13 @@ export function migrateConversations(sql: Database) {
         id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('standalone','main','branch')),
         task_id TEXT, execution_id TEXT UNIQUE, revision INTEGER NOT NULL DEFAULT 1,
         created_at INTEGER NOT NULL, cwd TEXT, owner_scope TEXT NOT NULL DEFAULT 'workspace');
+      CREATE TABLE IF NOT EXISTS answer_note_source(
+        answer_id INTEGER NOT NULL REFERENCES thread(id) ON DELETE CASCADE,
+        note_id TEXT NOT NULL, version TEXT NOT NULL,
+        PRIMARY KEY(answer_id,note_id,version));
+      CREATE TABLE IF NOT EXISTS home_talk(
+        id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+        continued_to TEXT, through_row INTEGER);
       CREATE TABLE IF NOT EXISTS conversation_project(
         conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
         project TEXT NOT NULL CHECK(length(project) BETWEEN 1 AND 80));

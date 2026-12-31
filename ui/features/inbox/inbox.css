@@ -1,16 +1,16 @@
 .inbox {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 26px;
+  gap: var(--vb-space-5);
 }
 .inbox header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 4px;
-  padding: 0 4px;
-  font-size: 14px;
+  gap: var(--vb-space-4);
+  margin-bottom: var(--vb-space-2);
+  padding: 0 var(--vb-space-1);
+  font-size: var(--vb-text-sm);
 }
 .inbox .from {
   overflow: hidden;
@@ -20,11 +20,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.inbox a.from[href]:hover {
-  color: var(--accent);
+@media (hover: hover) and (pointer: fine) {
+  .inbox a.from[href]:hover {
+    color: var(--accent);
+  }
 }
 .inbox time {
   color: var(--ink-3);
+  font-size: var(--vb-text-xs);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   margin-left: auto;
 }

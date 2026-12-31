@@ -23,7 +23,7 @@ export function reviewerHarnessFor(task: Task): Installed | null {
       }
     }
   }
-  return selectHarness({
+  const picked = selectHarness({
     route: task.route ?? "explore",
     effort: task.effort,
     role: "verify",
@@ -31,6 +31,17 @@ export function reviewerHarnessFor(task: Task): Installed | null {
     strictExclude,
     web: task.web,
   });
+  // Principle 1: Pi is the sole product execution engine; independent verification
+  // runs in an isolated Pi review session rather than stalling when no second engine exists.
+  if (!picked && strictExclude) {
+    return selectHarness({
+      route: task.route ?? "explore",
+      effort: task.effort,
+      role: "verify",
+      web: task.web,
+    });
+  }
+  return picked;
 }
 
 /** The event that re-enters the phase where a run ran out of host capacity. */

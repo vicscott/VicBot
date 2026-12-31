@@ -1,10 +1,11 @@
-import { existsSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { artifactBytes } from './artifact-bytes';
+
 import { browserAvailable } from "../browser";
 import { LIMITS } from "../config";
 import { db } from "../store";
 import { FINAL, type DiscussionCast, type PlanItem, type Task } from "../types";
 import { kick } from "../wake/kick";
+import { researchAccess } from './research-access';
 import { createTask } from "./create";
 import { openCard } from "./host";
 import { PLAN_REPLAN_META, completePlanAmendmentReplan, planAmendmentHeld, schedulePlanAmendmentReplan } from "./plan-amendment";
@@ -15,10 +16,50 @@ import { resolveTalkFrame } from "../context/talk-frame";
 import { bindingProblem, ensureBranchChair, resolveBinding, type ChairRef } from "../workspace/binding";
 import { defaultTrust, lowerTrust } from "./policy";
 import { settle } from "./settle";
-import { PLAN_REQUIREMENT_MAP_META, REQUIREMENT_STATE_META, readRequirementState } from './delivery-coverage';
-import { planCoverageProblem, planRequirementCovers, planRequirementMapValue, planRequirementMapping } from './plan-obligations';
+import { PLAN_REQUIREMENT_MAP_META, REQUIREMENT_STATE_META, latestBriefRevision, planHandoffs, readRequirementState, requirementStateDigest, type ActiveRequirementState } from './delivery-coverage';
+import { selectDraft } from './plan-history';
+import { planCoverageProblem, planRequirementCovers, planRequirementMapValue, planRequirementMapping, readPlanRequirementMap, PLAN_MAPPING_ERROR } from './plan-obligations';
+import { childGate } from '../bots/child';
 import { parallelEvidence } from '../workspace/parallel-evidence';
 import { gateReadySteps, gateSynthesis } from "../autonomy/steps";
+import { grantForTask, permissionDigest } from "../context/scope";
+import { dependencyState } from "../workspace/dependencies";
+
+export const PLAN_REUSE_BASIS_META = "planReuseBasis";
+export const PLAN_REUSE_SOURCE_META = "planReuseSource";
+
+function reusablePlanBasis(parent: Task, item: PlanItem, request: string | null): string | null {
+  // Reuse is limited to independent, read-only local work. Web, browser, writes,
+  // deliverable files and review checks need their own current execution.
+  if (item.route !== "explore" || item.dependsOn.length || parent.web || item.web === true || item.browser === true || item.artifacts.length ||
+      parent.meta.browser === '1' || item.contract?.artifacts.length || item.contract?.acceptance.length) return null;
+  const inputs = dependencyState(parent);
+  if (inputs.problem) return null;
+  const requirements = readRequirementState(parent);
+  const frame = resolveTalkFrame(parent.rootId || parent.id);
+  const brief = latestBriefRevision(parent.id);
+  if (frame.state !== 'ok' && frame.state !== 'not-applicable') return null;
+  return new Bun.CryptoHasher('sha256').update(JSON.stringify({
+    version: 2,
+    parentContract: parent.contract,
+    actor: [parent.meta.actorDevice, parent.meta.actorScope, parent.meta.project],
+    inputs: [parent.meta.readChoices, parent.meta.packs, parent.meta.workspaceOnly],
+    goal: item.goal,
+    contract: item.contract ?? { acceptance: [], constraints: parent.contract.constraints, artifacts: item.artifacts },
+    route: item.route,
+    effort: item.effort,
+    trust: lowerTrust(parent.ceiling, defaultTrust(item.route)),
+    web: false,
+    browser: false,
+    request,
+    requestVersion: requirements ? requirementStateDigest(requirements) : null,
+    goalVersion: parent.goal,
+    brief,
+    conversation: frame.state === "ok" && frame.frame ? frame.frame.sourceRevision : null,
+    sourceInputs: inputs.hash,
+    grant: permissionDigest(grantForTask(parent)),
+  })).digest('hex');
+}
 
 /**
  * A failed or cancelled part invalidates the plan. A blocked part does not: it is waiting for the
@@ -34,12 +75,12 @@ function effectiveArtifacts(item: PlanItem): string[] {
 function requiredDeliverables(parent: Pick<Task, "contract">): string[] {
   return [
     ...parent.contract.artifacts,
-    ...parent.contract.acceptance.flatMap((check) => (check.kind === "file" ? [check.path] : [])),
+    ...parent.contract.acceptance.flatMap((check) => (check.kind === 'file' || check.kind==='artifact' || check.kind==='table' ? [check.path] : [])),
   ].filter((path, index, all) => all.indexOf(path) === index);
 }
 
 /** Validates a chair's plan: size, unique keys, known dependencies, no cycles. */
-export function validatePlan(plan: PlanItem[], parent?: Pick<Task, "contract"> & Partial<Pick<Task, "meta">>): string | null {
+export function validatePlan(plan: PlanItem[], parent?: Pick<Task, "contract"> & Partial<Pick<Task, "meta" | "web">>): string | null {
   if (!plan.length) return "the plan is empty";
   if (plan.length > LIMITS.planChildren) return `the plan has ${plan.length} parts; at most ${LIMITS.planChildren}`;
   const keys = new Set(plan.map((p) => p.key));
@@ -53,17 +94,31 @@ export function validatePlan(plan: PlanItem[], parent?: Pick<Task, "contract"> &
   }
   if (done.size !== plan.length) return "the plan has a dependency cycle";
   if (parent) {
-    const planned = new Set(plan.flatMap(effectiveArtifacts));
+    const planned = new Set<string>();
+    for(const item of plan) for(const path of new Set(effectiveArtifacts(item))) {
+      if(planned.has(path)) return `multiple writers for deliverable ${path}`;
+      planned.add(path);
+    }
     const missing = requiredDeliverables(parent).filter((path) => !planned.has(path));
     if (missing.length) return `the plan does not produce required deliverable(s): ${missing.join(", ")}`;
     const requirements = parent.meta ? readRequirementState(parent as Pick<Task, "meta">) : null;
     const requirementProblem = planCoverageProblem(plan, requirements);
     if (requirementProblem) return requirementProblem;
+    for (const item of plan) {
+      if (item.web && !parent.web) return `${item.key} requires web research permission`;
+      if (item.browser && parent.meta?.browser !== '1') return `${item.key} requires browser permission`;
+    }
   }
   return null;
 }
 
 const round = (t: Task) => `${t.renewals}:`;
+
+// Consumed inbox rows retain their unique keys. A repair produces a new
+// candidate in the same round. Keep the original keys for the first pass.
+export function planEventKey(parent: Task, event: 'synthesize' | 'verify' | 'verify-after-synthesis'): string {
+  return `${event}:${parent.id}:${parent.renewals}${parent.reworks ? `:rework:${parent.reworks}` : ''}`;
+}
 
 /**
  * The request a planned task is serving.
@@ -94,6 +149,11 @@ export function createChildren(parent: Task, plan: PlanItem[], cast?: Discussion
       (live.meta[REQUIREMENT_STATE_META] && !readRequirementState(live))) {
     return 'the planning round or active requirements changed before dispatch. Refresh the plan before starting any part.';
   }
+  // Preserve work on supplied material when a planner asks for an unavailable
+  // tool. Validate the narrowed plan, retain a receipt of each denied request.
+  const requested = plan;
+  const access = researchAccess(live);
+  plan = requested.map(item => ({ ...item, web: access.web && item.web !== false, browser: access.browser && item.browser === true }));
   const bad = validatePlan(plan, live) ?? validateExchanges(plan,exchanges);
   if (bad) return bad;
   // Who may create branches: the Host of a main Talk, or the live Chair of this branch. A call that
@@ -109,6 +169,22 @@ export function createChildren(parent: Task, plan: PlanItem[], cast?: Discussion
   if (parent.meta[PLAN_REPLAN_META] && plan.some((part) => part.route === "operate" || part.browser)) {
     return "a requirement change needs fresh authorization for any host or browser operation. Re-plan the available evidence and ask the person to authorize a separate operation.";
   }
+  if (parent.meta[PLAN_REPLAN_META] && parent.trust === 'read' && parent.route === 'explore' &&
+      plan.some(part => part.route !== 'explore' || part.artifacts.length || part.contract?.artifacts.length)) {
+    return 'Revising a read-only discussion cannot authorize new file operations. Keep every part read-only.';
+  }
+  const drafts = new Map<string,string>();
+  for (const [i,part] of plan.entries()) {
+    // A dependent branch gets the new upstream packet exclusively. Ignore
+    // a redundant historical hint here without looking up any old material.
+    if (part.previousPart === undefined || part.dependsOn.length) continue;
+    const ref = selectDraft(live,part.previousPart,live.meta[PLAN_REPLAN_META]);
+    if (!ref || part.route!=='explore' || requested[i]!.web || requested[i]!.browser || cast || exchanges?.length ||
+        part.artifacts.length || part.contract?.artifacts.length || part.contract?.acceptance.length) {
+      return `${PLAN_MAPPING_ERROR}. Unavailable previousPart for ${part.key}. Use a valid offered key only, or omit the field and work from current authorized inputs.`;
+    }
+    drafts.set(part.key,JSON.stringify(ref));
+  }
   const discussion = preparePlanDiscussion(parent, cast);
   if (discussion.error) return discussion.error;
   const prefix = round(parent);
@@ -122,51 +198,69 @@ export function createChildren(parent: Task, plan: PlanItem[], cast?: Discussion
   const covers = new Map((planRequirementCovers(plan, requirements) ?? []).map((row) => [row.planKey, row.requirementIds]));
   const childByKey = new Map<string, Pick<Task, "id" | "planKey">>();
   store.tx(() => {
-    for (const item of plan) {
+    const current = store.task(parent.id)!;
+    const allowed = researchAccess(current);
+    for (const [index, item] of plan.entries()) {
       const requirementIds = covers.get(item.key) ?? [];
       const childMeta: Record<string, string> = {};
-      if (item.browser && browserAvailable()) childMeta.browser = "1";
-      else if (item.route === "explore") childMeta.browser = "0";
+      const web = allowed.web && item.web === true;
+      const browser = allowed.browser && item.browser === true && browserAvailable();
+      childMeta.browser = browser ? '1' : '0';
+      const withheld = [requested[index]!.web && !web && 'web', requested[index]!.browser && !browser && 'browser'].filter(Boolean);
+      if (withheld.length) {
+        childMeta.withheldAccess = withheld.join(', ');
+        store.event(parent.id, null, {kind: 'notice', text: `${item.key}: ${childMeta.withheldAccess} unavailable. Work is restricted to authorized sources.`});
+      }
       if (requirementIds.length) childMeta.requirementIds = JSON.stringify(requirementIds);
+      const draft = drafts.get(item.key);
+      if (draft) childMeta.previousDraft = draft;
       const child = createTask({
         goal: `${item.goal}\n\nThis is one part of a larger task: ${parent.title}`,
         title: `${item.key}: ${item.goal.split("\n")[0]!.slice(0, 70)}`,
         route: item.route,
         effort: item.effort,
-        parent,
-        cwd: parent.cwd,
-        web: item.web ?? parent.web,
+        parent: current,
+        cwd: current.cwd,
+        web,
         trust: lowerTrust(parent.ceiling, defaultTrust(item.route)),
         planKey: prefix + item.key,
         dependsOn: item.dependsOn.map((d) => prefix + d),
         contract: item.contract ? {...item.contract,constraints:[...new Set([...parent.contract.constraints,...item.contract.constraints])]} : { acceptance: [], constraints: parent.contract.constraints, artifacts: effectiveArtifacts(item) },
         meta: Object.keys(childMeta).length ? childMeta : undefined,
       });
+      const reuseBasis = draft || withheld.length || discussion.state || exchanges?.length ? null : reusablePlanBasis(current, item, request);
+      let reusable: Task | undefined;
+      if (reuseBasis && current.renewals > 0) {
+        reusable = store.children(parent.id).find((prior) => prior.id !== child.id && prior.status === "done" &&
+          prior.planKey?.startsWith(`${current.renewals - 1}:`) && prior.goal === child.goal && prior.route === child.route &&
+          JSON.stringify(prior.contract) === JSON.stringify(child.contract) && !prior.meta.withheldAccess &&
+          !store.children(prior.id).length && !store.notes(prior.id).length &&
+          !store.runs(prior.id).some(run => run.toolCalls || run.readRefs?.length || run.privateInputs || run.imageInputs?.length || run.trust !== 'read' || run.status !== 'ended') &&
+          prior.effort === child.effort && prior.trust === child.trust && prior.web === false && prior.meta.browser !== "1" &&
+          prior.result?.trim() && !prior.resultInvalid && prior.meta.deliveryInvalid !== '1' && !prior.meta.mergedInto && !dependencyState(prior).problem &&
+          prior.dependsOn.length === 0 && prior.contract.acceptance.length === 0 && prior.contract.artifacts.length === 0 &&
+          prior.meta[PLAN_REUSE_BASIS_META] === reuseBasis &&
+          permissionDigest(grantForTask(prior)) === permissionDigest(grantForTask(child)));
+      }
+      if (reusable) {
+        store.patchTask(child.id, { result: reusable.result, meta: { ...child.meta, [PLAN_REUSE_BASIS_META]: reuseBasis!, [PLAN_REUSE_SOURCE_META]: reusable.id } });
+        store.transition(child.id, ["queued"], "done", {}, `read-only result reused from #${reusable.id} after current source and authorization checks`);
+      } else if (reuseBasis) {
+        store.patchTask(child.id, { meta: { ...child.meta, [PLAN_REUSE_BASIS_META]: reuseBasis } });
+      }
       childByKey.set(item.key, { id: child.id, planKey: child.planKey });
+
       // The branch and its one live Chair are written in this same transaction. A part without a
       // Chair is a branch nobody may manage, and a later repair would let a receipt arrive against a
       // generation the branch never created.
       ensureBranchChair(child.id, parent.rootId || parent.id);
-      // The receiver gets an explicit packet: sender, receiver, target brief, requirements,
-      // permission ceiling, budget and the sender's work summary. The prompt is a transport, not the
-      // authority; loop.ts validates the packet again at the receiving turn.
-      const packet = buildHandoffPacket({
-        from: parent,
-        to: child,
-        purpose: "plan-part",
-        refs: talk.state === "ok" && talk.frame
-          ? [{ order: 1, kind: "message", label: "frozen Talk frame", ref: `talk-frame:${talk.frame.id}` }]
-          : [],
-        requirements: {
-          goal: child.goal,
-          doneWhen: [`part ${child.planKey} is recorded done`, ...child.contract.acceptance.map((check) => `${check.id}: ${check.kind}`)],
-          constraints: child.contract.constraints,
-          artifacts: child.contract.artifacts,
-          acceptance: child.contract.acceptance.map((check) => check.id),
-        },
-      });
-      recordHandoffPacket(packet);
-      if (!item.dependsOn.length && !planAmendmentHeld(parent)) store.enqueue(child.id, "start", {}, `start:${child.id}`);
+      if (reusable) {
+        // The current round includes the source branch's recorded answer, but keeps an
+        // explicit pointer so the UI can explain where it came from.
+        store.event(child.id, null, { kind: "notice", text: `Reused verified read-only result from #${reusable.id}; source and authorization checks passed.` });
+      }
+      recordPartHandoff(parent, child, talk);
+      if (!reusable && !item.dependsOn.length && !planAmendmentHeld(parent)) store.enqueue(child.id, "start", {}, `start:${child.id}`);
       else if (item.dependsOn.length) store.patchTask(child.id, { statusReason: `waits for ${item.dependsOn.join(", ")}` });
     }
     const mapping = planRequirementMapping(parent, plan, childByKey, requirements);
@@ -181,10 +275,52 @@ export function createChildren(parent: Task, plan: PlanItem[], cast?: Discussion
     if (discussion.state) startPlanDiscussion(parent, discussion.state);
     store.transition(parent.id, "any", "waiting_child", {}, `${plan.length} part(s) planned`);
     completePlanAmendmentReplan(parent.id);
-    if (planAmendmentHeld(parent)) store.enqueue(parent.id, "child", {});
+    if (planAmendmentHeld(parent) || [...childByKey.values()].some(({ id }) => store.task(id)?.status === 'done')) {
+      store.enqueue(parent.id, 'child', {});
+    }
   });
   kick();
   return null;
+}
+
+function recordPartHandoff(parent: Task, child: Task, talk: ReturnType<typeof resolveTalkFrame>) {
+  recordHandoffPacket(buildHandoffPacket({
+    from: parent, to: child, purpose: 'plan-part',
+    refs: talk.state === 'ok' && talk.frame
+      ? [{ order: 1, kind: 'message', label: 'frozen Talk frame', ref: `talk-frame:${talk.frame.id}` }] : [],
+    requirements: {
+      goal: child.goal,
+      doneWhen: [`part ${child.planKey} is recorded done`, ...child.contract.acceptance.map(check => `${check.id}: ${check.kind}`)],
+      constraints: child.contract.constraints, artifacts: child.contract.artifacts,
+      acceptance: child.contract.acceptance.map(check => check.id),
+    },
+  }));
+}
+
+// A settled temporary instance is terminal. Replace its assignment in the
+// same transaction as the review decision, retaining the old task, outputs
+// and permit history. A failed registration rolls the whole repair back.
+export function replaceClosedPlanPart(parent: Task, child: Task, instruction: string): Task | null {
+  const store = db();
+  const mapping = readPlanRequirementMap(store.task(parent.id)!);
+  const owner = mapping?.parts.find(p => p.taskId === child.id && p.planKey === child.planKey);
+  const talk = resolveTalkFrame(parent.rootId);
+  if (!mapping || !owner || !resolveBinding(child) || !resolveBinding(parent) ||
+      (talk.state !== 'ok' && talk.state !== 'not-applicable') || process.env.VICBOT_TALK_TASK_DRAIN === '1') return null;
+  const next = createTask({
+    parent, title:child.title, goal:child.goal, contract:child.contract, route:'explore', trust:'read', web:false,
+    cwd:parent.cwd, effort:child.effort, designated:child.designated, planKey:child.planKey, dependsOn:child.dependsOn,
+    meta:{ browser:'0', requirementIds:JSON.stringify(owner.requirementIds), planRework:instruction, repairedFrom:child.id },
+  });
+  if (next.status !== 'queued' || permissionDigest(grantForTask(next)) !== permissionDigest(grantForTask(child))) return null;
+  ensureBranchChair(next.id,parent.rootId);
+  if (!childGate(next).ok) return null;
+  store.patchTask(child.id,{planKey:`superseded:${child.planKey}`,meta:{...child.meta,repairedBy:next.id}});
+  const replacement = store.patchTask(next.id,{reworks:child.reworks+1})!;
+  owner.taskId=next.id;
+  store.patchTask(parent.id,{meta:{...store.task(parent.id)!.meta,[PLAN_REQUIREMENT_MAP_META]:planRequirementMapValue(mapping)}});
+  recordPartHandoff(parent,replacement,talk);
+  return replacement;
 }
 
 function currentRound(parent: Task, kids = db().children(parent.id)): Task[] {
@@ -208,11 +344,8 @@ export function requiredPlanDeliverables(parent: Task, kids = db().children(pare
 /** Files that the completed plan still owes. An empty file is not a delivered artifact. */
 export function missingPlanDeliverables(parent: Task, kids = db().children(parent.id)): string[] {
   return requiredPlanDeliverables(parent, kids).filter((path) => {
-    const absolute = resolve(parent.cwd, path);
     try {
-      if (!existsSync(absolute)) return true;
-      const stat = statSync(absolute);
-      return !stat.isFile() || stat.size === 0;
+      return !artifactBytes(parent.cwd,path).length;
     } catch {
       return true;
     }
@@ -238,6 +371,38 @@ export function planCompletionRecord(parent: Task, kids = db().children(parent.i
   ].join("\n");
 }
 
+function upstreamBlock(dep:Task) {
+  const label=partName(dep);
+  return {name:`upstream-${label}`.slice(0,40),text:`## Completed upstream part ${label}: ${dep.title}\n${dep.result!.trim().slice(0,3800)}`,source:'engine'};
+}
+
+// Scope a verbatim check to one direct dependency and the exact packet this
+// consumer received. A partial or stale packet cannot support this check.
+export function quotationInput(parent:Task,task:Task,state:ActiveRequirementState) {
+  const rule=state.host?.internalQuotes;
+  if (!rule || task.dependsOn.length!==1 || parent.id!==task.parentId || task.rootId!==parent.rootId) return null;
+  const map=readPlanRequirementMap(parent);
+  if (!map?.explicit || map.renewal!==parent.renewals) return null;
+  const target=map.parts.find(p=>p.taskId===task.id && p.planKey===task.planKey);
+  const source=map.parts.find(p=>p.planKey===task.dependsOn[0]);
+  if (!target || !source || !planHandoffs(state).some(({producer,consumer})=>producer && consumer &&
+      source.requirementIds.includes(producer) && target.requirementIds.includes(consumer))) return null;
+  // Receiving the draft and quoting it may be separate checks in the same brief.
+  const duties=state.items.filter(item=>item.requirement===rule.source);
+  if (duties.length!==1) return null;
+  const owners=map.parts.filter(part=>part.requirementIds.includes(duties[0]!.id));
+  if (owners.length!==1 || owners[0]!==target) return null;
+  const dep=db().task(source.taskId);
+  if (!dep || dep.parentId!==parent.id || dep.rootId!==parent.rootId || dep.planKey!==source.planKey ||
+      !dep.planKey.startsWith(`${parent.renewals}:`) || dep.status!=='done' || dep.resultInvalid || dep.meta.deliveryInvalid==='1' ||
+      dep.meta.mergedInto || dep.meta.withheldAccess || dep.trust!=='read' || dep.web || dep.meta.browser==='1' ||
+      dep.route!=='explore' || !dep.result?.trim() || dep.result.length>3800) return null;
+  const delivered=db().inbox(task.id).findLast(e=>e.status!=='pending' && (e.kind==='start' || e.kind==='rework') && Array.isArray(e.payload.context));
+  const context=[upstreamBlock(dep)];
+  if (JSON.stringify(delivered?.payload.context)!==JSON.stringify(context)) return null;
+  return {context,text:dep.result.trim(),count:rule.count};
+}
+
 /** A child settled: start what is now unblocked, renew the plan on failure, or verify the whole. */
 export function coordinate(parent: Task): void {
   const store = db();
@@ -246,7 +411,9 @@ export function coordinate(parent: Task): void {
   const live = store.task(parent.id);
   if (!live || live.renewals !== parent.renewals) return;
   parent = live;
-  const kids = store.children(parent.id);
+  // The front desk can attach a short-lived intake task while the person
+  // adds a requirement. Its cancellation after routing is not a handoff.
+  const kids = store.children(parent.id).filter(k => k.meta.kind !== 'semantic-intake' && k.meta.kind !== 'semantic-preview');
   if (!kids.length) return;
   const latest = kids.at(-1)!;
   if (!latest.planKey) {
@@ -306,15 +473,14 @@ export function coordinate(parent: Task): void {
       .map((depKey) => {
         const dep = byKey.get(depKey);
         if (!dep?.result?.trim()) return null;
-        const label = partName(dep);
-        return {
-          name: `upstream-${label}`.slice(0, 40),
-          text: `## Completed upstream part ${label}: ${dep.title}\n${dep.result.trim().slice(0, 3800)}`,
-          source: "engine",
-        };
+        return upstreamBlock(dep);
       })
       .filter((x): x is { name: string; text: string; source: string } => x !== null);
-    store.enqueue(k.id, "start", context.length ? { context } : {}, `start:${k.id}`);
+    if (k.meta.planRework) {
+      store.enqueue(k.id, 'rework', { block: k.meta.planRework, context }, `targeted-rework:${k.id}:${k.reworks}`, requestTraceFor(parent));
+    } else {
+      store.enqueue(k.id, "start", context.length ? { context } : {}, `start:${k.id}`);
+    }
   }
   if (ready.length) kick();
   if (blocked.length) {
@@ -376,12 +542,12 @@ export function coordinate(parent: Task): void {
             : `All ${parts.length} planned parts are done; synthesizing one final deliverable.`,
       });
       store.transition(parent.id, "any", "queued", {}, "all parts done; synthesizing then verifying");
-      store.enqueue(parent.id, "start", { parts, synthesis: true }, `synthesize:${parent.id}:${parent.renewals}`, requestTraceFor(parent));
+      store.enqueue(parent.id, "start", { parts, synthesis: true }, planEventKey(parent, 'synthesize'), requestTraceFor(parent));
       kick();
       return;
     }
     store.transition(parent.id, "any", "queued", {}, "all parts done; verifying");
-    store.enqueue(parent.id, "verify", {}, `verify:${parent.id}:${parent.renewals}`, requestTraceFor(parent));
+    store.enqueue(parent.id, "verify", {}, planEventKey(parent, 'verify'), requestTraceFor(parent));
     kick();
   }
 }

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { branchAccessProblem, researchAccess } from './engine/research-access';
 import { alarmsInstalled, listAlarms } from "./alarms";
 import { feishuView } from "./feishu";
 import { libraryImportInstalled } from "./library-import";
@@ -874,6 +875,18 @@ function workerContext(ctx: PluginRunContext): void {
   if (ctx.taskRole && !WORKER_TASK_ROLES.has(ctx.taskRole)) throw new Error(`plugin reads are unavailable to the ${ctx.taskRole} role`);
 }
 
+// Local catalogue reads stay available offline. A branch never inherits
+// personal account access from a public research request.
+function checkPluginAccess(ctx: PluginRunContext, plugin: string, refresh: boolean) {
+  if (!ctx.taskId) return;
+  const task = db().task(ctx.taskId);
+  if (!task || task.meta.actorScope === 'notify' || task.status === 'cancelled' || task.status === 'failed' ||
+      branchAccessProblem(task)) throw Error('Plugin authorization changed');
+  if (!task.parentId) return;
+  if (['outlook', 'mail', 'x'].includes(plugin) || ctx.includePersonal ||
+      (plugin === 'telegram' && refresh && !researchAccess(task).web)) throw Error('Plugin access not authorized for this branch');
+}
+
 function tracePlugin(ctx: PluginRunContext, plugin: string, actionId: string, args: string[], started: number, ok: boolean, sourceCount: number, refresh: boolean): void {
   try {
     const argHash = createHash("sha256").update(JSON.stringify(args)).digest("hex").slice(0, 16);
@@ -988,7 +1001,7 @@ async function runTelegram(actionId: string, args: string[], ctx: PluginRunConte
           continue;
         }
         try {
-          await refreshTelegramSource(source.id, { ...(opts.fetch ? { fetch: opts.fetch } : {}), ...(opts.now ? { now: opts.now } : {}), ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) });
+          await refreshTelegramSource(source.id, { authorize: () => checkPluginAccess(ctx, 'telegram', true), ...(opts.fetch ? { fetch: opts.fetch } : {}), ...(opts.now ? { now: opts.now } : {}), ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) });
           result.push(telegramSourceView(source.id, { includePersonal }) ?? source);
         } catch (error) {
           result.push(source);
@@ -1163,8 +1176,10 @@ export async function runPluginAction(pluginId: string, actionId: string, args: 
   const entry = plugin.actions.find((candidate) => candidate.id === actionId);
   if (!entry) throw new Error(`${pluginId} has no action "${actionId}"`);
   if (!entry.readOnly) throw new Error(`${pluginId}.${actionId} is not read-only; the person must run it explicitly`);
+  const refresh = opts.refresh === true || args.includes('--refresh');
   const started = Date.now();
   try {
+    checkPluginAccess(ctx, pluginId, refresh);
     let result: PluginRunResult;
     const inline = definitions.get(pluginId)?.inlineRead;
     if (inline) {
@@ -1184,7 +1199,8 @@ export async function runPluginAction(pluginId: string, actionId: string, args: 
       const text = rows.length ? rows.map((alarm) => `- #${alarm.id} · ${alarm.status} · ${alarm.cadence} · ${alarm.title} · next ${new Date(alarm.nextAt).toISOString()}`).join("\n") : "No alarms are configured.";
       result = { plugin: "alarms", action: actionId, text, data: rows.map((alarm) => ({ id: alarm.id, status: alarm.status, cadence: alarm.cadence, title: alarm.title, nextAt: alarm.nextAt })), sourceIds: [] };
     } else throw new Error(`${pluginId} has no read-only tool implementation`);
-    tracePlugin(ctx, pluginId, actionId, args, started, true, result.sourceIds.length, opts.refresh === true);
+    checkPluginAccess(ctx, pluginId, refresh);
+    tracePlugin(ctx, pluginId, actionId, args, started, true, result.sourceIds.length, refresh);
     return result;
   } catch (error) {
     tracePlugin(ctx, pluginId, actionId, args, started, false, 0, opts.refresh === true);

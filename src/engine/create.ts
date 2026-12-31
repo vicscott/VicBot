@@ -6,6 +6,7 @@ import { pinPacks } from "../market";
 import { db, newId } from "../store";
 import type { Budget, Contract, Effort, Mode, Role, Route, Shape, Task, Trust } from "../types";
 import { propose } from "./contract";
+import { researchAccess } from './research-access';
 import { defaultTrust } from "./policy";
 import { CUSTOM_CWD_META, scanWorkspaceFiles, WORKSPACE_FILES_META } from "./workspace-index";
 import { registerChild } from "../bots/child";
@@ -71,6 +72,8 @@ export function budgetForEffort(effort: Effort): Budget {
 export function createTask(input: NewTask): Task {
   const id = newId("t");
   const parent = input.parent;
+  const currentParent = parent && db().task(parent.id);
+  const access = currentParent && researchAccess(currentParent);
   const route = input.route;
   const trust = input.trust ?? (route ? defaultTrust(route) : "read");
   const base = BOUNDS[input.effort];
@@ -96,7 +99,7 @@ export function createTask(input: NewTask): Task {
     if (!meta.browser) meta.browser = "1";
     if (!meta.browserMode && parent.meta.browserMode) meta.browserMode = parent.meta.browserMode;
   }
-  if (meta.browser === "0") delete meta.browser;
+  if (meta.browser === "0" || (parent && input.planKey && !access?.browser)) delete meta.browser;
   const cwd = input.cwd && parent && input.cwd === parent.cwd ? parent.cwd : resolveCwd(input.cwd, id);
   if ((input.cwd && !parent) || parent?.meta[CUSTOM_CWD_META] === "1") {
     meta[CUSTOM_CWD_META] = "1";
@@ -128,7 +131,7 @@ export function createTask(input: NewTask): Task {
     cwd,
     harness: null,
     designated: input.designated ?? null,
-    web: input.web ?? parent?.web ?? false,
+    web: parent ? !!access?.web && input.web !== false : input.web ?? false,
     snapshot: input.snapshot ?? parent?.snapshot ?? (SNAPSHOT.enabled || undefined),
     visited: input.visited ?? (route ? [route] : []),
     escalated: false,

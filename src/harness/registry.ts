@@ -186,6 +186,13 @@ function exitWithin(child: { exited: Promise<number> }, ms: number): Promise<num
 }
 
 /** Timeouts for one probe. The defaults bound a hostile or broken command; tests shorten them. */
+// These optional CLIs carry their own shell and filesystem tools even in read-only mode.
+// Their protocol fixtures remain usable in isolation, but production must never spawn them.
+export function nativeToolConflict(m: Pick<Manifest,'id'|'entry'>) {
+  return ['codex','deepseek'].includes(m.id) || (m.entry.kind==='in-process' && ['codex','deepseek'].includes(m.entry.module))
+    ? 'This CLI cannot disable native tools. Use the Pi SDK Code Mode adapter.' : null;
+}
+
 export interface ProbeTiming {
   /** SIGKILL the child after this many milliseconds. */
   killMs?: number;
@@ -296,7 +303,15 @@ export interface PendingPlugin {
   changed: boolean;
 }
 
+let fixtureRegistry=false;
+/** In-process injection for the isolated adapter lifecycle tests only. */
+export function enableFixtureRegistry() {
+  if(COMPILED || process.env.VICBOT_SEMANTIC_FIXTURE!=='1') throw Error('Test fixture unavailable');
+  fixtureRegistry=true;
+}
 export interface BuildOptions {
+  /** Product startup and reload only admit the bundled Pi adapter. */
+  product?: boolean;
   /** Load a user plugin only if its current fingerprint was approved; the rest go to `pending`. */
   approvedOnly?: boolean;
   /** Unchanged plugins keep their adapter and probe result instead of being probed again. */
@@ -331,6 +346,12 @@ export async function buildHarnesses(dirs: string[], opts: BuildOptions = {}): P
       } catch (err) {
         console.warn(`skipping ${file.path}: ${(err as Error).message}`);
         continue;
+      }
+      if (opts.product && !fixtureRegistry) {
+        const bundledPi = firstParty && manifest.id === 'pi' && manifest.entry.kind === 'in-process' && manifest.entry.module === 'pi';
+        const testing = firstParty && process.env.VICBOT_SEMANTIC_FIXTURE === '1';
+        const fixture = testing && manifest.test && manifest.id === 'null' && only?.has('null');
+        if (!bundledPi && !fixture) continue;
       }
       if (OPT_IN_HARNESSES.has(manifest.id) && !only?.has(manifest.id)) continue;
       if (only ? !only.has(manifest.id) : manifest.test) continue;
@@ -371,7 +392,8 @@ export async function buildHarnesses(dirs: string[], opts: BuildOptions = {}): P
       // A probe must never reject the whole scan: a bad command becomes an unavailable harness.
       let status: { available: boolean; version: string | null; problem: string | null };
       try {
-        status = await probe(manifest);
+        const conflict=nativeToolConflict(manifest);
+        status = conflict ? {available:false,version:null,problem:conflict} : await probe(manifest);
       } catch (err) {
         status = { available: false, version: null, problem: (err as Error).message };
       }
@@ -391,11 +413,11 @@ export async function buildHarnesses(dirs: string[], opts: BuildOptions = {}): P
 let reloadChain: Promise<void> = Promise.resolve();
 
 export function reloadHarnesses(
-  dirs = harnessDirs(),
-  build: (dirs: string[]) => Promise<Installed[]> = buildHarnesses,
+  dirs?: string[],
+  build: (dirs: string[]) => Promise<Installed[]> = paths => buildHarnesses(paths, { product: dirs === undefined }),
 ): Promise<Installed[]> {
   const run = reloadChain.then(async () => {
-    const next = await build(dirs);
+    const next = await build(dirs ?? harnessDirs());
     installed = next;
     // A reload re-probes every command; it is also the explicit recovery path for a paused one.
     resetHarnessHealth();
@@ -423,11 +445,11 @@ export interface HotReload {
  * unchanged plugins without probing them again (their health record stays), and drops plugins that
  * were deleted, edited or disabled. It shares the explicit reload's queue.
  */
-export function hotReload(dirs = harnessDirs(), build: typeof buildHarnesses = buildHarnesses): Promise<HotReload> {
+export function hotReload(dirs?: string[], build: typeof buildHarnesses = buildHarnesses): Promise<HotReload> {
   const run = reloadChain.then(async () => {
     const pending: PendingPlugin[] = [];
     const before = installed;
-    const next = await build(dirs, { approvedOnly: true, reuse: before, pending });
+    const next = await build(dirs ?? harnessDirs(), { product: dirs === undefined, approvedOnly: true, reuse: before, pending });
     installed = next;
     const ids = (list: Installed[]) => new Set(list.map((h) => h.manifest.id));
     const was = ids(before);
@@ -448,7 +470,7 @@ export function approveManifest(path: string): void {
   approve([{ path, fingerprint: fingerprint(raw, manifest) }]);
 }
 
-export function loadHarnesses(dirs = harnessDirs()): Promise<Installed[]> {
+export function loadHarnesses(dirs?: string[]): Promise<Installed[]> {
   return reloadHarnesses(dirs);
 }
 

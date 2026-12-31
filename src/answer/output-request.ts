@@ -26,10 +26,23 @@ export function countUnitSpan(message:string,unit:unknown) {
     }
   }
 }
+function replyLiteral(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 64 && /^[\p{L}\p{M}]+(?: [\p{L}\p{M}]+)*$/u.test(value);
+}
 export function boundReply(value:unknown, message:string):string|undefined {
-  // An acknowledgement is a format restriction, never a generated answer or a write receipt.
-  return typeof value==='string' && value.length<=64 && /^[\p{L}\p{M}]+(?: [\p{L}\p{M}]+)*$/u.test(value) && message.includes(value)
-    ? value : undefined;
+  if (!replyLiteral(value)) return;
+  // The model must select the words to repeat, distinct from the instruction.
+  // A complete unquoted clause has no such binding. Quotes, a colon or the
+  // surrounding words of the same clause can delimit the literal reply.
+  const boundary = /[\r\n，,。.!！？?；;]/u;
+  for (let at = message.indexOf(value); at >= 0; at = message.indexOf(value, at + value.length)) {
+    let left = at - 1, right = at + value.length;
+    while (left >= 0 && /[ \t]/u.test(message[left]!)) left--;
+    while (right < message.length && /[ \t]/u.test(message[right]!)) right++;
+    if ((left >= 0 && !boundary.test(message[left]!)) || (right < message.length && !boundary.test(message[right]!))) return value;
+    while (left >= 0 && /\s/u.test(message[left]!)) left--;
+    if (left >= 0 && /[:：]/u.test(message[left]!)) return value;
+  }
 }
 export function outputRequest(value:unknown, message?:string, lengthMessage=message): OutputRequest | undefined {
   if (!value || !matches(outputSchema,value) || !Object.keys(value).length) return undefined;
@@ -53,19 +66,21 @@ export function outputRequest(value:unknown, message?:string, lengthMessage=mess
     const quote=request[k];
     if(quote!==undefined && (!quote.trim() || (message!==undefined && !message.includes(quote)) || /[<>\r\n]/u.test(quote)))delete request[k];
   }
+  if (request.exactReply !== undefined && !(message === undefined ? replyLiteral(request.exactReply) : boundReply(request.exactReply, message))) {
+    delete request.exactReply;
+  }
   if(request.quantityOnly && (request.percentRequest || request.exactReply))delete request.quantityOnly;
   if(request.countOnly && (request.quantityOnly || request.percentRequest || request.exactReply))delete request.countOnly;
   if(request.repeatNumbers && (request.countOnly || request.quantityOnly || request.percentRequest || request.exactReply ||
       (message!==undefined && numericLiterals(message.replace(request.repeatNumbers,'')).length<2)))delete request.repeatNumbers;
-  if(!Object.keys(request).length)return undefined;
-  if (request.exactReply!==undefined && !boundReply(request.exactReply,message??request.exactReply)) {
-    const {exactReply:_,...other}=request;
-    return Object.keys(other).length ? other : undefined;
-  }
-  return request;
+  return Object.keys(request).length ? request : undefined;
 }
 export function turnOutput(raw?:string):OutputRequest|undefined {
   try { return raw ? outputRequest(JSON.parse(raw)) : undefined; } catch { return undefined; }
+}
+function digitsOnly(request:OutputRequest, current?:string) {
+  return !!request.countOnly && !!current?.includes(request.countOnly) &&
+    /(?:^|[，,。！!？?\s])(?:(?:就|只)(?:说|给|报|写|回|要|给我|告诉我|回答|输出)(?:个|一下)?(?:纯)?数字|(?:just|only) (?:the )?(?:number|digits)|digits only)[啊哈吧哦呀。.!！\s]*$/iu.test(current);
 }
 export function outputInstruction(request?:OutputRequest,currentRequest?:string):string {
   if (!request) return '';
@@ -73,7 +88,7 @@ export function outputInstruction(request?:OutputRequest,currentRequest?:string)
   const original=recapLiterals(request,currentRequest);
   const recap=repeatNumbers?'Separate the data from the instruction to repeat it. Write only each original label, number and unit once, in the original order. Omit the instruction itself and any directions about leaving other entries unchanged. The label supplies the meaning. Do not repeat a figure in an explanation or include a heading, calculation, list number or inferred value. A number of fields is not a number of sentences.'+
     (original ? ` Required numeric literals in source order, including digits in record IDs and duplicate values: ${JSON.stringify(original)}. Preserve IDs intact. End after the last field. No computed totals or storage commentary.` : ''):'';
-  const count=request.countUnit?'Return only the calculated integer followed by the exact countUnit shown in the constraints. Do not omit the unit or add a label or derivation.':
+  const count=digitsOnly(request,currentRequest)?'Return only decimal digits for the count. Omit units and punctuation.':request.countUnit?'Return only the calculated integer followed by the exact countUnit shown in the constraints. Do not omit the unit or add a label or derivation.':
     countOnly?'Return a single integer count with its unit only. No derivation or label.':
     quantityOnly?'Return just the computed quantity, preserving the requested decimal precision and the unit of the measured quantity. Recheck the arithmetic before writing the answer. No label or derivation.':'';
   const percent=percentRequest?'Compute the requested percentage with the correct numerator, denominator and rounding. Recheck the arithmetic of any fraction shown.':'';
@@ -168,6 +183,12 @@ export function constrainedOutput(text:string, request:OutputRequest, requireBlo
   if (requireBlock && block.length !== 1) return null;
   if (block.length>1 || (!block.length && /<\/?delivery>/u.test(text))) return null;
   let body = (block[0]?.[1] ?? text).trim();
+  if(digitsOnly(request,currentRequest)) {
+    const count=/^(\d+(?:,\d{3})*)(?:[ \t]*(?:份|个|例|人|条|组|篇|件|次|张|只|名|samples?|cases?|people))?[。.]?$/iu.exec(body);
+    if(!count) return null;
+    body=count[1]!.replaceAll(',','');
+    request={...request,countUnit:undefined};
+  }
   if(request.countOnly && (!currentRequest?.includes(request.countOnly) || !/^\d+(?:,\d{3})*(?:[ \t]*[\p{L}\p{M}]{1,24})?[。.]?$/u.test(body)))return null;
   if(request.countUnit!==undefined) {
     const count=/^\d+(?:,\d{3})*[ \t]*([\p{L}\p{M}]{1,24})[。.]?$/u.exec(body);
@@ -206,7 +227,14 @@ export function constrainedOutput(text:string, request:OutputRequest, requireBlo
     return constrainedOutput(literal,request);
   }
   if (request.maxWords && body.split(/\s+/u).length>request.maxWords) return null;
-  if (request.sentences===1 && !request.lines && /[\r\n\u2028\u2029]|^(?:#{1,6}|[-*+]|>)\s/u.test(body)) return null;
+  if (request.sentences===1 && !request.lines) {
+    if (/[\r\n\u2028\u2029]|^(?:#{1,6}|[-*+]|>)\s/u.test(body)) return null;
+    const heading = /^(?:草稿|结论|总结|短句|回复|答复|draft|summary|conclusion)\s*[:：]/iu.exec(body);
+    if (heading && !currentRequest?.includes(heading[0])) return null;
+    const wrapped = (body.startsWith('「') && body.endsWith('」')) || (body.startsWith('“') && body.endsWith('”')) ||
+      (body.startsWith('"') && body.endsWith('"'));
+    if (wrapped && body.length > 2) return null;
+  }
   if (request.sentences && [...new Intl.Segmenter(request.language,{granularity:'sentence'}).segment(body)].filter(s=>s.segment.trim()).length!==request.sentences) return null;
   return body;
 }

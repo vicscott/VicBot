@@ -22,20 +22,28 @@ const GROUPS: [string, () => string, (c: Conversation) => boolean][] = [
 /** A Task waits for the person when it, or any part of it, is in their queue. */
 const partsAsk = (c: Conversation) => data.decisions.some((item) => item.rootId === c.executionId) || [taskOf(c)!, ...partsOf(c.executionId!)].some((task) => toneOf(task.status) === "ask");
 
-/** Who is doing what, one cell per part. Only the home has room for it. */
+/** Who is doing what, one compact step chip per part. Only the home has room for it. */
 const strip = (parts: Task[]) => h("span", "strip", ...parts.map((part) => h("span", toneOf(part.status), h("code", "", partKey(part.planKey!)), h("span", "", partTitle(part)))));
 
+type GroupFilter = "all" | "ask" | "open" | "closed";
+
 /** The ledger is the Task home; the rail shows the same rows without the table's extra columns. */
-function mountLedger(host: HTMLElement): View {
+function mountLedger(host: HTMLElement, getFilter?: () => GroupFilter): View {
   const list = h("ul", "ledger");
   host.append(list);
   const draw = () => {
     const all = listOf("task");
+    const filter = getFilter?.() ?? "all";
     const entries: Entry[] = [];
     for (const [key, label, fits] of GROUPS) {
+      if (filter !== "all" && filter !== key) continue;
       const rows = all.filter(fits);
       if (!rows.length) continue;
-      entries.push({ key: `g-${key}`, sig: `${label()}${rows.length}`, make: () => h("li", "ledger-group", h("span", "", label()), h("b", "", String(rows.length))) });
+      entries.push({
+        key: `g-${key}`,
+        sig: `${key}${label()}${rows.length}`,
+        make: () => h("li", `ledger-group tone-${key}`, h("span", "group-label", h("i", "group-dot"), label()), h("b", "", String(rows.length))),
+      });
       for (const c of rows) {
         const task = taskOf(c)!;
         const parts = partsOf(task.id);
@@ -74,27 +82,89 @@ function mountLedger(host: HTMLElement): View {
 
 function home(host: HTMLElement): View {
   const writes = data.meta?.you.scope !== "notify";
-  const empty = h('p','hint',tr('任务开始后，可以在这里查看进度和交付结果。','Track progress and review deliverables here once you start.'));
-  const templates=h('details','task-starters',h('summary','',tr('从模板开始','Start from a template')),h('div','task-presets',...taskTemplates().map(p=>{
-    const b=button('',p.name,()=>openCreate(undefined,p));b.append(h('small','',p.about));return b;
+  let filter: GroupFilter = "all";
+  const filters = h("div", "task-filters");
+  filters.setAttribute("role", "tablist");
+  filters.setAttribute("aria-label", tr("按状态筛选任务", "Filter tasks by status"));
+  const empty = h('p', 'hint', tr('任务开始后，可以在这里查看进度和交付结果。', 'Track progress and review deliverables here once you start.'));
+  const templates = h('details', 'task-starters', h('summary', '', tr('从模板开始', 'Start from a template')), h('div', 'task-presets', ...taskTemplates().map(p => {
+    const b = button('', p.name, () => openCreate(undefined, p));
+    b.append(h('small', '', p.about));
+    return b;
   })));
-  templates.open=!listOf('task').length;
-  const body = h('div','task-home',h('header','bar',h('h1','',tr('任务','Tasks')),writes&&button('primary',tr('新建任务','New task'),()=>openCreate(),'plus'),corner()),writes&&templates,empty);
-  // The names of the columns are for the eye; every row says what its numbers are.
+  templates.open = !listOf('task').length;
+
+  const ledgerHost = h("section", "task-ledger-section");
   const heads = h("div", "ledger-heads", ...[tr("状态", "Status"), tr("任务", "Task"), tr("进度", "Progress"), tr("用量", "Usage"), tr("更新", "Updated")].map((text) => h("span", "", text)));
   heads.setAttribute("aria-hidden", "true");
-  body.append(heads);
+  ledgerHost.append(filters, heads);
+
+  const saved = h('section', 'saved-workflows');
+  const objectives = h('section', 'objective-list');
+  const secondary = h("div", "task-secondary", writes && templates, objectives, saved);
+
+  const body = h(
+    'div',
+    'task-home',
+    h('header', 'bar', h('h1', '', tr('任务', 'Tasks')), writes && button('primary', tr('新建任务', 'New task'), () => openCreate(), 'plus'), corner()),
+    empty,
+    ledgerHost,
+    secondary,
+  );
   host.append(body);
-  const saved=h('section','saved-workflows');
-  const dispose=data.meta?.you.scope==='full'?savedWorkflows(saved,w=>openCreate(undefined,undefined,w)):null;
-  const objectives=h('section','objective-list');
-  const stopObjectives=data.meta?.you.scope==='full' && data.meta.you.device==='local' ? mountObjectives(objectives):null;
-  templates.after(objectives,saved);
-  const ledger = mountLedger(body);
+
+  const dispose = data.meta?.you.scope === 'full' ? savedWorkflows(saved, w => openCreate(undefined, undefined, w)) : null;
+  const stopObjectives = data.meta?.you.scope === 'full' && data.meta.you.device === 'local' ? mountObjectives(objectives) : null;
+  let ledger = mountLedger(ledgerHost, () => filter);
+
+  const drawFilters = () => {
+    const all = listOf("task");
+    const counts: Record<GroupFilter, number> = {
+      all: all.length,
+      ask: all.filter(GROUPS[0]![2]).length,
+      open: all.filter(GROUPS[1]![2]).length,
+      closed: all.filter(GROUPS[2]![2]).length,
+    };
+    if (filter !== "all" && counts[filter] === 0) filter = "all";
+    const items: [GroupFilter, string][] = [
+      ["all", tr("全部", "All")],
+      ["ask", tr("等你处理", "Waiting")],
+      ["open", tr("进行中", "In progress")],
+      ["closed", tr("已结束", "Closed")],
+    ];
+    filters.hidden = all.length === 0;
+    patch(
+      filters,
+      items
+        .filter(([key]) => key === "all" || counts[key] > 0)
+        .map(([key, label]) => ({
+          key,
+          sig: `${label}|${counts[key]}|${filter === key}`,
+          make: () => {
+            const btn = h("button", `task-filter${filter === key ? " active" : ""}`, h("span", "", label), h("b", "", String(counts[key])));
+            btn.type = "button";
+            btn.setAttribute("role", "tab");
+            btn.setAttribute("aria-selected", String(filter === key));
+            btn.onclick = () => {
+              if (filter === key) return;
+              filter = key;
+              ledger.destroy();
+              ledgerHost.querySelector(".ledger")?.remove();
+              ledger = mountLedger(ledgerHost, () => filter);
+              drawFilters();
+            };
+            return btn;
+          },
+        })),
+    );
+  };
+
   const draw = () => {
     const some = listOf("task").length > 0;
     empty.hidden = some;
+    ledgerHost.hidden = !some;
     heads.hidden = !some;
+    drawFilters();
   };
   draw();
   const stop = subscribe(draw);

@@ -355,6 +355,23 @@ function bindReportRow(task: Task, mark: number, producer?: { runId: string; att
       answer: task.result ?? "",
       children: db().children(task.id).map((child) => child.id),
     });
+    const live = db().task(task.id) ?? task;
+    if (live.meta.pendingAnswerNotes) {
+      try {
+        const parsed = JSON.parse(live.meta.pendingAnswerNotes) as { runId?: string; notes?: Array<{ id: string; version: string }> };
+        if ((!producer?.runId || !parsed.runId || parsed.runId === producer.runId) && Array.isArray(parsed.notes)) {
+          for (const note of parsed.notes) {
+            if (note && typeof note.id === 'string' && typeof note.version === 'string') {
+              db().db.query('INSERT OR IGNORE INTO answer_note_source(answer_id,note_id,version) VALUES(?,?,?)')
+                .run(Number(row.id), note.id, note.version);
+            }
+          }
+        }
+      } catch {}
+      const nextMeta = { ...live.meta };
+      delete nextMeta.pendingAnswerNotes;
+      db().patchTask(task.id, { meta: nextMeta });
+    }
   } catch {
     // A binding failure must not change what was delivered.
   }
@@ -409,7 +426,16 @@ function reportInner(task: Task, evidenceProblem: string | null = null): void {
   const { capabilityForTask } = require("../capabilities/registry") as typeof import("../capabilities/registry");
   const capabilityReport = capabilityForTask(task)?.report?.(task);
   if (capabilityReport !== null && capabilityReport !== undefined) {
-    const row = hostSay(capabilityReport, task.id, "report", task.status === "done" ? task.meta.articleSourceId : undefined);
+    const row = hostSay(capabilityReport, task.id, 'report', task.status === 'done' ? task.meta.articleSourceId : undefined);
+    if (task.status === 'done' && task.meta.articleReading === '1' && !task.meta.readingPhase && task.meta.articleLookup === '1') {
+      const { pinReadingLookup, startReadingLookup } = require('../reading-abstract') as typeof import('../reading-abstract');
+      const source = task.meta.articleSourceId && db().savedSource(task.meta.articleSourceId);
+      const pinned = source && pinReadingLookup(task, row.id);
+      if (pinned && source) {
+        const { recordFromSource } = require('../article-understanding') as typeof import('../article-understanding');
+        startReadingLookup(pinned, recordFromSource(source));
+      }
+    }
     offerKeywords(task, row);
     return void queueWatchReport(task, row);
   }

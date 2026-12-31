@@ -41,7 +41,7 @@ export interface TalkRequestSemantics {
   calculatedCount?: true;
   countUnitSpan?: {start:number;end:number};
   /** A read-only request for one historical figure. Never a current operand or an edit. */
-  previousValue?: {number:string;revision:string};
+  previousValue?: {number:string;revision:string;alongsideOthers?:true};
 }
 
 export interface TalkReplySemantics {
@@ -222,12 +222,39 @@ function replyFrom(values: Record<string, unknown>): TalkReplySemantics {
 }
 
 const HISTORY_FIELDS: SemanticField[] = [
-  {name:'previousValuePosition',type:'number',description:'Only if the current message asks solely for a single old numeric input from a correction in this same thread, select its position in previousValues (oldest first). Select the before field, never a calculated result or an earlier assistant answer. Null for current values, new corrections, restoration, comparison, another thread, or ambiguous references.'},
+  {name:'previousValuePosition',type:'number',description:'If the current message explicitly requests a pre-correction numeric input in this thread, select its position in previousValues (oldest first). Select only the before field. Null for a calculation, current values, new corrections, restoration, another thread, or ambiguous references.'},
+  {name:'additionalValueRequest',type:'string',optional:true,description:'If the same message also asks for other values alongside a historical value, quote the exact distinct request for those other values. Do not count formatting instructions. Otherwise omit.'},
   {name:'previousValueRequest',type:'string',description:'For a selected previousValuePosition copy the exact phrase requesting the old field from the current message, including its historical qualifier. Otherwise null.'},
 ];
 
+// A source span establishes provenance, never exclusivity. Multiple explicit
+// questions or a plural output constraint invalidate a single-value repair.
+// A verbatim span alone is insufficient authority to override a current answer
+// with retired data. Only enforce the old number when the selected quote itself
+// carries a temporal qualifier. Other phrasings stay in ordinary Host review.
+export function historicalQuote(phrase:string) {
+  return /(?:原先|原来|原始|原本|原值|起初|最初|一开始|之前|先前|当初|旧值|旧数|(?:更正|修正|纠正|修改|改动|改)前|\b(?:initial(?:ly)?|original(?:ly)?|previous(?:ly)?|before|prior|old|earlier|first)\b)/iu.test(phrase);
+}
+export function requestsSeveralValues(request:string,phrase:string,other:unknown) {
+  const questions=request.split(/[?？]+/u).slice(0,-1).filter(s=>s.trim());
+  if (questions.length>1) return true;
+  if (typeof other==='string' && !!other.trim() && !phrase.includes(other) &&
+    !other.includes(phrase) && request.replace(phrase,'').includes(other)) return true;
+  // Deterministic multi-value guard: prevent forcing a single historical number
+  // when the person explicitly asks for several fields in one sentence (e.g.
+  // "现在总数、原来总数和没过的各是多少？" or "current, original, and failed counts").
+  const hasPluralCue=/(?:各是多少|分别是多少|各为多少|各多少|分别|各自|依次|\beach\b|\brespectively\b|\bboth\b|\ball\s+(?:three|two|\d+)\b)/iu.test(request);
+  const hasConjunction=/(?:[、]|和|与|以及|还有|及|\band\b)/iu.test(request);
+  const asksBothCurrentAndOld=/(?:现在|当前|目前|最新|现值|\bcurrent(?:ly)?\b|\bnow\b)/iu.test(request) && historicalQuote(request);
+  if (asksBothCurrentAndOld || (hasPluralCue && hasConjunction)) return true;
+  return false;
+}
 export function matchesPreviousValue(reply:string, expected:NonNullable<TalkRequestSemantics['previousValue']>) {
   const numbers=reply.match(/[+−-]?\p{Decimal_Number}+(?:[.,]\p{Decimal_Number}+)*/gu);
+  if(expected.alongsideOthers) {
+    const fields=reply.match(/[+−-]?\p{Decimal_Number}+(?:\.\p{Decimal_Number}+)?/gu)??[];
+    return fields.length>1 && fields.some(field=>field===expected.number);
+  }
   return numbers?.length===1 && numbers[0]===expected.number;
 }
 
@@ -338,13 +365,14 @@ export async function decideTalkRequestSemantics(task: Task, request: string): P
   }
   const position=values.previousValuePosition, phrase=values.previousValueRequest;
   const selected=inputs.previousValues?.find(row=>row.position===position);
-  if (selected && inputs.conversationRevision && typeof phrase==='string' && phrase.trim() && request.includes(phrase) &&
+  if (selected && inputs.conversationRevision && typeof phrase==='string' && historicalQuote(phrase) && request.includes(phrase) &&
       !reading.refersToFile && !reading.wantsImage && !reading.conferenceSchedule) {
     if (effectiveConversation(task)?.revision!==inputs.conversationRevision)
       return {ok:false,reason:'cancelled',detail:'Conversation changed during historical field selection'};
     const numbers=selected.before.match(/[+−-]?\p{Decimal_Number}+(?:[.,]\p{Decimal_Number}+)*/gu);
     reading.recallEarlierConversation=false;
-    if (numbers?.length===1) reading.previousValue={number:numbers[0]!,revision:inputs.conversationRevision};
+    if (numbers?.length===1) reading.previousValue={number:numbers[0]!,revision:inputs.conversationRevision,
+      ...(requestsSeveralValues(request,phrase,values.additionalValueRequest)?{alongsideOthers:true as const}:{})};
   }
   return { ok: true, value:reading };
 }

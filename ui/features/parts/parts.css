@@ -48,10 +48,11 @@
 }
 .parts-list .num {
   font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
   text-align: right;
 }
 .parts-list .key code {
-  font-weight: 600;
+  font-weight: var(--vb-weight-semibold);
 }
 .parts-list .name {
   white-space: normal;
@@ -59,8 +60,8 @@
 .parts-list .name button {
   margin: -2px 0;
   padding: 2px 0;
-  font-size: 14px;
-  font-weight: 600;
+  font-size: var(--vb-text-base);
+  font-weight: var(--vb-weight-semibold);
   line-height: 1.5;
   text-align: left;
 }
@@ -75,8 +76,10 @@
 }
 .parts-list .name code,
 .parts-list .after code {
-  padding: 0 5px;
+  padding: 1px 6px;
   border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--well);
   color: var(--ink-2);
   overflow-wrap: anywhere;
 }
@@ -88,13 +91,16 @@
 }
 .parts-list tbody tr {
   cursor: pointer;
+  transition: background-color var(--quick) var(--vb-ease-out);
 }
-.parts-list tbody tr:hover {
-  background: var(--well);
+@media (hover: hover) and (pointer: fine) {
+  .parts-list tbody tr:hover {
+    background: var(--well);
+  }
 }
 .parts-list tbody tr:has([aria-current]) {
   background: var(--accent-soft);
-  box-shadow: inset 3px 0 0 var(--ink);
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 .parts-list tr:has([aria-current]) code {
   border-color: var(--line-2);
@@ -119,10 +125,26 @@
 }
 .scales dd {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 104px;
+  grid-template-columns: minmax(24px, 1fr) auto auto;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   font-family: var(--mono);
+}
+.scales small { color:var(--ink-2); font: 12px/1.5 var(--mono); }
+.part-overview, .part-history {padding:18px 24px 0;overflow-wrap:anywhere;}
+.part-overview h3 {font-size:15px;margin:0 0 6px;}
+.part-overview .card,.part-blocked {margin-bottom:16px;}
+.part-overview .hint {line-height:1.6;}
+.part-saved,.part-history > div {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px;font-size:13px;}
+.part-saved strong,.part-history p {width:100%;}
+.part-saved .btn,.part-history .btn {height:auto;max-width:100%;text-align:left;white-space:normal;overflow-wrap:anywhere;}
+.part-history {padding-bottom:24px;font-size:14px;border-top:1px solid var(--line);}
+.part-history summary {cursor:pointer;}
+.part-text {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;}
+@container (max-width: 470px) {
+  .parts-list .scales,.part-overview,.part-history {padding-inline:14px;}
+  .scales dd {grid-template-columns:minmax(24px, 1fr) auto;gap:4px 8px;}
+  .scales small {grid-column:1/-1;justify-self:end;}
 }
 
 /* A narrow list has no room for heads, so each cell says what it is. */

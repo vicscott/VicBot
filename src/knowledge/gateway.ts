@@ -121,7 +121,7 @@ export function memoryGateway(task: Task, attemptId: string, policy: HarnessPoli
       if (epoch !== memoryEpoch()) throw new Error("memory changed during the call; request fresh evidence");
       // Positional formulas are valid only for the exact note version whose
       // field order was supplied to the worker. Never apply it to a namesake.
-      if (name==='memory_search' && options.talk?.noteLayout) {
+      if ((name==='memory_search' || name==='memory_find') && options.talk?.noteLayout) {
         const query=(input as {query:string}).query.trim();
         const {hits}=invoked.result as {hits:{kind:string;id:string;version:number;title:string;key?:string}[]};
         const matches=hits.filter(hit=>hit.kind==='note' && (hit.title===query || hit.key===query));
@@ -133,6 +133,15 @@ export function memoryGateway(task: Task, attemptId: string, policy: HarnessPoli
       if (name === "memory_recall" || name === "wiki_read") {
         const row = invoked.result as { id: string; version: number };
         captureToolRead({ kind: name === "wiki_read" ? "wiki" : "note", id: row.id, version: String(row.version) });
+      } else if (name === "memory_read") {
+        const row = invoked.result as { kind?: "note" | "wiki" | "source"; id: string; version?: number | string };
+        const kind = row.kind === "wiki" || row.kind === "source" ? row.kind : "note";
+        if (row.id && row.version !== undefined) captureToolRead({ kind, id: row.id, version: String(row.version) });
+      } else if (name === "memory_find") {
+        for (const hit of (invoked.result as { hits: { kind: "message" | "note" | "wiki" | "source"; id: string; at?: number; version?: number | string }[] }).hits) {
+          const ver = hit.kind === "message" ? (hit.at ?? hit.version) : hit.version;
+          if (hit.id && ver !== undefined) captureToolRead({ kind: hit.kind, id: hit.id.replace(/^thread:/, ""), version: String(ver) });
+        }
       } else if (name.startsWith("source_")) {
         // A source result names the version it was built from. A later source update invalidates
         // a session that quoted it, even when the change did not touch the knowledge graph epoch.

@@ -10,6 +10,7 @@ import { hashText } from '../templates';
 import { permissionDigest, grantForTask } from '../context/scope';
 import { kick } from "../wake/kick";
 import { createTask, neededCapsFor } from "./create";
+import { latestRequestEvidenceForTask } from '../continuity/request-evidence';
 import { effectiveGrant } from "./attempt";
 import { openCard } from "./host";
 import { defaultTrust, lowerTrust } from "./policy";
@@ -90,7 +91,7 @@ export function handoff(task: Task, v: Verdict): void {
         { id: "close", label: "Do not allow" },
       ],
       allowText: false,
-      data: { writeGrant: "1", route, caps: missing.join(","), binding: approvalBinding(task),
+      data: { writeGrant: "1", requestKey:latestRequestEvidenceForTask(task.id)?.key ?? '', route, caps: missing.join(","), binding: approvalBinding(task),
         handoff: JSON.stringify({ decision:'handoff', route, brief, reason:v.reason }) },
     });
     return;

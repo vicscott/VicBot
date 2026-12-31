@@ -388,9 +388,14 @@ export function evidenceText(evidence: ArticleEvidence[]): string {
 }
 
 export function extractJsonObject(text: string): unknown {
-  const tagged = /<article-understanding>\s*([\s\S]*?)\s*<\/article-understanding>/i.exec(text);
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
-  const source = (tagged?.[1] ?? fenced?.[1] ?? text).replace(/<verdict\b[^>]*>[\s\S]*?<\/verdict>/gi, " ").trim();
+  // Find the envelope before inspecting any markup. A reply can contain code
+  // fences, literal tags and even JSON examples inside a JSON string.
+  const trimmed = text.trimStart();
+  const envelope = /^(?:<article-understanding>|```(?:json)?\s*\n)\s*/i.exec(trimmed);
+  const body = trimmed.slice(envelope?.[0].length ?? 0);
+  const source = body.startsWith('{') || body.startsWith('[') ? body :
+    (/<article-understanding>\s*([\s\S]*?)\s*<\/article-understanding>/i.exec(text)?.[1] ??
+      /```(?:json)?\s*([\s\S]*?)```/i.exec(text)?.[1] ?? text).replace(/<verdict\b[^>]*>[\s\S]*?<\/verdict>/gi, ' ').trim();
   try {
     return JSON.parse(source) as unknown;
   } catch {

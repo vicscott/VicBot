@@ -1,3 +1,21 @@
+.memory-offer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--vb-space-2);
+  padding: var(--vb-space-4);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: var(--vb-radius-lg);
+  font-size: var(--vb-text-sm);
+}
+.memory-offer > span { flex: 1 1 auto; overflow-wrap: anywhere; }
+.thread .memory-offer .btn, .thread .btn.memory-origin {
+  min-height: var(--vb-control-touch);
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .thread-scroll {
   min-height: 0;
   overflow-y: auto;
@@ -96,10 +114,16 @@
 .live {
   display: flex;
   align-items: center;
-  gap: 10px;
-  min-height: 36px;
+  gap: var(--vb-space-2);
+  width: fit-content;
+  max-width: 100%;
+  min-height: var(--vb-control-md);
+  padding: var(--vb-space-2) var(--vb-space-3);
+  border-radius: var(--vb-radius-sm);
+  background: var(--well);
   color: var(--ink-2);
-  font-size: 14px;
+  font-size: var(--vb-text-sm);
+  line-height: var(--vb-leading-snug);
 }
 .live > span {
   min-width: 0;
@@ -109,6 +133,36 @@
 }
 .live .btn {
   margin-left: auto;
+}
+/* Live-streamed Host response  */
+.msg.vic.streaming .stream-body {
+  text-wrap: pretty;
+}
+.msg.vic.streaming .stream-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-2);
+  margin-top: var(--vb-space-2);
+}
+.stream-caret {
+  display: inline-block;
+  width: var(--vb-space-2);
+  height: var(--vb-space-2);
+  margin-left: var(--vb-space-1);
+  border-radius: var(--vb-radius-pill);
+  background: var(--accent);
+  vertical-align: baseline;
+  animation: stream-pulse 1.1s var(--vb-ease-out) infinite;
+}
+@keyframes stream-pulse {
+  0%, 100% { opacity: 0.9; transform: scale(1); }
+  50% { opacity: 0.3; transform: scale(0.85); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stream-caret {
+    animation: none;
+    opacity: 0.7;
+  }
 }
 .delivery {
   display: flex;
@@ -292,7 +346,7 @@ html[data-mode="talk"] .bubble {
   width: fit-content;
   margin-left: auto;
   padding: 11px 18px;
-  border-radius: 26px 26px 10px 26px;
+  border-radius: 20px 20px 6px 20px;
   background: var(--me);
 }
 html[data-mode="talk"] .delivery {
@@ -304,22 +358,22 @@ html[data-mode="talk"] .me > .aside {
 html[data-mode="talk"] .vic,
 html[data-mode="talk"] .note,
 html[data-mode="talk"] .live {
-  padding-left: 30px;
+  padding-left: 24px;
 }
 html[data-mode="talk"] .live {
   padding-left: 0;
   gap: 14px;
 }
-/* The sun from the first page, half up: this is VicBot speaking. */
+/* Calm Deep Sea Teal voice indicator dot */
 html[data-mode="talk"] .vic::before {
   content: "";
   position: absolute;
-  top: 0.58em;
-  left: 0;
-  width: 18px;
-  height: 9px;
-  border-radius: 9px 9px 0 0;
-  background: var(--flame);
+  top: 0.56em;
+  left: 2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 /* A run of replies is one voice, so only the first carries it. */
 html[data-mode="talk"] .vic + .vic::before {
@@ -349,20 +403,21 @@ html[data-mode="talk"] .vic .msg-tools {
   }
 }
 
-/* Task: a transcript. Every entry is ruled off, named and timed. */
+/* Task: a structured transcript within the workspace. */
 html[data-mode="task"] .thread {
   width: 100%;
 }
 html[data-mode="task"] .msg {
-  padding: 10px 16px 14px;
+  padding: 12px 18px 14px;
   border-bottom: 1px solid var(--line);
 }
 html[data-mode="task"] .who {
   display: flex;
   justify-content: space-between;
-  margin-bottom: 2px;
+  margin-bottom: 4px;
   color: var(--ink-3);
-  font: 12px/1.8 var(--mono);
+  font: var(--vb-text-xs)/1.6 var(--mono);
+  font-variant-numeric: tabular-nums;
 }
 html[data-mode="task"] .who span {
   color: var(--ink);
@@ -375,14 +430,14 @@ html[data-mode="task"] .note {
   color: var(--ink-2);
 }
 html[data-mode="task"] .pause {
-  padding: 8px 16px;
+  padding: 8px 18px;
   border-bottom: 1px solid var(--line);
   background: var(--well);
-  font: 12px/1.6 var(--mono);
+  font: var(--vb-text-xs)/1.6 var(--mono);
   text-align: left;
 }
 html[data-mode="task"] .live {
-  padding: 6px 16px;
+  padding: 8px 18px;
 }
 html[data-mode="task"] .msg-tools {
   right: 12px;
@@ -539,27 +594,31 @@ html[data-mode] .composer :is(.chip, .quoted) .btn {
   font-variant-numeric: tabular-nums;
 }
 html[data-mode="talk"] .composer {
-  border-color: var(--line);
+  border-color: var(--line-2);
+  border-radius: var(--vb-radius-lg);
 }
 html[data-mode="talk"] .composer:focus-within {
-  border-color: var(--line-2);
-  box-shadow: var(--lift), 0 0 0 5px color-mix(in srgb, var(--flame) 16%, transparent);
+  border-color: var(--accent);
+  box-shadow: var(--lift), 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
 html[data-mode="task"] .dock {
   width: 100%;
-  padding: 0;
-  border-top: 1px solid var(--line-2);
+  padding: var(--vb-space-3) var(--vb-space-4);
+  border-top: 1px solid var(--line);
 }
 html[data-mode="task"] .composer {
-  padding: 8px;
-  border: 0;
-  border-radius: 0;
+  padding: 8px 10px 8px 14px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--vb-radius-md);
+  background: var(--well);
 }
 html[data-mode="task"] .composer textarea {
-  font-size: 14px;
+  font-size: var(--vb-text-sm);
 }
 html[data-mode="task"] .composer:focus-within {
-  box-shadow: inset 0 2px 0 var(--ink);
+  border-color: var(--accent);
+  background: var(--raised);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 .read-only {
@@ -574,18 +633,15 @@ html[data-mode="task"] .composer:focus-within {
 .card {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 12px;
-  padding: 18px 20px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--r3);
+  gap: var(--vb-space-3);
+  padding: var(--vb-space-5);
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-md);
   background: var(--raised);
-}
-html[data-mode="talk"] .card.open {
-  border-color: transparent;
   box-shadow: var(--lift);
 }
 html[data-mode="task"] .card {
-  padding: 14px 16px;
+  padding: var(--vb-space-4);
 }
 .card-ask {
   font-weight: 600;
@@ -593,6 +649,8 @@ html[data-mode="task"] .card {
 .card-body {
   color: var(--ink-2);
   font-size: 0.94em;
+}
+p.card-body {
   white-space: pre-wrap;
 }
 .card-answer {
@@ -617,112 +675,7 @@ html[data-mode="task"] .card {
   white-space: normal;
 }
 
-/* ── written answers ──────────────────────────────────────────────────── */
-
-.md > :first-child {
-  margin-top: 0;
-}
-.md > :last-child {
-  margin-bottom: 0;
-}
-.md :is(p, ul, ol, blockquote, .code-wrap, .md-table) {
-  margin: 0 0 0.8em;
-}
-.md :is(h1, h2, h3, h4) {
-  margin: 1.3em 0 0.4em;
-  font: 600 1.08em/1.5 var(--display);
-}
-.md h1 {
-  font-size: 1.24em;
-}
-.md h2 {
-  font-size: 1.15em;
-}
-.md :is(ul, ol) {
-  padding-left: 1.4em;
-  list-style: disc;
-}
-.md ol {
-  list-style: decimal;
-}
-.md li + li {
-  margin-top: 0.3em;
-}
-.md li::marker {
-  color: var(--accent);
-}
-.md blockquote {
-  padding: 0.6em 1em;
-  border-radius: var(--r2);
-  background: var(--well);
-  color: var(--ink-2);
-}
-.md hr {
-  margin: 1.4em 0;
-  border: 0;
-  border-top: 1px solid var(--line-2);
-}
-.md code {
-  padding: 0.12em 0.4em;
-  border-radius: 6px;
-  background: var(--well);
-}
-html[data-mode="task"] .md :not(pre) > code {
-  padding: 0 0.4em;
-  border: 1px solid var(--line-2);
-  border-radius: 0;
-  background: none;
-}
-.code-wrap {
-  overflow: hidden;
-  border: 1px solid var(--line-2);
-  border-radius: var(--r2);
-  background: var(--well);
-}
-.code-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 4px 6px 4px 14px;
-  color: var(--ink-3);
-  font: 12px var(--mono);
-}
-.code-head button {
-  padding: 4px 10px;
-  color: var(--accent);
-  font: 500 12px var(--font);
-}
-.code-wrap pre {
-  margin: 0;
-  padding: 4px 14px 14px;
-  overflow-x: auto;
-}
-.md .code-wrap code {
-  padding: 0;
-  background: none;
-}
-.md-table {
-  overflow-x: auto;
-}
-.md table {
-  border-collapse: collapse;
-  font-size: 0.94em;
-}
-.md :is(th, td) {
-  padding: 7px 14px 7px 0;
-  border-bottom: 1px solid var(--line);
-  text-align: left;
-  vertical-align: top;
-}
-.md th {
-  border-bottom-color: var(--line-2);
-  font-weight: 600;
-  white-space: nowrap;
-}
-.md a.task-ref,
-.md .taskref {
-  cursor: pointer;
-}
+/* ── written answers (shared .md typography lives in ui/core/kit.css) ── */
 
 @media (max-width: 760px) {
   html[data-mode="talk"] .thread {
@@ -735,44 +688,11 @@ html[data-mode="task"] .md :not(pre) > code {
     padding: 0 12px calc(12px + var(--safe-b));
   }
   html[data-mode="task"] .dock {
-    padding-bottom: var(--safe-b);
-    background: var(--raised);
+    padding: 10px 12px calc(12px + var(--safe-b));
+    background: var(--sheet);
   }
   /* 16px keeps iOS from zooming the page when the field takes focus. */
   html[data-mode="task"] .composer textarea {
     font-size: 16px;
   }
-}
-
-.ptr {
-  cursor: pointer;
-}
-.tok-cm {
-  color: var(--ink-3);
-}
-.tok-kw {
-  color: var(--accent);
-}
-.tok-str {
-  color: var(--ok);
-}
-.tok-num {
-  color: var(--warn);
-}
-.math {
-  font-family: "STIX Two Math", "Cambria Math", "Times New Roman", serif;
-  white-space: nowrap;
-}
-.math-frac {
-  display: inline-flex;
-  flex-direction: column;
-  text-align: center;
-  vertical-align: middle;
-  line-height: 1.25;
-}
-.math-num {
-  border-bottom: 1px solid currentColor;
-}
-.math-sqrt {
-  border-top: 1px solid currentColor;
 }

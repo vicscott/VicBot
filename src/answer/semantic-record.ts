@@ -1,5 +1,6 @@
+import { withNoteSnapshot } from '../wake/memory';
 import { capabilityRequestId } from "../capabilities/registry";
-import { grantForContext, type Grant } from "../context/scope";
+import { grantForContext, permissionDigest, type Grant } from "../context/scope";
 import type { Actor, IntakeOptions } from "../engine/tasks";
 import { db } from "../store";
 import { conversationScope } from "../recent-topic";
@@ -149,6 +150,7 @@ export async function answerFromRecord(
   actor: Actor,
   owner: Task,
   understanding: SemanticUnderstanding,
+  prepared?: import('../context/manager').ParallelTurnPrep | null,
 ): Promise<SemanticRecordOutcome> {
   const contextTaskId = opts.taskId ?? (!opts.fresh ? opts.context ?? null : null);
   const grant = recordAnswerGrant(contextTaskId, actor, owner);
@@ -157,28 +159,27 @@ export async function answerFromRecord(
     ...understanding.entities.map((entity) => entity.text),
     ...(understanding.personalQuery?.evidenceNeeds ?? []),
   ].map((value) => value.trim()).filter((value) => value.length >= 2))].slice(0, 8);
-  const read = (query: string): RecordRetrieval =>
-    retrieve(query, "current", grant, { limit: MAX_HITS, chars: 1_200, candidates: 200, ms: 250 });
+  const queries=new Set<string>();
+  const lookup=(query:string,access:Grant)=>retrieve(query, 'current', access, { limit: MAX_HITS, chars: 1_200, candidates: 200, ms: 250 });
+  const read = (query: string): RecordRetrieval => {
+    queries.add(query);
+    return lookup(query,grant);
+  };
   const quotes = understanding.personalQuery?.recordSource === 'own-messages';
-  const messages = externalChannelActor(actor) || actor.scope === 'notify' ? [] : personMessageHits(grant, contextTaskId, actor.device, quotes ? 12 : 2);
-  const parts: RecordRetrieval[] = quotes ? [{hits:messages,used:{sources:[],candidates:messages.length,chars:messages.reduce((n,h)=>n+h.snippet.length,0),ms:0},refused:[],unfinished:[],incomplete:false,sourceReports:[],applied:{ms:250,limit:12,chars:1200,candidates:120}}] : [read(expanded)];
-  if (!quotes && targets.length >= 2) {
-    // Every named subject is read on its own even when the full sentence already matched something:
-    // a task report and a remembered value can live in different surfaces.
-    for (const target of targets) parts.push(read(target));
-  } else if (!quotes && !parts[0]!.hits.length) {
-    // A single named subject is the fallback when the sentence's own wording falls outside the
-    // archive's subject rules ("队列甲 样本量" can fail where "样本量" alone finds the correction).
-    for (const target of targets) {
-      const entityFound = read(target);
-      if (entityFound.hits.length) {
-        parts.push(entityFound);
-        break;
-      }
+  // Each synchronous pass gets one fresh note snapshot. Never retain it across
+  // a model call, where edits and revocations can interleave with this request.
+  const found=withNoteSnapshot(()=>{
+    const messages = externalChannelActor(actor) || actor.scope === 'notify' ? [] : personMessageHits(grant, contextTaskId, actor.device, quotes ? 12 : 2);
+    if(quotes) return {hits:messages,used:{sources:[],candidates:messages.length,chars:messages.reduce((n,h)=>n+h.snippet.length,0),ms:0},refused:[],unfinished:[],incomplete:false,sourceReports:[],applied:{ms:250,limit:12,chars:1200,candidates:120}} as RecordRetrieval;
+    const parts=[read(expanded)];
+    // Look up each named subject independently. A single subject is the fallback
+    // if the sentence itself didn't match.
+    if(targets.length>=2 || !parts[0]!.hits.length) {
+      for(const target of targets) if(!queries.has(target)) parts.push(read(target));
     }
-  }
-  let found = parts.length === 1 ? parts[0]! : mergeRetrieval(parts);
-  if (!quotes && messages.length) found = { ...found, hits: mergeHits([{ ...found, hits: messages }, found]) };
+    const result=parts.length===1 ? parts[0]! : mergeRetrieval(parts);
+    return messages.length ? {...result,hits:mergeHits([{...result,hits:messages},result])} : result;
+  });
   const language = languageOf(understanding);
   if (found.unfinished.length && !found.hits.length) {
     return {
@@ -191,6 +192,32 @@ export async function answerFromRecord(
   }
   if (!found.hits.length) return { status: "none", gaps: [], hits: [] };
 
+  // Both model calls yield control. Recheck every exposed candidate, even
+  // uncited ones, because the model could have used them in the reply.
+  const changed=():SemanticRecordOutcome=>({status:'notice',hits:[],reply:language==='zh'
+    ? '刚才查到的记录或读取权限已变化，暂时无法确认。请重新查询。'
+    : 'The records or access changed during lookup. Please ask again.'});
+  const current=(exposed:RetrievalHit[])=>withNoteSnapshot(()=>{
+    const access=recordAnswerGrant(contextTaskId,actor,owner);
+    if(permissionDigest(access)!==permissionDigest(grant))return false;
+    const available=externalChannelActor(actor) || actor.scope==='notify' ? [] : personMessageHits(access,contextTaskId,actor.device,quotes?12:2);
+    const matches=(hit:RetrievalHit)=>available.some(item=>item.id===hit.id && item.kind===hit.kind && item.scope===hit.scope && item.at===hit.at && item.title===hit.title && item.state===hit.state && item.ref===hit.ref && item.snippet===hit.snippet && JSON.stringify(item.evidence)===JSON.stringify(hit.evidence));
+    for(const query of queries){
+      if(exposed.every(matches))break;
+      available.push(...lookup(query,access).hits);
+    }
+    return exposed.every(matches);
+  });
+  // Prepared IDs only influence order among freshly authorized reads. Never promote a snippet to evidence.
+  if (prepared && !quotes) {
+    const preferred = new Set([
+      ...prepared.knowledgeHits.map(h=>`${h.kind}:${h.id}`),
+      ...prepared.relatedConversations.map(h=>`message:${h.messageId}`),
+      ...prepared.memoryHits.map(h=>`note:${h.id}`),
+    ]);
+    const weight = (hit: RetrievalHit) => Number(preferred.has(`${hit.kind}:${hit.id}`));
+    found.hits = [...found.hits].sort((a,b)=>weight(b)-weight(a));
+  }
   const candidates = found.hits.map(candidateOf);
   const base = {
     requestId: opts.clientMsgId ?? messageDigest(text, opts),
@@ -210,6 +237,7 @@ export async function answerFromRecord(
     timeoutMs: 30_000,
   });
   if (!ranked.ok) return { status: "failed", reason: ranked.reason, detail: ranked.detail, retryable: ranked.retryable };
+  if(!current(found.hits))return changed();
   const byCandidate = new Map(candidates.map((candidate, index) => [candidate.id, found.hits[index]!]));
   const rankedHits = ranked.value.order.map((id) => byCandidate.get(id)!).filter(Boolean);
   const hits = !quotes && associativeRecallEnabled() && grant.knowledge && !externalChannelActor(actor)
@@ -232,6 +260,7 @@ export async function answerFromRecord(
     timeoutMs: 30_000,
   });
   if (!answered.ok) return { status: "failed", reason: answered.reason, detail: answered.detail, retryable: answered.retryable };
+  if(!current(hits.slice(0,MAX_ANSWER_EVIDENCE)))return changed();
   const value = answered.value;
   if (!value.confident || value.format === "gap") {
     return {
@@ -242,10 +271,6 @@ export async function answerFromRecord(
   }
   const used = value.usedIds.map((id) => answerHits.get(id)!).filter(Boolean);
   if (!used.length) return { status: "none", gaps: value.gaps, hits };
-  if (quotes) {
-    const live = personMessageHits(recordAnswerGrant(contextTaskId,actor,owner),contextTaskId,actor.device,12);
-    if (used.some(hit => !live.some(row => row.id === hit.id && row.snippet === hit.snippet))) return {status:'none',gaps:[],hits:[]};
-  }
   const original = quotes && !used.some(hit => value.reply.includes(hit.snippet))
     ? used.map(hit => `> ${hit.snippet}`).join('\n') : '';
   const reply = numberedReply([original,value.reply].filter(Boolean).join('\n\n'), used, hits, language);

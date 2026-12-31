@@ -57,6 +57,67 @@ CREATE TABLE IF NOT EXISTS long_note_control (singleton INTEGER PRIMARY KEY CHEC
 CREATE TABLE IF NOT EXISTS long_note_revision (id TEXT NOT NULL, version INTEGER NOT NULL, raw TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, operation TEXT UNIQUE, digest TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(id,version));
 CREATE TABLE IF NOT EXISTS long_note_head (id TEXT PRIMARY KEY, identity TEXT NOT NULL UNIQUE, version INTEGER NOT NULL, mirror_hash TEXT, FOREIGN KEY(id,version) REFERENCES long_note_revision(id,version));
 CREATE TABLE IF NOT EXISTS long_note_erasure (id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS memory_object (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK(kind IN ('note','message','attachment','source','wiki','workspace','artifact','summary')),
+  retention TEXT NOT NULL CHECK(retention IN ('short','long')),
+  scope TEXT NOT NULL,
+  project TEXT NOT NULL DEFAULT '',
+  media_type TEXT NOT NULL DEFAULT 'text/markdown',
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','withdrawn','forgotten')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_object_scope ON memory_object(scope, kind, status);
+CREATE TABLE IF NOT EXISTS memory_revision (
+  memory_id TEXT NOT NULL REFERENCES memory_object(id),
+  version INTEGER NOT NULL,
+  scope TEXT NOT NULL DEFAULT '',
+  digest TEXT NOT NULL,
+  event_id TEXT,
+  operation TEXT UNIQUE,
+  locator TEXT,
+  recorded_at INTEGER NOT NULL,
+  valid_from INTEGER,
+  valid_to INTEGER,
+  supersedes_version INTEGER,
+  changed_fields TEXT,
+  status TEXT NOT NULL DEFAULT 'published' CHECK(status IN ('published','superseded','revoked','forgotten')),
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY(memory_id, version)
+);
+CREATE INDEX IF NOT EXISTS memory_revision_recorded ON memory_revision(memory_id, recorded_at DESC);
+CREATE TABLE IF NOT EXISTS memory_head (
+  scope TEXT NOT NULL,
+  memory_id TEXT NOT NULL REFERENCES memory_object(id),
+  version INTEGER NOT NULL,
+  digest TEXT NOT NULL,
+  inherits_scope TEXT,
+  expires_at INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(scope, memory_id)
+);
+CREATE INDEX IF NOT EXISTS memory_head_memory ON memory_head(memory_id);
+CREATE TABLE IF NOT EXISTS memory_dependency (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  result_ref TEXT NOT NULL,
+  relation TEXT NOT NULL CHECK(relation IN ('supersedes','derived_from','cites','inherits')),
+  source_ref TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  source_version INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'current' CHECK(mode IN ('current','pinned')),
+  selector_json TEXT,
+  source_digest TEXT,
+  status TEXT NOT NULL DEFAULT 'valid' CHECK(status IN ('valid','stale','blocked')),
+  status_reason TEXT,
+  verified_at INTEGER,
+  created_at INTEGER NOT NULL,
+  UNIQUE(result_ref, relation, source_ref, scope)
+);
+CREATE INDEX IF NOT EXISTS memory_dep_result ON memory_dependency(result_ref);
+CREATE INDEX IF NOT EXISTS memory_dep_source ON memory_dependency(source_id, status);
+CREATE INDEX IF NOT EXISTS memory_dep_source_ref ON memory_dependency(source_ref, status);
 CREATE TABLE IF NOT EXISTS pending_talk_edit (operation TEXT PRIMARY KEY, digest TEXT NOT NULL, task_id TEXT NOT NULL, base TEXT NOT NULL, project TEXT NOT NULL, labels TEXT NOT NULL, reason TEXT NOT NULL, device TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS pending_talk_edit_owner ON pending_talk_edit(task_id,project);
 CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, dedupe TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, trace_id TEXT);
@@ -91,6 +152,47 @@ CREATE TABLE IF NOT EXISTS checks (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id
 CREATE TABLE IF NOT EXISTS feedback (id TEXT PRIMARY KEY, created_at INTEGER NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS pair_codes (code_hash TEXT PRIMARY KEY, scope TEXT NOT NULL, expires_at INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS background_index_attempt (
+  project_digest TEXT PRIMARY KEY, version TEXT NOT NULL, attempts INTEGER NOT NULL, started INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS background_jobs (
+  dedupe_key TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  task_id TEXT,
+  conversation_id TEXT,
+  source_version TEXT NOT NULL,
+  priority INTEGER NOT NULL DEFAULT 1,
+  state TEXT NOT NULL DEFAULT 'queued',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  payload TEXT NOT NULL DEFAULT '{}',
+  error TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS background_jobs_queue ON background_jobs(state, priority, updated_at);
+CREATE INDEX IF NOT EXISTS background_jobs_conv ON background_jobs(conversation_id, kind, state);
+CREATE TABLE IF NOT EXISTS conversation_working_state (
+  conversation_id TEXT PRIMARY KEY,
+  task_id TEXT,
+  source_version TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  focus TEXT NOT NULL DEFAULT '',
+  topics TEXT NOT NULL DEFAULT '[]',
+  facts TEXT NOT NULL DEFAULT '[]',
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pending_say (
+  id TEXT PRIMARY KEY, client TEXT NOT NULL UNIQUE, device TEXT NOT NULL, scope TEXT NOT NULL,
+  digest TEXT NOT NULL, conversation TEXT NOT NULL, target TEXT, payload TEXT, state TEXT NOT NULL,
+  reason TEXT, attempt INTEGER NOT NULL, accepted INTEGER NOT NULL, started INTEGER, updated INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS pending_say_queue ON pending_say(state,updated,conversation);
+CREATE TABLE IF NOT EXISTS pending_say_attempt (
+  message TEXT NOT NULL REFERENCES pending_say(id) ON DELETE CASCADE,
+  attempt INTEGER NOT NULL, queued INTEGER NOT NULL, started INTEGER NOT NULL,
+  ended INTEGER, state TEXT NOT NULL, reason TEXT, PRIMARY KEY(message,attempt)
+);
+CREATE TABLE IF NOT EXISTS pending_say_alias (id TEXT PRIMARY KEY, original TEXT NOT NULL REFERENCES pending_say(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS idempotency (id TEXT PRIMARY KEY, ts INTEGER NOT NULL, response TEXT NOT NULL, digest TEXT);
 CREATE TABLE IF NOT EXISTS memory_effects (id TEXT PRIMARY KEY, kind TEXT NOT NULL, root TEXT NOT NULL, root_real TEXT, target TEXT NOT NULL, content TEXT NOT NULL, base_hash TEXT, source TEXT, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', error TEXT);
 CREATE INDEX IF NOT EXISTS memory_effects_pending ON memory_effects(status, created_at);
@@ -1740,6 +1842,12 @@ export class Store {
     this.db
       .query("INSERT INTO ledger (ts, task_id, run_id, action, initiator, device, detail) VALUES (?, ?, ?, ?, ?, ?, ?)")
       .run(Date.now(), row.taskId, row.runId, row.action, row.initiator, row.device, JSON.stringify(row.detail));
+  }
+
+  deliveryCreation(taskId:string,path:string): LedgerRow | null {
+    const row=this.db.query(`SELECT * FROM ledger WHERE task_id=? AND action='delivery.created'
+      AND initiator='engine' AND json_extract(detail,'$.path')=? ORDER BY id DESC LIMIT 1`).get(taskId,path);
+    return row ? toLedger(row as Row) : null;
   }
 
   ledgerRows(taskId?: string, limit = 200): LedgerRow[] {

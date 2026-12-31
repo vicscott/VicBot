@@ -2,6 +2,7 @@ import { api } from "../../core/connection";
 import { h, button, tr, errorText } from "../../core/dom";
 import { action, dialog, loaded } from "../../core/kit";
 import { href } from "../../core/router";
+import { markdown } from "../../markdown";
 import type { Composer } from "../thread/composer";
 import type { ideaReports, exploreIdea } from "../../../src/ideas";
 import { openCreate } from "../task/create";
@@ -78,7 +79,7 @@ export function exploreReports(composer: Composer) {
           );
           result.replaceChildren(
             h("h3", "", tr("可以这样追问", "A question to explore")),
-            h("p", "", idea.reply),
+            markdown(idea.reply),
             ...excerpts,
             h(
               "p",

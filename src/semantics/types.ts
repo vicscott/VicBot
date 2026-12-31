@@ -223,6 +223,8 @@ export interface SemanticRequest {
 export interface SemanticMemory {
   /** Verbatim instruction for persistence, separate from the fact itself. */
   storageRequest?: string;
+  /** Concise human-readable topic summarizing what experiment/subject this memory belongs to. */
+  topic?: string;
   /** The person explicitly asked to remember this, in their own words. */
   text: string;
   scope: "short" | "long";
@@ -239,7 +241,15 @@ export interface SemanticMemory {
 export interface SemanticUnderstanding {
   /** Verbatim request for the original labelled input values of a completed handoff. */
   taskSourceRequest?: string;
+  /** Exact clause requesting a return to a particular earlier discussion. */
+  revisitSource?: string;
   talkNeeds?: import('./talk-needs').TalkNeeds;
+  /** Candidate text produced in the same semantic call, pending Host eligibility and review. */
+  candidateReply?: string;
+  /** Explicit empty claim inventory supplied with this exact draft. */
+  candidateNoClaims?: true;
+  /** Source-bound output interpretation for a fresh single-number request. */
+  numericOperation?: 'integer' | 'quantity';
   correctionScope?: 'turn' | 'conversation' | 'project' | 'long' | 'unclear';
   memoryOnly?: boolean;
   output?: import('../answer/output-request').OutputRequest;
@@ -364,9 +374,35 @@ export type SemanticFailureReason =
   | "budget"
   | "authorization";
 
+export interface SemanticMemoryCorrectionTarget {
+  noteId: string;
+  noteKey: string;
+  baseVersion: number;
+  mode: "update" | "supersede";
+  updatedText: string;
+  changedTo: string;
+  /** Concise topic label preserved or refined for the updated long-term memory. */
+  topic?: string;
+}
+
+export type SemanticMemoryCorrectionOutcome =
+  | {
+      kind: "matched";
+      target: SemanticMemoryCorrectionTarget;
+      area: "research" | "life" | "general";
+      visibility: "project" | "global";
+    }
+  | {
+      kind: "ambiguous";
+      candidates: { id: string; topic: string; text: string }[];
+    }
+  | { kind: "none" };
+
 export interface SemanticMeta {
   provider: string;
   model: string | null;
+  /** Real Pi run that produced this output, when the provider exposes one. */
+  runId?: string | null;
   cached: boolean;
   elapsedMs: number;
 }
@@ -396,13 +432,13 @@ export interface SemanticProviderCall {
 /** A provider returns raw JSON-like output; the service owns validation. */
 export interface SemanticProvider {
   readonly id: string;
-  run(call: SemanticProviderCall): Promise<{ output: unknown; model?: string | null }>;
+  run(call: SemanticProviderCall): Promise<{ output: unknown; model?: string | null; runId?: string | null }>;
   /**
    * Optional one-shot structural repair after the service rejected an otherwise complete answer.
    * It is never a fallback: the repaired output goes through the same validator, and a failed repair
    * leaves the original explicit failure in place.
    */
-  repair?(call: SemanticProviderCall, previous: unknown, problem: string): Promise<{ output: unknown; model?: string | null }>;
+  repair?(call: SemanticProviderCall, previous: unknown, problem: string): Promise<{ output: unknown; model?: string | null; runId?: string | null }>;
 }
 
 /** A provider failure carries its own reason so the service does not guess from a message. */

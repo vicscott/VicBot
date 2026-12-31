@@ -177,6 +177,13 @@ export function escalate(identity: Identity, messageId: string | null, reason: s
   });
 }
 
+// Only the plan coordinator can supply the first upstream result packet.
+// Notices remain in bot_delivery and are read on the recipient's first turn.
+export function awaitingPlanStart(task: Task): boolean {
+  return task.status === 'queued' && !!task.parentId && !!task.planKey && task.dependsOn.length > 0 &&
+    !db().runs(task.id).some(run => ['work', 'continue', 'rework'].includes(run.purpose) && run.outcome !== 'semantics-read');
+}
+
 /**
  * A notification is merged into the next wake unless it is an Ask, an Answer or a high-priority
  * notice. The inbox event is deduplicated by message and recipient, so a retried projection cannot
@@ -191,8 +198,8 @@ function notify(message: { id: string; rootTaskId: string; from: string; to: str
     if (!taskId) continue;
     // A note is not a reason to reopen work that is waiting for the person, is blocked or is already
     // finished. The recipient reads the message on its next real turn.
-    const status = store.task(taskId)?.status;
-    if (!status || !['queued', 'working', 'verifying'].includes(status)) continue;
+    const target = store.task(taskId);
+    if (!target || !['queued', 'working', 'verifying'].includes(target.status) || awaitingPlanStart(target)) continue;
     if (store.enqueue(taskId, 'note', { comm: 'message', messageId: message.id, from: message.from, kind }, `comm:msg:${message.id}:${recipient}`) !== null) woke = true;
   }
   return woke;
@@ -298,7 +305,12 @@ export function submitCommunication(task: Task, runId: string, value: unknown, n
     if (prepared.kind === 'ask' && blocking) {
       const answerer = recipients[0]!;
       const cycle = cycleIfAsked(identity.rootTaskId, identity.instanceId, answerer);
-      if (cycle) {
+      const recipientTask = memberEntry(identity.rootTaskId, answerer)?.entry.taskId;
+      const target = recipientTask ? store.task(recipientTask) : null;
+      if (target && awaitingPlanStart(target)) {
+        blocking = false;
+        escalation = 'the recipient is waiting for its plan prerequisites';
+      } else if (cycle) {
         blocking = false;
         escalation = `a blocking question would close a waiting cycle: ${cycle.join(' → ')}`;
       } else {

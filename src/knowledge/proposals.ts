@@ -3,6 +3,7 @@ import { flag } from "../flags";
 import { grantForTask } from "../context/scope";
 import { correctMemory } from "../memory-commit";
 import { db } from "../store";
+import { ownsMemory } from '../memory/owner';
 import { ownerId } from "../recent-topic";
 import type { LongNote } from "../wake/memory";
 import { longNotes } from "../wake/memory";
@@ -191,6 +192,7 @@ export function proposeCorrection(input: {
   const text = input.text.trim();
   if (!text) throw new Error("a correction needs a body");
   if (input.expectedVersion !== input.note.version) throw new Error(`the note changed (expected v${input.expectedVersion}, found v${input.note.version})`);
+  if (!ownsMemory(context.taskId, input.note)) throw Error('Memory is read-only outside its original conversation');
   if (input.note.deleted) throw new Error("restore the deleted note before proposing a correction");
   const data: CorrectionData = {
     kind: "correction",
@@ -433,6 +435,7 @@ export function reviewProposal(id: string, action: "accept" | "reject", actor: {
       const current = longNotes().find((entry) => entry.id === correction.noteId);
       if (!current) throw new Error("the note this correction names no longer exists");
       if (current.version !== correction.expectedVersion) throw new Error(`the note changed (expected v${correction.expectedVersion}, found v${current.version})`);
+      if (!ownsMemory(row.task_id,current)) throw Error('Memory is read-only outside its original conversation');
       correctMemory(correction.noteId, correction.text, actor);
       applied = true;
     } else {

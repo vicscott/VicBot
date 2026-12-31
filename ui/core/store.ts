@@ -55,6 +55,8 @@ export const data = {
   decisionsTruncated: false,
   /** The newest visible step of each running task. */
   steps: new Map<string, string>(),
+  /** Ephemeral live-streamed assistant draft per conversation (never persisted until final host row arrives). */
+  streams: new Map<string, { runId: string; text: string }>(),
   unread: new Set<string>(),
   /** Being open does not imply that a particular row is visible. */
   open: null as string | null,
@@ -342,8 +344,23 @@ function apply(m: BusMessage): void {
       if (!data.tasks.has(m.task.id)) conversationsSoon();
       if (data.tasks.get(m.task.id)?.status !== m.task.status) decisionsSoon();
       addTask(m.task);
-      if (FINAL.includes(m.task.status)) data.steps.delete(m.task.id);
+      if (FINAL.includes(m.task.status)) {
+        data.steps.delete(m.task.id);
+        data.streams.delete(conversationOfTask(m.task.id));
+      }
       break;
+    case "stream": {
+      const cid = m.conversationId ?? conversationOfTask(m.taskId);
+      if (!cid) return;
+      if (m.clear) {
+        data.streams.delete(cid);
+      } else if (m.delta) {
+        const cur = data.streams.get(cid);
+        const text = cur && cur.runId === m.runId ? cur.text + m.delta : m.delta;
+        data.streams.set(cid, { runId: m.runId, text });
+      }
+      break;
+    }
     case "event": {
       const step = isDevMode() ? stepOf(m.event.event, m.event.runId, getLang())?.text : visibleProgress(m.event.event,getLang());
       if (step) data.steps.set(m.taskId, step);
@@ -358,6 +375,7 @@ function apply(m: BusMessage): void {
       if (id && !c) conversationsSoon();
       if (c && !c.executionId && row.taskId) void refreshConversation(c.id).catch(() => {});
       if (id && row.author === 'host' && row.kind !== 'status' && row.delivery !== 'suppressed') {
+        data.streams.delete(id);
         const seen = readStates.get(id);
         if (tracksReads(id) && row.id > (seen?.latest ?? 0)) {
           readStates.set(id,{latest:row.id,unread:(seen?.unread ?? 0)+1,revision:seen?.revision ?? 0});

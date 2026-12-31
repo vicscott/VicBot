@@ -22,10 +22,13 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 export function actionKey(plugin: string, action: string, version = "") {
   return hash(JSON.stringify([plugin, action, version]));
 }
+export function inlineVersion(a: ReturnType<typeof inlineActions>[number]) {
+  return hash(JSON.stringify([a.plugin, a.action, a.usage, a.title, 'vicbot-inline-registration-v1']));
+}
 export function capabilities() {
   const choices: Choice[] = [];
   for (const a of inlineActions())
-    choices.push({ key: actionKey(a.plugin, a.action), title: a.title, source: a.plugin, web: false, personal: false });
+    choices.push({ key: actionKey(a.plugin, a.action, inlineVersion(a)), title: a.title, source: a.plugin, web: false, personal: false });
   for (const a of piActions())
     choices.push({ key: actionKey("pi", a.id, a.sha256), title: a.tool, source: a.package, web: a.web, personal: true });
   for (const s of enabledSkills())

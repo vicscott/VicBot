@@ -144,32 +144,46 @@ export function detail(host: HTMLElement, path: string[]): View {
     const parts = feed.team?.board.items.length ? partsOf(taskId) : [];
     const revision = feed.team?.workorder.revision;
     const used = feed.team && tightest(scales(feed.team.board.budget.used, feed.team.board.budget.limit));
-    const cell = (key: string, label: string, sig: string, value: () => Node | string, open?: string) => ({
+    const metaChip = (key: string, label: string, sig: string, value: () => Node | string, open?: string) => ({
       key,
       sig,
       make: () => {
-        const node = h(open ? "button" : "div", `cell ${key}`, h("small", "", label), h("span", "", value()));
-        if (open) node.onclick = () => context.openPanel(open);
+        const node = h(open ? "button" : "span", `meta-chip ${key}`, h("small", "", label), h("span", "", value()));
+        if (open) {
+          (node as HTMLButtonElement).type = "button";
+          node.onclick = () => context.openPanel(open);
+        }
         return node;
       },
     });
+    const metaHost = block.querySelector<HTMLElement>(".task-meta") ?? h("div", "task-meta");
     patch(block, [
-      { key: "back", sig: "", make: () => {
-        const back = iconButton("back", tr("返回任务列表", "Back to tasks"), () => go("task"));
-        back.classList.add("back");
-        return back;
-      } },
-      { key: "name", sig: titleOf(id), make: () => h("div", "cell name", h("small", "", tr("任务", "Task")), h("h1", "", titleOf(id))) },
-      cell("state", tr("状态", "Status"), task.status, () => statusMark(task.status)),
-      ...(revision ? [cell("version", tr("说明", "Brief"), String(revision), () => `v${revision}`, "brief")] : []),
-      ...(parts.length ? [cell("parts", tr("进度", "Progress"), parts.map((part) => part.status).join(), () => ticks(parts), "board")] : []),
-      ...(used?.share ? [cell("usage", used.label, used.text, () => h("span", "", used.text, gauge(used)), "parts")] : []),
-      cell("time", tr("更新", "Updated"), when(touchedAt(id)), () => when(touchedAt(id))),
-      // Stopping ends every part, so it takes two presses.
-      ...(busy(c) && data.meta?.you.scope !== "notify" ? [{ key: "stop", sig: "", make: () => confirmed("stop", tr("停止", "Stop"), tr("再点一次，停止全部", "Press again to stop all"), () => act({ type: "cancel", taskId })) }] : []),
+      {
+        key: "head-main",
+        sig: `${titleOf(id)}|${task.status}|${busy(c)}|${data.meta?.you.scope}`,
+        make: () => {
+          const back = iconButton("back", tr("返回任务列表", "Back to tasks"), () => go("task"));
+          back.classList.add("back");
+          return h(
+            "div",
+            "task-head-main",
+            back,
+            h("h1", "", titleOf(id)),
+            statusMark(task.status),
+            busy(c) && data.meta?.you.scope !== "notify" && confirmed("stop", tr("停止", "Stop"), tr("再点一次，停止全部", "Press again to stop all"), () => act({ type: "cancel", taskId })),
+          );
+        },
+      },
+      { key: "meta-wrap", sig: "meta", make: () => metaHost },
+    ]);
+    patch(metaHost, [
+      ...(revision ? [metaChip("version", tr("说明", "Brief"), String(revision), () => `v${revision}`, "brief")] : []),
+      ...(parts.length ? [metaChip("parts", tr("本轮进度", "This round"), parts.map((part) => part.status).join(), () => ticks(parts), "parts")] : []),
+      ...(used?.share ? [metaChip("usage", used.label, used.text, () => h("span", "meta-usage", used.text, gauge(used)), "parts")] : []),
+      metaChip("time", tr("更新", "Updated"), when(touchedAt(id)), () => when(touchedAt(id))),
     ]);
     const mainPanels = panels.filter(item => item.id === panelId || (
-      !['parts', 'record'].includes(item.id) && (item.id !== 'board' || task?.shape !== 'single' || parts.length > 0)
+      item.id !== 'record' && (item.id !== 'board' || task?.shape !== 'single' || parts.length > 0)
     ));
     patch(tabs, [["chat", tr("对话", "Talk")] as const, ...mainPanels.map((item) => [item.id, item.title()] as const)].map(([key, label]) => ({
       key,

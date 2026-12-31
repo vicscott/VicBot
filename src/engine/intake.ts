@@ -1,10 +1,18 @@
 import { ATTACHMENTS, AttachmentError, resolveForMessage } from "../attachments";
 import { handoffNumbers, pausedForReview, resolveHandoffRead } from '../answer/handoff-numbers';
 import { resolveProjectReply } from '../semantics/project-reply';
+import { talkDelivery } from '../answer/talk-material';
+import { talkRisks } from '../answer/talk-check';
+import { NO_TALK_REPLY } from '../answer/talk-semantic';
+import { openingDigest } from '../semantics/talk-needs';
+import { recognizeCapability } from '../capabilities/registry';
 import { talkProjectMeta } from '../context/talk-project';
 import { checkEditRetry, deferTalkEdit, pendingTalkEdit } from '../continuity/pending-edit';
 import { sourceCells } from '../context/chair-edits';
 import { effectiveConversation } from '../context/talk-frame';
+import { captureContext, prepareEvidence, currentMemoryHits, prepareTurnParallelContext, contextCurrent, type ParallelTurnPrep, type Snapshot } from '../context/manager';
+import { constrainedOutput } from '../answer/output-request';
+import { modelVersion } from '../bots/model-manager';
 import { personalContext } from "../answer/personal-execute";
 import { displayedList, outOfRangeReply } from "../answer/delivered-list";
 import { readSnapshot } from "../answer/store";
@@ -12,7 +20,8 @@ import { currentRemoval, planRemoval } from '../answer/removal-entry';
 import { isLibraryRemovalToken } from '../answer/library-removal';
 import { commitRemovalToken, activateDeliveredRemoval } from '../answer/removal-delivery';
 import { personalAnswerPlan } from "../answer/personal-plan";
-import { answerFromRecord } from "../answer/semantic-record";
+import { answerFromRecord, recordAnswerGrant } from "../answer/semantic-record";
+import { knowledgeEvidence } from '../knowledge/graph';
 import {
   captureConversationProjection,
   refuseConversationAction,
@@ -23,7 +32,9 @@ import { revalidateConversationTarget, type ConversationTargetWindow } from "../
 import { confirmHostAction, registerHostActionPreview, type HostActionPreview } from "../answer/host-actions";
 import { intentCapability, intentGrant } from "../capabilities/intents";
 import { rememberedCountAnswer } from "../answer/memory-recall";
-import { bindStorageGrant, conversationCandidates, decisionRequestId, numericOutput, localCorrectionDuration, localImageChange, memoryPermission, missingOpeningUpload, openingRule, openingUploadQuestion, resolveUploadReply, separateStorageSpans } from "../semantics/intake";
+import { articleReadDenied } from "../article-reading";
+import { eligibleCorrectionPersonNotes, readOnlyCorrectionSources } from "../memory-commit";
+import { approveCorrectionNote, bindStorageGrant, conversationCandidates, decisionRequestId, numericOutput, localCorrectionDuration, localImageChange, memoryPermission, missingOpeningUpload, openingRule, openingUploadQuestion, resolveMemoryCorrectionOutcome, resolveUploadReply, separateStorageSpans } from "../semantics/intake";
 import { available as availableHarnesses } from "../harness/registry";
 import { currentRequestBudget, MIN_RECOVERY_MS, withRequestBudget, type RequestBudgetOptions } from "../semantics/request-budget";
 import { selectPacksSemantic } from "../market-semantic";
@@ -52,7 +63,7 @@ import type { Task } from "../types";
 import type { SemanticUnderstanding } from "../semantics/types";
 
 /** The default wall-clock allowance for one message's read-only decision. */
-export const ENTRY_BUDGET_MS = 90_000;
+export const ENTRY_BUDGET_MS = 180_000;
 
 /**
  * Optional deadline and cancellation for the decision stage of one message.
@@ -208,6 +219,15 @@ interface Owner {
   target: Task | null;
 }
 
+export async function withMaintenanceDecision<T>(source:Task, work:(draft:Task)=>Promise<T>):Promise<T> {
+  if (source.meta.actorScope!=='full' || !source.meta.actorDevice || source.status!=='done') throw Error('No maintenance permission');
+  const actor:Actor={device:source.meta.actorDevice,scope:'full'};
+  if (externalChannelActor(actor)) throw Error('Unavailable maintenance actor');
+  const draft=createDecisionTask('Background conversation maintenance',{cwd:source.cwd},actor);
+  try { return await work(draft); }
+  finally { retireDecisionTask(draft,null); }
+}
+
 function createDecisionTask(text: string, opts: IntakeOptions, actor: Actor): Task {
   const task = createTask({
     goal: text,
@@ -279,6 +299,10 @@ function evidenceFor(opts: IntakeOptions, actor: Actor): Task | null {
  * on the same permission, so the decision gets an envelope instead of borrowing it.
  */
 function activeConversation(task: Task): boolean {
+  // A queued turn can acquire its attempt while routing awaits the model.
+  // Never let that turn inherit a short-lived intake permit. This covers
+  // both pending work and a claim made just before the worker starts.
+  if (task.status === 'queued' && db().inbox(task.id).some(event => event.status !== 'done')) return true;
   if (task.status === "working" || task.status === "verifying" || task.status === "waiting_child" ||
       task.status === "waiting_timer" || task.status === "waiting_approval") return true;
   const live = currentAttempt(task.id);
@@ -621,13 +645,19 @@ async function decideIncoming(
   try {
     checkEditRetry(text,opts,actor);
     return await measureIntake(messageDigest(text,opts), () => withRequestBudget(decisionBudget(opts), async () => {
+      const decide = async (envelope: boolean) => {
+        const captured: Pick<SemanticPlan, 'contextBinding'> = {};
+        const result = await decideIncomingUnderBudget(text, opts, actor, envelope, mode, captured);
+        if (captured.contextBinding) result.plan.contextBinding = captured.contextBinding;
+        return result;
+      };
       try {
-        return await decideIncomingUnderBudget(text, opts, actor, false, mode);
+        return await decide(false);
       } catch (error) {
         if (error instanceof SemanticIntakeError && terminalDecisionRefusal(opts, actor, error.reason, error.detail)) {
           // The first attempt proved the conversation's own permission is closed. The envelope is
           // what a single message may use; the conversation remains evidence and the reply target.
-          return await decideIncomingUnderBudget(text, opts, actor, true, mode);
+          return await decide(true);
         }
         throw error;
       }
@@ -649,6 +679,7 @@ async function decideIncomingUnderBudget(
   actor: Actor,
   envelope: boolean,
   mode: "execute" | "plan",
+  captured: Pick<SemanticPlan, 'contextBinding'>,
 ): Promise<{ plan: SemanticPlan; owner: Owner; meta: { provider: string; model: string | null; cached: boolean; elapsedMs: number } }> {
   const budget = currentRequestBudget();
   if (budget?.abortReason() === "cancelled") {
@@ -666,9 +697,57 @@ async function decideIncomingUnderBudget(
   const pending = projection.window ? currentRemoval(opts, actor) : null;
   let decision;
   let previous;
+  let prepared: Snapshot|null=null;
+  let parallelPrep: ParallelTurnPrep|null=null;
+  // No cross-conversation lookup before understanding. Local conversation input remains available.
+  const recallDenied = owner.task.meta.conversationOnly === '1' || owner.task.meta.workspaceOnly === '1';
+  const allowRecall = !recallDenied && !externalChannelActor(actor) && actor.scope === 'full' &&
+    owner.task.meta.workspaceOnly !== '1' && owner.task.meta.conversationOnly !== '1';
   try {
-    previous = personalContext(opts, actor);
-    decision = await understandIncoming(text, opts, actor, owner.task, owner.target, previous?.hint, projection.candidates);
+    previous = recallDenied ? null : personalContext(opts, actor);
+    const start=Date.now();
+    const target=owner.target;
+    const base=target && target.role==='chat' && !target.parentId && target.id===opts.context && !opts.fresh &&
+        actor.scope==='full' && !externalChannelActor(actor) && !activeConversation(target) && !budget?.abortReason()
+      ? captureContext(target,messageDigest(text,opts),null,modelVersion()) : null;
+    if (base) captured.contextBinding = { identity: base.identity, version: base.version };
+    // Stage 2: Launch Host understanding (Branch A) concurrently with local
+    // deterministic context/memory/knowledge/history preparation (Branch B).
+    const initial = base && prepareEvidence(base, false);
+    const direct=understandIncoming(text, opts, actor, owner.task, owner.target, previous?.hint, projection.candidates,
+      {initial:recallDenied ? null : initial, recallDenied});
+    const begun=Date.now();
+    try {
+      parallelPrep = prepareTurnParallelContext({
+        text,
+        target: base ? target : null,
+        initial, signal:opts.signal,
+        requestDigest: base?.identity.request ?? messageDigest(text, opts),
+        modelVersion: base?.identity.modelVersion ?? modelVersion(),
+        actorScope: actor.scope,
+        actorDevice: actor.device,
+        conversationId: opts.conversationId ?? null,
+        project: owner.task.meta.project ?? null,
+        allowRecall:false,
+        fresh: opts.fresh,
+      });
+      if (base && parallelPrep.snapshot && parallelPrep.snapshot.version === base.version) {
+        prepared = parallelPrep.snapshot;
+      }
+    } catch { /* optional parallel prep never blocks Host understanding */ }
+    const ended=Date.now();
+    decision=await direct;
+    const valid=!!parallelPrep?.versionValid && decision.ok && !budget?.abortReason() &&
+      (base ? !!prepared && contextCurrent(prepared) : currentMemoryHits(parallelPrep.memoryHits));
+    if (base || parallelPrep) {
+      db().ledger({taskId:owner.task.id,runId:null,action:'talk.context.prepare',initiator:'engine',device:actor.device,
+        detail:{request:messageDigest(text,opts),start,begun,ended,joined:Date.now(),version:prepared?.version ?? null,valid,
+          cacheHit:parallelPrep?.cacheHit ?? false,
+          memoryHits:parallelPrep?.memoryHits.length ?? 0,
+          knowledgeHits:parallelPrep?.knowledgeHits.length ?? 0,
+          relatedConversations:parallelPrep?.relatedConversations.length ?? 0}});
+    }
+    if (!valid) { prepared=null; parallelPrep=null; }
     // Retry only the pre-write read for a fresh, unbound delivery. An ambiguous
     // transport failure after commit is handled by delivery replay, never here.
     if (!decision.ok && decision.reason === 'timeout' && decision.retryable && mode === 'plan' &&
@@ -702,8 +781,9 @@ async function decideIncomingUnderBudget(
     throw new SemanticIntakeError(decision.reason, decision.detail, decision.retryable, decisionLanguage(text));
   }
 
-  const correctionBase=owner.target && decision.value.memory?.correction && effectiveConversation(owner.target)?.revision;
+  const correctionBase=owner.target && decision.value.memory?.correction && (prepared?.identity.revision ?? effectiveConversation(owner.target)?.revision);
   let plan: SemanticPlan;
+  let mixedReadOnly = false;
   try {
     // A message is already retained in its conversation. A model's proposed
     // fact alone cannot promote that message to a cross-session note.
@@ -714,17 +794,122 @@ async function decideIncomingUnderBudget(
       input.needsClarification || input.relation === 'ambiguous' || owner.target?.meta.conversationOnly === '1' ||
       externalChannelActor(actor) || actor.scope==='notify';
     let memory=input.memory;
+    const hadExplicitStorageRequest = !!input.memory && input.memory.scope==='long' && !!input.memory.storageRequest && text.includes(input.memory.storageRequest);
     const malformed = !sessionOnly && input.memoryOnly && memory?.scope==='long' && !memory.storageRequest && memory.text.trim()===text.trim();
     const projectNote=!sessionOnly && owner.task.meta.projectBound==='1' && memory?.scope==='long' &&
       memory.visibility==='project' && !!memory.storageRequest;
     if ((malformed || projectNote) && memory) memory=await separateStorageSpans(text,opts,actor,owner.task,memory);
-    const permission = sessionOnly || !memory || memory.scope!=='long' || !memory.storageRequest || !text.includes(memory.storageRequest)
-      ? 'session_only' : await memoryPermission(text,opts,actor,owner.task,memory);
+    const rejectedSpanSplit = (malformed || projectNote) && !memory;
+    const hasExplicitStorageRequest = !!memory && memory.scope==='long' && !!memory.storageRequest && text.includes(memory.storageRequest);
+    const consent = sessionOnly || !hasExplicitStorageRequest
+      ? 'session_only' : await memoryPermission(text,opts,actor,owner.task,memory!);
+    const rejectedSave = consent==='session_only' && !sessionOnly && hasExplicitStorageRequest && input.memoryOnly &&
+      !input.intents.some(i=>i.kind==='question') && !input.personalQuery && !input.conversationRequest && !input.output && !input.capabilityIds.length;
+    const permission = consent==='unconfirmed_save_only' || rejectedSave ? 'unconfirmed' : consent;
+    const granted = permission==='save_only' || permission==='save_and_reply';
+    const explicitLocalOnlyCorrection = /(?:仅|只)(?:限|在|用于)?(?:这|本)(?:次|轮|段|个)?(?:对话|讨论|回答|回复)|先按.{0,12}算|暂时|临时|不要(?:改|更新|覆盖|写入)(?:长期)?记忆|\bonly\s+(?:for\s+)?this\s+(?:turn|reply|conversation)\b|\bdon['’]?t\s+(?:update|change|save)\s+(?:long[- ]?term\s+)?memory\b/iu.test(text);
+    const convHasPersonNote = !!owner.target && eligibleCorrectionPersonNotes(owner.target,text,actor,8,owner.task).inConversationIds.size > 0;
+    const allowConvNoteCorrection = scoped==='conversation' && convHasPersonNote && !explicitLocalOnlyCorrection;
+    const naturalCorrectionEligible = scoped!=='turn' && (scoped!=='conversation' || allowConvNoteCorrection) &&
+      !explicitLocalOnlyCorrection && owner.target?.meta.conversationOnly!=='1' && !externalChannelActor(actor) && actor.scope==='full' &&
+      !hadExplicitStorageRequest && !hasExplicitStorageRequest && !rejectedSpanSplit &&
+      !opts.attachments?.length && !input.personalQuery && !input.conversationRequest &&
+      (!!memory?.correction || input.relation==='correction' || input.intents.some(i=>i.kind==='correction'));
+    const correctionPrecheck = naturalCorrectionEligible && !granted
+      ? eligibleCorrectionPersonNotes(owner.target,text,actor,8,owner.task) : null;
+    const shouldResolveNaturalCorrection = !!correctionPrecheck && correctionPrecheck.candidates.length>0 &&
+      (!!memory?.correction || correctionPrecheck.hasRelevanceSignal);
+    const correctionOutcome = granted && memory?.correction
+      ? await resolveMemoryCorrectionOutcome(text,opts,actor,owner.task,owner.target,memory!,false)
+      : shouldResolveNaturalCorrection
+        ? await resolveMemoryCorrectionOutcome(text,opts,actor,owner.task,owner.target,memory ?? null,true)
+        : {kind:'none' as const};
     if (owner.task.meta.projectBound==='1' && opts.conversationId &&
         talkProjectMeta(opts.conversationId,actor).project!==owner.task.meta.project)throw Error('project changed during intake');
-    const understanding = permission==='save_only' || permission==='save_and_reply'
-      ? {...input,memory,memoryOnly:permission==='save_only' && !!input.memoryOnly}
-      : {...input,memory:null,memoryOnly:false};
+    const foreign = allowRecall && correctionOutcome.kind==='none' && (naturalCorrectionEligible || granted && memory?.correction) &&
+      !externalChannelActor(actor) && !correctionPrecheck?.candidates.length && !convHasPersonNote
+      ? readOnlyCorrectionSources(owner.target,owner.task,text,actor) : [];
+    // Keep an independently requested action routable without granting a write
+    // to the recalled note. The correction can inform this turn only.
+    // A request to change storage is itself a request. Dispatch additional work
+    // only when it has an independent purpose, or the storage decision requires it.
+    const extraWork = !!(input.personalQuery || input.conversationRequest || input.output || input.research ||
+      input.capabilityIds.length || input.intents.some(i=>i.kind==='question') || input.execution.web || input.execution.research ||
+      !input.execution.chat || input.execution.shape!=='single' || opts.attachments?.length || opts.quote || opts.browser || opts.route);
+    mixedReadOnly = foreign.length>0 && !owner.target && !granted && !input.memoryOnly && input.intents.some(i=>i.kind==='request') &&
+      (extraWork || !input.needsClarification && scoped!=='unclear');
+    if ((foreign.length && !mixedReadOnly) || correctionOutcome.kind==='ambiguous' && correctionOutcome.candidates.length>=2) {
+      const lang = input.language.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+      const choices = correctionOutcome.kind==='ambiguous' ? correctionOutcome.candidates : foreign;
+      const lines = choices.slice(0,4).map((c,i)=>
+        lang==='zh' ? `${i+1}. ${c.topic.includes('《') ? c.topic : `《${c.topic}》`}` : `${i+1}. "${c.topic}"`,
+      ).join('\n');
+      const refs=foreign.flatMap(n=>n.row ? [lang==='zh'?`消息 #${n.row}`:`message #${n.row}`] : []);
+      const sources=refs.length ? (lang==='zh'?`\n\n依据：${refs.join('、')}`:`\n\nSources: ${refs.join(', ')}`) : '';
+      const clarification = foreign.length ? (lang==='zh'
+        ? `其他对话的记忆在这里只能查看。请回到原对话更正。\n${lines}${sources}`
+        : `Memories from other conversations are read-only here. Open the original conversation to edit.\n${lines}${sources}`) : lang==='zh'
+        ? `你在更正哪一项实验或主题的长期记忆？请回复主题名或编号：\n${lines}`
+        : `Which long-term memory topic do you want to update? Reply with the topic name or number:\n${lines}`;
+      const basePlan = planFromUnderstanding({...input,memory:null,memoryOnly:false},opts,actor);
+      const clarifyPlan: SemanticPlan = {
+        ...basePlan,
+        ownerTaskId: owner.task.id,
+        text,
+        action: foreign.length===1 ? 'answer' : 'clarify',
+        ...(foreign.length===1 ? {answerReply:clarification,answerNotes:foreign.map(({id,version})=>({id,version}))} : {}),
+        clarification,
+        targetTaskId: null,
+        capabilityIds: [],
+        research: null,
+        understanding: {
+          ...input,
+          memory: null,
+          memoryOnly: false,
+          needsClarification: true,
+          clarification,
+          capabilityIds: [],
+          personalQuery: null,
+          conversationRequest: null,
+        },
+      };
+      retireDecisionTask(owner.draft, clarifyPlan.answerTaskId, owner.target);
+      recordDecision(clarifyPlan, actor, decision.meta);
+      return { plan: clarifyPlan, owner, meta: decision.meta };
+    }
+    let memoryCorrection = correctionOutcome.kind==='matched' ? correctionOutcome.target : undefined;
+    let naturalCorrectionGranted = false;
+    if (!granted && correctionOutcome.kind==='matched') {
+      const synthesized = {
+        text: correctionOutcome.target.updatedText,
+        scope: 'long' as const,
+        area: correctionOutcome.area,
+        visibility: correctionOutcome.visibility,
+        correction: true,
+        topic: correctionOutcome.target.topic,
+      };
+      if (approveCorrectionNote(text, actor, synthesized)) {
+        memory = synthesized;
+        naturalCorrectionGranted = true;
+      } else {
+        memoryCorrection = undefined;
+      }
+    }
+    const resolvedGrant = (granted && (!memory?.correction || !!memoryCorrection)) || (naturalCorrectionGranted && !!memoryCorrection);
+    const pureNaturalCorrection = naturalCorrectionGranted &&
+      input.intents.length > 0 &&
+      input.intents.every(i => i.kind === 'correction' || i.kind === 'share') &&
+      !input.capabilityIds.length;
+    const understanding = resolvedGrant
+      ? {
+          ...input,
+          memory,
+          memoryOnly: (permission==='save_only' && (input.memoryOnly || !extraWork)) || pureNaturalCorrection,
+          ...(naturalCorrectionGranted ? { correctionScope: undefined, needsClarification: false, clarification: null } : {}),
+        }
+      : {...input,memory:null,memoryOnly:false,...(mixedReadOnly ? {
+          relation:'new' as const, intents:input.intents.filter(i=>i.kind!=='correction'), correctionScope:undefined,
+        } : {})};
     // A scoped note method and a Library search are different operations.
     // A conflicting plugin request without recall stays on the chat route
     // with no added history grant. A tool name alone has no routing effect.
@@ -735,8 +920,44 @@ async function decideIncomingUnderBudget(
       input.execution.shape==='single' && input.capabilityIds.length===1 && input.capabilityIds[0]==='knowledge.library.search' &&
       (!!input.talkNeeds.noteMethod || (input.talkNeeds.plugin && !input.talkNeeds.recallEarlierConversation));
     if(scopedNoteRead) understanding.capabilityIds=[];
-    plan = { ...planFromUnderstanding(understanding, opts, actor), ownerTaskId: owner.task.id, text, previousPersonalViews: previous?.ids,
-      ...(permission === 'unconfirmed' || (malformed && !memory) || (projectNote && !input.memory?.correction && !understanding.memory) ? {storageUnconfirmed:true} : {}) };
+    plan = { ...planFromUnderstanding(understanding, opts, actor), ownerTaskId: owner.task.id, text,
+      ...(memoryCorrection ? { memoryCorrection } : {}),
+      ...(understanding.candidateReply ? { candidateBinding: openingDigest(text, actor.device, actor.scope) } : {}), previousPersonalViews: previous?.ids,
+      ...(permission === 'unconfirmed' || (malformed && !memory) || (projectNote && !input.memory?.correction && !understanding.memory) || (granted && memory?.correction && !memoryCorrection) ? {storageUnconfirmed:true} : {}) };
+    // An unconfirmed correction must not become a worker instruction. Leave
+    // the row explicitly unapplied so later turns cannot treat it as a fact.
+    if(permission==='unconfirmed' && input.memoryOnly && memory?.correction && scoped==='long' &&
+        owner.target?.role==='chat' && owner.target.id===opts.context && !owner.target.parentId && !activeConversation(owner.target) &&
+        input.relation==='correction' && input.intents.length && input.intents.every(i=>i.kind==='correction' || i.kind==='request') &&
+        input.references.every(r=>!r.targetId || r.targetId===opts.context) && !input.output && !input.capabilityIds.length &&
+        !input.personalQuery && !input.conversationRequest && !opts.attachments?.length && !opts.quote && !opts.route && !opts.browser &&
+        !plan.execution.web && !plan.execution.research && !plan.research && !plan.reading){
+      const clarification=plan.language==='zh'?'未更改长期记忆。请确认要更新哪条记忆，以及要把哪个值改成什么。'
+        :'Long-term memory is unchanged. Please confirm the record, field and replacement value.';
+      plan={...plan,action:'clarify',targetTaskId:null,answerTaskId:owner.target.id,clarification,
+        understanding:{...plan.understanding,needsClarification:true,clarification}};
+      retireDecisionTask(owner.draft,plan.answerTaskId,owner.target);
+      recordDecision(plan,actor,decision.meta);
+      return {plan,owner,meta:decision.meta};
+    }
+    // Both readings can agree that no work was requested beyond the save,
+    // even when the classifier cannot authorize it. Otherwise require full
+    // coverage of the message to avoid dropping a separate request.
+    if (permission==='unconfirmed' && !owner.target && owner.draft && input.memoryOnly && memory?.storageRequest &&
+        !memory.correction && !input.output && !input.capabilityIds.length && !input.personalQuery && !input.conversationRequest &&
+        !input.execution?.web && !input.execution?.research && !opts.attachments?.length && !opts.quote && !opts.route && !opts.browser &&
+        input.intents.every(i=>i.kind==='request' || i.kind==='share' || i.kind==='command')) {
+      const spans=[memory.text.trim(),memory.storageRequest.trim()];
+      const whole=spans.every(Boolean) && [spans,spans.slice().reverse()].some(([a,b])=>{
+        const message=text.trim();
+        return message.startsWith(a!) && message.endsWith(b!) && message.length>=a!.length+b!.length &&
+          /^[\s，,。:：]*$/u.test(message.slice(a!.length,-b!.length));
+      });
+      if(whole || consent==='unconfirmed_save_only' || rejectedSave){
+        const clarification=plan.language==='zh'?'未写入长期记忆。请核对要保存的内容和范围。':'Not saved to memory. Please check the requested text and scope.';
+        plan={...plan,action:'clarify',clarification,targetTaskId:null,understanding:{...plan.understanding,needsClarification:true,clarification}};
+      }
+    }
   } catch (error) {
     // A reading can be withdrawn while the provider is resolving a reference.
     if(correctionBase && owner.target && error instanceof SemanticIntakeError && !externalChannelActor(actor))
@@ -744,7 +965,40 @@ async function decideIncomingUnderBudget(
     retireDecisionTask(owner.draft, null, owner.target);
     throw error;
   }
+  // Stage 2 Branch A + B reconciliation:
+  // 1) If the current Talk is parked on an open text question card (e.g. missing
+  //    table/data) and the person supplies data in the main composer box without
+  //    requesting a durable memory write, bind it as a followup answer to that card
+  //    instead of misclassifying it as an ambiguous correction.
+  const openQuestionCard = owner.target?.status === 'waiting_input' && owner.target.role === 'chat' && !owner.target.parentId &&
+    owner.target.id === opts.context && !opts.fresh && !opts.attachments?.length && !externalChannelActor(actor)
+    ? db().cards({ taskId: owner.target.id, open: true }).find(c => c.kind === 'question' && c.allowText)
+    : undefined;
+  if (openQuestionCard && !plan.understanding.memory && !plan.understanding.memoryOnly &&
+      !plan.understanding.intents.some(i => i.kind === 'cancellation') &&
+      plan.understanding.relation !== 'topic-switch' && !plan.capabilityIds.length && !plan.reading) {
+    const cleanIntents = plan.understanding.intents.filter(i => i.kind !== 'correction');
+    const nextExecution = { ...plan.execution, route: 'explore' as const, chat: true, shape: 'single' as const, web: false, research: false };
+    plan = {
+      ...plan,
+      action: 'followup',
+      targetTaskId: owner.target!.id,
+      answerTaskId: owner.target!.id,
+      clarification: null,
+      execution: nextExecution,
+      understanding: {
+        ...plan.understanding,
+        relation: 'followup',
+        correctionScope: undefined,
+        needsClarification: false,
+        clarification: null,
+        intents: cleanIntents.length ? cleanIntents : [{ kind: 'share', confidence: 0.9 }],
+        execution: nextExecution,
+      },
+    };
+  }
   // A target conversation is an address, not consent to change every record in it.
+  if(mixedReadOnly) plan.understanding={...plan.understanding,correctionScope:'turn'};
   // Resolve ambiguous corrections before personal memory, capabilities or work dispatch.
   const u = plan.understanding;
   const correction = u.relation === 'correction' || u.memory?.correction || u.intents.some(intent => intent.kind === 'correction');
@@ -839,10 +1093,10 @@ async function decideIncomingUnderBudget(
     const execution={...plan.execution,route:'explore' as const,shape:'single' as const,chat:true,web:false,research:false};
     plan={...plan,action:'followup',targetTaskId:imageChange.owner,answerTaskId:imageChange.owner,clarification:null,
       imageChange,execution,understanding:{...u,execution,conversationRequest:null,needsClarification:false,clarification:null,correctionScope:imageChange.scope}};
-  } else if (!acknowledgement && !(plan.action==='clarify' && !owner.target) && !u.memory && (cardCalculation || citedEdit || (!u.needsClarification && (u.correctionScope==='turn' || u.correctionScope==='conversation' ||
+  } else if (!mixedReadOnly && !acknowledgement && !(plan.action==='clarify' && !owner.target) && !u.memory && (cardCalculation || citedEdit || (!u.needsClarification && (u.correctionScope==='turn' || u.correctionScope==='conversation' ||
     (owner.target?.meta.projectBound==='1' && (u.correctionScope==='project' || u.correctionScope==='long')))))) {
     const target=cardCalculation || citedEdit || plan.targetTaskId===owner.target?.id ? owner.target : null;
-    const frame=target && effectiveConversation(target);
+    const frame=target && (prepared && prepared.identity.task===target.id && contextCurrent(prepared) ? prepared.view : effectiveConversation(target));
     const base=frame?.revision;
     const answers=cardCalculation ? frame?.rows.filter(row=>row.cardId) : undefined;
     let change;
@@ -998,12 +1252,20 @@ async function decideIncomingUnderBudget(
     plan = semanticMemoryPlan(plan, owner, actor);
     // A remembered project fact is not a Library count. Answer it from the person's own saved
     // memory before the personal-query path can report an empty collection.
-    if (rememberedCountQuestion(plan, decision.value) && !opts.route && !opts.effort && !opts.browser &&
+    const detail=plan.understanding.personalQuery;
+    const namedStage=!!(opts.fresh && asksRecordQuestion(decision.value) && !plan.understanding.memory &&
+      !plan.understanding.output && plan.capabilityIds.every(id=>['knowledge.library.search','knowledge.library.count'].includes(id)) &&
+      !crossSource && !plan.answerReply && !plan.reading && !plan.understanding.conversationRequest &&
+      (!detail || (['detail','search','history','count'].includes(detail.operation) && detail.scope==='all' && !detail.ordinal && !detail.hostAction &&
+        detail.kind==='any' && detail.activity==='any' && !detail.exclude.length && !detail.recordSource && !detail.dateWindow)));
+    const countQuestion=rememberedCountQuestion(plan, decision.value);
+    if ((countQuestion || namedStage && /多少|几/u.test(text)) && !opts.route && !opts.effort && !opts.browser &&
         !opts.attachments?.length && !opts.quote && !plan.execution.web && !plan.execution.research) {
-      const remembered = rememberedCountAnswer(text, plan, opts, actor);
+      const remembered = rememberedCountAnswer(text, plan, opts, actor, !countQuestion);
       if (remembered) {
         plan = {
           ...plan, action: "answer", targetTaskId: null, capabilityIds: [], answerReply: remembered.reply,
+          answerNotes:[{id:remembered.noteId,version:remembered.version}],
           answerGaps: [], understanding: { ...plan.understanding, personalQuery: null, capabilityIds: [] },
         };
       }
@@ -1106,7 +1368,11 @@ async function decideIncomingUnderBudget(
     const u=plan.understanding;
     const constrainedRead=plan.execution.chat && plan.execution.knowledgeOnly && !u.personalQuery &&
       (!!u.talkNeeds?.noteMethod || !!(u.output?.lines || u.output?.countOnly || u.output?.percentRequest || u.output?.exactReply));
-    const recordAnswerEligible = !constrainedRead && !plan.projectReply && !plan.imageChange && !conversationalDetail && !plan.understanding.memory && !plan.reading && (plan.action === "task" || plan.action === "chat"
+    // A pasted article address is source input. Even when it appeared in a
+    // previous turn, quoting that turn back cannot satisfy the reading action.
+    const sharedAddress = opts.conversationId && !opts.taskId && !opts.quote && !opts.attachments?.length &&
+      !u.personalQuery && /^https?:\/\/\S+$/iu.test(text.trim()) && recognizeCapability(text, plan.language)?.id === 'article-reading';
+    const recordAnswerEligible = !sharedAddress && !constrainedRead && !plan.projectReply && !plan.imageChange && !conversationalDetail && !plan.understanding.memory && !plan.reading && (plan.action === "task" || plan.action === "chat"
         || (plan.action === "followup" && plan.targetTaskId === plan.answerTaskId))
       && !targetTask?.meta.articleReading
       && !answerTarget?.meta.articleReading
@@ -1115,7 +1381,7 @@ async function decideIncomingUnderBudget(
       // The record path caches rank/answer by this request id. A fresh decision must not read the
       // previous deadline's cached failure; the entry's own trace identity still decides replay.
       const recordOpts = { ...opts, clientMsgId: decisionRequestId(text, opts) };
-      const record = await answerFromRecord(text, recordOpts, actor, owner.task, decision.value);
+      const record = await answerFromRecord(text, recordOpts, actor, owner.task, decision.value, parallelPrep);
       if (record.status === "failed") {
         retireDecisionTask(owner.draft, null, owner.target);
         throw new SemanticIntakeError(record.reason, record.detail, record.retryable, plan.language);
@@ -1125,6 +1391,17 @@ async function decideIncomingUnderBudget(
           ...plan,
           action: "answer",
           answerReply: record.reply,
+          // Direct answers have no worker ledger. Bind only the evidence the
+          // answer used, under the same grant as the retrieval.
+          answerNotes: record.status==='answered' ? record.used.flatMap(hit=>{
+            if(hit.id.startsWith('note:') && hit.evidence && 'version' in hit.evidence && hit.evidence.version!=null)
+              return [{id:hit.ref,version:String(hit.evidence.version)}];
+            if(!hit.id.startsWith('concept:')) return [];
+            const context=recordOpts.taskId ?? (!recordOpts.fresh ? recordOpts.context ?? null : null);
+            return knowledgeEvidence('node',hit.ref,recordAnswerGrant(context,actor,owner.task))
+              .filter(e=>e.sourceKind==='note' && e.sourceVersion)
+              .map(e=>({id:e.sourceId,version:e.sourceVersion}));
+          }) : [],
           answerEvidence: "used" in record ? record.used.map((hit) => hit.id) : record.hits.map((hit) => hit.id),
           answerGaps: [],
         };
@@ -1146,6 +1423,66 @@ async function decideIncomingUnderBudget(
   if (!conversationHandled && !decision.value.memory && (plan.action==='task' || plan.action==='chat')) {
     plan=await resolveProjectReply(plan,opts,actor);
   }
+  // External URLs with download/analysis intent must never short-circuit to a tool-free
+  // intake candidate or run in offline knowledge-only mode.
+  const hasExternalUrl = /https?:\/\/[^\s<>"'`]+/iu.test(text);
+  const externalActionUrl = hasExternalUrl &&
+    /下载|获取|拉取|抓取|读取|分析|查看|检查|解析|处理|数据集|细胞类型|表达矩阵|download|fetch|analy[sz]e|inspect|dataset|accession/iu.test(text);
+  if (externalActionUrl && opts.web !== false && !articleReadDenied(text) &&
+      !opts.route && !opts.effort && actor.scope === 'full' && !externalChannelActor(actor) &&
+      !plan.reading && (plan.action === 'chat' || plan.action === 'task')) {
+    plan = {
+      ...plan,
+      candidateReply: undefined,
+      execution: { ...plan.execution, web: true, knowledgeOnly: false },
+    };
+  }
+  // Candidate text is generated in the understanding call and replaces a second
+  // worker run when this is a self-contained local conversation with no external
+  // material, memory, tool, or write dependencies. Output constraints (such as
+  // single-sentence or percentage checks) are verified deterministically locally.
+  const deterministicOutputOk = !u.output || (!u.output.repeatNumbers && !!plan.candidateReply &&
+    constrainedOutput(plan.candidateReply, u.output, false, text) !== null);
+  const freshCandidate = plan.candidateReply && plan.candidateBinding === openingDigest(text, actor.device, actor.scope) && plan.action === 'chat' && plan.execution.chat &&
+    plan.execution.route === 'explore' && plan.execution.shape === 'single' && !plan.execution.web &&
+    !plan.execution.research && !plan.execution.knowledgeOnly && plan.execution.effort === 'quick' &&
+    opts.fresh === true && !!opts.conversationId && !opts.context && !opts.taskId && !opts.attachments?.length &&
+    !opts.quote && !opts.browser && !opts.route && !opts.effort && actor.scope === 'full' && !externalChannelActor(actor) &&
+    owner.draft?.meta.kind === 'semantic-intake' && !owner.target && !owner.task.meta.project &&
+    projection.candidates.length === 0 && !u.needsClarification && u.freshness === 'none' &&
+    !u.memory && !u.memoryOnly && !u.personalQuery && !u.conversationRequest && !u.capabilityIds.length &&
+    !u.references.length && !u.correctionScope && deterministicOutputOk && !!u.talkNeeds && !u.talkNeeds.plugin && !u.talkNeeds.memory &&
+    !u.talkNeeds?.needsMaterial && !u.talkNeeds?.refersToFile && !u.talkNeeds?.wantsImage &&
+    !u.talkNeeds?.conferenceSchedule && !u.talkNeeds?.recallEarlierConversation && !hasExternalUrl && !recognizeCapability(text, plan.language);
+  if (freshCandidate && u.talkNeeds) {
+    const normalizedCandidate = u.output
+      ? constrainedOutput(plan.candidateReply!, u.output, false, text)
+      : plan.candidateReply!;
+    const noCitationLeak = !!normalizedCandidate && !/\[\d{1,3}\]|消息\s*#\d+|(?:资料库|library)\s+[A-Za-z0-9_-]+|来源[:：]/iu.test(normalizedCandidate);
+    const localSelfContained = noCitationLeak && u.candidateNoClaims &&
+      !talkRisks(text, normalizedCandidate!, { request: u.talkNeeds, reply: NO_TALK_REPLY }).length;
+    const checked = !normalizedCandidate
+      ? { text: '', check: { degraded: null, issues: [{ code: 'output-format' }] }, needsInput: false, rework: 'output-format' }
+      : localSelfContained
+        ? { text: normalizedCandidate, check: { degraded: null, issues: [] }, needsInput: false, rework: undefined }
+        : await talkDelivery(owner.task, text, normalizedCandidate, u.talkNeeds);
+    if (!checked.check.degraded && !checked.rework && !checked.needsInput) {
+      db().ledger({ taskId: owner.task.id, runId: null, action: 'talk.candidate.review', initiator: 'engine', device: actor.device,
+        detail: { outcome: 'accepted', combined:!!localSelfContained, request: messageDigest(text, opts), candidate: messageDigest(checked.text), sourceRunId: decision.meta.runId ?? null,
+          understandingProvider: decision.meta.provider } });
+      plan = { ...plan, candidateReply: checked.text, action: 'answer', answerReply: checked.text };
+    } else {
+      db().ledger({ taskId: owner.task.id, runId: null, action: 'talk.candidate.review', initiator: 'engine', device: actor.device,
+        detail: { outcome: 'rejected', request: messageDigest(text, opts), candidate: messageDigest(plan.candidateReply!), sourceRunId: decision.meta.runId ?? null,
+          understandingProvider: decision.meta.provider, degraded: checked.check.degraded,
+          issues: checked.check.issues.map(issue => issue.code), needsInput: checked.needsInput, rework: !!checked.rework } });
+      plan = { ...plan, candidateReply: undefined };
+      db().event(owner.task.id, null, { kind: 'notice', text: 'The same-turn Talk candidate did not pass its normal semantic review; continuing through the ordinary chat run.' });
+    }
+  } else if (plan.candidateReply) {
+    plan = { ...plan, candidateReply: undefined };
+  }
+  // Bind the storage grant onto the final plan object after all plan clones/rewrites.
   if (plan.understanding.memory && plan.understanding.memory===u.memory) bindStorageGrant(plan,text,opts,actor);
   recordDecision(plan, actor, decision.meta);
   return { plan, owner, meta: decision.meta };

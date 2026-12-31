@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { createEgoDriver, egoAvailable } from "./browser-ego";
 import { assertBrowserUrl, BrowserError } from "./browser-url";
 import { BROWSER, BROWSER_DIR, COMPILED, HOST, PORT, ROOT } from "./config";
+import { branchAccessProblem } from './engine/research-access';
 import { db } from "./store";
 import type { Task } from "./types";
 
@@ -398,6 +399,8 @@ export interface ActionContext {
   viaHostTool?: boolean;
   /** Search listings and unverified challenges must not enter the source ledger. */
   deferSource?: boolean;
+  /** The initiating operation can expire between navigation and capture. */
+  active?: () => boolean;
   /** Larger read-only snapshots for host-side article recovery. */
   snapshotChars?: number;
 }
@@ -497,6 +500,19 @@ async function statusText(session: Session): Promise<string> {
  */
 export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResult> {
   const { action, input } = ctx;
+  const checkAccess = () => {
+    if (ctx.origin !== 'grant' || action === 'close') return;
+    if (ctx.active && !ctx.active()) throw new BrowserError('Browser request expired');
+    const reading = ctx.task.meta.articleReading === '1' && ctx.task.meta.articleLookup !== undefined;
+    const live = reading ? db().task(ctx.task.id) : undefined;
+    if ((reading && (!live || !live.web || live.meta.actorScope !== 'full' || live.meta.browser !== '1' ||
+          live.meta.actorDevice !== ctx.task.meta.actorDevice || live.meta.articleRequestId !== ctx.task.meta.articleRequestId ||
+          live.status === 'cancelled' || live.meta.articleLookup !== ctx.task.meta.articleLookup)) ||
+        branchAccessProblem(ctx.task) || (ctx.task.planKey && ctx.task.meta.browser !== '1')) {
+      throw new BrowserError('Browser authorization changed');
+    }
+  };
+  checkAccess();
   if (!ACTIONS.has(action)) throw new BrowserError(`unknown browser action ${action}`);
   if (ACT_ONLY.has(action) && !ctx.act) throw new BrowserError("this run is read-only for the browser; clicking, typing and switching are refused");
   if (action === "resume" && ctx.origin !== "device") {
@@ -527,6 +543,7 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
     throw new BrowserError(action === "handoff" ? "open the page before requesting a manual handoff" : "there is no browser session to resume");
   }
   const session = await sessionFor(ctx.task);
+  checkAccess();
   if (session.handoff && !HANDOFF_ALLOWED.has(action)) {
     throw new BrowserError("a manual handoff is active; the person must complete the step in the visible browser and press the paired UI resume action. This run cannot continue until the structured status shows handoff: null.");
   }
@@ -552,6 +569,7 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
           if (!base) throw new BrowserError("the first open needs an absolute http(s) URL");
           target = await assertBrowserUrl(new URL(raw, base).href);
         }
+        checkAccess();
         const response = await session.driver.goto(target.href);
         note = response.status !== null ? `HTTP ${response.status}` : undefined;
         break;
@@ -627,7 +645,9 @@ export async function runBrowserAction(ctx: ActionContext): Promise<BrowserResul
         return { ok: true, action, text: textOut, url: session.handoff?.url ?? session.lastUrl, title: null, refs: session.handoff ? 0 : session.refs.size, truncated: false, handoff: handoffStatus(session) };
       }
     }
+    checkAccess();
     const snapshot = await session.driver.snapshot();
+    checkAccess();
     const formatted = formatSnapshot(snapshot, { act: ctx.act, ...(ctx.snapshotChars ? { maxChars: ctx.snapshotChars } : {}) });
     if (startHandoff) {
       await session.driver.handOff?.();

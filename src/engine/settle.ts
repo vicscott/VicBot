@@ -1,6 +1,7 @@
 import { currentState } from './host-state';
 import { hostInputs, formatFailure, calculationFailure } from './host-interpretation';
 import { resolveTalkFrame } from '../context/talk-frame';
+import { clarificationReason, retryableRequirementRead } from './requirement-error';
 import { objectiveProblem } from '../objectives';
 import { db } from "../store";
 import { attemptById, currentAttempt, endAttemptById, permissionProblem, revokeAttempt, submissionProblem } from "./attempt";
@@ -17,6 +18,7 @@ import { cancelReservedAdmission } from "./spend";
 import { dependencyState } from '../workspace/dependencies';
 import { executionEvidence } from './tool-receipts';
 import { recordWorkspaceFiles } from "./workspace-index";
+import { schedulePostDeliveryJobs } from "../wake/background";
 import { recordStepResult } from "../autonomy/steps";
 import { settleChild } from "../bots/child";
 import { captureBrief } from './brief';
@@ -40,6 +42,8 @@ export interface SettleOptions {
    * from writing a result, publishing a finding or notifying the parent.
    */
   attemptId?: string | null;
+  /** Article preparation can block before a worker starts. Explicit null means ambiguous. */
+  preparationTrace?: string | null;
   /** Provenance only. This never grants permission to submit an answer. */
   answerRunId?: string;
   /**
@@ -61,6 +65,12 @@ export function settle(taskId: string, to: Status, reason?: string, patch: Parti
   // Which request this ending answers. The attempt being closed names it; without one, the task's live
   // attempt does. Nothing is guessed from "the newest trace of the task".
   const attemptId = options.attemptId ?? null;
+  if (!attemptId && to === 'blocked' && (options.actor ?? 'engine') === 'engine' && options.preparationTrace !== undefined) {
+    const request = options.preparationTrace ? traceById(options.preparationTrace) : null;
+    const owner = request?.taskId === taskId && request.endedAt === null && request.consumedAt === null &&
+      request.answerRow === null ? request.traceId : null;
+    return withTrace(owner, () => settleInner(taskId, to, reason, patch, options, owner, true));
+  }
   const trace = (attemptId ? attemptById(attemptId) : currentAttempt(taskId))?.traceId ?? null;
   // Scoped synchronously, so every row this ending writes — the report, the parent's notice — records
   // the request it answers. A client binds "the answer is on screen" to that id, which is why it must
@@ -68,7 +78,7 @@ export function settle(taskId: string, to: Status, reason?: string, patch: Parti
   return withTrace(trace, () => settleInner(taskId, to, reason, patch, options, trace));
 }
 
-function settleInner(taskId: string, to: Status, reason: string | undefined, patch: Partial<Task>, options: SettleOptions, trace: string | null): Task | null {
+function settleInner(taskId: string, to: Status, reason: string | undefined, patch: Partial<Task>, options: SettleOptions, trace: string | null, preparing = false): Task | null {
   const store = db();
   const existing = store.task(taskId);
   const named = options.attemptId ?? null;
@@ -146,6 +156,18 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
       return existing;
     }
   }
+  // An unresolved correction is excluded from the input view. Consequently
+  // the old view may still validate even though the person is awaiting a
+  // clarification. Progress rows must not hide that unanswered question.
+  if (to==='done' && existing && !existing.parentId && existing.shape==='orchestrated' && existing.meta.deliveryCoverage==='1') {
+    const latest=store.db.query("SELECT id FROM thread WHERE task_id=? AND author='person' AND kind='say' ORDER BY id DESC LIMIT 1").get(taskId) as {id:number}|null;
+    const clarification=clarificationReason(taskId,latest && store.threadRow(latest.id));
+    if (clarification) {
+      to='blocked';
+      reason=clarification;
+      patch={result:null};
+    }
+  }
   // Publication can happen after execution, verification or a human approval. Recheck
   // the live source before staging any result, including the failed-acceptance path.
   const root = existing?.parentId ? store.task(existing.rootId) : existing;
@@ -157,8 +179,13 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
   if ((to === 'done' || to === 'blocked') && staleFrame()) {
     // Neither publish nor retain an unverified draft from a withdrawn handoff.
     // A generic review retry would only replay the same invalid source.
+    // A changed brief deliberately invalidates the previous interpretation.
+    // Keep the technical diagnosis when reading the replacement fails, but
+    // still drop the draft. A revoked Talk handoff always takes precedence.
+    const failedRead = to === 'blocked' && !frameId && retryableRequirementRead(reason) &&
+      (existing?.meta.planAmendmentReplan || (existing?.shape === 'orchestrated' && existing.meta.synthesized === '0'));
     to = 'blocked';
-    reason = 'talk-source-invalid';
+    if (!failedRead) reason = 'talk-source-invalid';
     patch = {result:null};
   }
   const asksProtocol = (() => {
@@ -398,7 +425,16 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
     // Records which version of the input this delivered result was computed from. That stamp is what
     // lets a later correction make the result readable as stale, and keeps a dependent step from
     // running on a version the person has not decided on. It writes no message of its own.
-    if (to === "done") recordStepResult(task);
+    if (to === "done") {
+      recordStepResult(task);
+      // Stage 4: enqueue post-delivery index, next-turn context warmup, title/summary/topic, and working-state jobs.
+      if (!task.parentId && task.role === "chat") {
+        try {
+          const convRow = store.db.query("SELECT conversation_id FROM conversation_execution WHERE task_id = ? LIMIT 1").get(task.id) as { conversation_id?: string } | null;
+          schedulePostDeliveryJobs(task.id, convRow?.conversation_id ?? null);
+        } catch { /* Stage 4 scheduling never fails a completed delivery */ }
+      }
+    }
     if (task.parentId) store.enqueue(task.parentId, "child", { childId: task.id, status: to });
     // A finished task delivers a note that arrived while it was finishing. A blocked or failed task
     // must not: the same step that just failed would run again, and queueing the note here turns
@@ -413,6 +449,22 @@ function settleInner(taskId: string, to: Status, reason: string | undefined, pat
       }
     }
     store.ledger({ taskId: task.id, runId: null, action: `task.${to}`, initiator: "engine", device: null, detail: { reason: reason ?? null } });
+  }
+  // A pre-attempt failure answers only its own request. A progress line,
+  // another attempt's report or a queued follow-up must never stand in for it.
+  if (preparing) {
+    if (trace) {
+      const row = threadMark === null ? null : store.db.query(
+        "SELECT id, ts FROM thread WHERE id > ? AND task_id = ? AND trace_id = ? AND author = 'host' AND kind = 'report' AND delivery = 'sent' ORDER BY id LIMIT 1",
+      ).get(threadMark, task.id, trace) as { id: number; ts: number } | null;
+      if (row) {
+        linkAnswerRow(trace, row.id);
+        markTrace(trace, 'answer', row.ts);
+      }
+      endTrace(trace, to);
+    }
+    kick();
+    return task;
   }
   // The request that queued this work ends when the work does — or when it comes to rest, which is the
   // same thing for the person waiting: an answer, a block, a failure or a cancel. Every open trace of the

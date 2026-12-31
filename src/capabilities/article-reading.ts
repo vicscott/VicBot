@@ -151,8 +151,8 @@ export const articleReadingCapability: Capability = {
     const context = articleReadingContext(source, articleConversationLanguage(task), task.meta.articleDelivery ?? "read-and-remember", plan, focus, task.meta.readingImageNote ?? "");
     return { ...context, chars: ARTICLE_EVIDENCE_CHARS, text: context.text.slice(0, ARTICLE_EVIDENCE_CHARS) };
   },
-  async prepare(task, vision) {
-    const prepared = await prepareArticleReading(task, { vision, onImage: articleImageStore(task.id) });
+  async prepare(task, vision, traceId) {
+    const prepared = await prepareArticleReading(task, { vision, traceId, onImage: articleImageStore(task.id) });
     const context = prepared.context;
     return {
       task: prepared.task,
@@ -332,7 +332,8 @@ export const articleReadingCapability: Capability = {
       return task.result ?? "";
     }
     const why = task.statusReason || (language === "zh" ? "阅读任务未完成；原始日志保留了具体原因。" : "The reading task did not finish; see the raw log for the reason.");
-    return `${task.status === "blocked" ? (language === "zh" ? "已暂停" : "Blocked") : (language === "zh" ? "未完成" : "Not finished")}: #${task.id} ${task.title}\n${why}`;
+    const label = task.status === 'blocked' ? (language === 'zh' ? '阅读已暂停' : 'Reading paused') : (language === 'zh' ? '阅读未完成' : 'Not finished');
+    return `${label} · #${task.id}\n${why}`;
   },
   discussion(task, says) {
     const seenUser = new Set<string>();

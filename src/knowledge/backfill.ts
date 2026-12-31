@@ -43,7 +43,7 @@ export function indexReading(taskId: string, reportId?: number): number {
   // the brief and the WeChat preview are host summaries and stay proposed rather than confirmed.
   try {
     const { indexKnowledgeMessage } = require("./extract") as typeof import("./extract");
-    if (abstract) indexKnowledgeMessage(abstract.id, { origin: "source", now: row.ts });
+    if (abstract && store.threadRow(abstract.id)?.text === abstract.text) indexKnowledgeMessage(abstract.id, { origin: 'source', now: row.ts });
     indexKnowledgeMessage(row.id, { origin: "host", now: row.ts });
   } catch {}
   return added;

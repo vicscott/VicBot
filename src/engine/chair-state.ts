@@ -1,7 +1,8 @@
 import { db } from '../store';
 import type { Task } from '../types';
-import { readRequirementState, saveRequirementState, type ActiveRequirementState } from './delivery-coverage';
+import { planHandoffs, readRequirementState, saveRequirementState, type ActiveRequirementState } from './delivery-coverage';
 import { readPlanRequirementMap } from './plan-obligations';
+import { previousDraft } from './plan-history';
 import { stateManager, digest, type Manager } from './host-tree';
 import { resolvedHostInputs, type ConversationView, type HostInterpretation } from './host-interpretation';
 
@@ -37,26 +38,41 @@ export function inheritedBrief(t:Task) {
   const constraints=new Set<string>();
   const seen=new Set([t.id]);
   const criteria:{requirement:string;test:string}[]=[];
+  const produces:string[]=[],consumes:string[]=[];
   let child=t;
+  let draft: ReturnType<typeof previousDraft> = null;
   while(child.parentId) {
     const parent=db().task(child.parentId);
     if(!parent || parent.rootId!==t.rootId || seen.has(parent.id)) return null;
     seen.add(parent.id);
     if(parent.status==='cancelled'||parent.meta.actorScope==='notify'||!stateManager(parent)) return null;
     for(const constraint of parent.contract.constraints) constraints.add(constraint);
+    if(child===t && child.meta.previousDraft) {
+      draft=previousDraft(parent,child);
+      if(!draft) return null;
+    }
     if(child.planKey) {
       const map=readPlanRequirementMap(parent);
       const part=map?.parts.find(p=>p.taskId===child.id && p.planKey===child.planKey);
       if(parent.meta.planRequirementMap && (!part || map?.renewal!==parent.renewals)) return null;
       if(part) {
-        const active=readRequirementState(parent)?.items??[];
+        const state=readRequirementState(parent);
+        const active=state?.items??[];
         if(part.requirementIds.some(id=>!active.some(item=>item.id===id)))return null;
-        for(const item of active) if(part.requirementIds.includes(item.id)) criteria.push({requirement:item.requirement,test:item.test});
+        // A shared quote may describe the entire workflow. Only project duties
+        // assigned here by the direct parent's current handoff map.
+        const edges=state && child===t ? planHandoffs(state) : [];
+        for(const item of active) if(part.requirementIds.includes(item.id)) {
+          criteria.push({requirement:item.requirement,test:item.test});
+          if(edges.some(e=>e.producer===item.id))produces.push(item.test);
+          if(edges.some(e=>e.consumer===item.id))consumes.push(item.test);
+        }
       }
     }
     child=parent;
   }
-  return {constraints:[...constraints],criteria};
+  return {constraints:[...constraints],criteria,...(draft?{previousDraft:draft}:{}),
+    ...(produces.length || consumes.length ? {handoff:{produces,consumes}} : {})};
 }
 
 // The self-check supplies evidence to its own Chair only. The Chair rechecks

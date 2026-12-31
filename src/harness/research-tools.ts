@@ -28,6 +28,7 @@ const tools = [
   tool("plugin_read", "Run one enabled read-only plugin action from the supplied catalog. Supply inline content only.", [
     { name: "plugin", type: "string", description: "Plugin ID", required: true, maxLength: 80 },
     { name: "action", type: "string", description: "Action ID", required: true, maxLength: 80 },
+    { name: "version", type: "string", description: "Exact registered action version", required: true, maxLength: 64 },
     {
       name: "args",
       type: "array",

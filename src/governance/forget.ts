@@ -11,6 +11,7 @@ import { invalidateSessionsForForget } from "./read-ledger";
 import { forgetEvidenceChecklistSource, forgetEvidenceChecklistTasks } from "../continuity/evidence-ledger";
 import { dropDerivedCaches } from "./rebuild";
 import { addTombstone, ensureForgetSchema, noteFingerprint, noteIdentity } from "./tombstones";
+import { memoryObjectId, revokeMemoryObject } from "../memory/core";
 import { forgetLongNote } from "../wake/long-note-sqlite";
 
 /**
@@ -634,6 +635,7 @@ export function permanentForget(request: ForgetRequest, actor: ForgetActor): For
 
   // Attachments share content-addressed blobs and are removed before the task rows that point at
   // them, so the last reference is what deletes the bytes.
+  const forgottenAttachments: string[] = [];
   if (plan.target.kind === "conversation" && plan.tasks.length) {
     const marks = plan.tasks.map(() => "?").join(",");
     let rows: { id: string }[] = [];
@@ -643,7 +645,10 @@ export function permanentForget(request: ForgetRequest, actor: ForgetActor): For
     if (rows.length) {
       try {
         const { removeAttachment } = require("../attachments") as typeof import("../attachments");
-        for (const row of rows) removeAttachment(row.id);
+        for (const row of rows) {
+          removeAttachment(row.id);
+          forgottenAttachments.push(row.id);
+        }
       } catch (error) {
         errors.push(`attachments: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -739,6 +744,7 @@ export function permanentForget(request: ForgetRequest, actor: ForgetActor): For
     for (const page of plan.wiki) {
       try {
         if (deleteWikiPage(page.id)) removedWiki += 1;
+        revokeMemoryObject(memoryObjectId("wiki", page.id), { status: "forgotten", reason: "permanent forget of wiki page", now });
       } catch (error) {
         errors.push(`wiki ${page.id}: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -750,6 +756,7 @@ export function permanentForget(request: ForgetRequest, actor: ForgetActor): For
         db().db.query("DELETE FROM article_message WHERE source_id = ?").run(plan.target.id);
         db().db.query("DELETE FROM library WHERE id = ?").run(plan.target.id);
         forgetEvidenceChecklistSource(plan.target.id);
+        revokeMemoryObject(memoryObjectId("source", plan.target.id), { status: "forgotten", reason: "permanent forget of saved source", now });
       } catch (error) {
         errors.push(`library: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -769,7 +776,17 @@ export function permanentForget(request: ForgetRequest, actor: ForgetActor): For
       } catch {}
     }
 
-    if (plan.target.kind === "conversation") deleteConversationRows(plan.tasks);
+    if (plan.target.kind === "conversation") {
+      for (const attId of forgottenAttachments) {
+        revokeMemoryObject(memoryObjectId("attachment", attId), { status: "forgotten", reason: "permanent forget of conversation attachment", now });
+      }
+      for (const ref of targetRefs) {
+        if (ref.kind === "message") {
+          revokeMemoryObject(memoryObjectId("message", ref.id), { status: "forgotten", reason: "permanent forget of conversation message", now });
+        }
+      }
+      deleteConversationRows(plan.tasks);
+    }
     removedTasks = plan.tasks.length;
 
     const topicRefs = plan.tasks.flatMap((id) => topicIdsForTasks([id]).map((topicId) => `topic:${topicId}`));

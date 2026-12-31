@@ -1,20 +1,20 @@
 .update {
   display: grid;
-  gap: 10px;
-  width: min(460px, 100%);
-  padding: 16px 18px;
+  gap: var(--vb-space-2);
+  width: min(380px, 100%);
+  padding: var(--vb-space-4);
   border: 1px solid var(--line-2);
   border-radius: var(--r3);
   background: var(--raised);
-  font-size: 14px;
+  font-size: var(--vb-text-sm);
 }
 .notice .update {
   box-shadow: var(--lift-2);
 }
 .update ul {
   display: grid;
-  gap: 4px;
-  max-height: 30vh;
+  gap: var(--vb-space-1);
+  max-height: 24vh;
   margin: 0;
   padding: 0;
   overflow: auto;

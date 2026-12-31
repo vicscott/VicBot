@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import index from "../ui/index.html";
 import { allowedHosts, authenticate, createPairCode, redeemPairCode, revokeDevice } from "./auth";
 import { pairingOffer } from "./pairing";
+import { deliveredBytes } from './engine/task-delivery';
 import { ATTACHMENTS, AttachmentError, attachmentPage, blobPath, indexRefs, previewAttachments, removeAttachment, searchAttachments, startupAttachments, taskAttachments, unclaimedView, uploadAttachment } from "./attachments";
 import { SearchError, searchView, threadContext, threadPage } from "./search";
 import { logTail, systemView, SystemLogError } from "./system";
@@ -17,6 +18,7 @@ import { importBuffer, LIBRARY_IMPORT_MAX_BYTES, libraryImportInstalled, library
 import { reconcileReceipt } from './receipt-delivery';
 import {clearTalkViews} from './workspace/talk-view';
 import { adoptUnboundBranches } from './workspace/binding';
+import { continueHome, memoryLinks } from './home-continuation';
 import { attachTurn, createConversation, destination, deviceConversationPage, readConversationRows } from './conversations';
 import { bus, deferBus } from "./bus";
 import { BOUNDS, dailyCapUsd, HOST, LIMITS, PORT, ROUTE_THRESHOLD, SNAPSHOT, VERSION } from "./config";
@@ -40,6 +42,7 @@ import { checkConversationTarget, traceReplayAllowed } from "./semantics/intake"
 import { conversationName } from "./conversation-name";
 import { controlMemory, setMemoryDeleted, correctMemory, memoryRevisions, reviewMemoryCandidate } from "./memory-commit";
 import { openCard, withQuote } from "./engine/host";
+import { eligibleHostPlanC, prepareHostPlanCStage2 } from "./engine/host-direct";
 import { citationsFor } from "./citations";
 import { addDecision, decideManual, decisionsView, dismissManual, moveDecision, setDecisionImportant } from "./engine/decisions";
 import { annotateSaved, checkSource, exportLibrary, libraryView, removeSource, saveSource, updateSource } from "./library";
@@ -82,7 +85,8 @@ import { markRoute, openApiDocument } from "./openapi";
 import { pwaRoutes } from "./pwa";
 import { answerCard, assignRoute, cancel, editContract, grantTrust, intake, reframe, repairParkedTriage, resolveQuote, setSnapshot, terminate, withdraw, type Actor, type IntakeOptions, type IntakeResult } from "./engine/tasks";
 import { activateDeliveredRemoval } from './answer/removal-delivery';
-import { abandonIntakeTask, confirmationIntake, confirmationTokenOf, newCommandBody, planMessage, previewMessageSemantic, registerDeliveredHostAction } from "./engine/intake";
+import { acceptMessage, messageStatus, recoverMessages, reservedMessage, stillAuthorized } from './pending-say';
+import { preflightIncoming, abandonIntakeTask, confirmationIntake, confirmationTokenOf, newCommandBody, planMessage, previewMessageSemantic, registerDeliveredHostAction } from "./engine/intake";
 import { SemanticIntakeError, type SemanticPlan } from "./semantics/intake";
 import { snapshotDetail, SnapshotError } from "./engine/snapshot";
 import { previewRestore, RestoreBusyError } from "./engine/restore";
@@ -132,6 +136,9 @@ import { listProposals, pendingProposalDetail, reviewProposal } from "./knowledg
 import { startTimers } from "./wake/timers";
 import { harnessSettings, setDisabled, setHarnessPreference, setHarnessRolePreference, validHarnessId, type HarnessSettings } from "./harness/state";
 import { ModelStateError, modelSettingsView, normalizeModelReference, setModelPreference, type ModelStateScope } from "./bots/models";
+import { modelPolicyView } from './bots/model-manager';
+import { scheduleWarmContext } from './context/manager';
+import { enterForeground } from './wake/background';
 import type { ServeRole } from "./harness/types";
 import { submitFeedback } from "./feedback";
 import { applyUpdate, blockedReason, checkForUpdate, lastUpdateStatus, offerUpdate, scheduleStartupUpdateCheck, setRestart, updateCheckEnabled } from "./update";
@@ -149,6 +156,7 @@ class HttpError extends Error {
     readonly status: number,
     message: string,
     readonly deliveryCode?: "intake_timeout" | "intake_unavailable",
+    readonly intakeReason?: SemanticIntakeError['reason'],
   ) {
     super(message);
   }
@@ -334,11 +342,12 @@ function attachmentIdsOf(v: unknown): string[] | undefined {
   return ids.length ? ids : undefined;
 }
 
-function quoteOf(v: unknown): { rowId: number; text?: string } | undefined {
+function quoteOf(v: unknown): IntakeOptions['quote'] {
   if (v === undefined || v === null) return undefined;
   const q = v as Record<string, unknown>;
   if (typeof q !== "object" || !Number.isInteger(q.rowId)) throw new Error("quote needs a rowId");
-  return { rowId: q.rowId as number, text: typeof q.text === "string" ? q.text.slice(0, 20_000) : undefined };
+  if (q.revision!==undefined && q.revision!=='answer' && q.revision!=='verify') throw new HttpError(400,'invalid revision');
+  return { rowId: q.rowId as number, ...(q.revision ? {revision:q.revision} : {}), text: typeof q.text === "string" ? q.text.slice(0, 20_000) : undefined };
 }
 
 function opt<T extends string>(v: unknown, values: readonly T[], field: string): T | undefined {
@@ -616,12 +625,23 @@ export function sayOptions(b: Record<string, unknown>, actor: Actor): IntakeOpti
     }
   }
   if (c && b.quote && db().threadRow(Number((b.quote as {rowId:number}).rowId))?.conversationId!==c.id) throw new HttpError(403,'quote outside conversation');
+  if(b.web!==undefined && (typeof b.web!=='boolean' || !c || c.kind!=='standalone' || b.browser || b.mode==='unattended' || b.share || b.read || typeof b.text!=='string' || b.text.trimStart().startsWith('/')))throw new HttpError(400,'Choose public search on an ordinary Talk message');
+  if(b.web===false && c?.executionId && db().task(c.executionId)?.meta.articleReading)throw new HttpError(409,'An active article reader requires a separate offline Talk');
+  const quote=quoteOf(b.quote);
+  if (quote?.revision && (!c || b.type!=='say' || typeof b.text!=='string' || b.text.trimStart().startsWith('/'))) throw new HttpError(400,'revision requires a conversation message');
+  if (quote?.revision) {
+    resolveQuote(quote);
+    const task=c?.executionId && db().task(c.executionId);
+    const standalone=c?.kind==='standalone' && !c.executionId && !c.cwd && !c.project && actor.scope==='full' && !db().threadRow(quote.rowId)?.taskId;
+    if ((!standalone && (!task || task.role!=='chat' || task.parentId || task.trust!=='read' || task.meta.articleReading)) || b.browser || b.route || b.effort || b.mode || b.snapshot!==undefined)
+      throw new HttpError(409,'revision requires a read-only Talk');
+  }
   return {
     parallel: "client",
     taskId: typeof b.taskId === "string" && b.taskId ? b.taskId : undefined,
     context: typeof b.context === "string" && b.context ? b.context : undefined,
     fresh: b.fresh === true,
-    quote: quoteOf(b.quote),
+    quote,
     route: opt<Route>(b.route, ROUTES, "route"),
     effort: opt<Effort>(b.effort, EFFORTS, "effort"),
     cwd: typeof b.cwd === "string" && b.cwd.trim() ? b.cwd.trim() : undefined,
@@ -635,6 +655,7 @@ export function sayOptions(b: Record<string, unknown>, actor: Actor): IntakeOpti
     browserMode: b.browserMode === "headful" ? "headful" : b.browserMode === "headless" ? "headless" : undefined,
     snapshot: typeof b.snapshot === "boolean" ? b.snapshot : undefined,
     model: explicitModel(b.model),
+    ...(typeof b.web==='boolean'?{web:b.web}:{}),
     ...(c ? {conversationId:c.id,context:c.executionId??undefined,fresh:!c.executionId,cwd:c.cwd??undefined} : {}),
   };
 }
@@ -643,14 +664,10 @@ export function sayOptions(b: Record<string, unknown>, actor: Actor): IntakeOpti
 const semanticInflight = new Map<string, { digest: string; work: Promise<unknown> }>();
 
 /**
- * The message path every client uses: decide first, then run the same transactional intake.
- *
- * A replay and an explicit slash command never spend a model request. A failed decision writes
- * nothing and answers 503, so the same delivery id can be retried instead of being remembered as
- * an answer that never existed. Two concurrent copies of one delivery share one decision and one
- * intake; the same id with a different digest is a conflict, not a merge.
+ * Plan and commit one turn. A durable HTTP message can retry this read-only phase.
+ * Explicit commands and existing deliveries bypass planning.
  */
-export async function applyEventWithSemantics(b: Record<string, unknown>, actor: Actor): Promise<unknown> {
+export async function applyEventWithSemantics(b: Record<string, unknown>, actor: Actor, signal?: AbortSignal): Promise<unknown> {
   if (b.type !== "say" || actor.scope === "notify" || typeof b.text !== "string" || !b.text.trim()) {
     return applyEvent(b, actor);
   }
@@ -707,38 +724,74 @@ export async function applyEventWithSemantics(b: Record<string, unknown>, actor:
       return running.work;
     }
   }
+  if (options.quote?.revision) {
+    if (signal?.aborted || signal && !stillAuthorized(actor)) throw new HttpError(409,'revision cancelled');
+    return applyEvent(request,actor);
+  }
+  // True Host Plan C (v10 §4): ordinary Talk messages skip serial `talk.understand`
+  // JSON classification completely. Stage 2 runs fast local deterministic prep (<20ms, 0 LLM),
+  // persists the message, and dispatches directly to Pi SDK Host.
+  if (eligibleHostPlanC(text, options, actor)) {
+    const planCWork = (async (): Promise<unknown> => {
+      const releaseForeground = enterForeground();
+      try {
+        const { clues, allowRecall } = prepareHostPlanCStage2(text, options, actor, digest, signal);
+        if (typeof request.conversationId === 'string') {
+          const now = destination(request.conversationId, actor);
+          if ((options.context ?? null) !== now.executionId) throw new HttpError(409, 'conversation changed during planning');
+        }
+        if (signal && (signal.aborted || !stillAuthorized(actor))) throw new HttpError(409, 'request cancelled or permission changed');
+        return applyEvent(request, actor, undefined, { hostPlanC: true, planCAllowRecall: allowRecall, ...(clues ? { planCClues: clues } : {}) });
+      } finally {
+        releaseForeground();
+      }
+    })();
+    if (!keys.length) return planCWork;
+    for (const key of keys) semanticInflight.set(key, { digest, work: planCWork });
+    try {
+      return await planCWork;
+    } finally {
+      for (const key of keys) if (semanticInflight.get(key)?.work === planCWork) semanticInflight.delete(key);
+    }
+  }
   const work = (async (): Promise<unknown> => {
+    const releaseForeground = enterForeground();
     let prepared: SemanticPlan;
     try {
-      prepared = await planMessage(text, options, actor);
-    } catch (error) {
-      // Only this pre-commit path can positively report that the message was never accepted.
-      if (error instanceof SemanticIntakeError) throw new HttpError(503, error.message,
-        error.reason === "timeout" ? "intake_timeout" : "intake_unavailable");
-      throw error;
-    }
-    try {
-      if (typeof request.conversationId==='string') {
-        const now=destination(request.conversationId,actor);
-        if((options.context??null)!==now.executionId) throw new HttpError(409,'conversation changed during planning');
-      }
-      const result = applyEvent(request, actor, prepared);
-      // The token becomes confirmable only after the answer row and delivery record are durable.
-      // Registration is an in-process cache update, never part of the message's write transaction.
       try {
-        registerDeliveredHostAction(prepared, result as IntakeResult, options, actor);
-        activateDeliveredRemoval(prepared, (result as IntakeResult).answer, options, actor);
-      } catch {
-        // A delivered answer stays delivered; at worst its preview is not confirmable.
+        prepared = await planMessage(text, { ...options, signal }, actor);
+      } catch (error) {
+        // The queue translates this pre-commit error into a recoverable receipt.
+        if (error instanceof SemanticIntakeError) throw new HttpError(503, error.message,
+          error.reason === "timeout" ? "intake_timeout" : "intake_unavailable", error.reason);
+        throw error;
       }
-      // A replayed delivery never uses the envelope; a promoted one no longer has the marker.
-      abandonIntakeTask(prepared.ownerTaskId);
-      return result;
-    } catch (error) {
-      // The decision envelope never became a conversation, and the message was refused before any
-      // task of its own existed. Drop it so a retry starts from a clean record.
-      abandonIntakeTask(prepared.ownerTaskId);
-      throw error;
+      try {
+        if (typeof request.conversationId==='string') {
+          const now=destination(request.conversationId,actor);
+          if((options.context??null)!==now.executionId) throw new HttpError(409,'conversation changed during planning');
+        }
+        if (signal && (signal.aborted || !stillAuthorized(actor))) throw new HttpError(409,'request cancelled or permission changed');
+        const result = applyEvent(request, actor, prepared);
+        // The token becomes confirmable only after the answer row and delivery record are durable.
+        // Registration is an in-process cache update, never part of the message's write transaction.
+        try {
+          registerDeliveredHostAction(prepared, result as IntakeResult, options, actor);
+          activateDeliveredRemoval(prepared, (result as IntakeResult).answer, options, actor);
+        } catch {
+          // A delivered answer stays delivered; at worst its preview is not confirmable.
+        }
+        // A replayed delivery never uses the envelope; a promoted one no longer has the marker.
+        abandonIntakeTask(prepared.ownerTaskId);
+        return result;
+      } catch (error) {
+        // The decision envelope never became a conversation, and the message was refused before any
+        // task of its own existed. Drop it so a retry starts from a clean record.
+        abandonIntakeTask(prepared.ownerTaskId);
+        throw error;
+      }
+    } finally {
+      releaseForeground();
     }
   })();
   if (!keys.length) return work;
@@ -750,7 +803,7 @@ export async function applyEventWithSemantics(b: Record<string, unknown>, actor:
   }
 }
 
-export function applyEvent(b: Record<string, unknown>, actor: Actor, prepared?: SemanticPlan): unknown {
+export function applyEvent(b: Record<string, unknown>, actor: Actor, prepared?: SemanticPlan, directPlanC?: { hostPlanC: true; planCAllowRecall?: boolean; planCClues?: string }): unknown {
   const id = typeof b.id === "string" && b.id ? `${actor.device}:${b.id.slice(0, 80)}` : null;
   // A message is looked up by its delivery id *and* by what it was. Every other event type is what its
   // id says it is; a say is only the same say if the text and the options that change the work match,
@@ -766,7 +819,7 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor, prepared?: 
     const customized = b.choices!==undefined || b.effort!==undefined || b.strategy!==undefined || b.criteria!==undefined;
     if(customized && b.type!=='task.create' && b.type!=='talk.convert') throw new HttpError(400,'Task options require a task');
     if(b.effort==='deep' && actor.scope!=='full') throw new HttpError(403,'full scope required');
-    const digest=messageDigest(JSON.stringify(b.type==='receipt.resolve' ? [b.type,b.conversationId,b.answerId,b.expectedAttempts,b.outcome,b.evidenceRef] : b.type==='talk.context.revoke' ? [b.type,b.conversationId,b.reason] : [b.type,b.conversationId,b.expectedRevision,b.goal,b.cwd,b.knowledgeProject,...(b.citationSupport === true ? [{citationSupport:true}] : []),...(b.memoryScope === undefined ? [] : [{memoryScope:b.memoryScope}]),...(b.outputs===undefined&&b.project===undefined&&b.web===undefined?[]:[b.outputs,b.project,b.web]),...(customized?[{effort:b.effort,strategy:b.strategy,criteria:b.criteria,choices:b.choices}]:[])]));
+    const digest=messageDigest(JSON.stringify(b.type==='receipt.resolve' ? [b.type,b.conversationId,b.answerId,b.expectedAttempts,b.outcome,b.evidenceRef] : b.type==='talk.context.revoke' ? [b.type,b.conversationId,b.reason] : [b.type,b.conversationId,...(b.type==='talk.create' && b.home===true ? ['home'] : []),b.expectedRevision,b.goal,b.cwd,b.knowledgeProject,...(b.citationSupport === true ? [{citationSupport:true}] : []),...(b.memoryScope === undefined ? [] : [{memoryScope:b.memoryScope}]),...(b.outputs===undefined&&b.project===undefined&&b.web===undefined?[]:[b.outputs,b.project,b.web]),...(b.taskWorkspace===undefined?[]:[{taskWorkspace:b.taskWorkspace}]),...(customized?[{effort:b.effort,strategy:b.strategy,criteria:b.criteria,choices:b.choices}]:[])]));
     return deferBus(()=>deferWake(()=>deferMemoryEffects(()=>db().db.transaction(()=>{
       const seen=db().delivery(id,digest);
       if(seen.state==='conflict') throw new HttpError(409,DELIVERY_CONFLICT);
@@ -792,7 +845,7 @@ export function applyEvent(b: Record<string, unknown>, actor: Actor, prepared?: 
     case "say": {
       needWrite();
       const text = str(b.text, "text");
-      const options: IntakeOptions = { ...sayOptions(b, actor), ...(prepared ? { semantic: prepared } : {}) };
+      const options: IntakeOptions = { ...sayOptions(b, actor), ...(prepared ? { semantic: prepared } : {}), ...(directPlanC ?? {}) };
       // One name, one request: the delivery id says which delivery this is, and the digest says which
       // message. A client that reused the id for different text, or for the same text with snapshot
       // turned on, meets a conflict instead of the first message's stored answer.
@@ -999,7 +1052,7 @@ async function previewEvent(b: Record<string, unknown>, actor: Actor): Promise<u
   if (!preview) throw new HttpError(503, "Semantic preview unavailable. Retry the preview.");
   const { plan } = preview;
   const designated = /^\s*@([a-z0-9][a-z0-9-]{0,31})\b/i.exec(body ?? text)?.[1]?.toLowerCase() ?? null;
-  const web = plan.execution.web || !!(quote?.taskId && conversationOf(quote.taskId)?.web);
+  const web = opts.web!==false && (plan.execution.web || !!(quote?.taskId && conversationOf(quote.taskId)?.web));
   const harness = selectHarness({ route: plan.execution.route, effort: plan.execution.effort, role: "worker", designated, web })?.manifest.id ?? null;
   const packs = preview.packs.flatMap((selection) => {
     const install = db().marketInstall(selection.id);
@@ -1040,6 +1093,32 @@ async function previewEvent(b: Record<string, unknown>, actor: Actor): Promise<u
   };
 }
 
+async function processSavedSay(b: Record<string,unknown>, actor: Actor, signal: AbortSignal, target: string|null) {
+  const current = destination(String(b.conversationId),actor);
+  if (target ? current.executionId !== target : current.kind !== 'standalone') throw new HttpError(409,'conversation changed');
+  return applyEventWithSemantics(b,actor,signal);
+}
+
+export function savedSay(b: Record<string,unknown>, actor: Actor) {
+  if (actor.scope==='notify' || typeof b.id!=='string' || !b.id.trim() || b.id.length>80) throw new HttpError(400,'invalid message identity');
+  const id = `${actor.device}:${b.id}`;
+  if (b.type==='say.status') {
+    const result = messageStatus(id,actor,b.action,b.attempt,processSavedSay,c=>destination(c,actor));
+    if (!result) throw new HttpError(404,'unknown message');
+    return result;
+  }
+  const options = sayOptions(b,actor);
+  const client = options.clientMsgId!.trim();
+  if (!client || client.length>160 || !options.conversationId) throw new HttpError(400,'invalid message target');
+  const text = str(b.text,'text');
+  const digest = messageDigest(text,options);
+  if (db().delivery(id,digest).state!=='new' || traceByClientMessage(client)) return applyEventWithSemantics(b,actor);
+  const result=acceptMessage({id,client,digest,actor,conversation:options.conversationId,target:options.context??null,body:b},
+    ()=>{preflightIncoming(options,actor); if(options.quote) resolveQuote(options.quote);},processSavedSay);
+  if (!result) throw new HttpError(409,DELIVERY_CONFLICT);
+  return result;
+}
+
 /** The one write endpoint. An idempotency id makes retries from flaky networks safe. */
 async function postEvent(req: Request, actor: Actor): Promise<unknown> {
   const b = await body(req);
@@ -1048,6 +1127,11 @@ async function postEvent(req: Request, actor: Actor): Promise<unknown> {
   // minted a `share-…` id are recognised too, so an upgraded daemon does not change their meaning.
   const explicitShare = b.type === "say" && actor.scope !== "notify" &&
     (b.share === true || b.source === "share" || (typeof b.id === "string" && b.id.startsWith("share-")));
+  const durableSay=b.type==='say' && !explicitShare && typeof b.conversationId==='string' && typeof b.text==='string' && !!b.text.trim() && !b.text.trimStart().startsWith('/');
+  if (!durableSay && b.type!=='say.status' && typeof b.id==='string') {
+    const key=`${actor.device}:${b.id.slice(0,80)}`;
+    if (reservedMessage(key,b.type==='say' && typeof b.clientMsgId==='string' ? b.clientMsgId.trim() : key)) throw new HttpError(409,DELIVERY_CONFLICT);
+  }
   const attachments = Array.isArray(b.attachments) ? b.attachments.length : 0;
   if (explicitShare && typeof b.text === "string" && b.text.trim() && !attachments) {
     const pinned=typeof b.conversationId==='string'?destination(b.conversationId,actor):null;
@@ -1087,6 +1171,20 @@ async function postEvent(req: Request, actor: Actor): Promise<unknown> {
     }
   }
   if (b.type === "preview") return previewEvent(b, actor);
+  if (b.type==='say.status') return savedSay(b,actor);
+  if (durableSay) {
+    const accepted = await savedSay(b,actor);
+    if (b.ack === true || !accepted || typeof accepted!=='object' || !('receipt' in accepted)) return accepted;
+    // Legacy clients require the actual row. Disconnecting never aborts the durable work.
+    while (!req.signal.aborted) {
+      const result = await savedSay({type:'say.status',id:b.id},actor) as {receipt?:{state:string;reason?:string}};
+      if (!result.receipt) return result;
+      if (result.receipt.state==='failed' && result.receipt.reason==='revalidate') throw new HttpError(400,'message saved, target or input changed');
+      if (result.receipt.state==='failed' || result.receipt.state==='cancelled') throw new HttpError(503,'message saved, processing interrupted');
+      await Bun.sleep(250);
+    }
+    return accepted;
+  }
   return applyEventWithSemantics(b, actor);
 }
 
@@ -1222,6 +1320,17 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       }, { scope: "full" }),
     },
     /** Provider/model choices per bot and per model profile. Paired devices read; full scope writes. */
+    "/v1/models/policy": {
+      GET: api((_req, actor) => modelPolicyView(actor.scope === 'full')),
+      POST: api(async req => {
+        const change = await body(req);
+        try { return modelPolicyView(true, change); }
+        catch (error) {
+          if (error instanceof Error && error.message === 'Stale model policy') throw new HttpError(409, error.message);
+          throw new HttpError(400, 'Invalid or unsupported model policy');
+        }
+      }, { scope: 'full' }),
+    },
     "/v1/models": {
       GET: api(() => {
         try {
@@ -1233,7 +1342,7 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       PUT: api(
         async (req) => {
           const b = await body(req);
-          if (b.scope !== "bot" && b.scope !== "profile") throw new Error("scope must be bot or profile");
+          if (b.scope !== "bot" && b.scope !== "profile" && b.scope !== "all") throw new Error("scope must be bot, profile or all");
           if (typeof b.id !== "string" || !b.id) throw new Error("missing id");
           if (!Object.hasOwn(b, "model")) throw new Error("missing model");
           if (b.model !== null && typeof b.model !== "string") throw new Error("model must be a string or null");
@@ -1353,8 +1462,25 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
     "/v1/stream": markRoute(stream, "paired"),
     "/v1/thread": api((req) => indexRefs(db().thread(Number(new URL(req.url).searchParams.get("after") ?? 0) || 0, 300))),
     "/v1/conversations": api((req,actor)=>deviceConversationPage(new URL(req.url).searchParams,actor)),
+    "/v1/conversations/memory": {
+      GET: api((req,actor)=>memoryLinks(new URL(req.url).searchParams,actor),{scope:'standard'}),
+      POST: api(async(req,actor)=>{
+        const input=await body(req);
+        return deferBus(()=>continueHome(input,actor));
+      },{scope:'standard'}),
+    },
     "/v1/conversations/read": {
-      POST: api(async (req,actor)=>readConversationRows(await body(req),actor),{scope:'standard'}),
+      POST: api(async (req, actor) => {
+        const input = await body(req);
+        const result = readConversationRows(input, actor);
+        if (typeof input.conversationId === 'string') {
+          try {
+            const dest = destination(input.conversationId, actor);
+            if (dest.executionId) scheduleWarmContext(dest.executionId);
+          } catch { /* Stage 1 warmup is best-effort */ }
+        }
+        return result;
+      }, { scope: 'standard' }),
     },
     "/v1/thread/page": api((req) => threadPage(new URL(req.url).searchParams)),
     /**
@@ -1421,7 +1547,11 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         offset: params.get("offset"),
       });
     }),
-    "/v1/tasks/:id": api((req) => taskDetail(req.params.id!)),
+    "/v1/tasks/:id": api((req) => {
+      const id = req.params.id!;
+      scheduleWarmContext(id);
+      return taskDetail(id);
+    }),
     /**
      * The captured file list for one run. Contents and hashes stay on the daemon; a missing manifest
      * is reported as missing rather than reconstructed from the run summary.
@@ -1513,6 +1643,19 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
      * default is pretty-printed JSON. All formats are built from the record and never fetch or call
      * a model. A bibliography excludes truncated URLs rather than exporting a link that cannot work.
      */
+    '/v1/tasks/:id/delivery-file': {
+      GET: api(req => {
+        const task=db().task(req.params.id!);
+        const name=new URL(req.url).searchParams.get('name');
+        if(!task || !name)throw new HttpError(404,'No delivered file');
+        try {
+          return new Response(new Uint8Array(deliveredBytes(task,name)), {headers:{
+            'content-type':'application/octet-stream','content-disposition':'attachment',
+            'cache-control':'no-store','x-content-type-options':'nosniff',
+          }});
+        } catch {throw new HttpError(409,'No verified file matches the current task and delivery receipt');}
+      }, {scope:'full'}),
+    },
     "/v1/tasks/:id/evidence": api((req) => {
       if (!db().task(req.params.id!)) throw new HttpError(404, "no such task");
       const bundle = evidence(req.params.id!);
@@ -1542,7 +1685,15 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         },
       });
     }),
-    "/v1/cards": api((req) => db().cards({ open: new URL(req.url).searchParams.get("open") === "1" })),
+    "/v1/cards": api(async(req,actor) => {
+      const params=new URL(req.url).searchParams;
+      if(params.has('disclosure')){
+        if(actor.scope!=='full')throw new HttpError(403,'Full scope required');
+        const {disclosurePreview}=await import('./engine/disclosure');
+        return Response.json(disclosurePreview(params.get('disclosure')!,actor),{headers:{'Cache-Control':'no-store'}});
+      }
+      return db().cards({open:params.get('open')==='1'});
+    }),
     /** The person's queue over every open card and waiting task. Readable, but only writes reorder it. */
     "/v1/decisions": api(() => decisionsView()),
     /**
@@ -2909,6 +3060,8 @@ export async function serve() {
       development: process.env.VICBOT_DEV === "1" ? { hmr: true } : false,
     });
     startWorker();
+    for(const card of db().cards({open:true}))if(card.data?.disclosure)db().putCard({...card,status:'expired'});
+    recoverMessages(processSavedSay);
     stopProjectIndexer = startProjectIndexer();
     stopWikiMaintenance = startWikiMaintenance();
     startTimers();

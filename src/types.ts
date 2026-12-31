@@ -237,6 +237,8 @@ export interface PlanItem {
    * invent one. A strict delivery root must account for every active requirement across its parts.
    */
   covers?: number[];
+  /** In a revision, an independent draft to inspect from the preceding round. */
+  previousPart?: string;
   /** Whether this part needs live web search. Defaults to the parent task's setting. */
   web?: boolean;
   /** Whether this part needs the daemon-held browser (when enabled on the host). */
@@ -250,6 +252,8 @@ export interface MemoryWrite {
   text: string;
   scope: "short" | "long";
   subject?: string;
+  /** Concise extracted topic label (e.g. experiment + subject) for accurate multi-experiment recall. */
+  topic?: string;
   /**
    * Long-note visibility. Project notes are recalled only in the project that wrote them;
    * global notes are available everywhere. Defaults to the task's project.
@@ -257,6 +261,8 @@ export interface MemoryWrite {
   visibility?: "project" | "global";
   /** Optional project name override when one conversation works on more than one project. */
   project?: string;
+  /** Optional stable project id when updating an existing note in place across folders. */
+  projectId?: string;
   /** Recall area kept separate from project visibility. */
   area?: "research" | "life" | "general";
   origin?: MemoryOrigin;
@@ -736,6 +742,7 @@ export interface Run {
   /** The model request after task/bot/profile precedence, before a harness limitation. */
   requestedModel?: string;
   /** Where the request came from: an explicit task choice, the bot, its profile, or no choice. */
+  modelDecision?: import('./bots/model-manager').Decision;
   modelSource?: "task" | "bot" | "profile" | "default";
   /** The model this run asked the harness to use; absent when it kept the harness default. */
   effectiveModel?: string;
@@ -792,6 +799,8 @@ export type SessionReadKind = "note" | "wiki" | "message" | "attachment" | "know
 
 /** One object a session's context actually read, with the version it read. */
 export interface SessionRead {
+  /** Digest of the note as read. Older numeric-only receipts remain readable. */
+  noteDigest?: string;
   kind: SessionReadKind;
   id: string;
   version: string;
@@ -902,13 +911,14 @@ export type VEvent =
    */
   | { kind: "permit"; action: "opened" | "refused" | "revoked" | "ended" | "delegated"; attemptId?: string; reason: string }
   | { kind: "text"; text: string }
+  | { kind: "text_delta"; delta: string }
   | { kind: "thinking"; text: string }
   | { kind: "tool"; id: string; name: string; input: string; phase: "start" | "end"; ok?: boolean; error?: string; parentToolCallId?: string; resultState?: string }
   | { kind: "source"; url: string; title?: string; span?: string; accessedAt?: number; tool?: string }
   | { kind: "usage"; input: number; output: number; cacheRead: number; cost: number; costReported?: boolean; model?: string }
   | { kind: "notice"; text: string }
   | { kind: "error"; text: string }
-  | { kind: "limit"; reason: "budget" | "cost" | "loop" | "time" | "usage" | "auth" | "quota"; text: string }
+  | { kind: "limit"; reason: "budget" | "cost" | "loop" | "time" | "usage" | "auth" | "quota" | "busy"; text: string }
   | { kind: "verdict"; decision: Decision; reason: string; source: VerdictSource }
   | { kind: "keywords"; terms: string[]; source: "worker" | "chair" | "plan" }
   | { kind: "check"; checkId: string; check: Check["kind"]; ok: boolean; detail: string; receipt?: CheckReceipt }
@@ -1368,6 +1378,7 @@ export interface ThreadRow {
 }
 
 export interface Quote {
+  revision?: 'answer' | 'verify';
   rowId: number;
   author: "person" | "host";
   taskId: string | null;
@@ -2912,6 +2923,7 @@ export type BusMessage =
   | { type: "task"; task: Task }
   | { type: "event"; taskId: string; event: StoredEvent }
   | { type: "thread"; row: ThreadRow; updated?: boolean }
+  | { type: "stream"; taskId: string; runId: string; conversationId: string | null; delta?: string; clear?: boolean }
   | { type: "card"; card: Card }
   | { type: "decisions" }
   | { type: "note"; note: Note }

@@ -4,6 +4,7 @@ import { db } from '../store';
 import { associativeRecallSettings, reserveCall } from './associative';
 import { projectDocuments } from './project-documents';
 import { qwenHttpEmbedding } from './qwen-http';
+import { foregroundBusy, whenIdle } from '../wake/background';
 import { warmProjectVectors } from './vector-index';
 
 // Only the operator can name background projects. A task or a Wiki page cannot opt a project in.
@@ -43,16 +44,31 @@ export async function indexNextProject(stop: AbortSignal): Promise<IndexProgress
     const initial = snapshot();
     const current = () => !signal.aborted && db().db === sql && JSON.stringify(configuration()) === JSON.stringify(config) &&
       snapshot().version === initial.version;
+    // One checkpoint per project. Count an admitted batch before the upload so
+    // crashes and restarts cannot reset retries for the same source version.
+    const projectKey=createHash('sha256').update(scope).digest('hex');
+    const version=createHash('sha256').update(JSON.stringify([initial.version,endpoint,settings.maxInputChars])).digest('hex');
     let requests = 0;
     const reserve = () => {
+      if (foregroundBusy()) return 'foreground work pending';
       if (!current()) return 'background indexing disabled or project changed';
+      const last=sql.query('SELECT attempts,version FROM background_index_attempt WHERE project_digest=?').get(projectKey) as {attempts:number;version:string}|null;
+      const attempts=last?.version===version ? last.attempts : 0;
+      if(attempts>=3) return 'background retry limit reached for this source version';
       const reason = reserveCall(settings,Date.now());
-      if (!reason) requests++;
+      if (!reason) {
+        sql.query('INSERT OR REPLACE INTO background_index_attempt(project_digest,version,attempts,started) VALUES(?,?,?,?)')
+          .run(projectKey,version,attempts+1,Date.now());
+        requests++;
+      }
       return reason;
     };
     const ready = await warmProjectVectors(sql,qwenHttpEmbedding(endpoint,current),scope,initial.entries,
       signal,reserve,current,settings.maxInputChars);
     if (!current()) return null;
+    if(requests || ready===initial.entries.length) {
+      sql.query('DELETE FROM background_index_attempt WHERE project_digest=? AND version=?').run(projectKey,version);
+    }
     return {candidates:initial.entries.length,ready,requests,truncated:initial.truncated};
   } finally { active = false; }
 }
@@ -60,7 +76,7 @@ export async function indexNextProject(stop: AbortSignal): Promise<IndexProgress
 export function startProjectIndexer(): () => void {
   if (!configuration()) return () => {};
   const controller = new AbortController();
-  const tick = () => void indexNextProject(controller.signal).catch(() => {
+  const tick = () => void whenIdle(()=>indexNextProject(controller.signal)).catch(() => {
     if (!controller.signal.aborted) console.warn('VicBot: project indexing failed. Will retry on a later cycle.');
   });
   const initial = setTimeout(tick,5_000);

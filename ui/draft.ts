@@ -30,6 +30,7 @@ export interface ComposerDraft {
   route: Route | "";
   effort: Effort | "";
   cwd: string;
+  web?: boolean;
   browser: boolean;
   browserMode?: "headful";
   snapshot: boolean;
@@ -95,6 +96,7 @@ function sanitizeQuote(v: unknown): Quote | null {
   if (v.author !== "person" && v.author !== "host") return null;
   return {
     rowId,
+    ...(v.revision==='answer' || v.revision==='verify' ? {revision:v.revision} : {}),
     author: v.author,
     taskId: typeof v.taskId === "string" ? v.taskId : null,
     text: text.length > DRAFT_MAX_QUOTE ? text.slice(0, DRAFT_MAX_QUOTE) : text,
@@ -120,6 +122,7 @@ function sanitizeDraft(v: unknown, now: number): ComposerDraft | null {
     route,
     effort,
     cwd: typeof v.cwd === "string" ? v.cwd.slice(0, DRAFT_MAX_CWD) : "",
+    ...(v.web===false?{web:false}:{}),
     browser: v.browser === true,
     ...(v.browser === true && v.browserMode === "headful" ? { browserMode: "headful" } : {}),
     snapshot: v.snapshot === true,

@@ -17,9 +17,51 @@ export function explicitlyRememberArticle(text: string): boolean {
     !/[?？]\s*$/u.test(request);
 }
 
+// Strings in example code are data, even when nearby prose mentions a
+// reader. Remove only for recognition; the full message still goes to Talk.
+function proseOutsideCode(text: string): string {
+  let fence = '';
+  return text.split('\n').map(line => {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (marker?.startsWith(fence) && line.trim() === marker) fence = '';
+      return '';
+    }
+    if (marker) { fence = marker; return ''; }
+    return line.replace(/`[^`]*(?:`|$)/g, ' ');
+  }).join('\n');
+}
+
+function containsExampleLink(text: string): boolean {
+  const prose = proseOutsideCode(text);
+  if (prose !== text && (text.match(URL_IN_TEXT)?.length ?? 0) !== (prose.match(URL_IN_TEXT)?.length ?? 0)) return true;
+  // Function arguments and string literals in assignments or object fields.
+  return /(?:[=(,\[]|["']\s*:|\b[\w$]+\s*:)\s*["']\s*https?:\/\//iu.test(prose);
+}
+
+// Treat explicit restrictions as ceilings, including when the semantic model
+// recommends research. A link cited as text is not permission to open it.
+export function articleReadDenied(text: string): boolean {
+  if (containsExampleLink(text)) return true;
+  const ask = text.replace(URL_IN_TEXT, ' ');
+  if (/(?:不联网|不上网|不访问外网|禁止外查|\b(?:no (?:network|internet) access|offline only)\b)/iu.test(ask)) return true;
+  return /(?:不要|不用|不必|禁止|别|不可|无需|不准|勿)(?:再|去|擅自|直接)?(?:打开|访问|点开|上网|联网|读取|阅读|抓取|浏览)|(?:仅|只)(?:作|供)(?:为)?(?:引用|示例|举例)|(?:do not|don['’]t|never|without)\s+(?:open|read|visit|fetch|browse|access)(?:ing)?\b|(?:citation|example) only/iu.test(ask);
+}
+
+export function articleLookupScope(text: string, delivery: string, web: boolean, scope: string): '1' | '0' {
+  if (!web || scope !== 'full' || delivery === 'save' || articleReadDenied(text)) return '0';
+  const ask = text.replace(URL_IN_TEXT, ' ');
+  return /(?:仅|只)(?:需|要|用|看|读|阅读|根据|依据|基于|分析|总结|概括|限于|限|参考|使用|处理|这篇|本文|本篇|原文)|(?:不要|不用|不必|禁止|别|无需|不准|勿|不)(?:再|去|额外|继续)?(?:补查|查证|调查|研究|核实|查找|搜索|外查|扩展|延伸|查阅|查资料|检索|引入|访问其他)|(?:no|without|skip|do not|don['’]t)\s+(?:(?:any|additional|external|further|other|outside|more)\s+)*(?:research|sources?|search|look\s*up|follow[- ]?up|check|investigate|browse)|(?:only|just)\s+(?:use|read|summari[sz]e|analy[sz]e|the article|the original|this)|(?:source|article|original|summary) only/iu.test(ask) ? '0' : '1';
+}
+
 /** A link plus a reading ask is one task, not a bare-link goal followed by an opaque handoff. */
 export function articleReadingRequest(text: string, inherited: ArticleLanguage | null = null): ArticleReadingRequest | null {
-  const urls = [...text.matchAll(URL_IN_TEXT)].map((match) => match[0].replace(/[，。；：！？、）】」》]+$/u, ""));
+  if (articleReadDenied(text)) return null;
+  const prose = proseOutsideCode(text);
+  const urls = [...prose.matchAll(URL_IN_TEXT)].map(match => {
+    const raw = match[0].replace(/[，。；：！？、）】」》]+$/u, '');
+    return prose.slice(match.index - 2, match.index) === '](' ? raw.replace(/\)$/, '') : raw;
+  });
   if (urls.length !== 1) return null;
   let url: URL;
   try {
@@ -27,9 +69,9 @@ export function articleReadingRequest(text: string, inherited: ArticleLanguage |
   } catch {
     return null;
   }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-  const withoutUrl = text.replace(urls[0]!, " ").trim();
-  const asksRead = /(?:阅读|读一下|读懂|解读|总结|概括|梳理|分析|理解|速览|简述|提炼|记忆|记住|收藏|保存|提取|read|summari[sz]e|analy[sz]e|explain|remember|save|review)/iu.test(withoutUrl);
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+  const withoutUrl = prose.replace(urls[0]!, ' ').trim();
+  const asksRead = /(?:阅读|读一下|读懂|读读|只读|看一下|看看|解读|总结|概括|梳理|分析|理解|速览|简述|提炼|记忆|记住|收藏|保存|提取|\b(?:read|summari[sz]e|analy[sz]e|explain|remember|save|review)\b)/iu.test(withoutUrl);
   if (!asksRead && withoutUrl) return null;
   const saveOnly = /(?:只|仅)(?:收藏|保存|存入知识库)|(?:save|bookmark)(?:\s+only)?$/iu.test(withoutUrl);
   const summarizeOnly = /(?:只|仅)(?:总结|概括|分析)|(?:summari[sz]e|analy[sz]e)(?:\s+only)?$|(?:不要|不用|不必)(?:再)?(?:记住|记忆)|(?:do not|don['’]t)\s+remember/iu.test(withoutUrl);

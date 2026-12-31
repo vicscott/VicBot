@@ -11,6 +11,7 @@ import type { Grant } from "./context/scope";
 import { talkAllowsRoot } from './context/talk-history';
 import { sourceVisibleByGrant } from './knowledge/source-service';
 import { matchesSelectedProject, noteScope } from './knowledge/note-scope';
+import { digestContent, memoryObjectId, publishMemoryRevision, recordMemoryDependency, revokeMemoryObject, versionRef } from "./memory/core";
 import { longNotes } from './wake/memory';
 import { allows, grantForTask } from "./context/scope";
 
@@ -216,6 +217,9 @@ export function deleteWikiPage(id: string): WikiPage | null {
   handle().query("DELETE FROM wiki_revision WHERE page_id = ?").run(id);
   handle().query("DELETE FROM wiki_job WHERE page_id = ?").run(id);
   handle().query("DELETE FROM wiki_page WHERE id = ?").run(id);
+  try {
+    revokeMemoryObject(memoryObjectId("wiki", id), { status: "withdrawn", reason: "wiki page deleted" });
+  } catch {}
   if (page) return page;
   return {
     id,
@@ -286,6 +290,34 @@ export interface WriteRequest {
  * a person edited is not overwritten by a generated one (the person wins, and the job is marked
  * conflict). A version mismatch re-reads rather than clobbers (two writers, one page).
  */
+function syncWikiMemory(page: WikiPage): void {
+  const pub = publishMemoryRevision({
+    id: page.id,
+    kind: "wiki",
+    retention: "long",
+    scope: page.scope,
+    project: page.project,
+    version: page.version,
+    digest: digestContent(page.body),
+    locator: pagePath(page),
+    recordedAt: page.updated,
+  });
+  if (!pub.ok) return;
+  for (const source of page.sources) {
+    if (source.kind !== "note" && source.kind !== "wiki" && source.kind !== "source" && source.kind !== "message") continue;
+    const ver = Number(source.version);
+    if (!Number.isSafeInteger(ver) || ver < 1) continue;
+    recordMemoryDependency({
+      resultRef: pub.ref,
+      relation: "cites",
+      sourceRef: versionRef(memoryObjectId(source.kind, source.id), ver),
+      scope: page.scope,
+      mode: "current",
+      now: page.updated,
+    });
+  }
+}
+
 export function writePage(request: WriteRequest): { page: WikiPage | null; problem: string | null } {
   if (!request.sources.length) return { page: null, problem: "no sources: a page without evidence is a rumour" };
   const project = (request.project ?? "").trim();
@@ -321,6 +353,7 @@ export function writePage(request: WriteRequest): { page: WikiPage | null; probl
   handle()
     .query("INSERT OR REPLACE INTO wiki_revision (page_id, version, at, source, body, sources) VALUES (?, ?, ?, ?, ?, ?)")
     .run(page.id, page.version, page.updated, request.origin, page.body, JSON.stringify(page.sources));
+  syncWikiMemory(page);
   // A page is a material whose title and citations are graph relations. Index after the page and its
   // revision are durable; a failure here is a derived-index failure, not a failed page write.
   try {
@@ -361,6 +394,7 @@ export function revert(pageIdValue: string, version: number, now = Date.now()): 
   };
   writeFile(restored);
   dbPage(restored);
+  syncWikiMemory(restored);
   handle().query("INSERT OR REPLACE INTO wiki_revision (page_id, version, at, source, body, sources) VALUES (?, ?, ?, ?, ?, ?)").run(restored.id, restored.version, now, "revert", restored.body, JSON.stringify(restored.sources));
   return restored;
 }

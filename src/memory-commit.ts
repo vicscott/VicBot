@@ -6,9 +6,13 @@ import { db } from "./store";
 import type { MemoryArea, MemoryCandidate, MemoryOrigin, MemoryRevision, MemoryWrite, Task } from "./types";
 import { correctionScopeOf } from './context/effective-inputs';
 import { independentStorageSpans } from './semantics/storage-spans';
-import type { SemanticMemory } from "./semantics/types";
+import type { SemanticMemory, SemanticMemoryCorrectionTarget } from "./semantics/types";
+import { digestContent, invalidateMemoryDependents, memoryObjectId, publishMemoryRevision, revokeMemoryObject } from "./memory/core";
+import { invalidateContextCache, invalidateWorkingStateForDependency } from "./context/manager";
+import { topicMatchScore } from './memory/topic';
+import { memoryOwner, ownsMemory } from './memory/owner';
 import { committedNoteText, externalNoteBody, selectedLongNoteBackend, publishLongNoteText } from "./wake/long-note-sqlite";
-import { facts, longNotes, memoryDir, projectForTask, projectIdForLabel, rebuildManifest, remember, safe, writeAtomic, type LongNote } from "./wake/memory";
+import { correctedNoteLabels, facts, longNotes, memoryDir, projectForTask, projectIdForLabel, rebuildManifest, remember, safe, writeAtomic, type LongNote } from "./wake/memory";
 import { invalidateKnowledgeSource } from "./knowledge/graph";
 import { basename, join, relative } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
@@ -76,14 +80,59 @@ function correctionValues(text: string): { next: string[]; retired: string[] } {
   return { next: valueTokens(next), retired: valueTokens(retired) };
 }
 
-/** The same conversation is the task itself or a task under the same root. */
+/** The person-authored notes in this conversation eligible for an authorized semantic update. */
+export function conversationPersonNotes(task: Task): LongNote[] {
+  const project = task.meta.projectBound === "1" ? projectForTask(task).id : null;
+  return longNotes().filter((note) =>
+    note.origin === "person" &&
+    !note.deleted &&
+    sameConversation(note, task) &&
+    (!project || note.visibility === "global" || note.project === project),
+  );
+}
+
+/** A grant to read a note never makes it an editable candidate. */
+export function eligibleCorrectionPersonNotes(
+  task: Task | null,
+  text: string,
+  actor: MemoryActor,
+  limit = 8,
+  projectScopeTask?: Task | null,
+): { candidates: LongNote[]; inConversationIds: Set<string>; hasRelevanceSignal: boolean } {
+  const inConv = task ? conversationPersonNotes(task) : [];
+  const inConversationIds = new Set(inConv.map((note) => note.id));
+  return { candidates: inConv.slice(0, limit), inConversationIds, hasRelevanceSignal: inConv.length > 0 };
+}
+
+/** Offer the user a route back to a matching note, separately from writable candidates. */
+export function readOnlyCorrectionSources(task:Task|null, execution:Task, text:string, actor:MemoryActor) {
+  const scope=task ?? execution;
+  if(actor.scope!=='full' || scope.meta.conversationOnly==='1' || scope.meta.workspaceOnly==='1') return [];
+  const project=projectForTask(scope);
+  const query=new Set(terms(text));
+  // Older owner notes can have a project derived solely from the working
+  // directory. Allow topic disambiguation in an unscoped Talk only when the
+  // source still proves that mapping. Never inherit a named project.
+  function directoryTopic(note:LongNote) {
+    if(task || project.id!=='general' || scope.meta.projectBound==='1') return false;
+    const source=db().task(note.source);
+    if(!source || source.meta.customCwd!=='1' || source.meta.projectBound==='1' || source.meta.project ||
+        source.meta.projectLabel || source.meta.projectId || source.meta.actorScope!=='full' ||
+        source.meta.workspaceOnly==='1' || source.meta.conversationOnly==='1') return false;
+    return note.project===projectForTask({cwd:source.cwd,meta:{customCwd:'1'}}).id;
+  }
+  return longNotes().filter(n=>n.origin==='person' && n.recall && !n.deleted &&
+    (n.visibility==='global' || n.project===project.id || directoryTopic(n)) && (!task || !ownsMemory(task.id,n)) && memoryOwner(n.source))
+    .filter(n=>topicMatchScore(text,n.topic)>=2 || [...new Set(terms(n.text))].filter(k=>query.has(k)).length>=3)
+    .slice(0,4).map(n=>{
+      const anchor=Number(/^row:(\d+)$/.exec(n.sourceRef ?? '')?.[1]);
+      const row=anchor && db().threadRow(anchor);
+      return {id:n.id,version:String(n.version),topic:n.topic, row:row && row.delivery==='sent' && row.taskId===n.source && !db().withdrawnBeforeDelivery([row]).size ? row.id : null};
+    });
+}
+
 function sameConversation(note: LongNote, task: Task): boolean {
-  if (note.source === safe(task.id)) return true;
-  const rowId = Number(/^row:(\d+)$/.exec(note.sourceRef ?? "")?.[1]);
-  const rowTask = rowId ? db().threadRow(rowId)?.taskId ?? null : null;
-  if (rowTask && (rowTask === task.id || (db().task(rowTask)?.rootId ?? rowTask) === task.rootId)) return true;
-  const sourceTask = db().task(note.source);
-  return !!sourceTask && (sourceTask.id === task.id || sourceTask.rootId === task.rootId);
+  return ownsMemory(task.id, note);
 }
 
 /**
@@ -266,12 +315,70 @@ export function commitSemanticPersonMemory(
   message: string,
   actor: MemoryActor,
   sourceRef: string,
+  resolved?: SemanticMemoryCorrectionTarget | null,
 ): string[] {
   const live = db().task(task.id);
   if (!memory || memory.scope !== 'long' || !live || live.status === 'cancelled' || live.meta.mergedInto ||
       task.meta.conversationOnly === '1' || live.meta.conversationOnly === '1' || live.meta.actorScope === 'notify' ||
       (actor.scope !== 'standard' && actor.scope !== 'full')) return [];
   const normalize = (input: string) => input.replace(/\s+/g, " ").trim();
+  const semanticCorrection = memory.correction === true;
+  if (semanticCorrection && resolved !== undefined) {
+    // Pure semantic correction path: target and replacement were resolved from authorized
+    // candidates and grounded against the person's message without any regex heuristics.
+    if (!resolved) return [];
+    const inConv = conversationPersonNotes(live).find((note) =>
+      note.id === resolved.noteId && note.key === resolved.noteKey && note.version === resolved.baseVersion);
+    const liveCandidate = inConv;
+    const project = live.meta.projectBound === "1" ? projectForTask(live).id : null;
+    const targetNote = liveCandidate &&
+      liveCandidate.origin === "person" &&
+      !liveCandidate.deleted &&
+      liveCandidate.key === resolved.noteKey &&
+      liveCandidate.version === resolved.baseVersion &&
+      (!project || liveCandidate.visibility === "global" || liveCandidate.project === project)
+      ? liveCandidate
+      : null;
+    if (!targetNote) return [];
+    const updated = resolved.updatedText.trim();
+    if (!updated || updated.length > 2000 || !resolved.changedTo || !message.includes(resolved.changedTo) || !updated.includes(resolved.changedTo)) return [];
+    const topic = resolved.topic?.trim() || memory.topic?.trim() || targetNote.topic;
+    if (resolved.mode === "update") {
+      const effective: MemoryWrite = {
+        key: targetNote.key,
+        subject: updated.slice(0, 120),
+        topic,
+        text: updated,
+        scope: "long",
+        visibility: targetNote.visibility,
+        ...(targetNote.visibility === "project" ? { projectId: targetNote.project, project: targetNote.projectLabel } : {}),
+        area: targetNote.area,
+        origin: "person",
+        recall: true,
+      };
+      return commitMemory(task.id, [effective], actor, { origin: "person", sourceRef, requireDone: false });
+    }
+    if (resolved.mode === "supersede") {
+      const body = memory.text.trim();
+      if (!body || body.length > 2000 || normalize(updated) !== normalize(body)) return [];
+      const priorRow = targetNote.sourceRef?.startsWith("row:") ? targetNote.sourceRef.slice(4) : "0";
+      const corrects = `${targetNote.id}@v${targetNote.version}#${priorRow}`;
+      const write: MemoryWrite = {
+        key: `person-${contentHash(body).slice(0, 16)}`,
+        subject: body.slice(0, 120),
+        topic,
+        text: body,
+        scope: "long",
+        visibility: targetNote.visibility,
+        ...(targetNote.visibility === "project" ? { projectId: targetNote.project, project: targetNote.projectLabel } : {}),
+        area: targetNote.area,
+        origin: "person",
+        recall: true,
+      };
+      return commitMemory(task.id, [write], actor, { origin: "person", sourceRef, requireDone: false, corrects });
+    }
+    return [];
+  }
   const instruction = memory.storageRequest?.trim();
   if (!instruction || instruction.length > 300 || !message.includes(instruction) ||
       !independentStorageSpans(message,instruction,memory.text)) return [];
@@ -281,6 +388,7 @@ export function commitSemanticPersonMemory(
     key: `person-${contentHash(body).slice(0, 16)}`,
     // A task title can include private, unrelated parts of a mixed request.
     subject: body.slice(0, 120),
+    ...(memory.topic ? { topic: memory.topic } : {}),
     text: body,
     scope: memory.scope,
     visibility: memory.visibility,
@@ -290,7 +398,6 @@ export function commitSemanticPersonMemory(
   };
   const notes = write.scope === "long" ? longNotes() : [];
   const convention = !!projectConvention(write.text);
-  const semanticCorrection = memory.correction === true;
   // A model may copy only the new value as the remembered words. The person's full message still
   // names the correction, so it is the fallback when the memory text alone names no target.
   const correction = write.scope === "long" && !convention && semanticCorrection
@@ -327,7 +434,7 @@ function candidateDetails(task: Task, write: MemoryWrite) {
   const area = areaFor(task, write, text);
   const visibility = write.visibility === "global" ? "global" as const : "project" as const;
   const project = write.project ? projectIdForLabel(write.project) : projectForTask(task);
-  const identity = JSON.stringify([visibility === "global" ? "global" : project.id, area, text.replace(/\s+/g, " ")]);
+  const identity = JSON.stringify([memoryOwner(task.id) ?? task.id, visibility === "global" ? "global" : project.id, area, text.replace(/\s+/g, " ")]);
   const id = `mc_${createHash("sha256").update(identity).digest("hex").slice(0, 32)}`;
   return { id, text, area, visibility, project };
 }
@@ -370,14 +477,14 @@ export function reviewMemoryCandidate(
     const task = store.task(resolvedTaskId);
     let savedKey: string | null = null;
     if (review.action === "accept") {
-      if (!task) throw new Error("the source conversation is unavailable");
+      if (!task || !ownsMemory(taskId,{source:resolvedTaskId,sourceRef:write.sourceRef})) throw new Error("the source conversation is unavailable");
       const text = redactCredentials(cleanKnowledgeText(review.text ?? write.text)).slice(0, 2000);
       if (!text) throw new Error("the memory text is empty");
       const visibility = review.visibility ?? write.visibility;
       const area = review.area ?? write.area;
       const project = visibility === "global" ? "global" : write.project ? projectIdForLabel(write.project).id : projectForTask(task).id;
       const notes = longNotes().filter((note) => note.project === project && note.visibility === visibility);
-      const identical = notes.find((note) => note.text.trim() === text && note.area === area && note.recall);
+      const identical = notes.find((note) => ownsMemory(taskId,note) && note.text.trim() === text && note.area === area && note.recall);
       savedKey = identical?.key ?? (notes.some((note) => note.key === write.key) ? `${write.key.slice(0, 90)}-${id.slice(3, 19)}` : write.key);
       if (!identical) {
         if (notes.some((note) => note.key === savedKey)) throw new Error("an existing memory has this key");
@@ -438,7 +545,7 @@ export function commitMemory(taskId: string, writes: MemoryWrite[], actor: Memor
     return db().db.transaction(()=>commitMemory(taskId,writes,actor,opts)).immediate();
   const task = db().task(taskId);
   const requireDone = opts.requireDone ?? true;
-  if (requireDone && (!task || task.status !== "done")) return [];
+  if (!task || !memoryOwner(taskId) || (requireDone && task.status !== 'done')) return [];
   // Local corrections already belong to versioned conversation state.
   // A second, unversioned task fact could outlive an override or reintroduce
   // retired values. Check the host's source, not a model-proposed reference.
@@ -458,7 +565,8 @@ export function commitMemory(taskId: string, writes: MemoryWrite[], actor: Memor
     // in the task facts file cannot track subsequent corrections or removals.
     if (origin==='model' && write.scope==='short' && task?.role==='chat' && !task.parentId) continue;
     const visibility = write.visibility ?? (write.scope === "long" ? "project" : write.visibility);
-    const sourceRef = write.sourceRef ?? opts.sourceRef ?? taskId;
+    const sourceRef = opts.sourceRef ?? write.sourceRef ?? taskId;
+    if (!ownsMemory(taskId, {source:taskId, sourceRef})) continue;
     if (write.scope === "long" && origin !== "person" && !opts.approved) {
       if (task) proposeLongMemory(task, write, origin, sourceRef);
       continue;
@@ -508,7 +616,7 @@ export function stageMemory(task: Task, writes: MemoryWrite[], sourceRef: string
     const fromPrevious = previous.includes(write);
     const normalized = {
       ...write, text: redactCredentials(cleanKnowledgeText(write.text)).slice(0, 2000),
-      origin: fromPrevious && write.origin === "plugin" ? "plugin" as const : origin,
+      origin: fromPrevious ? (write.origin === 'plugin' ? 'plugin' as const : 'model' as const) : origin,
       sourceRef: fromPrevious || origin === "plugin" ? write.sourceRef ?? sourceRef : sourceRef,
       recall: write.recall !== false,
     };
@@ -541,7 +649,9 @@ export function commitStagedMemory(taskId: string, actor: MemoryActor): string[]
   const writes = stagedWrites(pending.writes);
   const committed = writes.flatMap((write) => commitMemory(taskId, [write], actor, {
     origin: write.origin === "plugin" || pending.origin === "plugin" && !write.origin ? "plugin" : "model",
-    sourceRef: pending.sourceRef,
+    // Only plugin entries can carry a host-supplied library or capability reference.
+    // Model proposals must keep the envelope's trusted source.
+    sourceRef: write.origin === 'plugin' ? write.sourceRef ?? pending.sourceRef : pending.sourceRef,
   }));
   const meta = { ...task.meta };
   delete meta.pendingMemory;
@@ -593,13 +703,55 @@ function revise(id: string, values: Record<string, string>, text: string | null,
     const { dropDerivedCaches } = require("./governance/rebuild") as typeof import("./governance/rebuild");
     dropDerivedCaches(id);
   } catch {}
-  const revised = replaceMeta(current.slice(0, match[0].length) + body, { ...values, updated: new Date().toISOString(), version: String(Number(/version:\s*(\d+)/.exec(current)?.[1] ?? 1) + 1) });
+  // Derived body excerpts belong only to note metadata, never to the action ledger.
+  const labels=text===null ? {} : correctedNoteLabels(priorNote,body.trim());
+  const revised = replaceMeta(current.slice(0, match[0].length) + body, { ...labels, ...values, updated: new Date().toISOString(), version: String(Number(/version:\s*(\d+)/.exec(current)?.[1] ?? 1) + 1) });
   if (sqlite) {
     const published = publishLongNoteText(id, revised, priorNote.version, memoryDir(),undefined,externalHash);
     if (!published.ok) throw new Error(`memory changed during revise: ${published.reason}`);
   } else {
     writeAtomic(path, revised);
+    const nextVersion = Number(/version:\s*(\d+)/.exec(revised)?.[1] ?? priorNote.version + 1);
+    const vis = values.visibility ?? priorNote.visibility;
+    const proj = values.project ?? priorNote.project;
+    const scope = vis === "global" || proj === "global" || proj === "general" ? "global" : `project:${proj}`;
+    try {
+      publishMemoryRevision({
+        id,
+        kind: "note",
+        retention: "long",
+        scope,
+        project: proj,
+        version: nextVersion,
+        digest: digestContent(revised),
+        locator: `long/notes/${id}.md`,
+      });
+    } catch {}
   }
+  const finalDeleted = values.deleted !== undefined ? values.deleted === "true" : !!priorNote.deleted;
+  const finalRecall = values.recall !== undefined ? values.recall === "true" : priorNote.recall;
+  const nextNoteVersion = String(priorNote.version + 1);
+  if (finalDeleted || !finalRecall) {
+    revokeMemoryObject(memoryObjectId("note", id), {
+      status: "withdrawn",
+      reason: `memory.${changed.join("+")}`,
+    });
+  } else {
+    try {
+      invalidateMemoryDependents(memoryObjectId("note", id), {
+        action: "update",
+        reason: `memory.${changed.join("+")}`,
+      });
+    } catch {}
+  }
+  // Propagate transitive invalidation to all dependent session working-state facts & warm caches (Layer 1 / BUG-04, BUG-08).
+  try {
+    invalidateWorkingStateForDependency("note", id, `memory.${changed.join("+")}`, {
+      hardBlock: finalDeleted || !finalRecall,
+      newVersion: nextNoteVersion,
+    });
+    invalidateContextCache();
+  } catch {}
   const source = /^source:\s*(\S+)/m.exec(current)?.[1] ?? "";
   const taskId = db().task(source) ? source : null;
   for (const entry of changed) db().ledger({ taskId, runId: null, action: `memory.${entry}`, initiator: "person", device: actor.device, detail: { id, ...values, ...(sqlite?{backend:'sqlite',version:priorNote.version+1}:{}) } });

@@ -2,6 +2,7 @@ import type { Task, ThreadRow } from "../../src/types";
 import { checkOutboxIdentity, failedAttemptOutcome, type OutboxItem } from "../outbox";
 
 export interface Reply {
+  receipt?: OutboxItem['receipt'];
   row?: ThreadRow;
   answer?: ThreadRow;
   task?: Task;
@@ -35,7 +36,7 @@ const reason = (err: unknown): string => (err instanceof Error ? err.message : S
  * One try at one saved message. Every path ends in a state the person can trust: sent, still here,
  * refused, or unknown. The ids never change, so a second try can only land the same message once.
  */
-export async function deliver(item: OutboxItem, link: Link): Promise<Reply | null> {
+export async function deliver(item: OutboxItem, link: Link, action?: 'retry'|'cancel'): Promise<Reply | null> {
   const keep = (from: OutboxItem, state: "pending" | "rejected", error: string) =>
     link.save({ ...from, ...failedAttemptOutcome(item, { state, error, unknownError: error }) });
 
@@ -58,12 +59,19 @@ export async function deliver(item: OutboxItem, link: Link): Promise<Reply | nul
   let left = false;
   try {
     if (newTalk) {
-      const { conversation } = await link.post<{ conversation: { id: string } }>({ type: "talk.create", id: `${item.id}-t` });
+      const { conversation } = await link.post<{ conversation: { id: string } }>({ type: "talk.create", home: true, id: `${item.id}-t` });
       message.conversationId = conversation.id;
       link.opened(conversation.id);
     }
     left = true;
-    const reply = await link.post<Reply>({ ...message, id: item.id, clientMsgId: item.id });
+    const reply = await link.post<Reply>(item.receipt
+      ? {type:'say.status', id:item.id, action, attempt:item.receipt.attempt}
+      : { ...message, id: item.id, clientMsgId: item.id, ...(message.conversationId ? {ack:true} : {}) });
+    if (reply?.receipt?.id === item.id && Number.isSafeInteger(reply.receipt.attempt)) {
+      if (reply.receipt.state === 'cancelled') await link.sent(claimed);
+      else await link.save({...claimed, payload: message, state:'pending', receipt:reply.receipt});
+      return reply;
+    }
     // A success we cannot read does not say what happened to the message.
     if (typeof reply?.row?.id !== "number") throw new Error("unreadable reply");
     await link.sent(claimed);

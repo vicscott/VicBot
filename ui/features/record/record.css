@@ -52,13 +52,19 @@
 }
 .part-link {
   min-width: 28px;
-  padding: 0 6px;
+  padding: 1px 7px;
   text-align: center;
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-xs);
+  background: var(--well);
   text-decoration: none;
+  transition: border-color var(--quick) var(--vb-ease-out), color var(--quick) var(--vb-ease-out);
 }
-.part-link:hover {
-  border-color: var(--accent);
+@media (hover: hover) and (pointer: fine) {
+  .part-link:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
 }
 .entry.bad .deed {
   color: var(--bad);
@@ -105,55 +111,58 @@
 }
 .final-check {
   display: grid;
-  gap: 9px;
+  gap: var(--vb-space-2);
   min-width: 0;
-  padding: 14px 16px;
-  border: 1px solid var(--line-2);
-  border-left-width: 3px;
-  background: var(--sheet);
-  font-size: 14px;
+  padding: var(--vb-space-4) var(--vb-space-5);
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-md);
+  background: var(--well);
+  font-size: var(--vb-text-base);
 }
 .final-check.done {
-  border-left-color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
 }
 .final-check.omitted {
-  border-left-color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 38%, transparent);
 }
 .final-check.unverified {
-  border-left-color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .final-check.unknown,
 .final-check.none {
-  border-left-color: var(--line-2);
+  border-color: var(--line);
 }
 .check-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: var(--vb-space-3);
 }
 .check-head h4 {
   margin: 0;
-  font: 600 15px/1.4 var(--display);
+  font: var(--vb-weight-semibold) var(--vb-text-base) / 1.4 var(--display);
 }
 .check-state {
-  padding: 2px 8px;
-  border: 1px solid var(--line-2);
+  padding: 3px 10px;
+  border: 0;
+  border-radius: var(--pill);
+  background: var(--raised);
   color: var(--ink-2);
-  font-size: 12px;
+  font-size: var(--vb-text-xs);
+  font-weight: var(--vb-weight-semibold);
   white-space: nowrap;
 }
 .check-state.done {
+  background: var(--ok-soft);
   color: var(--ok);
-  border-color: var(--ok);
 }
 .check-state.omitted {
+  background: var(--warn-soft);
   color: var(--warn);
-  border-color: var(--warn);
 }
 .check-state.unverified {
+  background: var(--accent-soft);
   color: var(--accent);
-  border-color: var(--accent);
 }
 .check-lead {
   margin: 0;

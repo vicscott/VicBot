@@ -1,3 +1,4 @@
+import { historyAccess as recallPermissions } from '../context/history-access';
 import { projectForTask } from "../wake/memory";
 import type { Task } from "../types";
 
@@ -20,6 +21,8 @@ export function historyAccess(here: Task | null, actor: { device: string; scope:
       t.meta.actorDevice === actor.device ||
       t.meta.parallel === "client") &&
     (!project.bound || (actor.scope==='full' && t.meta.project===project.label && t.meta.conversationOnly!=='1' && t.meta.workspaceOnly!=='1')) &&
-    projectForTask(t).id === project.id;
+    projectForTask(t).id === project.id &&
+    (t.id===here?.id || (t.meta.conversationOnly!=='1' && t.meta.workspaceOnly!=='1' && t.meta.memoryScope!=='conversation' &&
+      t.meta.actorScope!=='notify' && recallPermissions().readableTask(t.id)));
   return { external, project, allowed };
 }

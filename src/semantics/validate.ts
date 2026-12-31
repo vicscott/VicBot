@@ -621,7 +621,8 @@ function validateResearch(value: unknown): Validated<SemanticResearchRouting> {
 }
 
 function validateUnderstanding(request: SemanticRequest, value: Record<string, unknown>): Validated<SemanticUnderstanding> {
-  const language = text(value.language, 40);
+  const rawLang = typeof value.language === "string" ? value.language.trim().replace(/_/g, "-").split(/[/,\s]+/u)[0] ?? "" : "";
+  const language = rawLang && LANGUAGE.test(rawLang) ? rawLang : text(value.language, 40);
   if (!language || !LANGUAGE.test(language)) return invalid("language must be a BCP-47-like tag");
   if (!Array.isArray(value.intents) || value.intents.length < 1 || value.intents.length > 8) return invalid("intents must contain 1 to 8 items");
   const intents: SemanticUnderstanding["intents"] = [];
@@ -640,8 +641,11 @@ function validateUnderstanding(request: SemanticRequest, value: Record<string, u
     if (!record(item)) return invalid(`entities[${index}] must be an object`);
     const label = text(item.text, 300);
     if (!label) return invalid(`entities[${index}].text must be a bounded non-empty string`);
-    if (typeof item.type !== "string" || !(SEMANTIC_ENTITY_TYPES as readonly string[]).includes(item.type)) return invalid(`entities[${index}].type is not a known entity type`);
-    entities.push({ text: label, type: item.type as SemanticUnderstanding["entities"][number]["type"] });
+    const entityType = typeof item.type === "string" && (SEMANTIC_ENTITY_TYPES as readonly string[]).includes(item.type)
+      ? item.type
+      : (typeof item.type === "string" && item.type.trim() ? "other" : null);
+    if (!entityType) return invalid(`entities[${index}].type is not a known entity type`);
+    entities.push({ text: label, type: entityType as SemanticUnderstanding["entities"][number]["type"] });
   }
   const referenceItems = omitted(value, "references") ? [] : value.references;
   if (!Array.isArray(referenceItems) || referenceItems.length > 16) return invalid("references must be an array of at most 16 items");
@@ -733,7 +737,16 @@ function validateUnderstanding(request: SemanticRequest, value: Record<string, u
   if (knowledgeOnly === null) return invalid("execution.knowledgeOnly must be a boolean");
   // Only a chat acknowledgement can be bound to the incoming turn. A task
   // or team synthesis must produce its own checked deliverable.
-  const output=outputRequest(value.output, execution.chat && execution.shape==='single' ? request.text : '',request.text);
+  let output=outputRequest(value.output, execution.chat && execution.shape==='single' ? request.text : '',request.text);
+  // A recap copies every numeric literal in this message. A correction must
+  // instead retire the old value and may need numbers from the previous turn.
+  if (output?.repeatNumbers && (value.correctionScope === 'conversation' || value.correctionScope === 'turn')) {
+    const { repeatNumbers: _, ...limits } = output;
+    output = Object.keys(limits).length ? limits : undefined;
+  }
+  const rawCandidate = typeof value.candidateReply === "string" ? value.candidateReply.trim() : value.candidateReply;
+  const candidateReply = rawCandidate === undefined || rawCandidate === null || rawCandidate === "" ? undefined : text(rawCandidate, 4_000);
+  if (rawCandidate !== undefined && rawCandidate !== null && rawCandidate !== "" && !candidateReply) return invalid("candidateReply must be null or a bounded non-empty string");
   const needs = talkNeeds(value.talkNeeds,request.text);
   const correctionScope = oneOf(value.correctionScope, ['turn','conversation','project','long','unclear'] as const)
     ?? (value.correctionScope != null ? 'unclear' : undefined);
@@ -754,7 +767,18 @@ function validateUnderstanding(request: SemanticRequest, value: Record<string, u
       freshness: freshness as SemanticUnderstanding["freshness"],
       conditions,
       ...(needs ? {talkNeeds:needs} : {}),
+      ...(candidateReply ? {candidateReply} : {}),
+      ...(output?.quantityOnly && (value.numericOperation==='integer' || value.numericOperation==='quantity')
+        ? {numericOperation:value.numericOperation as 'integer'|'quantity'} : {}),
+      ...(candidateReply && Array.isArray(value.candidateClaims) && value.candidateClaims.length===0 ? {candidateNoClaims:true as const} : {}),
       ...(correctionScope ? {correctionScope} : {}),
+      ...(correctionScope==='conversation' && (value.relation==='correction' || (value.relation==='followup' &&
+        intents.some(i=>i.kind==='request') && intents.some(i=>i.kind==='correction'))) &&
+        (execution.route==='explore' || (execution.route==='build' && execution.chat && execution.shape==='orchestrated')) &&
+        !execution.web && !execution.research && typeof value.revisitSource==='string' && value.revisitSource.trim() &&
+        value.revisitSource.length<=300 && request.text.includes(value.revisitSource) &&
+        request.text.indexOf(value.revisitSource)===request.text.lastIndexOf(value.revisitSource)
+        ? {revisitSource:value.revisitSource} : {}),
       ...(value.memoryOnly === true && value.memory ? {memoryOnly:true} : {}),
       ...(value.taskSourceRequest===request.text.trim() && request.text.trim().length<=300 && execution.chat && execution.shape==='single'
         ? {taskSourceRequest:request.text.trim()} : {}),

@@ -296,3 +296,8 @@ export function threadContext(q: string | undefined, beforeRaw?: string | null, 
     newerId: window.newerId,
   };
 }
+
+/** Construct a parameter for the existing authorized FTS search. */
+export function matchSearchQuery(query: string) {
+  return buildSearchMatch(searchTerms(query));
+}

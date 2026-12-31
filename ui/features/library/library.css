@@ -8,18 +8,20 @@
 .lib-body {
   min-width: 0;
   min-height: 0;
-  padding: 0 32px 48px;
+  padding: 0 var(--vb-gutter-desktop) var(--vb-space-12);
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .lib-side > .bar {
-  min-height: 84px;
+  min-height: 80px;
   padding: 0;
 }
 .lib-side > .bar h1 {
-  font-size: 24px;
+  font-size: var(--vb-text-xl);
+  letter-spacing: var(--vb-tracking-tight);
 }
-html[data-mode="task"] .lib-body {
-  border-left: 1px solid var(--line-2);
+.lib-body {
+  border-left: 1px solid var(--line);
 }
 /* Files open in a window of their own, so their list has the whole page. */
 .lib.wide {
@@ -32,57 +34,45 @@ html[data-mode="task"] .lib-body {
   max-width: 820px;
 }
 
-/* ── the three lists ──────────────────────────────────────────────────── */
+/* ── the three lists  ─────────── */
 
 .lib-tabs {
-  display: flex;
-  margin-bottom: 20px;
+  display: inline-flex;
+  gap: 3px;
+  width: max-content;
+  max-width: 100%;
+  margin-bottom: var(--vb-space-5);
+  padding: 4px;
+  border-radius: var(--pill);
+  background: var(--well);
 }
 .lib-tabs a {
   position: relative;
   display: grid;
   place-items: center;
-  min-height: 42px;
-  padding: 0 20px;
+  min-height: 36px;
+  padding: 0 var(--vb-space-5);
+  border-radius: var(--pill);
   color: var(--ink-2);
-  font-size: 14px;
-  font-weight: 500;
+  font-size: var(--vb-text-sm);
+  font-weight: var(--vb-weight-medium);
   text-decoration: none;
   white-space: nowrap;
+  transition:
+    background-color var(--quick) var(--vb-ease-out),
+    color var(--quick) var(--vb-ease-out),
+    box-shadow var(--quick) var(--vb-ease-out);
 }
-.lib-tabs a:hover,
+@media (hover: hover) and (pointer: fine) {
+  .lib-tabs a:hover {
+    color: var(--ink);
+  }
+}
 .lib-tabs a[aria-current] {
-  color: var(--ink);
-}
-html[data-mode="talk"] .lib-tabs {
-  width: max-content;
-  max-width: 100%;
-  padding: 4px;
-  border-radius: var(--pill);
-  background: color-mix(in srgb, var(--line-2) 34%, transparent);
-}
-html[data-mode="talk"] .lib-tabs a {
-  min-height: 34px;
-  border-radius: var(--pill);
-}
-html[data-mode="talk"] .lib-tabs a[aria-current] {
   background: var(--raised);
-}
-html[data-mode="talk"][data-theme="dark"] .lib-tabs a[aria-current] {
-  background: var(--me);
-}
-html[data-mode="task"] .lib-tabs {
-  border-bottom: 1px solid var(--line-2);
-}
-html[data-mode="task"] .lib-tabs a {
-  border-right: 1px solid var(--line);
-}
-html[data-mode="task"] .lib-tabs a[aria-current]::after {
-  content: "";
-  position: absolute;
-  inset: auto 0 -1px;
-  height: 2px;
-  background: var(--accent);
+  color: var(--accent);
+  font-weight: var(--vb-weight-semibold);
+  box-shadow: var(--lift);
 }
 
 .lib-pane {
@@ -125,65 +115,53 @@ html[data-mode="task"] .lib-tabs a[aria-current]::after {
 }
 .lib-chip {
   max-width: 100%;
-  min-height: 27px;
-  padding: 2px 11px;
+  min-height: 28px;
+  padding: 2px 12px;
   overflow: hidden;
   border: 1px solid transparent;
   border-radius: var(--pill);
-  background: color-mix(in srgb, var(--flame) 18%, transparent);
+  background: var(--well);
   color: var(--ink-2);
-  font-size: 12.5px;
+  font-size: var(--vb-text-xs);
   line-height: 1.5;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: background var(--quick) var(--ease), color var(--quick) var(--ease);
+  transition: background-color var(--quick) var(--vb-ease-out), color var(--quick) var(--vb-ease-out);
 }
 .lib-chip small {
   color: var(--ink-3);
   font-size: 1em;
 }
-.lib-chip:hover {
-  background: var(--accent-soft);
-  color: var(--accent);
+@media (hover: hover) and (pointer: fine) {
+  .lib-chip:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
 }
 .lib-chip[aria-pressed="true"] {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
-  font-weight: 600;
-}
-html[data-mode="task"] .lib-chip:not([aria-pressed="true"]) {
-  border-color: var(--line-2);
-  background: transparent;
-}
-html[data-mode="task"] .lib-chip:not([aria-pressed="true"]):hover {
-  border-color: var(--accent);
+  font-weight: var(--vb-weight-semibold);
 }
 
 /* ── rows ─────────────────────────────────────────────────────────────── */
 
-html[data-mode="talk"] .lib-rows {
-  padding: 6px;
+.lib-rows {
+  display: grid;
+  gap: 4px;
 }
 .lib-row {
   position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 3px;
-  padding: 13px 14px;
-}
-html[data-mode="talk"] .lib-row {
-  border-radius: 13px;
+  padding: var(--vb-space-3) var(--vb-space-4);
+  border-radius: var(--vb-radius-sm);
+  transition: background-color var(--quick) var(--vb-ease-out);
 }
 .lib-row + .lib-row::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto;
-  height: 1px;
-  background: var(--line);
-}
-html[data-mode="talk"] .lib-row + .lib-row::before {
-  inset-inline: 14px;
+  display: none;
 }
 .lib-row p {
   color: var(--ink-2);
@@ -221,14 +199,13 @@ a.lib-name::after {
 .lib-row .tools > * {
   pointer-events: auto;
 }
-.lib-row:has(> a.lib-name:hover) {
-  background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .lib-row:has(> a.lib-name:hover) {
+    background: var(--well);
+  }
 }
 .lib-row:has(> a.lib-name[aria-current]) {
   background: var(--accent-soft);
-}
-html[data-mode="task"] .lib-row:has(> a.lib-name[aria-current]) {
-  box-shadow: inset 2px 0 var(--ink);
 }
 .lib-row .lib-brief {
   display: -webkit-box;
@@ -542,8 +519,7 @@ html[data-mode="talk"] .lib-quote {
     font-size: 16px;
   }
 }
-/* The rail takes 252px of a window, so two columns need more than a tablet held upright. */
-@media (max-width: 1040px) {
+@media (max-width: 920px) {
   .lib {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -551,7 +527,7 @@ html[data-mode="talk"] .lib-quote {
   .lib:not(.on-item) .lib-body {
     display: none;
   }
-  html[data-mode="task"] .lib-body {
+  .lib-body {
     border-left: 0;
   }
   .lib-body > .bar {
@@ -568,20 +544,17 @@ html[data-mode="talk"] .lib-quote {
 @media (max-width: 760px) {
   .lib-side,
   .lib-body {
-    padding: 0 16px 28px;
+    padding: 0 var(--vb-gutter-mobile) calc(96px + var(--safe-b));
   }
   .lib-side > .bar {
     min-height: 60px;
   }
+  .lib-tabs {
+    width: 100%;
+  }
   .lib-tabs a {
     flex: 1;
     padding: 0 12px;
-  }
-  html[data-mode="talk"] .lib-tabs {
-    width: auto;
-  }
-  html[data-mode="task"] .lib-tabs a:last-child {
-    border-right: 0;
   }
   .lib-turn,
   .lib-jump {

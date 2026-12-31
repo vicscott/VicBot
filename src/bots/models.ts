@@ -27,7 +27,7 @@ export interface ModelReference {
 
 export type ModelSource = "task" | "bot" | "profile" | "default";
 
-export type ModelStateScope = "bot" | "profile";
+export type ModelStateScope = "bot" | "profile" | "all";
 
 export interface ModelState {
   bots: Partial<Record<BotId, string>>;
@@ -149,8 +149,20 @@ function writeModelState(state: ModelState): void {
 }
 
 export function setModelPreference(scope: ModelStateScope, id: string, model: string | null): ModelState {
-  if (scope !== "bot" && scope !== "profile") throw new Error("unknown model scope");
+  if (scope !== "bot" && scope !== "profile" && scope !== "all") throw new Error("unknown model scope");
   const state = readModelState();
+  if (scope === "all") {
+    // A single atomic write keeps all roles on the same generation. Leave bots
+    // inheriting so later profile edits work, including legacy extraction settings.
+    if (id !== "all") throw new Error("expected all as the model target");
+    const ref = model?.trim() ? normalizeModelReference(model) : null;
+    if (ref && !modelCatalog().providers.some(p => p.models.some(m => `${p.id}/${m.id}` === ref))) {
+      throw new Error("Choose a model from the current host catalog.");
+    }
+    const next: ModelState = { bots: {}, profiles: ref ? Object.fromEntries([...PROFILE_IDS].map(key => [key, ref])) : {} };
+    writeModelState(next);
+    return next;
+  }
   if (scope === "bot" && !BOT_IDS.has(id)) throw new Error("unknown bot");
   if (scope === "profile" && !PROFILE_IDS.has(id)) throw new Error("unknown model profile");
   const normalized = model === null || model.trim() === "" ? null : normalizeModelReference(model);
@@ -257,6 +269,16 @@ export function modelForRun(opts: {
   const selection = resolveModelSelection({ bot: spec.id, profile: spec.profile, explicit: opts.explicit }, state);
   const problems = [selection.problem, problem].filter((entry): entry is string => !!entry);
   const application = applyModelToHarness({ ...selection, problem: problems.length ? problems.join("; ") : null }, opts.harness);
+  // Pi's SDK worker uses in-memory settings. Pass the displayed deployment
+  // default explicitly so inheritance also pins the resume key to that model.
+  if (opts.harness.id === "pi" && application.supported && !application.selected) {
+    const defaults = piModelDefaults();
+    if (defaults.ref) {
+      const parsed = parseModelReference(defaults.ref);
+      if (parsed.ok) return { ...application, effective: parsed.reference };
+      return { ...application, limitation: [application.limitation, `invalid Pi default: ${parsed.problem}`].filter(Boolean).join("; ") };
+    }
+  }
   return application;
 }
 
@@ -333,7 +355,7 @@ export function modelCatalog(): ModelCatalog {
     for (const model of models) {
       if (!model || typeof model !== "object" || Array.isArray(model)) continue;
       const item = model as Record<string, unknown>;
-      if (typeof item.id !== "string" || !item.id.trim()) continue;
+      if (typeof item.id !== "string" || !item.id.trim() || !PROVIDER.test(id) || !parseModelReference(`${id}/${item.id.trim()}`).ok) continue;
       list.push({
         id: item.id.trim(),
         name: typeof item.name === "string" && item.name.trim() ? item.name : null,

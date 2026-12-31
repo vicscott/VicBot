@@ -1,9 +1,25 @@
+import { historyReadCheck } from '../context/history-access';
 import { AsyncLocalStorage } from "node:async_hooks";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { SESSION_DIR } from "../config";
 import { db } from "../store";
-import { memoryCatalogWith, longNotes } from "../wake/memory";
+import {createHash} from 'node:crypto';
+import {memoryCatalogWith,longNotes,longNote,type LongNote} from '../wake/memory';
+import {
+  digestContent,
+  getMemoryObject,
+  memoryObjectId,
+  publishMemoryRevision,
+  recordMemoryDependency,
+  verifyDependencyChain,
+  versionRef,
+  type DependencyMode,
+  type DependencyVerification,
+  type MemoryObjectKind,
+  type MemoryRelation,
+  type MemorySelector,
+} from "../memory/core";
 import { pageById } from "../wiki";
 import type { Bundle } from "../context/bundle";
 import type { Run, Session, SessionRead } from "../types";
@@ -22,10 +38,79 @@ import type { Run, Session, SessionRead } from "../types";
  */
 
 const capture = new AsyncLocalStorage<SessionRead[]>();
+const sessionCaptures = new WeakMap<Session, SessionRead[]>();
+
+function noteDigest(n:LongNote) {
+  return createHash('sha256').update(JSON.stringify([n.id,n.version,n.key,n.title,n.subject,n.text,n.project,n.visibility,n.recall,n.sourceRef,n.corrects,n.origin,n.area])).digest('hex');
+}
+export function currentNoteReads(session:Session):boolean {
+  try {
+    const checked=new Map<string,string>();
+    for(const read of session.reads??[]){
+      if(read.kind!=='note'||!read.noteDigest)continue;
+      if(!checked.has(read.id)){
+        const n=longNote(read.id);
+        if(!n || n.deleted || !n.recall)return false;
+        checked.set(read.id,noteDigest(n));
+      }
+      if(checked.get(read.id)!==read.noteDigest)return false;
+    }
+    return true;
+  } catch {return false;}
+}
+
+function bindNote(read:SessionRead):SessionRead {
+  if(read.kind!=='note'||read.noteDigest)return read;
+  const n=longNote(read.id);
+  return n && String(n.version)===read.version ? {...read,noteDigest:noteDigest(n)} : read;
+}
+
+// Ranking can touch many private candidates. The caller must explicitly capture
+// the exact, authorized projections that it actually returns to Code Mode.
+export function rankWithoutPublishingReads<T>(rank: () => T): T {
+  return capture.run([], rank);
+}
 
 export function captureToolRead(read: SessionRead): void {
   const target = capture.getStore();
-  if (target) mergeReads(target, [read]);
+  if (target) mergeReads(target,[bindNote(read)]);
+}
+
+/**
+ * Advances a note's read receipt in the live session, run, and active capture buffer
+ * after an authorized self-mutation committed by this exact run (v10 MemoryManager CRUD).
+ * External concurrent mutations still fail `currentNoteReads` and `sessionReadState`.
+ */
+export function advanceNoteReadVersion(session: Session, run: Pick<Run, 'readRefs'>, noteId: string, nextVersion: string): void {
+  const live = longNote(noteId);
+  if (!live || String(live.version) !== nextVersion) return;
+  const updated: SessionRead = { kind: 'note', id: noteId, version: nextVersion, noteDigest: noteDigest(live) };
+  const rewrite = (list: SessionRead[] | undefined): SessionRead[] | undefined => {
+    if (!list) return list;
+    let replaced = false;
+    const out = list.map(r => {
+      if (r.kind === 'note' && r.id === noteId) {
+        replaced = true;
+        return updated;
+      }
+      return r;
+    });
+    if (!replaced) out.push(updated);
+    return out;
+  };
+  session.reads = rewrite(session.reads ?? [])!;
+  run.readRefs = rewrite(run.readRefs ?? [])!;
+  const rewriteInPlace = (buf: SessionRead[] | undefined) => {
+    if (!buf) return;
+    for (let i = 0; i < buf.length; i++) {
+      if (buf[i]!.kind === 'note' && buf[i]!.id === noteId) {
+        buf[i] = updated;
+      }
+    }
+  };
+  rewriteInPlace(capture.getStore());
+  rewriteInPlace(sessionCaptures.get(session));
+  db().putSession(session);
 }
 /** Keep the exact call attribution even when the parent cursor already read this object. */
 export async function captureCallReads<T>(work:()=>T|Promise<T>, publish:(reads:SessionRead[])=>void):Promise<T> {
@@ -39,7 +124,7 @@ export async function captureCallReads<T>(work:()=>T|Promise<T>, publish:(reads:
 }
 
 const MAX_READS_PER_SESSION = 500;
-const readIdentity=(read:SessionRead)=>JSON.stringify([read.kind,read.id,read.version,read.page]);
+const readIdentity=(read:SessionRead)=>JSON.stringify([read.kind,read.id,read.version,read.page,read.noteDigest]);
 
 function mergeReads(into: SessionRead[], add: readonly SessionRead[]): void {
   const seen = new Set(into.map(readIdentity));
@@ -63,13 +148,14 @@ type ReadOwner = Pick<Run, 'sessionId' | 'readRefs'>;
 /** A resumed cursor needs the cumulative set for invalidation. Attribute each
  * newly delivered reference to the issuing run even when the cursor had it. */
 export function recordSessionReads(session: Session, reads: readonly SessionRead[], run?: ReadOwner): Session {
+  const bound=reads.map(bindNote);
   if (run) {
     if (run.sessionId !== session.id) throw new Error('read receipt belongs to another session');
-    mergeReads(run.readRefs ??= [], reads);
+    mergeReads(run.readRefs ??= [], bound);
   }
   if (!reads.length && session.readsTracked) return session;
   const merged = [...(session.reads ?? [])];
-  mergeReads(merged, reads);
+  mergeReads(merged, bound);
   session.reads = merged;
   session.readsTracked = true;
   return db().putSession(session);
@@ -138,7 +224,7 @@ export interface RetrievedRead {
 export function recordRetrievedReads(hits: readonly RetrievedRead[]): void {
   const target = capture.getStore();
   if (!target || !hits.length) return;
-  mergeReads(target, retrievedReads(hits));
+  mergeReads(target, retrievedReads(hits).map(bindNote));
 }
 
 export function retrievedReads(hits: readonly RetrievedRead[]): SessionRead[] {
@@ -162,9 +248,11 @@ export function retrievedReads(hits: readonly RetrievedRead[]): SessionRead[] {
  */
 export async function withSessionReadCapture<T>(session: Session, work: () => Promise<T>, run?: ReadOwner): Promise<T> {
   const reads: SessionRead[] = [];
+  sessionCaptures.set(session, reads);
   try {
     return await capture.run(reads, work);
   } finally {
+    sessionCaptures.delete(session);
     if (reads.length) {
       try {
         recordSessionReads(session, reads, run);
@@ -194,6 +282,9 @@ function checkNote(read: SessionRead, notes: () => ReturnType<typeof longNotes>)
   if (!note) return `memory note ${read.id} was deleted`;
   if (note.deleted || !note.recall) return `memory note ${read.id} is no longer recallable`;
   if (String(note.version) !== read.version) return `memory note ${read.id} changed (v${read.version} → v${note.version})`;
+  if (read.noteDigest && read.noteDigest!==noteDigest(note)) return `memory note ${read.id} changed without a version update`;
+  const tracked = getMemoryObject(memoryObjectId("note", read.id));
+  if (tracked && tracked.status !== "active") return `memory note ${read.id} is ${tracked.status}`;
   return null;
 }
 
@@ -393,8 +484,9 @@ export function sessionReadState(session: Session): SessionReadCheck {
   const reads = session.reads ?? [];
   let noteStore: ReturnType<typeof longNotes> | null = null;
   const notes = () => (noteStore ??= longNotes());
+  const verifyHistory=historyReadCheck(session.taskId);
   for (const read of reads) {
-    const problem = sessionReadProblem(read, notes);
+    const problem = sessionReadProblem(read, notes) ?? verifyHistory(read);
     if (problem) return invalid(problem, reads.length);
   }
   return { valid: true, reason: null, checked: reads.length };
@@ -459,4 +551,110 @@ export function invalidateSessionsForForget(
 /** Refuse to treat a malformed target id as a path. */
 export function validForgetId(id: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,200}$/u.test(id);
+}
+
+const READ_TO_MEMORY_KIND: Partial<Record<SessionRead["kind"], MemoryObjectKind>> = {
+  note: "note",
+  wiki: "wiki",
+  message: "message",
+  attachment: "attachment",
+  source: "source",
+};
+
+function ensureMemorySourceRegistered(kind: MemoryObjectKind, read: SessionRead, scope: string, version: number): boolean {
+  const objectId = memoryObjectId(kind, read.id);
+  if (db().db.query("SELECT 1 FROM memory_revision WHERE memory_id = ? AND version = ?").get(objectId, version)) return true;
+  if (kind === "message") {
+    const rowId = Number(read.id);
+    const row = Number.isInteger(rowId) && rowId > 0 ? db().threadRow(rowId) : null;
+    if (!row) return false;
+    return publishMemoryRevision({
+      id: read.id,
+      kind: "message",
+      retention: "short",
+      scope,
+      version,
+      digest: digestContent(row.text),
+      locator: `row:${row.id}`,
+      recordedAt: row.ts,
+    }).ok;
+  }
+  if (kind === "attachment") {
+    const att = db().attachment(read.id);
+    if (!att) return false;
+    return publishMemoryRevision({
+      id: read.id,
+      kind: "attachment",
+      retention: "short",
+      scope,
+      mediaType: att.mime || "application/octet-stream",
+      version,
+      digest: (att as { sha256?: string }).sha256 || digestContent(JSON.stringify([att.id, att.updatedAt, att.name])),
+      locator: `attachment:${att.id}`,
+      recordedAt: att.updatedAt,
+    }).ok;
+  }
+  if (kind === "source") {
+    const source = db().savedSource(read.id);
+    if (!source) return false;
+    return publishMemoryRevision({
+      id: read.id,
+      kind: "source",
+      retention: "long",
+      scope,
+      version,
+      digest: digestContent(JSON.stringify([source.id, source.updatedAt, source.url])),
+      locator: source.url,
+      recordedAt: source.updatedAt,
+    }).ok;
+  }
+  return false;
+}
+
+/**
+ * Binds a session/run's recorded reads as `derived_from` / `cites` edges in the unified
+ * ADR-25 version dependency graph for a produced deliverable or summary.
+ */
+export function bindResultDependencies(
+  resultRef: string,
+  scope: string,
+  reads: readonly SessionRead[],
+  opts: { relation?: MemoryRelation; mode?: DependencyMode; selector?: MemorySelector | null; now?: number } = {},
+): number {
+  let count = 0;
+  for (const read of reads) {
+    const kind = READ_TO_MEMORY_KIND[read.kind];
+    if (!kind) continue;
+    const version = Number(read.version);
+    if (!Number.isSafeInteger(version) || version < 1) continue;
+    ensureMemorySourceRegistered(kind, read, scope, version);
+    const selector: MemorySelector | null =
+      opts.selector !== undefined
+        ? opts.selector
+        : read.page !== undefined
+          ? { pages: [read.page] }
+          : null;
+    // Let recordMemoryDependency bind the authoritative `memory_revision.digest` instead of
+    // passing `read.noteDigest` (which is a metadata-array hash rather than raw content SHA-256).
+    recordMemoryDependency({
+      resultRef,
+      relation: opts.relation ?? "derived_from",
+      sourceRef: versionRef(memoryObjectId(kind, read.id), version),
+      scope,
+      mode: opts.mode ?? "current",
+      selector,
+      sourceDigest: null,
+      now: opts.now,
+    });
+    count += 1;
+  }
+  return count;
+}
+
+/** Verifies the complete transitive dependency chain of a produced artifact/summary/report. */
+export function verifyResultDependencies(
+  resultRef: string,
+  opts: { now?: number; maxNodes?: number; scopeChain?: readonly string[] } = {},
+): DependencyVerification {
+  return verifyDependencyChain(resultRef, opts);
 }

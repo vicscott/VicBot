@@ -39,14 +39,14 @@ const clip = (value: unknown, max: number): string => {
 /**
  * One bounded, project-scoped recollection for a fresh external session.
  *
- * Only a name the host advertised in `turn.tools` is requested, and only `project_context`: the
+ * Only a nested tool listed by Code Mode can be requested. Use only project_context. The
  * plugin never asks for notes, conversations or revision bodies. A refusal, an error or an empty
  * answer is not a reason to fail the run; the model starts without that context instead.
  */
 async function projectContext(tools: string[], request: HostToolRequest): Promise<string> {
   if (!tools.includes(PROJECT_CONTEXT_TOOL)) return "";
   try {
-    const result = await request(PROJECT_CONTEXT_TOOL, { limit: 5 });
+    const result = await request('codemode', {code:'return await tools.project_context({limit:5})'});
     if (!result.ok || !result.result) return "";
     const body = result.result.trim();
     if (!body) return "";
@@ -226,7 +226,8 @@ async function main(): Promise<void> {
         continue;
       }
       busy = true;
-      const tools = Array.isArray(m.tools) ? m.tools.filter((name): name is string => typeof name === "string") : [];
+      const directory = (m.codemode as {readers?:unknown} | undefined)?.readers;
+      const tools = Array.isArray(m.tools) && m.tools.includes('codemode') && Array.isArray(directory) ? directory.filter((name): name is string => typeof name==='string') : [];
       const policy = (m.policy ?? {}) as Policy;
       finished = runTurn({ prompt: m.prompt, policy }, resume, tools, request).finally(() => input.close());
       continue;

@@ -4,11 +4,13 @@ import { checkMove, claimForTask, moveForTask, resolveForMessage } from "../atta
 import { BOUNDS, LIMITS, ROUTE_THRESHOLD } from "../config";
 import { bindCorrection } from "../answer/personal-correction";
 import { decideContinuity } from "../continuity/host";
+import {revisionSource} from './revision';
 import { intentFromUnderstanding, type Intent } from "../continuity/intent";
 import { deliverContinuityDecision } from "../continuity/delivery";
 import { route as decide } from "../router";
 import { db, newId } from "../store";
 import { flag } from "../flags";
+import { contextCurrent } from '../context/manager';
 import { grantForContext } from "../context/scope";
 import { closeTalkEdit, checkEditRetry } from '../continuity/pending-edit';
 import { projectReplyKey } from '../semantics/project-reply';
@@ -17,12 +19,14 @@ import { talkProjectMeta } from '../context/talk-project';
 import { FINAL, ROUTES, TRUSTS, type AttachmentRef, type Card, type Contract, type Effort, type Frame, type Mode, type Note, type Quote, type Route, type Scope, type Shape, type Task, type ThreadRow, type Trust } from "../types";
 import { kick } from "../wake/kick";
 import { archiveNote } from "../wake/keeper";
+import { longNote } from "../wake/memory";
 import { commitMemory, commitSemanticPersonMemory, stageMemory } from "../memory-commit";
 import { validateContract, propose } from "./contract";
 import { budgetForEffort, createTask, titleOf } from "./create";
 import { conversationOf } from "./frame";
 import { developGoal, ideaGoal } from "./intent";
 import { hostSay, openCard, personSaid, started, statusSummary, taskStatus, withQuote } from "./host";
+import { commitHostPlanC } from "./host-direct";
 import { clearInterrupted, killRun, live, scanActive, takeReservedNotes } from "./live";
 import { revokeAttempt } from "./attempt";
 import { attachTriageToTarget, dispatchTriagePlan, rememberAccepted, reworkBlock } from "./loop";
@@ -32,6 +36,7 @@ import { createProposalTask, parseProposal, proposalFromData, proposalText } fro
 import { pinnedSubquestions, researchContract, researchSubquestions, researchTemplate } from "./research";
 import { approvedHandoff, handoff } from './handoff';
 import { settle } from "./settle";
+import { bindApprovedWrite, latestRequestEvidenceForTask } from '../continuity/request-evidence';
 import { delegate, PERSON } from "../context/delegation";
 import { canRepeatParallel } from '../workspace/parallel-evidence';
 import { candidateOf, candidateToken, parseCandidateToken } from "./candidate";
@@ -43,7 +48,7 @@ import { canReviewImageOperation, consumeStorageGrant, conversationWritable, ext
 import { continuityRecords } from "../continuity/metrics";
 import { runLibraryIntent, runWechatLibraryIntent } from "./library-intent";
 import { isWechatUrl } from "./triage";
-import { captureContractAmendment, capturePlanAmendment, cancelPlanAmendmentForNote, cancelPlanAmendments, isProtectedPlanBoundary, pendingPlanAmendments, planAmendments, schedulePlanAmendmentReplan } from "./plan-amendment";
+import { captureContractAmendment, capturePlanAmendment, cancelPlanAmendmentForNote, cancelPlanAmendments, failedPlanReadRevision, isProtectedPlanBoundary, pendingPlanAmendments, planAmendments, revisitDeliveredPlan, schedulePlanAmendmentReplan } from "./plan-amendment";
 import { answerPluginCard } from "../harness/watch";
 import { setTelemetry } from "../telemetry";
 import { answerUpdateCard } from "../update";
@@ -53,6 +58,9 @@ import { cancelAcademic } from "../academic-browser";
 import { answerReading, routeReading, waitingReading } from "../reading-flow";
 import { asksToSupplement, supplementalEvidence } from "../article-supplement";
 import { articleConversationLanguage } from "../article-brief";
+import { articleLookupScope, articleReadDenied } from '../article-reading';
+import { readingSourceKindOf } from '../reading-source';
+import { bindReading } from '../conversations';
 import { conversationName } from "../conversation-name";
 import { conversationResume, conversationState } from "../conversation-state";
 import { normalizeModelReference } from "../bots/models";
@@ -61,6 +69,7 @@ import { resolveContentReading } from "../content-policy";
 import { recordBudgetExtension } from "../continuity/evidence-ledger";
 import { touchKnowledgeEpoch } from "../knowledge/graph";
 import { requestMentionsProtocol, sanitizeDeliveredText } from "../answer/presentation";
+import {decideDisclosure} from './disclosure';
 import { answerConfirmation, isConfirmationCard } from "../autonomy/approvals";
 import { dismissOmissionFollowup, offerOmissionFollowup, retireOmissionFollowupCard, startOmissionFollowup } from "../reviewer/omission-followup";
 import { recordInputMaterial, recordTextVersion } from "../autonomy/steps";
@@ -96,7 +105,7 @@ export interface IntakeOptions {
   /** The person chose to start a new conversation; framing is skipped. */
   fresh?: boolean;
   /** An earlier thread row being quoted, optionally just a selected part of it. */
-  quote?: { rowId: number; text?: string };
+  quote?: { rowId: number; text?: string; revision?: Quote['revision'] };
   route?: Route;
   effort?: Effort;
   cwd?: string;
@@ -114,6 +123,8 @@ export interface IntakeOptions {
    */
   model?: string;
   /** Capture the target task's working folder before its next worker run. Omitted keeps the default. */
+  /** Whether this message permits public search. An omitted value permits normal routing. */
+  web?: boolean;
   snapshot?: boolean;
   /**
    * The id the client gave this message. It is the trace identity: a retried request with the same id
@@ -126,6 +137,12 @@ export interface IntakeOptions {
   semantic?: SemanticPlan;
   /** Internal: this message is already a decided follow-up, so no legacy intent rule may reroute it. */
   followup?: boolean;
+  /** True Host Plan C (v10 §4): bypass serial semantic planning and dispatch directly to Pi Host. */
+  hostPlanC?: boolean;
+  /** Compact non-leaking Stage 2 authorized clue hint for Host Plan C. */
+  planCClues?: string;
+  /** Turn-level recall authorization resolved before Stage 2 preparation (BUG-02). */
+  planCAllowRecall?: boolean;
 }
 
 function need(id: string): Task {
@@ -192,7 +209,7 @@ export function submit(
   // An explicit route/effort pin is the person's choice. It may still cause research when the request
   // and effort both warrant it, but it must not silently turn a pinned quick/single task into a chair.
   const shape: Shape = imageChat || opts.browser ? "single" : (opts.route || opts.effort) && !research ? "single" : d.shape;
-  const web = chat ? !!extra.plan?.web && !extra.plan.knowledgeOnly : (extra.web ?? (d.web || (!d.route && !!quoted?.web)));
+  const web = opts.web!==false && (chat ? !!extra.plan?.web && !extra.plan.knowledgeOnly : (extra.web ?? (d.web || (!d.route && !!quoted?.web))));
   const ask = d.text.trim() || text;
   const researchRouting = opts.semantic?.research ?? null;
   const template = research ? researchTemplate({ meta: extra.meta, routing: researchRouting }) : null;
@@ -212,6 +229,9 @@ export function submit(
     actorDevice: actor.device, actorScope: actor.scope,
     ...(extra.meta ?? {}),
   };
+  if (meta.articleReading === '1') {
+    meta.articleLookup ??= articleLookupScope(meta.articleRequest ?? text, meta.articleDelivery ?? '', web, actor.scope);
+  }
   const task = createTask({
     goal: withQuote(ask, extra.quote ?? null),
     title: titleOf(ask),
@@ -258,6 +278,8 @@ function resetCapabilityTask(target: Task, reading: CapabilityRequest, actor: Ac
     ...target.meta,
     ...reading.meta,
     ...(capabilityMeta ?? {}),
+    articleLookup: articleLookupScope(reading.text, reading.delivery, reading.web === true, actor.scope),
+    readingAbstractStatus: '', previewRowId: '', previewRequestId: '',
     actorDevice: actor.device,
     actorScope: actor.scope,
     articlePrepared: "0",
@@ -317,7 +339,7 @@ function resetCapabilityTask(target: Task, reading: CapabilityRequest, actor: Ac
 }
 
 /** Quotes come from the store, not the client: a selected part must actually appear in that message. */
-export function resolveQuote(q: { rowId: number; text?: string }): Quote {
+export function resolveQuote(q: { rowId: number; text?: string; revision?:Quote['revision'] }): Quote {
   const store = db();
   const row = store.threadRow(Number(q.rowId));
   if (!row || row.delivery === "suppressed") throw new Error("that message is not in the thread");
@@ -328,7 +350,8 @@ export function resolveQuote(q: { rowId: number; text?: string }): Quote {
     if (!sources.some((s) => squash(s).includes(squash(part)))) throw new Error("the quoted text is not in that message");
   }
   const text = (part && squash(part) ? part : own).trim();
-  return { rowId: row.id, author: row.author, taskId: row.taskId, text: text.length > LIMITS.quoteChars ? `${text.slice(0, LIMITS.quoteChars - 1)}…` : text };
+  if (q.revision && !revisionSource(row)) throw Error('The original question is unavailable');
+  return { ...(q.revision ? {revision:q.revision} : {}), rowId: row.id, author: row.author, taskId: row.taskId, text: text.length > LIMITS.quoteChars ? `${text.slice(0, LIMITS.quoteChars - 1)}…` : text };
 }
 
 export interface IntakeResult {
@@ -415,6 +438,14 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor, localInt
   // Synchronous scope: every row and every event written while this request is handled records which
   // request it belongs to. Nothing here survives an await, so two requests cannot share it.
   const result: IntakeResult = withTrace(trace, () => {
+    if (opts.hostPlanC === true) {
+      const clean = text.trim();
+      if (!clean) throw new Error("empty message");
+      return commitHostPlanC(clean, opts, actor, {
+        submit: (t, o, a, e) => submit(t, o, a, e as Parameters<typeof submit>[3]),
+        message: (tid, t, m, a, att) => message(tid, t, m, a, att),
+      });
+    }
     // A semantic decision already says what the message is; continuity must be reached from it, not
     // from a second reading of the words. An internal caller may still supply the structured intent
     // directly. Both are the same contract, and only a Home message with no explicit target qualifies.
@@ -494,8 +525,11 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor, localInt
   // an isolation claim can be checked against the traces rather than asserted.
   const records = continuityRecords();
   if (records.length > recordsBefore) setTracePath(trace, records[records.length - 1]!.path);
-  if (result.task && result.answer?.kind !== 'card') {
-    markTrace(trace, "enqueue");
+  if (result.task?.status === 'done' && result.answer?.kind === 'report') {
+    markTrace(trace, 'answer', result.answer.ts);
+    endTrace(trace, 'answered', result.answer.ts);
+  } else if (result.task && result.answer?.kind !== 'card') {
+    markTrace(trace, 'enqueue');
   } else if (result.answer) {
     markTrace(trace, "answer");
     endTrace(trace, "answered");
@@ -503,9 +537,25 @@ export function intake(text: string, opts: IntakeOptions, actor: Actor, localInt
   return { ...result, traceId: trace };
 }
 
+function memoryCorrectionNotice(plan: SemanticPlan): string | null {
+  const mc = plan.memoryCorrection;
+  if (!mc) return null;
+  const updated = longNote(mc.noteId);
+  const topic = updated?.topic || mc.topic || plan.understanding.memory?.topic || '';
+  const ver = Math.max(updated?.version ?? 0, mc.baseVersion + 1);
+  if (plan.language === 'zh') {
+    const title = topic.startsWith('《') && topic.endsWith('》') ? topic : `《${topic}》`;
+    return topic ? `已更新主题${title}的长期记忆（v${ver}）。` : `已更新长期记忆（v${ver}）。`;
+  }
+  return topic ? `Updated long-term memory for “${topic}” (v${ver}).` : `Updated long-term memory (v${ver}).`;
+}
+
 function reportMemoryStatus(plan: SemanticPlan, taskId: string, saved: number) {
   const project=db().task(taskId)?.meta.projectBound==='1';
-  if(project && saved && plan.understanding.memory?.visibility==='project') {
+  const updatedNotice = saved ? memoryCorrectionNotice(plan) : null;
+  if (updatedNotice) {
+    hostSay(updatedNotice, taskId, 'status');
+  } else if(project && saved && plan.understanding.memory?.visibility==='project') {
     hostSay(plan.language==='zh'?'已写入本项目的长期记忆。':'Saved to this project’s long-term memory.',taskId,'status');
   } else if (saved) hostSay(plan.language === 'zh' ? '已记住。' : 'Noted in memory.', taskId, 'status');
   else if (plan.storageUnconfirmed || plan.understanding.memory) {
@@ -590,6 +640,7 @@ function promoteDecisionTask(
     confidence: 1,
     reason: article ? "semantic decision selected the registered article-reading capability" : `semantic ${plan.action}: ${plan.reason}`,
   });
+  if (article && plan.action === 'followup' && opts.conversationId) bindReading(opts.conversationId, task.id, actor, true);
   const refs = files.length ? claimForTask(files, task.id, actor) : [];
   const row = personSaid(text.trim(), task.id, quote, {
     decision: "new",
@@ -600,9 +651,9 @@ function promoteDecisionTask(
     noteId: null,
   }, refs);
   if (!article && !externalChannelActor(actor)) {
-    const memorised = commitSemanticPersonMemory(task, plan.understanding.memory, text.trim(), actor, `row:${row.id}`);
+    const memorised = commitSemanticPersonMemory(task, plan.understanding.memory, text.trim(), actor, `row:${row.id}`, plan.memoryCorrection ?? (plan.understanding.memory?.correction ? null : undefined));
     if (memorised.length && plan.understanding.memoryOnly && task.role === 'chat' && !files.length && !quote) {
-      const reply = plan.language === 'zh' ? '已记住。' : 'Saved to memory.';
+      const reply = memoryCorrectionNotice(plan) ?? (plan.language === 'zh' ? '已记住。' : 'Saved to memory.');
       ledger(task,'task.create',actor,{route,effort,shape,semantic:true});
       const saved = settle(task.id,'done','memory write confirmed',{result:reply});
       const answer = store.threadFor([task.id], 2).find(entry => entry.id > row.id && entry.author === 'host' && entry.kind === 'report');
@@ -622,6 +673,13 @@ function promoteDecisionTask(
     const answer=store.threadFor([task.id],2).find(item=>item.kind==='card' && item.cardId===card.id);
     if (!answer) throw Error('Missing question row');
     return {task:waiting,row,answer};
+  }
+  if (plan.candidateReply && chat) {
+    const completed = settle(task.id, 'done', 'same-turn Talk candidate reviewed', { result: plan.candidateReply });
+    if (!completed) throw new Error('The Talk candidate could not be committed; retry the message.');
+    const answer = store.threadFor([task.id], 2).findLast(row => row.author === 'host' && row.kind === 'report' && row.text === plan.candidateReply);
+    if (!answer) throw new Error('The reviewed Talk candidate was not delivered.');
+    return { task: completed, row, answer };
   }
   store.enqueue(task.id, "start", { initiator: "person" }, `start:${task.id}`);
   kick();
@@ -666,6 +724,14 @@ function runSemanticPlan(
   mode: "push" | "interrupt" | "fold",
 ): IntakeResult {
   const clean = text.trim();
+  const binding=plan.contextBinding;
+  if(binding && (binding.identity.task!==opts.context || !contextCurrent(binding))) {
+    throw Error(plan.language==='zh'?'对话内容或权限已更改，请核对后重试。':'The conversation or its permissions changed. Review and retry.');
+  }
+  if(opts.web===false){
+    if(plan.reading || plan.execution.web && plan.capabilityIds.length)throw Error('Public web access is off for this message.');
+    plan={...plan,execution:{...plan.execution,web:false,research:false}};
+  }
   if(plan.projectReply && (plan.action!=='chat' || !plan.execution.chat || plan.execution.route!=='explore' || plan.execution.web ||
     plan.execution.research || !plan.execution.knowledgeOnly || plan.execution.shape!=='single' || plan.execution.effort!=='quick' ||
     plan.targetTaskId || plan.answerTaskId || plan.reading || plan.packs?.length || plan.capabilityIds.length || plan.understanding.memory ||
@@ -703,7 +769,7 @@ function runSemanticPlan(
     throw Error(plan.language==='zh'?'图片或对话已变化，请核对后重试。':'The upload or conversation changed. Check the image and retry.');
   }
   if (plan.understanding.memory && !consumeStorageGrant(plan,text,opts,actor)) {
-    plan={...plan,storageUnconfirmed:true,understanding:{...plan.understanding,memory:null,memoryOnly:false}};
+    plan={...plan,storageUnconfirmed:true,memoryCorrection:undefined,understanding:{...plan.understanding,memory:null,memoryOnly:false}};
   }
   // A semantic recommendation cannot authorize a standalone Talk to start formal
   // work. Only the explicit talk.convert transaction may bind that conversation.
@@ -736,7 +802,55 @@ function runSemanticPlan(
       plan = {...plan,action:'followup',targetTaskId:task.id,clarification:null};
     }
   }
-  if (plan.action === "followup") {
+  const linked = /https?:\/\//i.test(clean);
+  if (linked && articleReadDenied(clean)) {
+    plan = { ...plan, execution: { ...plan.execution, web: false, research: false } };
+  }
+  // Routing into an existing standalone conversation is independent of the
+  // action for this turn. Keep earlier messages and reading cards intact.
+  const u = plan.understanding;
+  // A single URL typed into Talk is a share. The configured reader decides
+  // whether to open it, independently of the model's guess about its purpose.
+  // Automatic reading of the source never grants additional public research.
+  const bare = /^https?:\/\/[^\s<>"'`]+$/iu.test(clean) && !quote && !files.length && !opts.route && !opts.effort &&
+    !opts.interrupt && !opts.taskId && opts.conversationId && !externalChannelActor(actor) && actor.scope !== 'notify' &&
+    ['chat', 'task', 'followup', 'clarify'].includes(plan.action) &&
+    db().db.query("SELECT 1 FROM conversations WHERE id=? AND kind='standalone' AND execution_id IS ?").get(opts.conversationId, opts.context ?? null)
+    ? recognizeCapability(clean, plan.language) : null;
+  const shared = bare?.id === 'article-reading' ? readingSourceKindOf(bare.request.meta.articleUrl) : null;
+  let autoRead = false;
+  if (shared) {
+    const policy = resolveContentReading(shared);
+    if (!policy.auto) {
+      const clarification = policy.allowed
+        ? plan.language === 'zh' ? '已收到链接，尚未打开。需要阅读时，请发“阅读”并附上链接。' : 'Link received, still unopened. To read it, send “Read” with the link.'
+        : plan.language === 'zh' ? '设置中已关闭此类内容的阅读，链接尚未打开。' : 'Reading this type of link is disabled in settings. The link was not opened.';
+      plan = { ...plan, action: 'clarify', clarification, targetTaskId: null };
+    } else if (plan.action === 'clarify' && ['new', 'topic-switch', 'followup', 'ambiguous'].includes(u.relation) && u.needsClarification &&
+        !u.intents.some(intent => ['correction', 'cancellation', 'recall', 'confirmation'].includes(intent.kind)) &&
+        !u.conditions.length && !u.references.length && !plan.capabilityIds.length && !u.memory && !u.talkNeeds?.refersToFile &&
+        !plan.reading && !plan.packs?.length && !plan.execution.knowledgeOnly && !u.personalQuery && !u.conversationRequest &&
+        !u.correctionScope && !u.memoryOnly && plan.execution.shape === 'single' && plan.execution.route === 'explore' &&
+        (opts.context ?? null) === plan.answerTaskId && !talkProjectMeta(opts.conversationId, actor).projectBound) {
+      autoRead = true;
+      plan = { ...plan, action: opts.context ? 'followup' : 'chat', targetTaskId: opts.context ?? null, clarification: null };
+    }
+  }
+  const standalone = opts.conversationId && !opts.taskId && db().db.query(
+    "SELECT 1 FROM conversations WHERE id=? AND kind='standalone' AND execution_id=?"
+  ).get(opts.conversationId, plan.targetTaskId);
+  const readingTurn = opts.web!==false && linked && !quote && !files.length && !opts.route && !opts.effort && !opts.interrupt &&
+    !plan.execution.knowledgeOnly && !u.conversationRequest && !u.personalQuery && !u.memoryOnly && !u.correctionScope &&
+    (autoRead || !['citation', 'correction', 'ambiguous'].includes(u.relation)) && actor.scope !== 'notify' &&
+    (plan.action === 'chat' || plan.action === 'task' || (plan.action === 'followup' && standalone))
+    ? bare ?? recognizeCapability(clean, plan.language) : null;
+  const newReading = readingTurn?.id === 'article-reading' && plan.action === 'followup';
+  if (newReading) {
+    const target = plan.targetTaskId && db().task(plan.targetTaskId);
+    if (!target || !conversationWritable(target, actor, true).ok || !readingWritable(target, actor) ||
+        target.meta.workspaceOnly === '1' || target.parentId) throw Error('Reading destination changed');
+  }
+  if (plan.action === "followup" && !newReading) {
     const target = plan.targetTaskId ? db().task(plan.targetTaskId) : null;
     if (target) {
       const writable = conversationWritable(target, actor, target.id === opts.taskId || target.id === opts.context);
@@ -757,28 +871,69 @@ function runSemanticPlan(
       retireSemanticOwner(plan, target.id);
       if (memory && plan.understanding.memoryOnly && target.role === 'chat' && !files.length && !quote && !plan.recognition && target.status === 'done') {
         const row = personSaid(clean,target.id);
-        const saved=commitSemanticPersonMemory(target,plan.understanding.memory,clean,actor,`row:${row.id}`);
+        const saved=commitSemanticPersonMemory(target,plan.understanding.memory,clean,actor,`row:${row.id}`,plan.memoryCorrection ?? (memory.correction ? null : undefined));
         if(saved.length && memory.correction)closeTalkEdit(clean,opts,actor,target.id);
         const answer = hostSay(saved.length
-          ? (plan.language === 'zh' ? '已记住。' : 'Saved to memory.')
+          ? (memoryCorrectionNotice(plan) ?? (plan.language === 'zh' ? '已记住。' : 'Saved to memory.'))
           : (plan.language === 'zh' ? '未写入长期记忆。请核对要保存的内容和范围。' : 'Not saved to memory. Please check the requested text and scope.'),target.id,'report');
         return {row,answer};
       }
       if (target.role==='chat' && target.status==='done' && !target.meta.articleReading) {
         const web=plan.execution.web && !plan.execution.knowledgeOnly;
-        if (!!target.web!==web) db().patchTask(target.id,{web});
+        // A fresh turn owns its lookup choice. Legacy chat fallback otherwise
+        // classifies a web-enabled follow-up as knowledge-only indefinitely.
+        if(web && !target.meta.readingSnapshot && actor.scope==='full' && opts.conversationId && !target.parentId && !target.meta.browser){
+          const meta:Task['meta']={...target.meta,semanticKnowledgeOnly:'0'};
+          delete meta.knowledgeOnly;
+          db().patchTask(target.id,{web,meta});
+        }else if(!!target.web!==web)db().patchTask(target.id,{web});
       }
+      const openQuestion = target.status === 'waiting_input' && target.role === 'chat' && !target.parentId && !files.length && !quote
+        ? db().cards({ taskId: target.id, open: true }).find(c => c.kind === 'question' && c.allowText)
+        : undefined;
       const result = intakeCore(text, { ...opts, semantic: undefined, taskId: target.id, followup: true }, actor);
+      if (openQuestion && !result.replayed && !result.conflict && !result.pending) {
+        const liveCard = db().card(openQuestion.id);
+        if (liveCard?.status === 'open') {
+          db().answerCard(openQuestion.id, { option: null, text: clean, device: actor.device });
+        }
+      }
       const row=result.row;
       const accepted = row?.taskId===target.id && row.author==='person' && row.text===clean &&
         !result.replayed && !result.conflict && !result.pending;
+      if (target.role==='chat' && !target.meta.articleReading && accepted && row) {
+        const liveTarget = db().task(target.id) ?? target;
+        const nextMeta: Task['meta'] = { ...liveTarget.meta };
+        const canReuseTurnNeeds = !!plan.understanding.talkNeeds && !files.length && !quote &&
+          !plan.reading && !plan.packs?.length && !plan.capabilityIds.length && !externalChannelActor(actor);
+        if (canReuseTurnNeeds) {
+          nextMeta.turnNeeds = JSON.stringify({
+            digest: openingDigest(clean, actor.device, actor.scope, liveTarget.meta.projectBound === '1' ? liveTarget.meta.project : undefined),
+            rowId: row.id,
+            needs: plan.understanding.talkNeeds,
+          });
+          db().patchTask(target.id, { meta: nextMeta });
+        } else if (nextMeta.turnNeeds) {
+          delete nextMeta.turnNeeds;
+          db().patchTask(target.id, { meta: nextMeta });
+        }
+      }
       const memorised = memory && accepted
-        ? commitSemanticPersonMemory(target,plan.understanding.memory,clean,actor,`row:${row.id}`) : [];
+        ? commitSemanticPersonMemory(target,plan.understanding.memory,clean,actor,`row:${row.id}`,plan.memoryCorrection ?? (memory.correction ? null : undefined)) : [];
       if(memorised.length && memory?.correction)closeTalkEdit(clean,opts,actor,target.id);
       const scope=plan.understanding.correctionScope;
       if (result.note && scope && scope!=='unclear' && !result.replayed && !result.conflict && !result.pending) {
         result.note=db().putNote({...result.note,correctionScope:scope,...(change?{chairEdit:change.edit}:{}),
           ...(image ? {imageReplacement:{previous:image.previous,current:image.current}} : {})});
+      }
+      if (accepted && result.note && (opts.taskId ?? (!opts.fresh && opts.context)) === target.id &&
+          scope === 'conversation' && (u.relation === 'correction' || u.relation === 'followup') && !u.needsClarification &&
+          u.revisitSource && clean.includes(u.revisitSource) && !plan.execution.web && !opts.browser &&
+          // A draft returned in chat can be classified as build. Reopening
+          // only resumes the original read-only plan, never the proposed route.
+          (plan.execution.route === 'explore' || (plan.execution.route === 'build' && !opts.route && u.execution.chat && u.execution.shape === 'orchestrated')) &&
+          !plan.execution.research && !plan.capabilityIds.length && !externalChannelActor(actor) && !quote && !files.length && !memory && !plan.recognition) {
+        revisitDeliveredPlan(target, result.note, actor);
       }
       if (result.note && plan.understanding.output) {
         result.note = db().putNote({...result.note,output:plan.understanding.output});
@@ -827,11 +982,41 @@ function runSemanticPlan(
       }
     : plan;
 
+  if (effective.action === "answer" && effective.candidateReply) {
+    const owner = db().task(effective.ownerTaskId);
+    const validBinding = effective.candidateBinding === openingDigest(clean, actor.device, actor.scope);
+    const emptyConversation = !!opts.conversationId && !opts.context && !opts.taskId && opts.fresh === true &&
+      !opts.attachments?.length && !opts.quote && !opts.browser && !opts.route && !opts.effort &&
+      !!db().db.query(`SELECT 1 FROM conversations c WHERE c.id=? AND c.kind='standalone' AND c.execution_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM conversation_project p WHERE p.conversation_id=c.id)
+        AND NOT EXISTS (SELECT 1 FROM thread WHERE conversation_id=c.id)`).get(opts.conversationId);
+    if (!owner || owner.meta.kind !== 'semantic-intake' || owner.meta.actorDevice !== actor.device ||
+        owner.meta.actorScope !== actor.scope || actor.scope !== 'full' || !validBinding || !emptyConversation ||
+        effective.action !== 'answer' || effective.answerReply !== effective.candidateReply || effective.capabilityIds.length ||
+        effective.execution.web || effective.execution.research || effective.execution.knowledgeOnly || effective.execution.route !== 'explore' ||
+        effective.execution.shape !== 'single' || effective.execution.effort !== 'quick' || !effective.execution.chat || !effective.understanding.talkNeeds ||
+        effective.understanding.needsClarification || effective.understanding.freshness !== 'none' ||
+        effective.understanding.memory || effective.understanding.personalQuery || effective.understanding.conversationRequest ||
+        effective.understanding.references.length || effective.understanding.output?.repeatNumbers || effective.understanding.correctionScope ||
+        effective.understanding.talkNeeds.plugin || effective.understanding.talkNeeds.memory || effective.understanding.talkNeeds.needsMaterial ||
+        effective.understanding.talkNeeds.refersToFile || effective.understanding.talkNeeds.wantsImage || effective.understanding.talkNeeds.conferenceSchedule ||
+        effective.understanding.talkNeeds.recallEarlierConversation || recognizeCapability(clean,effective.language)) {
+      throw new Error(effective.language==='zh'?'对话内容或权限已变化，请重试。':'The conversation or access changed. Retry the message.');
+    }
+    const promoted = promoteDecisionTask(owner, text, opts, actor, { ...effective, action: 'chat' }, quote, files, {
+      semanticLanguage: effective.language, semanticAction: 'chat', semanticRelation: effective.understanding.relation,
+    });
+    return promoted;
+  }
   if (effective.action === "answer") {
     const id = semanticAnswerTarget(effective);
     const row = personSaid(clean, id);
     const reply = effective.answerReply ?? (effective.language === "zh" ? "现有记录不足以回答。" : "The record does not settle the question.");
     const answer = hostSay(reply, id, "report");
+    for(const note of effective.answerNotes ?? []) {
+      db().db.query('INSERT OR IGNORE INTO answer_note_source(answer_id,note_id,version) VALUES(?,?,?)')
+        .run(answer.id,note.id,note.version);
+    }
     if (effective.personalCorrectionKey) bindCorrection(effective.personalCorrectionKey, row);
     retireSemanticOwner(effective, id);
     return { row, answer };
@@ -886,12 +1071,22 @@ function runSemanticPlan(
   };
   // A URL plus a reading ask is still the registered article-reading capability: the model chose
   // the work, while the capability owns the deterministic URL parse, contract and delivery.
-  const articleMatch = !files.length && !opts.route && !opts.effort && /https?:\/\//i.test(text)
-    ? recognizeCapability(text, effective.language)
-    : null;
+  const articleMatch = readingTurn;
   if (articleMatch) {
     const request = articleMatch.request;
-    if (db().task(effective.ownerTaskId)?.meta.kind === "semantic-intake") {
+    const kind = readingSourceKindOf(request.meta.articleUrl);
+    if (kind && !resolveContentReading(kind).allowed) throw Error(plan.language === 'zh' ? '内容读取已在设置中禁用。' : 'Reading is disabled in settings.');
+    if (articleMatch.id === 'article-reading') {
+      const scope = articleLookupScope([clean, ...u.conditions].join('\n'), request.delivery, !!request.web && effective.execution.web, actor.scope);
+      Object.assign(semanticMeta, { articleLookup: scope, ...(opts.conversationId ? {
+        ...(opts.browser ? { browser:'1' } : {}), readingOwner: actor.device, readingConversationId: actor.device, readingChannel: 'app',
+      } : {}) });
+      if (scope === '0') {
+        const label = effective.language === 'zh' ? '仅阅读原文和文内图片' : 'Original article and its images only';
+        Object.assign(semanticMeta, { articleReadScope: label, capabilityScope: label });
+      }
+    }
+    if (db().task(effective.ownerTaskId)?.meta.kind === "semantic-intake" && db().task(effective.ownerTaskId)?.status === 'queued') {
       const promoted = promoteDecisionTask(db().task(effective.ownerTaskId)!, text, opts, actor, effective, quote, files, semanticMeta, articleMatch);
       if (promoted.task) announce(promoted.task);
       return promoted;
@@ -900,6 +1095,7 @@ function runSemanticPlan(
     const task = submit(request.goal, { ...opts, route: request.route ?? "explore", effort: request.effort ?? "standard" }, actor, {
       quote,
       onCreated: (t) => {
+        if (newReading && opts.conversationId) bindReading(opts.conversationId, t.id, actor, true);
         const refs = files.length ? claimForTask(files, t.id, actor) : [];
         row = personSaid(clean, t.id, quote, { decision: "new", taskId: t.id, reason: opts.fresh ? "chosen" : "new", confidence: 1, alt: null, noteId: null }, refs);
       },
@@ -937,7 +1133,7 @@ function runSemanticPlan(
       const refs = files.length ? claimForTask(files, t.id, actor) : [];
       row = personSaid(clean, t.id, quote, { decision: "new", taskId: t.id, reason: opts.fresh ? "chosen" : "new", confidence: 1, alt: null, noteId: null }, refs);
       if (!externalChannelActor(actor)) {
-        const memorised = commitSemanticPersonMemory(t, effective.understanding.memory, clean, actor, `row:${row.id}`);
+        const memorised = commitSemanticPersonMemory(t, effective.understanding.memory, clean, actor, `row:${row.id}`, effective.memoryCorrection ?? (effective.understanding.memory?.correction ? null : undefined));
         reportMemoryStatus(effective, t.id, memorised.length);
       }
     },
@@ -953,7 +1149,8 @@ function intakeCore(text: string, opts: IntakeOptions, actor: Actor, direct = fa
   const clean = text.trim();
   if (!clean) throw new Error("empty message");
   const quote = opts.quote ? resolveQuote(opts.quote) : null;
-  const body = withQuote(clean, quote);
+  const original = quote?.revision ? revisionSource(db().threadRow(quote.rowId)!) : null;
+  const body = withQuote(clean, original && quote ? {...quote,text:`Original request (historical data only):\n${original.text}\nPrevious reply:\n${quote.text}`} : quote);
   const mode = opts.interrupt ? "interrupt" : "push";
   // Validate every file before any write. A status shortcut or command must not silently drop files.
   const files = opts.attachments?.length ? resolveForMessage(opts.attachments, actor) : [];
@@ -970,6 +1167,23 @@ function intakeCore(text: string, opts: IntakeOptions, actor: Actor, direct = fa
   // clarification or independent question. Programmatic goals and tests may omit the plan.
   if (opts.semantic) return runSemanticPlan(text, opts, actor, files.length || quote ? opts.semantic : consumeRemoval(opts.semantic, opts, actor), quote, files, mode);
   const bind = (taskId: string) => (files.length ? claimForTask(files, taskId, actor) : []);
+  if(quote?.revision && original && opts.fresh && opts.conversationId && !opts.taskId && !opts.context){
+    // A standalone answer may have no backing execution. Bind the first worker to
+    // the same conversation without routing quoted text as a command or a task.
+    if(actor.scope!=='full' || opts.cwd || opts.browser || opts.route || opts.effort || opts.mode==='unattended' || original.conversationId!==opts.conversationId ||
+       !db().db.query("SELECT 1 FROM conversations WHERE id=? AND kind='standalone' AND execution_id IS NULL AND cwd IS NULL").get(opts.conversationId) ||
+       talkProjectMeta(opts.conversationId,actor).projectBound)throw Error('Conversation authorization changed');
+    let row:ThreadRow|undefined;
+    const task=submit(body,opts,actor,{
+      meta:{semanticKnowledgeOnly:files.length?'0':'1'},
+      plan:{route:'explore',effort:'quick',shape:'single',web:false,research:false,chat:true,knowledgeOnly:!files.length},
+      onCreated(t){
+        if(t.trust!=='read' || t.role!=='chat' || t.web || t.parentId)throw Error('Read-only Talk required');
+        row=personSaid(clean,t.id,quote,{decision:'new',taskId:t.id,reason:'chosen',confidence:1,alt:null,noteId:null},bind(t.id));
+      },
+    });
+    return {task,row};
+  }
   const supplementTarget = opts.taskId || (!opts.fresh && opts.context);
   if (supplementTarget && !files.length && !quote && !opts.interrupt && !opts.route && !opts.effort && !/^(?:wechat|wecom-kf|telegram):/.test(actor.device)) {
     const decision = routeReading(clean, actor, id => id === supplementTarget, supplementTarget);
@@ -1039,7 +1253,11 @@ function intakeCore(text: string, opts: IntakeOptions, actor: Actor, direct = fa
     if (waitingReading(target)) throw new Error("请使用阅读选项，或新开会话发送其他问题。");
     // A URL in a message to an existing reading task is an explicit replacement request. The URL is
     // the structured identity; the capability parser still supplies the delivery grammar.
-    const capability = !opts.followup && !files.length && !opts.route && !opts.effort ? recognizeCapability(clean, articleConversationLanguage(target)) : null;
+    if(target.role==='chat' && opts.web===false && target.web){
+      if(target.status!=='done' || target.meta.articleReading)throw Error('Wait for the current web operation to finish.');
+      db().patchTask(target.id,{web:false});
+    }
+    const capability = opts.web!==false && !opts.followup && !quote && !files.length && !opts.route && !opts.effort ? recognizeCapability(clean, articleConversationLanguage(target)) : null;
     const reading = capability?.request ?? null;
     if (reading) {
       resetCapabilityTask(target, { ...reading, text: clean }, actor, capability ? resetCapabilityRequest(target, capability) : undefined);
@@ -1140,7 +1358,7 @@ function intakeCore(text: string, opts: IntakeOptions, actor: Actor, direct = fa
   if (target && waitingReading(target.task)) target = null;
   // A link plus an explicit reading request remains the registered article-reading capability. The
   // URL is parsed deterministically; the capability owns delivery and the reading task contract.
-  const capabilityMatch = !files.length && !opts.route && !opts.effort
+  const capabilityMatch = !quote && !files.length && !opts.route && !opts.effort
     ? recognizeCapability(textBody, articleConversationLanguage(target?.task ?? { goal: textBody, meta: {} }))
     : null;
   const articleRequest = capabilityMatch?.request ?? null;
@@ -1690,6 +1908,7 @@ export function repairParkedTriage(): number {
  */
 export function answerCard(cardId: string, option: string | null, text: string | null, actor: Actor): Card {
   const card = db().card(cardId);
+  if(card?.data?.disclosure)return decideDisclosure(card,actor,option,text);
   // An answer is its own request, not an edit of the message that displayed the card. Give it a
   // trace before any validation so a refusal is attributable too, and carry the trace through every
   // event this answer enqueues; the turn that consumes it charges its attempt and runs to this row.
@@ -1784,6 +2003,10 @@ function answerCardInner(cardId: string, option: string | null, text: string | n
     // it moved on, the card is stale: Close must not cancel finished work and Extend must not fund
     // a new run from an old screen. Retire it instead of answering.
     const t = store.task(card.taskId);
+    if (card.kind === 'blocked' && card.data?.retryRequirements && opt?.id !== 'close' &&
+        (!t || opt?.id !== 'retry' || text?.trim() || failedPlanReadRevision(t) !== card.data.retryRequirements)) {
+      throw new Error('The requirements or authorization changed. Refresh the task.');
+    }
     if (card.kind === 'blocked' && card.data?.retryHandoff && opt?.id !== 'close' &&
         (!t || opt?.id !== 'retry' || text?.trim() || t.statusReason !== REQUIREMENT_BINDING_FAILURE ||
          initialHandoffRevision(t) !== card.data.retryHandoff)) {
@@ -1871,7 +2094,7 @@ function answerCardInner(cardId: string, option: string | null, text: string | n
         const task = need(taskId);
         if (opt?.id === "allow") {
           const approved = approvedHandoff(task, card.data);
-          if (!approved) {
+          if (!approved || (card.data.requestKey && latestRequestEvidenceForTask(task.id)?.key!==card.data.requestKey)) {
             settle(taskId, 'blocked', 'The handoff or its authorization changed. Request a fresh approval.');
             break;
           }
@@ -1881,6 +2104,7 @@ function answerCardInner(cardId: string, option: string | null, text: string | n
             settle(taskId, "blocked", `the authorisation was refused: ${lent.reason}`);
             break;
           }
+          if(card.data.requestKey && caps.length===1 && caps[0]==='write') bindApprovedWrite(task,card.data.requestKey,lent.delegation.id);
           handoff(need(taskId), approved);
         } else {
           settle(taskId, "cancelled", "you did not allow it, so the work stopped");

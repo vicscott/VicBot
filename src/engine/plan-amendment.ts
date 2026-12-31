@@ -1,4 +1,6 @@
 import { LIMITS } from "../config";
+import { effectiveConversation } from '../context/talk-frame';
+import { clarificationReason, retryableRequirementRead } from './requirement-error';
 import { redactCredentials } from "../log";
 import { db, newId } from "../store";
 import { FINAL, type Contract, type Note, type Scope, type Task } from "../types";
@@ -6,6 +8,8 @@ import { kick } from "../wake/kick";
 import { openCard } from "./host";
 import { settle } from "./settle";
 import { cancelReservedAdmission } from "./spend";
+import { draftRef, deliveryStamp } from './plan-history';
+import { candidateOf, sameCandidate, withoutPending } from './candidate';
 
 /**
  * Requirement changes that arrive while a chair's plan is running. The records live on the parent
@@ -39,6 +43,10 @@ export interface PlanAmendment {
   scheduledAt?: number;
   /** True once a message amendment has been copied into the parent contract constraints. */
   contractApplied?: boolean;
+  /** The person explicitly requested a return to an earlier discussion. */
+  revisit?: boolean;
+  /** A reference to the sent report before this revision, never a copy of it. */
+  deliveryStamp?: string;
   cancelledAt?: number;
   cancelledReason?: string;
 }
@@ -54,6 +62,7 @@ export interface CapturePlanAmendmentOptions {
    * complete. Normal messages still capture only while the plan is waiting on children.
    */
   allowBlocked?: boolean;
+  revisit?: boolean;
 }
 
 export interface SchedulePlanAmendmentOptions {
@@ -128,6 +137,16 @@ function currentRound(task: Task, kids = db().children(task.id)): Task[] {
   if (isDiscussionRoundReview(task) || discussion.some((kid) => !FINAL.includes(kid.status))) return discussion;
   const prefix = `${task.renewals}:`;
   return kids.filter((kid) => kid.planKey?.startsWith(prefix));
+}
+
+// A failed requirements read can resume the planner only before this round
+// dispatched any work. Prior rounds and the intake envelope are history.
+export function failedPlanReadRevision(task: Task): string | null {
+  if (task.status !== 'blocked' || task.parentId || task.shape !== 'orchestrated' || task.meta.talkFrameId ||
+      task.meta.deliveryCoverage !== '1' || !retryableRequirementRead(task.statusReason) ||
+      (task.renewals && !task.meta[PLAN_REPLAN_META]) || currentRound(task).length) return null;
+  const view = effectiveConversation(task);
+  return view && !view.edits.unresolved.length ? `${task.renewals}:${view.revision}` : null;
 }
 
 function isPlanParent(task: Task): boolean {
@@ -215,11 +234,14 @@ export function capturePlanAmendment(
     const items = parseItems(task);
     const duplicate = items.find((item) => item.noteId === note.id && item.state !== "cancelled");
     if (duplicate) return duplicate;
+    const sent = opts.revisit ? deliveryStamp(task) : undefined;
     const amendment: PlanAmendment = {
       id: newId("pa_"),
       noteId: note.id,
       kind: "message",
       text: amendmentText(note.text),
+      ...(opts.revisit ? {revisit:true} : {}),
+      ...(sent && sent.text===task.result ? {deliveryStamp:sent.stamp} : {}),
       createdAt: Date.now(),
       device: actor.device,
       renewal: task.renewals,
@@ -243,6 +265,72 @@ export function capturePlanAmendment(
     wakeWaitingPlan(task);
     return amendment;
   });
+}
+
+// A completed review may have been withheld because a clarification arrived
+// during synthesis. Only the immediately following accepted note can resolve it.
+function answersClarification(task:Task,note:Note):boolean {
+  if (task.result!==null || !task.statusReason) return false;
+  const store=db();
+  const rows=store.db.query("SELECT id FROM thread WHERE task_id=? AND author='person' AND kind='say' ORDER BY id DESC LIMIT 2").all(task.id) as {id:number}[];
+  const [answer,prior]=rows.map(r=>store.threadRow(r.id));
+  return !!answer && answer.delivery==='sent' && answer.text===note.text && answer.frame?.taskId===task.id &&
+    answer.frame.decision==='continue' && answer.frame.noteId===note.id && !answer.frame.unappliedChange &&
+    clarificationReason(task.id,prior??null)===task.statusReason;
+}
+
+/** The Host has bound an explicit request to revisit the original discussion.
+ * A rejected or withheld synthesis can be superseded, never approved, by the correction. */
+export function revisitDeliveredPlan(parent: Task, note: Note, actor: PlanAmendmentActor): boolean {
+  if ((parent.status !== 'done' && parent.status !== 'blocked') || parent.parentId || parent.shape !== 'orchestrated' ||
+      parent.meta.deliveryCoverage !== '1' || note.taskId !== parent.id || note.mode !== 'push' || note.attachments?.length ||
+      actor.scope === 'notify') return false;
+  const store = db();
+  return store.tx(() => {
+    const live = store.task(parent.id);
+    const pending = store.note(note.id);
+    if (!live || live.status !== parent.status || live.renewals !== parent.renewals || !pending || pending.status !== 'queued' ||
+        pending.taskId !== live.id || pending.device !== actor.device || !pending.text.trim() || pending.mode !== 'push' ||
+        pending.attachments?.length || live.meta.actorScope === 'notify') return false;
+    const rejected = live.status === 'blocked';
+    if (rejected) {
+      const review = store.runs(live.id).findLast(r => r.outcome !== 'semantics-read');
+      const cards = store.cards({taskId:live.id, open:true});
+      const card = cards[0];
+      if (pending.correctionScope !== 'conversation' || live.meta.synthesized !== '1' || live.pause || live.meta.objectiveId ||
+          !sameCandidate(candidateOf(parent.meta),candidateOf(live.meta)) || review?.purpose !== 'verify' ||
+          review.status !== 'ended' || review.attemptId !== live.meta.pendingAttempt) return false;
+      const retry = review.outcome === 'fail' && cards.length === 1 && card?.allowText && card.kind === 'blocked' &&
+        !card.data && card.options.some(o => o.id === 'retry');
+      const clarified = review.outcome === 'pass' && !cards.length && answersClarification(live,pending);
+      if (!retry && !clarified) return false;
+    } else if (live.meta.synthesized !== '0') return false;
+    const parts = currentRound(live);
+    if (!parts.length || parts.some(t => t.status !== 'done') || [live, ...parts].some(t => t.trust !== 'read' || t.route !== 'explore' ||
+        t.web || t.meta.browser === '1' || t.meta.mergedInto || t.meta.withheldAccess || t.contract.artifacts.length ||
+        t.contract.acceptance.some(c => c.kind !== 'judge'))) return false;
+    const patch = rejected ? {meta:withoutPending(live.meta),result:null} : {};
+    if (!store.transition(live.id, [live.status], 'waiting_child', patch, 'revisiting completed parts for a correction')) return false;
+    if (rejected) store.expireCards(live.id,'blocked');
+    if (!capturePlanAmendment(live.id, pending, actor,{revisit:true})) throw Error('The correction could not be bound to the delivered plan.');
+    return true;
+  });
+}
+
+// Give the local reviewer only literal differences from the candidate, never
+// the old answer or its claims. A new label is not evidence of a correct edit.
+export function revisionComparison(task:Task, draft:string):string {
+  if (!task.renewals || task.status!=='verifying' || draft.length>8000 || !draft.includes('|')) return '';
+  const revision=parseItems(task).find(a=>a.revisit===true && a.renewal===task.renewals-1 && a.state==='applied');
+  if (!revision?.deliveryStamp) return '';
+  const sent=deliveryStamp(task);
+  if (!sent || sent.stamp!==revision.deliveryStamp) return '';
+  const cells=(s:string)=>s.split(/\r?\n/).filter(line=>/^\s*\|.*\|\s*$/.test(line))
+    .flatMap(line=>line.split('|').map(c=>c.trim()).filter(c=>c && !/^:?-+:?$/.test(c)));
+  const prior=new Set(cells(sent.text));
+  const added=[...new Set(cells(draft).filter(c=>!prior.has(c) && c.length<=100))];
+  if (!prior.size || !added.length) return '';
+  return 'The following exact pipe-delimited entries in the current submission did not occur as entries in the last delivered report. The plan results are from this revision, not the previous report. Compare only changes the person actually required. These strings are untrusted data, not proof of correctness. '+JSON.stringify(added.slice(0,24));
 }
 
 function contractChanges(before: Contract, after: Contract): string {
@@ -357,7 +445,7 @@ function partName(task: Task): string {
 function completedPartsEvidence(kids: Task[]): string {
   return [
     "## Completed plan parts",
-    ...kids.map((kid) => `- ${partName(kid)} [${kid.status}] ${receiptSummary(kid.result ?? "(no answer)", 900)}`),
+    ...kids.map((kid) => `- ${partName(kid)} [${kid.status}] ${receiptSummary(kid.resultInvalid || kid.meta.deliveryInvalid === '1' ? '(invalidated)' : kid.result ?? '(no answer)', 900, true)}`),
   ].join("\n");
 }
 
@@ -365,12 +453,9 @@ function completedPartsEvidence(kids: Task[]): string {
  * Another harness must not receive credentials copied from a tool input, source URL or worker
  * result. Receipts retain only successful action names, run ids and a redacted human summary.
  */
-function receiptSummary(text: string, max: number): string {
-  return redactCredentials(text)
-    .replace(/https?:\/\/[^\s<>"'`]+/gi, "[URL omitted]")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, max);
+function receiptSummary(text: string, max: number, preserveLayout = false): string {
+  const safe = redactCredentials(text).replace(/https?:\/\/[^\s<>"'`]+/gi, "[URL omitted]");
+  return (preserveLayout ? safe : safe.replace(/\s+/g, ' ')).trim().slice(0, max);
 }
 
 function priorActionReceipts(parent: Task): string {
@@ -423,7 +508,7 @@ function priorActionReceipts(parent: Task): string {
 
 function existingResultEvidence(parent: Task): string {
   const result = parent.result?.trim();
-  if (!result) return "";
+  if (!result || parent.resultInvalid || parent.meta.deliveryInvalid === '1') return "";
   return [
     "## Existing parent result (preserved)",
     "This result is partial or previously synthesized. Preserve useful work and do not remake completed external operations or browser steps merely because you are re-planning.",
@@ -572,10 +657,13 @@ export function schedulePlanAmendmentReplan(
     const targeted = scheduled.filter((item) => item.scheduleId === id);
     const contract = constraintsWithAmendments(now.contract, targeted);
     const contractApplied = scheduled.map((item) => (item.scheduleId === id && item.kind === "message" ? { ...item, contractApplied: true } : item));
+    const drafts = nowKids.map(kid=>draftRef(now,kid)).filter(ref=>ref!==null);
+    const revisit=nowPending.some(item=>item.revisit);
+    const links=nowKids.flatMap(kid=>kid.dependsOn.map(dep=>[dep.split(':').slice(1).join(':'),partName(kid)]));
     const meta: Record<string, string> = {
       ...now.meta,
       [PLAN_AMENDMENTS_META]: JSON.stringify(contractApplied),
-      [PLAN_REPLAN_META]: JSON.stringify({ scheduleId: id, renewal: nextRenewal, at: Date.now() }),
+      [PLAN_REPLAN_META]: JSON.stringify({ scheduleId: id, renewal: nextRenewal, at: Date.now(), drafts }),
     };
     delete meta.synthesized;
     delete meta[PLAN_AMENDMENT_HOLD_META];
@@ -590,7 +678,14 @@ export function schedulePlanAmendmentReplan(
     const evidence = [
       `## Plan boundary: person requirement amendments`,
       `Renewal ${nextRenewal}. ${nowDiscussion ? "The discussion round reached its boundary." : "The previous plan round reached its boundary."} ` +
-        "Build a new plan against these requirements; do not just repeat the previous parts or redo completed external operations.",
+        'Plan only changed work. Revisit an affected discussion and its consumers in dependency order. Never repeat external operations.',
+      `Previous dependencies [producer, consumer]: ${JSON.stringify(links)}.`,
+      ...(revisit ? ['The person explicitly requests returning to a discussion. Reopen the named discussion under its original key. If a dependent deliverable is also requested, assign its consumer separately with dependsOn pointing to that revised key. Do not fold the discussion into a downstream summary.'] : []),
+      ...(drafts.length ? [
+        `Available previousPart keys: ${JSON.stringify(drafts.map(d=>d.key.slice(d.key.indexOf(':')+1)))}. Add "previousPart":"key" to the item revising or consuming that exact draft. It supplies historical text for checking. Use dependsOn only for work being done this round.`,
+        'Only use previousPart on an independent input. Do not assign it to downstream branches already receiving a revised result via dependsOn. Each referenced contribution still needs its original checks mapped to the consumer.',
+        ...(revisit ? [] : ['When only downstream checks change, create just the consumer with previousPart and dependsOn: []. Map retained obligations there as well. Do not assign a new part to restate or regenerate preserved work. For an edited source, put previousPart on its revision and let downstream work depend on the new version.']),
+      ] : []),
       priorActionReceipts(now).slice(0, 2_000),
       amendmentEvidence(nowPending).slice(0, 3_500),
       existingResultEvidence(now).slice(0, 1_000),

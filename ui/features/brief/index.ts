@@ -3,6 +3,7 @@ import { api } from "../../core/connection";
 import { errorText, h, patch, tr, when } from "../../core/dom";
 import type { Panel } from "../../core/feature";
 import { data, readable } from "../../core/store";
+import { markdown } from "../../markdown";
 import { rule } from "../task/rule";
 import { followTeam, type Team } from "../task/team";
 
@@ -18,7 +19,7 @@ const AMENDMENT: Record<string, () => string> = {
 function sheet(version: Version, previous: Version | undefined, edited: boolean): HTMLElement {
   const known = new Set(previous?.requirements.map((item) => item.noteId));
   const section = (label: string, source: string, items: (string | HTMLElement)[]) =>
-    items.length > 0 && h("section", "clause", h("header", "", h("h3", "", label), h("small", "", source)), h("div", "", ...items.map((item) => (typeof item === "string" ? h("p", "", readable(item)) : item))));
+    items.length > 0 && h("section", "clause", h("header", "", h("h3", "", label), h("small", "", source)), h("div", "", ...items.map((item) => (typeof item === "string" ? markdown(readable(item)) : item))));
   const you = tr("来自你", "From you");
   const host = tr("VicBot 的理解", "VicBot's reading");
   const contract = edited ? tr('已修改','Edited') : tr('任务要求','Task requirements');

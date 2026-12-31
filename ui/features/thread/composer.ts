@@ -59,6 +59,8 @@ export function mountComposer(host: HTMLElement, id: string | null, placeholder:
   const saved = drafts().get(key);
   // A conversation already runs its own way, so only a new Talk is offered the choice.
   let options: Options = saved && !id ? { route: saved.route, effort: saved.effort, browser: saved.browser, snapshot: saved.snapshot } : usualOptions();
+  const talk=!id || data.conversations.get(id)?.kind==='standalone';
+  if(talk && saved?.web===false) options.web=false;
   let quoted = saved?.quote ?? null;
   let busy = false;
   let voice: View | null = null;
@@ -73,7 +75,13 @@ export function mountComposer(host: HTMLElement, id: string | null, placeholder:
   const tray = mountTray(() => fit());
   const above = h("div", "with", notes, tray.node);
 
+  const searchToggle=button('', '',()=>{
+    options.web=options.web===false;
+    if(!options.web)options.browser=false;
+    fit();
+  });
   function fit(): void {
+    searchToggle.textContent=options.web===false ? tr('允许本条联网查找','Allow web research for this message') : tr('本条关闭联网查找','Turn off web research for this message');
     const text = input.value.trim();
     input.placeholder = tray.size() && !text ? tr("想拿这些文件做什么？", "What should be done with these files?") : placeholder;
     send.disabled = busy || !text;
@@ -179,6 +187,7 @@ export function mountComposer(host: HTMLElement, id: string | null, placeholder:
   const add = moreButton(
     tr("添加", "Add"),
     [
+      ...(talk ? [searchToggle] : []),
       ...(canAttach() ? [button("", tr("添加文件", "Add files"), () => picker.click(), "file")] : []),
       ...(canSpeak() ? [button("", tr("用说的", "Speak"), speak, "mic")] : []),
       button("", id ? tr("先看看会怎样", "See it first") : tr("处理方式", "How to handle it"), ways, "settings"),

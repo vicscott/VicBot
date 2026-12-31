@@ -25,7 +25,7 @@ import { currentRequestBudget, MIN_RECOVERY_MS, type RequestBudget } from "./req
 import { validateSemanticOutput, validateSemanticRequest } from "./validate";
 
 const CACHE_LIMIT = 256;
-const DEFAULT_TIMEOUT_MS = 45_000;
+const DEFAULT_TIMEOUT_MS = 90_000;
 
 interface Cached {
   result: SemanticResult<unknown>;
@@ -266,7 +266,7 @@ export class SemanticService {
       });
 
       const call: SemanticProviderCall = { request, signal: controller.signal, timeoutMs };
-      let answer!: { output: unknown; model?: string | null };
+      let answer!: { output: unknown; model?: string | null; runId?: string | null };
       let attempt = 0;
       // Every semantic operation is a read: the service never writes, so a retry before any output
       // cannot duplicate a write. It is still bounded by attempts and by the message deadline.
@@ -309,6 +309,7 @@ export class SemanticService {
       let output = validateSemanticOutput(request, answer.output);
       budget?.recordPhase("validation", clock() - validationStarted);
       let model = answer.model ?? null;
+      let runId = answer.runId ?? null;
       // One bounded structural repair: the provider sees the rejected object and the validator's
       // rule, then the same validator decides again. This is not a fallback and cannot loosen a check.
       if (!output.ok && provider.repair) {
@@ -326,6 +327,7 @@ export class SemanticService {
             if (second.ok) {
               output = second;
               model = repaired.model ?? model;
+              runId = repaired.runId ?? runId;
             }
           } catch (err) {
             if (controller.signal.aborted) return abortFailure(model);
@@ -347,7 +349,7 @@ export class SemanticService {
       return {
         ok: true,
         value: output.value,
-        meta: this.meta(provider.id, model, false, this.now() - started),
+        meta: this.meta(provider.id, model, false, this.now() - started, runId),
       };
     } catch (err) {
       if (err instanceof SemanticProviderError) {
@@ -362,8 +364,8 @@ export class SemanticService {
     }
   }
 
-  private meta(provider: string, model: string | null, cached: boolean, elapsedMs: number): SemanticMeta {
-    return { provider, model, cached, elapsedMs: Math.max(0, Math.round(elapsedMs)) };
+  private meta(provider: string, model: string | null, cached: boolean, elapsedMs: number, runId?: string | null): SemanticMeta {
+    return { provider, model, ...(runId ? { runId } : {}), cached, elapsedMs: Math.max(0, Math.round(elapsedMs)) };
   }
 
   private failure(

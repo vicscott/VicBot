@@ -68,6 +68,7 @@ export interface HarnessPolicy {
    */
   tools: "none" | "read" | "knowledge" | "edit" | "all";
   approvals: "never";
+  modelDecision?: import('../bots/model-manager').Decision;
   thinking: "low" | "medium" | "high";
   network: boolean;
   /** Turn on the harness's web search tool. */
@@ -80,9 +81,14 @@ export interface HarnessPolicy {
 
 export interface RunSpec {
   /** Local SDK boundary only. No text or provider payload leaves the worker. */
+  onCacheWrite?: (tokens: number) => void;
+  onPromptProfile?: (profile: import('./prompt-profile').PromptProfile) => void;
   onPromptCheck?: (state: 'matched' | 'different' | 'unknown', summarySha256?: string) => void;
   /** Bound the native history of continued, read-only Talk sessions. */
+  requireHistory?: boolean;
   compactChat?: boolean;
+  /** Host Plan C direct Talk turn: skip coding-agent default boilerplate and keep system prompt minimal & cacheable. */
+  hostDirect?: boolean;
   images?: { type: "image"; data: string; mimeType: string }[];
   runId: string;
   cwd: string;
@@ -115,7 +121,9 @@ export interface RunSpec {
   /** Private Pi SDK negotiation. No capabilities in the public stdio protocol. */
   piGateway?: {
     script: boolean;
+    host?: boolean;
     noteLayout?: boolean;
+    privateRead?():void;
     accepted?(readers:readonly string[]):void;
     current(): boolean;
     capture?(callId:string, work:()=>string|Promise<string>):Promise<string>;
@@ -134,7 +142,7 @@ export interface RunSpec {
  */
 export interface HostToolBridge {
   names: string[];
-  call(name: string, input: unknown): string | Promise<string>;
+  call(name: string, input: unknown, context?: { script: boolean; current: () => boolean }): string | Promise<string>;
 }
 
 export interface HarnessRun {

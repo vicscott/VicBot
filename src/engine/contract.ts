@@ -17,7 +17,7 @@ export function propose(goal: string, route: Route | null, effort: Effort): Cont
       if (artifacts.length >= 8) break;
     }
   }
-  const acceptance: Check[] = effort === "quick" ? [] : [{ id: "review", kind: "judge", rubric: "The answer or change does what the goal asks, with evidence. Do not fail on style." }];
+  const acceptance: Check[] = effort === "quick" ? [] : [{ id: "review", kind: "judge", rubric: "Use the Host's existing delivery criteria. Check format, required fields, outputs and explicit constraints first. Flag obvious factual conflicts noticed in passing. Do not redo calculations, investigate claims or judge the conclusions. Do not add style requirements." }];
   return { acceptance, constraints: [], artifacts };
 }
 

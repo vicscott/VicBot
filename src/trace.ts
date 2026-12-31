@@ -432,7 +432,7 @@ export function messageDigest(text: string, options: object = {}): string {
     if (Array.isArray(value)) return value.join(",");
     return String(value);
   };
-  const quote = source.quote as { rowId?: number; text?: string } | undefined;
+  const quote = source.quote as { rowId?: number; text?: string; revision?:string } | undefined;
   const parts = [
     text.trim(),
     pick('conversationId') ? `conversation:${pick('conversationId')}` : pick("taskId"),
@@ -448,10 +448,11 @@ export function messageDigest(text: string, options: object = {}): string {
     // turned on is a different request: one of them writes a baseline of the folder and the other does
     // not, so replaying the first answer would answer a question the person did not ask twice.
     pick("snapshot"),
+    ...(typeof source.web==='boolean' ? [`web:${source.web}`] : []),
     pick("browser"),
     pick("browserMode"),
     pick("model"),
-    quote ? `quote:${quote.rowId ?? ""}:${quote.text ?? ""}` : "",
+    quote ? `quote:${quote.rowId ?? ""}:${quote.text ?? ""}${quote.revision ? `:revision=${quote.revision}` : ''}` : "",
     pick("attachments"),
   ];
   return new Bun.CryptoHasher("sha256").update(parts.join("\u0000")).digest("hex").slice(0, 16);
@@ -732,7 +733,18 @@ export function spansFor(traceId: string): SpanRow[] {
   return rows.map(spanRow);
 }
 
+interface IntakeAttempt {
+  attempt: number;
+  queued: number;
+  started: number;
+  ended: number | null;
+  state: string;
+  reason: string | null;
+}
+
 export interface TraceView extends TraceRow {
+  /** All saved attempts for this logical message, including pre-admission failures. */
+  intakeAttempts: IntakeAttempt[];
   spans: SpanRow[];
   /** Milliseconds from receipt to the first of each mark that exists. */
   stages: Record<string, number | null>;
@@ -768,8 +780,14 @@ export function traceView(traceId: string): TraceView | null {
   const usageAt = firstOf((span) => span.kind === "model" && span.real, (span) => span.startedAt);
   const retrievalAt = at("retrieval");
   const toolAt = at("tool");
+  // Do not attribute a conflicting reuse of a client id to the admitted message.
+  const intakeAttempts = trace.requestRef && trace.digest ? handle().db.query(`
+    SELECT a.attempt,a.queued,a.started,a.ended,a.state,a.reason FROM pending_say_attempt a
+    JOIN pending_say p ON p.id=a.message WHERE p.client=? AND p.digest=? ORDER BY a.attempt
+  `).all(trace.requestRef,trace.digest) as IntakeAttempt[] : [];
   return {
     ...trace,
+    intakeAttempts,
     spans,
     stages: {
       queued: stage(trace.enqueueAt),

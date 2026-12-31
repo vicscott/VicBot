@@ -1,3 +1,5 @@
+import { memoryOwner } from '../memory/owner';
+import { historyAccess } from './history-access';
 import { projectScope } from '../recent-topic';
 import { db } from '../store';
 import type { Task } from '../types';
@@ -13,7 +15,7 @@ export function readableConversation(root: Task, input: {
   projectId: string;
   excludeRootId: string;
   query: string;
-}): boolean {
+}, access?:ReturnType<typeof historyAccess>): boolean {
   if (root.id === input.excludeRootId) return false;
   if (root.parentId || root.meta.mergedInto || root.status === 'cancelled') return false;
   const active = db().task(input.excludeRootId);
@@ -26,6 +28,8 @@ export function readableConversation(root: Task, input: {
     const label = (root.meta.project ?? '').trim();
     if (!input.grant.scopes.some(scope => scope === projectScope(input.projectId) || (label && scope === projectScope(label)))) return false;
   }
+  const owner=memoryOwner(root.id);
+  if(owner && !(access??historyAccess()).readable(owner)) return false;
   const device = root.meta.actorDevice ?? 'daemon';
   if (REMOTE.test(input.actor.device) || input.actor.scope !== 'full') return device === input.actor.device;
   return true;

@@ -4,19 +4,28 @@
   top: 0;
   display: flex;
   overflow-x: auto;
-  border-bottom: 1px solid var(--line-2);
+  gap: 6px;
+  padding: 10px 24px;
+  border-bottom: 1px solid var(--line);
   background: var(--sheet);
 }
 .versions button {
-  display: flex;
+  display: inline-flex;
   align-items: baseline;
   gap: 8px;
-  height: 38px;
-  padding: 0 16px;
-  border-right: 1px solid var(--line);
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: var(--pill);
   color: var(--ink-2);
-  font: 12px/38px var(--mono);
+  font: 500 var(--vb-text-xs)/34px var(--mono);
   white-space: nowrap;
+  transition: background var(--vb-dur-fast) var(--vb-ease-out), color var(--vb-dur-fast) var(--vb-ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .versions button:hover {
+    background: var(--well);
+    color: var(--ink);
+  }
 }
 .versions b {
   font-weight: 600;
@@ -27,7 +36,7 @@
 }
 .sheet-of-work {
   max-width: 860px;
-  padding: 8px 28px 40px;
+  padding: 16px 28px 48px;
 }
 /* Label on the left, words on the right: who said it is as visible as what was said. */
 .clause {
@@ -38,37 +47,43 @@
   border-bottom: 1px solid var(--line);
 }
 .clause h3 {
-  font-size: 14px;
+  font-size: var(--vb-text-sm);
   font-weight: 600;
+  color: var(--ink);
 }
 .clause small {
   color: var(--ink-3);
-  font: 12px var(--mono);
+  font: var(--vb-text-xs) var(--mono);
 }
-.clause p {
+.clause > div > p {
   position: relative;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-.clause p + p {
-  margin-top: 8px;
+.clause > div > :is(p, .md) + :is(p, .md) {
+  margin-top: var(--vb-space-2);
 }
 .clause .added {
-  padding: 6px 10px;
-  margin-inline: -10px;
+  padding: 8px 12px;
+  margin-inline: -12px;
+  border-radius: var(--r1);
   background: var(--accent-soft);
 }
 .tag {
   margin-left: 10px;
-  padding: 1px 7px;
-  border: 1px solid var(--line-2);
+  padding: 2px 8px;
+  border-radius: var(--pill);
+  background: var(--well);
   color: var(--ink-2);
-  font: 12px var(--mono);
+  font: var(--vb-text-xs) var(--mono);
   white-space: nowrap;
 }
 @media (max-width: 760px) {
+  .versions {
+    padding: 8px 16px;
+  }
   .sheet-of-work {
-    padding: 0 16px 32px;
+    padding: 8px 16px calc(96px + var(--safe-b));
   }
   .clause {
     grid-template-columns: minmax(0, 1fr);

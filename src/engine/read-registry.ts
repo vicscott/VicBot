@@ -1,4 +1,4 @@
-import { actionKey } from "../workflows";
+import { actionKey, inlineVersion } from '../workflows';
 import { createHash } from "node:crypto";
 import { db } from "../store";
 import { parsePluginResult } from "../plugin-result";
@@ -11,7 +11,7 @@ type Context = { task: Task; run: Run; scope: "full" | "standard"; personal: boo
 type Call = { live: Task; args: string[]; signal: AbortSignal; authorized: () => Task };
 export interface ReadAction {
   version?: string;
-  offer: { plugin: string; action: string; args: string[]; description: string; guide?: string; tool?: string };
+  offer: { plugin: string; action: string; version?: string; args: string[]; description: string; guide?: string; tool?: string };
   execute: (call: Call) => Promise<string> | string;
 }
 type Provider = (context: Context) => ReadAction[];
@@ -19,34 +19,39 @@ type Provider = (context: Context) => ReadAction[];
 const guides: Provider = ({ task, personal }) =>
   taskSkills(task, personal).map((s) => ({
     version: s.sha256,
-    offer: { plugin: "skill", action: s.id, args: [], guide: s.tool, description: s.description },
+    offer: { plugin: "skill", action: s.id, version: s.sha256, args: [], guide: s.tool, description: s.description },
     execute({ live, args }) {
       if (args.length) throw Error("Skill not granted");
       return readTaskSkill(live, personal, s);
     },
   }));
 const builtins: Provider = ({ task, run, scope }) =>
-  inlineActions().map((a) => ({
-    offer: {
+  inlineActions().map((a) => {
+    const version = inlineVersion(a);
+    return {
+      version,
+      offer: {
       plugin: a.plugin,
-      action: a.action,
-      args: a.usage.replace(/^vic plugins run \S+ \S+ /, "").split(" "),
+        action: a.action,
+        version,
+        args: a.usage.replace(/^vic plugins run \S+ \S+ /, "").split(" "),
       description: a.title,
     },
-    async execute({ args }) {
-      const result = await runPluginAction(a.plugin, a.action, args, {
-        scope,
-        includePersonal: false,
-        device: task.meta.actorDevice ?? null,
-        initiator: "model",
-        taskId: task.id,
-        runId: run.id,
-        taskRole: task.role,
-        runRole: "worker",
-      });
-      return JSON.stringify({ text: result.text, receipt: result.receipt });
-    },
-  }));
+      async execute({ args }) {
+        const result = await runPluginAction(a.plugin, a.action, args, {
+          scope,
+          includePersonal: false,
+          device: task.meta.actorDevice ?? null,
+          initiator: "model",
+          taskId: task.id,
+          runId: run.id,
+          taskRole: task.role,
+          runRole: "worker",
+        });
+        return JSON.stringify({ text: result.text, receipt: result.receipt });
+      },
+    };
+  });
 function allowedPi(web: boolean) {
   const seen = new Set<string>();
   return piActions().filter((a) => {
@@ -61,7 +66,7 @@ const packages: Provider = ({ task, run, personal, web }) =>
     ? []
     : allowedPi(web).map((a) => ({
         version: a.sha256,
-        offer: { plugin: "pi", action: a.id, args: ["<JSON object as one string>"], tool: a.tool, description: a.description },
+        offer: { plugin: "pi", action: a.id, version: a.sha256, args: ["<JSON object as one string>"], tool: a.tool, description: a.description },
         async execute({ args, signal, authorized }) {
           const current = () => allowedPi(web).some((row) => JSON.stringify(row) === JSON.stringify(a));
           if (args.length !== 1 || !current()) throw Error("No approved Pi action");
@@ -102,7 +107,11 @@ export function readRegistry(context: Context, providers: readonly Provider[] = 
     for (const item of provide(context)) {
       const { plugin, action } = item.offer;
       // VicBot guides come only from active, pinned domain packs. Pi guides also need an exact grant.
-      if (allowed && !(plugin === "skill" && action.startsWith("v")) && !allowed.has(actionKey(plugin, action, item.version)))
+      if (
+        allowed &&
+        !(plugin === "skill" && action.startsWith("v")) &&
+        !allowed.has(actionKey(plugin, action, item.version))
+      )
         continue;
       const id = key(plugin, action);
       if (entries.has(id)) throw Error("Duplicate plugin action");

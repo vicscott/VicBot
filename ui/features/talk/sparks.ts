@@ -1,4 +1,4 @@
-import { button, h, tr } from "../../core/dom";
+import { button, h, iconButton, tr } from "../../core/dom";
 import type { Composer } from "../thread/composer";
 
 /** Prompts are editable drafts. Nothing is submitted or looked up on click. */
@@ -51,25 +51,35 @@ export function sparks(composer: Composer, continuing = false) {
   row.setAttribute("role", "group");
   row.ariaLabel = tr("灵感提示", "Idea prompts");
   let offset = 0;
-  const draw = () =>
+  const draw = () => {
+    const refresh = iconButton(
+      "retry",
+      tr("换一组灵感", "More ideas"),
+      () => {
+        offset = (offset + 2) % ideas.length;
+        draw();
+        row.querySelector<HTMLButtonElement>(".spark-next")?.focus();
+      },
+    );
+    refresh.classList.add("small", "spark-next");
     row.replaceChildren(
-      ...ideas.slice(offset, offset + 3).map(([label, prompt]) =>
+      button('small', tr('深度讨论', 'Deep discussion'), () => {
+        const prompt = tr(
+          '请深入讨论这个问题。先说明已有研究和争议，再比较可行方案。涉及多个领域时，分别考察各领域和交叉研究。仅用获准资料，列出实际读到的论文、年份、链接、证据和局限。区分直接证据、相关工作和你的推断。若无法检索，先告诉我缺什么授权或材料。',
+          'Discuss this in depth. Map prior work and disagreements before comparing options. For multiple fields, cover each field and their intersection. Use only authorized sources. Give the papers you actually read, years, links, evidence and limits. Separate direct evidence, related work and inference. If search is unavailable, explain what access or material is missing.',
+        );
+        const intro = !continuing && composer.empty() ? tr('\n我想讨论的是', '\nMy question is ') : '';
+        composer.put({ text: prompt + intro, files: [], quote: null });
+      }),
+      ...ideas.slice(offset, offset + 2).map(([label, prompt]) =>
         button("small", label, () => {
           const intro = !continuing && composer.empty() ? tr("\n我的想法是：", "\nMy idea is ") : "";
           composer.put({ text: prompt + intro, files: [], quote: null });
         }),
       ),
-      button(
-        "small spark-next",
-        tr("换一组", "More ideas"),
-        () => {
-          offset = offset ? 0 : 3;
-          draw();
-          row.querySelector<HTMLButtonElement>(".spark-next")?.focus();
-        },
-        "retry",
-      ),
+      refresh,
     );
+  };
   draw();
   return row;
 }

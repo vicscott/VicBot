@@ -1,3 +1,4 @@
+import { readdirSync } from 'node:fs';
 import { capabilities } from '../workflows';
 import { createHash } from 'node:crypto';
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import type { Installed } from "../harness/registry";
 import { knowledgeOnlyTask } from "../knowledge/intent";
 import { grantDigest, grantForTask, permissionDigest, type Grant, type GrantIdentity } from "../context/scope";
 import { db, newId } from "../store";
-import { sessionReadState } from "../governance/read-ledger";
+import { currentNoteReads, sessionReadState } from "../governance/read-ledger";
 import { readablePages } from '../wiki';
 import { sourceVisibleByGrant } from '../knowledge/source-service';
 import { evidenceChecklistResume } from "../continuity/evidence-ledger";
@@ -28,7 +29,7 @@ export function sessionGrantKey(task: Task, grant: Grant, identity: GrantIdentit
     task.meta.readChoices,task.meta.packs,!!task.web,process.env.VICBOT_PI_WEB!=='0',capabilities(),
   ])).digest('hex') : null;
   const partition = [task.meta.projectBound,task.meta.projectId,task.meta.projectLabel,task.meta.parallel,plugins];
-  const scriptMode=identity.harness==='pi' && process.env.VICBOT_PI_CODEMODE==='1' ? ':local-codemode-v1' : '';
+  const scriptMode=identity.harness==='pi' ? ':codemode-v8' : '';
   return (knowledgeOnlyTask(task) ? 'knowledge:' : '') + `roles-v3${scriptMode}:` + JSON.stringify([binding?.conversation_id,task.role,task.trust,task.cwd,task.parentId,task.meta.actorDevice,task.meta.actorScope,task.meta.knowledgeMaintenance,task.meta.project,taskBriefHash(task),grantDigest(grant,identity),...(images.length ? [images] : []),...(partition.some(Boolean)?[partition]:[])]);
 }
 
@@ -36,7 +37,8 @@ export function sessionGrantKey(task: Task, grant: Grant, identity: GrantIdentit
  * evidence, retired session or changed authority still requires a fresh run. */
 export function runningMemoryCurrent(task: Task, session: Session): boolean {
   const epoch = memoryEpoch();
-  if (!session.memoryEpoch || session.memoryEpoch === epoch) return true;
+  // File-backed notes can change outside the SQLite epoch.
+  if (!session.memoryEpoch || session.memoryEpoch === epoch) return currentNoteReads(session);
   if (!epoch || task.meta.memoryBriefEpoch || !session.readsTracked) return false;
   try {
     const stored = db().session(task.id, session.harness);
@@ -60,6 +62,11 @@ export interface SessionPlan {
   resume: string | null;
   kind: PromptKind;
   note?: string;
+}
+
+export function hasNativeHistory(directory:string, id:string) {
+  try { return readdirSync(directory,{withFileTypes:true}).some(f=>f.isFile() && f.name.endsWith(`_${id}.jsonl`)); }
+  catch { return false; }
 }
 
 export function sessionDir(task: Task, harness: string): string {
@@ -115,6 +122,7 @@ export function strictResume(task: Task, h: Installed, continuing: boolean, sele
   const turn = {...grant,talkRecall:!localTalk};
   let wiki:Map<string,string> | undefined;
   const otherChat = task.role==='chat' && !task.parentId && existing?.reads?.some(ref=>{
+    if (localTalk && task.meta.hostPlanC === '1' && ['note','wiki','source'].includes(ref.kind)) return true;
     if (ref.kind==='wiki') {
       wiki ??= new Map(readablePages(turn).map(page=>[page.id,String(page.version)]));
       return wiki.get(ref.id)!==ref.version;
@@ -130,7 +138,9 @@ export function strictResume(task: Task, h: Installed, continuing: boolean, sele
       (ref.kind==='topic' && ref.id!==`tp_${task.id}`) || (ref.kind==='task-summary' && ref.id!==task.id) ||
       (ref.kind==='message' && !store.db.query('SELECT 1 FROM thread WHERE id=? AND task_id=?').get(ref.id,task.id));
   });
-  if (!resetAfterLoop && !otherChat && memoryOk && evidence.ok && !requestProblem && !workspaceReason && existing?.state === "live" && existing.nativeId && h.manifest.capabilities.resume === "cursor" && existing.cwd === task.cwd && (existing.grantKey ?? null) === grantKey) {
+  const missingNative = id==='pi' && h.manifest.entry?.kind==='in-process' && !!existing?.nativeId &&
+    /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(existing.nativeId) && !hasNativeHistory(sessionDir(task,id),existing.nativeId);
+  if (!missingNative && !resetAfterLoop && !otherChat && memoryOk && evidence.ok && !requestProblem && !workspaceReason && existing?.state === "live" && existing.nativeId && h.manifest.capabilities.resume === "cursor" && existing.cwd === task.cwd && (existing.grantKey ?? null) === grantKey) {
     // The read set is current even though the global revision moved: this session is not affected.
     // Refresh its stored revision so the executor's pre-run check agrees with this decision.
     // In-flight turns perform the same read checks when the revision advances.
@@ -144,6 +154,7 @@ export function strictResume(task: Task, h: Installed, continuing: boolean, sele
     ? task.harness && task.harness !== id
       ? `harness changed from ${task.harness} to ${id}`
       : "no earlier session on this harness"
+    : missingNative ? 'the native Pi session is missing; rebuilding from authorized conversation inputs'
     : !memoryOk ? memoryReason
     : otherChat ? 'the previous session included another conversation outside this turn’s recall scope'
     : !evidence.ok ? evidence.reason

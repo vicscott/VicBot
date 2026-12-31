@@ -553,9 +553,19 @@ export function classifyHostReport(
   }
 
   // Extraction can stop before any run or check exists. Its own error code is the evidence.
-  if (reason.startsWith('quota: ') || reason.startsWith('auth: ')) {
+  if (reason.startsWith('timeout: ')) {
+    statusEvidence();
+    runsEvidence();
+    return { outcome: 'execution_failed', reason, missingInputs: [], evidence };
+  }
+  if (reason.startsWith('busy: ') || reason.startsWith('quota: ') || reason.startsWith('auth: ')) {
     statusEvidence();
     return {outcome:'paused',reason,missingInputs:[],evidence};
+  }
+  if (/^budget:\s*the run reached its \d+(?:\.\d+)?\s*min ceiling/iu.test(reason)) {
+    statusEvidence();
+    runsEvidence();
+    return { outcome: "execution_failed", reason, missingInputs: [], evidence };
   }
   const extraction = requirementExtractionFailure(reason);
   if (extraction) {

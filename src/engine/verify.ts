@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, statSync, lstatSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import {artifactBytes} from './artifact-bytes';
 import {scanWorkspaceFiles} from './workspace-index';
 import {sep} from 'node:path';
 import { createHash } from "node:crypto";
@@ -75,23 +76,21 @@ export function deliveryFiles(task:Task){
   const root=realpathSync(task.cwd);let left=24000;
   const inputs=scanWorkspaceFiles(root,256).filter(name=>task.goal.includes(name)&&!task.contract.artifacts.includes(name)&&/\.(txt|tex|md|csv|bib|tsv)$/i.test(name));
   return [...task.contract.artifacts,...inputs].map(name=>{
-    const file=resolve(root,name);
-    if(!file.startsWith(root+sep)||lstatSync(file).isSymbolicLink()||realpathSync(file)!==file)throw Error('Invalid output path');
-    const stat=statSync(file);if(!stat.isFile()||stat.size>8_000_000)throw Error('Unsupported output');
-    const bytes=readFileSync(file);const digest=createHash('sha256').update(bytes).digest('hex');
+    const bytes=artifactBytes(root,name,8_000_000);const digest=createHash('sha256').update(bytes).digest('hex');
     const text=bytes.includes(0)?'':bytes.toString('utf8').slice(0,left);left-=text.length;
     return `${inputs.includes(name)?'Input reference only, never an output':'Delivered file'} ${name} SHA256 ${digest}\n${text}`;
   }).join('\n');
 }
-export function fileReceipt(cwd: string, path: string): ArtifactReceipt {
-  const full = resolve(cwd, path);
-  if (!existsSync(full)) return { path, exists: false, sha256: null, bytes: null };
+function inspectArtifact(cwd:string,path:string): {receipt:ArtifactReceipt;data?:Buffer} {
   try {
-    const bytes = readFileSync(full);
-    return { path, exists: true, sha256: createHash("sha256").update(bytes).digest("hex"), bytes: statSync(full).size };
+    const data=artifactBytes(cwd,path);
+    return {data,receipt:{path,exists:true,sha256:createHash('sha256').update(data).digest('hex'),bytes:data.length}};
   } catch {
-    return { path, exists: false, sha256: null, bytes: null };
+    return {receipt:{path,exists:false,sha256:null,bytes:null}};
   }
+}
+export function fileReceipt(cwd:string,path:string):ArtifactReceipt {
+  return inspectArtifact(cwd,path).receipt;
 }
 
 /** `cmd`/`test` checks run through the platform shell, so a Windows daemon can run them too. */
@@ -184,9 +183,9 @@ export async function runDeterministic(task: Task, check: Check, opts: Determini
       return { check, ...r, receipt };
     }
     case "file": {
-      const receipt = fileReceipt(task.cwd, check.path);
+      const {receipt,data}=inspectArtifact(task.cwd,check.path);
       if (!receipt.exists) return { check, ok: false, detail: `${check.path} does not exist`, receipt };
-      if (check.contains && !readFileSync(resolve(task.cwd, check.path), "utf8").includes(check.contains))
+      if (check.contains && !data!.toString('utf8').includes(check.contains))
         return { check, ok: false, detail: `${check.path} does not contain "${check.contains}"`, receipt: { ...receipt, contains: false } };
       if (check.sha256 && receipt.sha256 !== check.sha256.toLowerCase())
         return { check, ok: false, detail: `${check.path} has SHA-256 ${receipt.sha256}, not the pinned ${check.sha256}`, receipt };
@@ -202,11 +201,11 @@ export async function runDeterministic(task: Task, check: Check, opts: Determini
       return { check, ok: true, detail: `${check.path} exists${receipt.bytes !== null ? ` (${receipt.bytes} bytes)` : ""}${check.sha256 ? ", SHA-256 matched" : ""}`, receipt };
     }
     case "table": {
-      const receipt = fileReceipt(task.cwd, check.path);
+      const {receipt,data:bytes}=inspectArtifact(task.cwd,check.path);
       if (!receipt.exists) return { check, ok: false, detail: `${check.path} does not exist`, receipt };
       if ((receipt.bytes ?? 0) > 5_000_000) return { check, ok: false, detail: `${check.path} is larger than 5 MB; a table check is bounded`, receipt };
       const delimiter = check.delimiter === "tab" ? "\t" : (check.delimiter ?? ",");
-      const rows = csvRows(readFileSync(resolve(task.cwd, check.path), "utf8"), delimiter);
+      const rows = csvRows(bytes!.toString('utf8'), delimiter);
       if (!rows.length) return { check, ok: false, detail: `${check.path} is empty`, receipt: { ...receipt, rows: 0 } };
       const columns = rows[0]!.map((cell) => cell.trim());
       const data = rows.slice(1);

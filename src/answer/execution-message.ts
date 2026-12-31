@@ -11,11 +11,16 @@ function extractionCode(reason: string) {
 
 /** Translate known execution failures at delivery time. The run log keeps the raw diagnosis. */
 export function executionMessage(reason: string, zh: boolean): string {
+  if (reason.startsWith('timeout: ')) return zh ? '等待模型回答超时。消息已保留，请稍后重试。' : 'The model response timed out. Your message is saved. Try again shortly.';
+  if (reason.startsWith('busy: ')) return zh ? '模型服务暂时繁忙。消息已保留，请稍后重试。' : 'The model provider is busy. Your message is saved. Try again shortly.';
   if (reason.startsWith('quota: ')) return zh ? '模型服务的可用额度已用完，任务已暂停。额度恢复后可在这里重试。' : 'The model provider is out of quota. Retry here when the allowance is available again.';
   if (reason.startsWith('auth: ')) return zh ? '模型服务拒绝了访问。请检查模型访问权限，恢复后在这里重试。' : 'The model provider denied access. Check model permissions and retry here when access is restored.';
   if (/^(?:already escalated once\. )?check "review" failed twice: Host requires exactly \d+ nonempty answer line\(s\)\./u.test(reason)) return zh
     ? '回复的行数仍不符合要求，任务已暂停。可以在本对话中重试或调整格式。'
     : 'The reply still has the wrong number of lines. Retry here or change the requested format.';
+  if (reason === 'talk-tool-loop') return zh
+    ? '工具多次尝试仍未能完成这一步，消息已保留。可以在这里重试或补充资料。'
+    : 'Repeated tool attempts could not complete this step. Your message is saved. Retry here or add the missing information.';
   if (reason === 'talk-source-invalid') return zh
     ? '原对话的资料已撤回、已更改或不再可用。任务已暂停。请核对目前可用的资料，再从对话中确认新的任务。'
     : 'The original conversation material was withdrawn, changed or is no longer available. Work has paused. Check the available material before confirming a new task from Talk.';
@@ -24,7 +29,7 @@ export function executionMessage(reason: string, zh: boolean): string {
     : 'I could not match the quoted inputs or calculation to the source material. The task is paused for a recheck.';
   switch (extractionCode(reason)) {
     case 'timeout':
-      return zh ? '整理任务要求超时，任务已暂停。请稍后在本任务中重试，无需重新提交资料。' : 'Processing the task requirements timed out. The task is paused. You can retry here later without resending your materials.';
+      return zh ? '整理任务要求超时，下载和任务执行都尚未开始。任务已暂停，可直接在本任务中重试，无需重新提交资料。' : 'Processing the task requirements timed out. No download or task work has started. The task is paused; retry here without resending your materials.';
     case 'provider-unavailable':
     case 'provider-failed':
       return zh ? '服务暂时未能处理任务要求。请稍后在本任务中重试。' : 'The service could not process the task requirements. Please retry here later.';

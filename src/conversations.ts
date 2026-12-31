@@ -1,3 +1,5 @@
+import {realpathSync,statSync} from 'node:fs';
+import {resolveCwd} from './engine/create';
 import { pinChoices,filenames } from './workflows';
 import { propose, validateContract } from './engine/contract';
 import { db } from "./store";
@@ -211,6 +213,7 @@ export function createConversation(b: Record<string, unknown>, actor: Actor) {
        !project || project.length>80 || project.toLowerCase()==='general' || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|\s{2}/u.test(project)))throw Error('Invalid project');
     const id = crypto.randomUUID();
     sql.query("INSERT INTO conversations(id,kind,created_at,cwd) VALUES(?,'standalone',?,?)").run(id, Date.now(), cwd);
+    if (b.home === true && !project && !cwd) sql.query('INSERT INTO home_talk(id) VALUES(?)').run(id);
     if(project)sql.query('INSERT INTO conversation_project(conversation_id,project) VALUES(?,?)').run(id,project);
     recordHostTalk(id, "standalone", null);
     return { conversation: conversation(id) };
@@ -244,11 +247,15 @@ export function createConversation(b: Record<string, unknown>, actor: Actor) {
   if (b.strategy!==undefined && b.strategy!=='single' && b.strategy!=='orchestrated') throw Error('Invalid task strategy');
   const effort = b.effort==='deep'?'deep':'standard';
   if(b.project!==undefined&&(c||maintenance!==undefined||actor.scope!=='full'||typeof b.project!=='string'||!b.project.trim()||b.project.length>100))throw Error('Invalid project');
-  if(b.web!==undefined&&(c||maintenance!==undefined||actor.scope!=='full'||typeof b.web!=='boolean'||(b.web&&cwd)))throw Error('Use web research only outside a private workspace');
+  if(b.web!==undefined && (maintenance!==undefined || actor.scope!=='full' || typeof b.web!=='boolean'))throw Error('Invalid web research setting');
+  const web=actor.scope==='full' && maintenance===undefined && b.web!==false;
   const files=b.outputs;
   if(b.choices!==undefined&&(actor.scope!=='full'||maintenance!==undefined))throw Error('Custom tool selection requires a full-access task');
-  const choices=pinChoices(b.choices,b.web===true,!!(c?.cwd??cwd));
-  if(files!==undefined && (actor.scope!=='full'||c||maintenance!==undefined||!cwd||!filenames(files).length))throw Error('Specify distinct output filenames and an authorized working directory');
+  const temporary = b.taskWorkspace === true;
+  if (b.taskWorkspace !== undefined && (!temporary || b.type !== 'task.create' || files === undefined || (b.cwd!==undefined && !cwd)))
+    throw Error('Task workspace delivery needs explicit filenames');
+  const choices=pinChoices(b.choices,web,temporary || !!(c?.cwd??cwd));
+  if(files!==undefined && (actor.scope!=='full'||c||maintenance!==undefined||(!cwd && !temporary)||!filenames(files).length))throw Error('Specify distinct output filenames and an authorized working directory');
   const outputs=files as string[]|undefined;
   if(outputs && b.strategy==='orchestrated') throw Error('File delivery requires a single writer');
   const constraints=b.criteria===undefined ? [] : validateContract({constraints:b.criteria,acceptance:[]}).constraints;
@@ -269,15 +276,17 @@ export function createConversation(b: Record<string, unknown>, actor: Actor) {
   // The caller's idempotency transaction already owns the conversion id. Open
   // one request only after validation and before the goal row and queue entry.
   const traceId=c ? openTrace() : null;
-  const task = withTrace(traceId,()=>submit(goal, { fresh: true, cwd: c?.cwd ?? cwd ?? undefined }, actor, {
+  const inputDir=temporary && cwd ? realpathSync(resolveCwd(cwd,'')) : undefined;
+  const source=inputDir ? statSync(inputDir) : null;
+  const task = withTrace(traceId,()=>submit(goal, { fresh: true, cwd: temporary ? undefined : c?.cwd ?? cwd ?? undefined }, actor, {
     ...(typeof maintenance === "string" ? { meta: { project: maintenance.trim(), knowledgeMaintenance: "1", packs: "[]" } }
-      : {meta:{...choices,deliveryCoverage:'1', ...(b.memoryScope === 'conversation' ? {conversationOnly:'1'} : talkProjectMeta(c?.id,actor)), ...(typeof b.project==='string'?{project:b.project.trim()}:{}), ...(outputs?{fileDelivery:'1'}:{}), ...((c?.cwd ?? cwd) ? { workspaceOnly:'1' } : {})}}),
+      : {meta:{...choices,deliveryCoverage:'1', ...(b.memoryScope === 'conversation' ? {conversationOnly:'1'} : talkProjectMeta(c?.id,actor)), ...(typeof b.project==='string'?{project:b.project.trim()}:{}), ...(outputs?{fileDelivery:'1',...(web?{publicLookup:'1'}:{})}:{}), ...(temporary ? {taskWorkspace:'1'} : {}), ...(inputDir && source ? {inputDir,inputIdentity:`${source.dev}:${source.ino}`} : {}), ...(temporary || (c?.cwd ?? cwd) ? { workspaceOnly:'1' } : {})}}),
     contract,
     plan: {
       route: maintenance || outputs ? "build" : "explore",
       effort,
       shape: maintenance || outputs || b.strategy==='single' ? "single" : "orchestrated",
-      web: b.web===true,
+      web,
       research: false,
       chat: false,
       knowledgeOnly: false,

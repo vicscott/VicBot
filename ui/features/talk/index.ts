@@ -16,14 +16,12 @@ import { sparks } from './sparks';
 import { isDevMode } from '../../i18n';
 import { schedules } from "./schedule";
 
-function greeting(hour: number): [string, string] {
-  if (hour < 5 || hour >= 23) return [tr("夜深了", "It's late"), tr("不急，慢慢说。", "No rush. Take your time.")];
-  const hello = hour < 11 ? tr("早上好", "Good morning") : hour < 13 ? tr("中午好", "Good day") : hour < 18 ? tr("下午好", "Good afternoon") : tr("晚上好", "Good evening");
-  return [hello, tr("想到什么就说，不用先整理。", "Say it as it comes. No need to tidy it first.")];
+function deskHeading(): [string, string] {
+  return [
+    tr("开始一段研究", "Start a research thread"),
+    tr("提出问题、贴入论文或链接，需要时再拆成多步任务", "Ask a question, paste a paper or link, or turn it into a tracked task"),
+  ];
 }
-
-/** How far the sun has come since six in the morning, or the moon since six at night: -1 rising, 1 setting. */
-const climb = (at: Date): number => ((at.getHours() + at.getMinutes() / 60 + 18) % 12) / 6 - 1;
 
 function newProjectTalk(opened:(id:string)=>void) {
   const title=tr('在项目中对话','Start a project talk');
@@ -54,22 +52,55 @@ function newProjectTalk(opened:(id:string)=>void) {
 function home(host: HTMLElement, panel?: string): View {
   let here = true;
   const opened = (id: string) => here && go("talk", id);
-  const now = new Date();
-  const [hello, line] = greeting(now.getHours());
-  const sky = h("div", now.getHours() >= 6 && now.getHours() < 18 ? "sky" : "sky moon", h("i"));
-  sky.style.setProperty("--climb", climb(now).toFixed(3));
+  const [title, subtitle] = deskHeading();
   const outbox = h("ul", "thread home-outbox");
   const dock = h("div", "dock");
   const recent = h("section", "home-recent");
   recent.setAttribute("aria-label", tr("最近的对话", "Recent talks"));
   const tools = h("nav", "schedule-tools");
-  host.append(h("div", "talk-home", sky, corner(), h("header", "", h("h1", "", hello), h("p", "", line)), outbox, dock, recent), tools);
-  const composer = mountComposer(dock, null, tr("说说看", "What's on your mind?"), opened);
-  if(data.meta?.you.scope!=='notify') dock.append(sparks(composer));
-  if(data.meta?.you.scope==='full')dock.append(h('div','talk-shortcuts',
-    button('small',tr('在项目中对话','Start a project talk'),()=>newProjectTalk(opened),'plus'),
-    button('small',tr('从已有研究找灵感','Explore past research'),()=>exploreReports(composer),'search')));
+
+  const prism = h(
+    "div",
+    "focus-prism",
+    h(
+      "div",
+      "prism-stack",
+      h("span", "prism-plane p1"),
+      h("span", "prism-plane p2", h("i", "prism-line l1"), h("i", "prism-line l2")),
+      h("span", "prism-plane p3", h("i", "prism-pin")),
+    ),
+    h("span", "prism-shadow"),
+  );
+  prism.setAttribute("aria-hidden", "true");
+
+  const focusScroll = h(
+    "div",
+    "focus-scroll",
+    h("header", "home-head", prism, h("h1", "", title), h("p", "", subtitle)),
+    outbox,
+    dock,
+    recent,
+  );
+  const focusPane = h("section", "focus-pane", corner(), tools, focusScroll);
+  const studio = h("div", "talk-home focus-studio", focusPane);
+  host.append(studio);
+
+  const composer = mountComposer(dock, null, tr("输入问题、论文 DOI 或链接", "Ask, paste a DOI or link"), opened);
+  const extras = h("div", "home-extras");
+  if (data.meta?.you.scope !== "notify") extras.append(sparks(composer));
+  if (data.meta?.you.scope === "full") {
+    extras.append(
+      h(
+        "div",
+        "talk-shortcuts",
+        button("small", tr("在项目中对话", "Project talk"), () => newProjectTalk(opened), "plus"),
+        button("small", tr("从已有研究找灵感", "Explore research"), () => exploreReports(composer), "search"),
+      ),
+    );
+  }
+  if (extras.childElementCount) dock.append(extras);
   const list = mountTalkList(recent);
+
   const draw = () => {
     patch(outbox, waiting(null).map((item) => ({ key: item.id, sig: `${item.state}${sending(item)}`, make: () => waitingNode(item, composer, opened) })));
     recent.hidden = !listOf("talk").length;

@@ -285,9 +285,9 @@ export function linkifyText(text: string): DocumentFragment {
 
 // ── Inline parser ────────────────────────────────────────────────────────
 
-// Order matters: inline code → inline math → bold → strikethrough → italic (*) → italic (_) → md link → task id → bare url
+// Order matters: escaped char → inline code → inline math → bold+italic → bold → strikethrough → italic (*) → italic (_) → md link → task id → bare url
 const INLINE =
-  /(`[^`\n]+`)|(\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s)\$)|(\*\*[^*\n]+?\*\*)|(~~[^~\n]+?~~)|(\*(?!\s)[^*\n]+?(?<!\s)\*)|((?<![\w\u4e00-\u9fff])_(?!\s)[^_\n]+?(?<!\s)_(?![\w\u4e00-\u9fff]))|(\[[^\]\n]+\]\((https?:\/\/[^\s)]+)\))|(#t[0-9a-f]{10})|(https?:\/\/[^\s)<>\]，。；、]+)/g;
+  /\\([\\`*_{}[\]()#+\-.!|>~])|(`[^`\n]+`)|(\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s)\$)|(\*\*\*[^*\n]+?\*\*\*|___[^_\n]+?___)|(\*\*[^*\n]+?\*\*|(?<![\w\u4e00-\u9fff])__[^_\n]+?__(?![\w\u4e00-\u9fff]))|(~~[^~\n]+?~~)|(\*(?!\s)[^*\n]+?(?<!\s)\*)|((?<![\w\u4e00-\u9fff])_(?!\s)[^_\n]+?(?<!\s)_(?![\w\u4e00-\u9fff]))|(\[([^\]\n]+)\]\(((?:https?:\/\/|mailto:)[^\s)]+)\))|(#t[0-9a-f]{10})|(https?:\/\/[^\s)<>\]，。；、]+)/g;
 
 function looksLikeCurrency(inner: string): boolean {
   // Skip bare currency numbers like `$5` or `$12.50` unless math operators/commands are present.
@@ -304,54 +304,62 @@ export function inline(text: string, onTask?: TaskLink): DocumentFragment {
     if (idx > last) frag.append(text.slice(last, idx));
     last = idx + m[0].length;
     if (m[1]) {
-      const code = el("code");
-      code.textContent = m[1].slice(1, -1);
-      frag.append(code);
+      frag.append(document.createTextNode(m[1]));
     } else if (m[2]) {
-      const inner = m[2].slice(1, -1);
+      const code = el("code");
+      code.textContent = m[2].slice(1, -1);
+      frag.append(code);
+    } else if (m[3]) {
+      const inner = m[3].slice(1, -1);
       if (looksLikeCurrency(inner)) {
-        frag.append(document.createTextNode(m[2]));
+        frag.append(document.createTextNode(m[3]));
       } else {
         const span = el("span", "math");
         span.append(renderTexFragment(inner));
         frag.append(span);
       }
-    } else if (m[3]) {
-      const b = el("strong");
-      b.append(inline(m[3].slice(2, -2), onTask));
-      frag.append(b);
     } else if (m[4]) {
-      const del = el("del");
-      del.append(inline(m[4].slice(2, -2), onTask));
-      frag.append(del);
+      const b = el("strong");
+      const em = el("em");
+      em.append(inline(m[4].slice(3, -3), onTask));
+      b.append(em);
+      frag.append(b);
     } else if (m[5]) {
-      const em = el("em");
-      em.append(inline(m[5].slice(1, -1), onTask));
-      frag.append(em);
+      const b = el("strong");
+      b.append(inline(m[5].slice(2, -2), onTask));
+      frag.append(b);
     } else if (m[6]) {
-      const em = el("em");
-      em.append(inline(m[6].slice(1, -1), onTask));
-      frag.append(em);
+      const del = el("del");
+      del.append(inline(m[6].slice(2, -2), onTask));
+      frag.append(del);
     } else if (m[7]) {
+      const em = el("em");
+      em.append(inline(m[7].slice(1, -1), onTask));
+      frag.append(em);
+    } else if (m[8]) {
+      const em = el("em");
+      em.append(inline(m[8].slice(1, -1), onTask));
+      frag.append(em);
+    } else if (m[9]) {
       const a = el("a");
-      a.href = m[8]!;
+      a.href = m[11]!;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
-      a.textContent = m[7].slice(1, m[7].indexOf("]("));
+      a.append(inline(m[10]!, onTask));
       frag.append(a);
-    } else if (m[9]) {
+    } else if (m[12]) {
       const a = el("a", "ptr");
-      const taskId = m[9].slice(1);
-      a.textContent = onTask?.label?.(taskId) ?? m[9];
+      const taskId = m[12].slice(1);
+      a.textContent = onTask?.label?.(taskId) ?? m[12];
       if (onTask) a.onclick = () => onTask(taskId);
       frag.append(a);
-    } else if (m[10]) {
+    } else if (m[13]) {
       const a = el("a");
-      a.href = m[10];
+      a.href = m[13];
       a.target = "_blank";
       a.rel = "noopener noreferrer";
-      a.textContent = linkLabel(m[10]);
-      if (a.textContent !== m[10]) a.title = m[10];
+      a.textContent = linkLabel(m[13]);
+      if (a.textContent !== m[13]) a.title = m[13];
       frag.append(a);
     }
   }
@@ -359,20 +367,67 @@ export function inline(text: string, onTask?: TaskLink): DocumentFragment {
   return frag;
 }
 
-const cells = (line: string) => line.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+const TABLE_SEP = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$|^\s*\|\s*:?-{2,}:?\s*\|\s*$/;
 
-export function markdown(text: string, onTask?: (id: string) => void): HTMLElement {
+function splitTableRow(line: string): string[] {
+  const trimmed = line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
+  const out: string[] = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (ch === "\\" && trimmed[i + 1] === "|") {
+      cur += "|";
+      i++;
+      continue;
+    }
+    if (ch === "`") inCode = !inCode;
+    if (ch === "|" && !inCode) {
+      out.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
+}
+
+function isTableStart(header: string, sep: string | undefined): boolean {
+  if (!sep || !header.includes("|")) return false;
+  if (!TABLE_SEP.test(sep)) return false;
+  return splitTableRow(header).length > 0;
+}
+
+function parseAlignments(sep: string): ("left" | "center" | "right" | "")[] {
+  return splitTableRow(sep).map((cell) => {
+    const left = cell.startsWith(":");
+    const right = cell.endsWith(":");
+    if (left && right) return "center";
+    if (right) return "right";
+    if (left) return "left";
+    return "";
+  });
+}
+
+function looksNumeric(text: string): boolean {
+  return /^[+-]?[$€£¥]?\d[\d,.]*(?:\s*(?:%|ms|s|min|h|k|m|b|x|×| tokens?| chars?| USD| CNY| RMB))?$/i.test(text.trim());
+}
+
+export function markdown(text: string, onTask?: TaskLink): HTMLElement {
   const root = el("div", "md");
-  const lines = text.replace(/\r/g, "").split("\n");
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
   let i = 0;
   while (i < lines.length) {
     const line = lines[i]!;
-    // Fenced code block with language badge + syntax highlight + Copy button
-    const fence = /^```([^\s`]*)/.exec(line);
+    // Fenced code block (``` or ~~~) with language badge + syntax highlight + Copy button
+    const fence = /^\s{0,3}(`{3,}|~{3,})([^\s`~]*)\s*$/.exec(line);
     if (fence) {
-      const lang = (fence[1] ?? "").trim();
+      const marker = fence[1]!;
+      const closeRe = new RegExp(`^\\s{0,3}${marker[0]}{${marker.length},}\\s*$`);
+      const lang = (fence[2] ?? "").trim();
       const body: string[] = [];
-      for (i++; i < lines.length && !/^```/.test(lines[i]!); i++) body.push(lines[i]!);
+      for (i++; i < lines.length && !closeRe.test(lines[i]!); i++) body.push(lines[i]!);
       i++;
       const codeStr = body.join("\n");
       const wrap = el("div", "code-wrap");
@@ -418,38 +473,61 @@ export function markdown(text: string, onTask?: (id: string) => void): HTMLEleme
       root.append(box);
       continue;
     }
-    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    const heading = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/.exec(line);
     if (heading) {
-      const hx = el(`h${Math.min(6, heading[1]!.length + 2)}` as "h3");
+      const level = heading[1]!.length;
+      const tag = `h${Math.min(6, level + 1)}` as "h2" | "h3" | "h4" | "h5" | "h6";
+      const hx = el(tag, `md-h${level}`);
       hx.append(inline(heading[2]!, onTask));
       root.append(hx);
       i++;
       continue;
     }
-    if (/^\s*\|.*\|\s*$/.test(line) && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1] ?? "")) {
+    if (isTableStart(line, lines[i + 1])) {
+      const aligns = parseAlignments(lines[i + 1]!);
+      const headers = splitTableRow(line);
       const table = el("table");
-      const head = el("tr");
-      for (const c of cells(line)) {
+      const thead = el("thead");
+      const headRow = el("tr");
+      headers.forEach((c, col) => {
         const th = el("th");
+        const align = aligns[col];
+        if (align) th.dataset.align = align;
         th.append(inline(c, onTask));
-        head.append(th);
-      }
-      table.append(head);
-      for (i += 2; i < lines.length && /^\s*\|/.test(lines[i]!); i++) {
-        const tr = el("tr");
-        for (const c of cells(lines[i]!)) {
+        headRow.append(th);
+      });
+      thead.append(headRow);
+      table.append(thead);
+      const tbody = el("tbody");
+      for (i += 2; i < lines.length; i++) {
+        const rowLine = lines[i]!;
+        if (!rowLine.trim() || !rowLine.includes("|")) break;
+        const rowCells = splitTableRow(rowLine);
+        const trEl = el("tr");
+        const cols = Math.max(headers.length, rowCells.length);
+        for (let col = 0; col < cols; col++) {
+          const textCell = rowCells[col] ?? "";
           const td = el("td");
-          td.append(inline(c, onTask));
-          tr.append(td);
+          const align = aligns[col];
+          if (align) td.dataset.align = align;
+          if (looksNumeric(textCell)) td.classList.add("md-num");
+          td.append(inline(textCell, onTask));
+          trEl.append(td);
         }
-        table.append(tr);
+        tbody.append(trEl);
       }
+      table.append(tbody);
       const wrap = el("div", "md-table");
       wrap.append(table);
       root.append(wrap);
       continue;
     }
-    // Nested-aware lists
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      root.append(el("hr"));
+      i++;
+      continue;
+    }
+    // Nested-aware lists + GFM task checklists
     const item = /^(\s*)(?:[-*+]|(\d+)[.)])\s+(.*)$/.exec(line);
     if (item) {
       const rootList = el(item[2] ? "ol" : "ul");
@@ -467,9 +545,25 @@ export function markdown(text: string, onTask?: (id: string) => void): HTMLEleme
           stack.at(-1)!.list.lastElementChild!.append(sub);
           stack.push({ indent, list: sub });
         }
+        const currentList = stack.at(-1)!.list;
         const li = el("li");
-        li.append(inline(m[3]!, onTask));
-        stack.at(-1)!.list.append(li);
+        const taskCheck = !ordered ? /^\[([ xX])\]\s+(.*)$/.exec(m[3]!) : null;
+        if (taskCheck) {
+          const checked = taskCheck[1]!.toLowerCase() === "x";
+          currentList.classList.add("md-task-list");
+          li.classList.add("md-task-item");
+          const box = el("span", checked ? "md-check checked" : "md-check");
+          box.setAttribute("aria-hidden", "true");
+          box.textContent = checked ? "✓" : "";
+          const sr = el("span", "sr");
+          sr.textContent = checked ? "[x] " : "[ ] ";
+          const body = el("span", "md-task-text");
+          body.append(sr, inline(taskCheck[2]!, onTask));
+          li.append(box, body);
+        } else {
+          li.append(inline(m[3]!, onTask));
+        }
+        currentList.append(li);
         i++;
       }
       root.append(rootList);
@@ -479,13 +573,9 @@ export function markdown(text: string, onTask?: (id: string) => void): HTMLEleme
       const quote = el("blockquote");
       const body: string[] = [];
       for (; i < lines.length && /^\s*>/.test(lines[i]!); i++) body.push(lines[i]!.replace(/^\s*>\s?/, ""));
-      quote.append(inline(body.join(" "), onTask));
+      const inner = markdown(body.join("\n"), onTask);
+      while (inner.firstChild) quote.append(inner.firstChild);
       root.append(quote);
-      continue;
-    }
-    if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) {
-      root.append(el("hr"));
-      i++;
       continue;
     }
     if (!line.trim()) {
@@ -497,10 +587,10 @@ export function markdown(text: string, onTask?: (id: string) => void): HTMLEleme
       const l = lines[i]!;
       if (
         !l.trim() ||
-        /^(```|#{1,6}\s|\s*>|\s*(?:[-*+]|\d+[.)])\s)/.test(l) ||
+        /^\s{0,3}(?:`{3,}|~{3,}|#{1,6}\s|>|(?:[-*+]|\d+[.)])\s|(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(l) ||
         displayMathBody(l) !== null ||
         /^\s*\$\$\s*$/.test(l) ||
-        (/^\s*\|.*\|\s*$/.test(l) && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1] ?? ""))
+        isTableStart(l, lines[i + 1])
       ) {
         break;
       }

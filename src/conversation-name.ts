@@ -1,12 +1,12 @@
 import type { Task } from "./types";
 
 const MAX_TITLE = 56;
-const URL = /https?:\/\/[^\s<>，。；！？）”]+/giu;
+const URL_PATTERN = /https?:\/\/[^\s<>，。；！？）”]+/giu;
 const GENERIC = /^(?:untitled(?: article)?|this paper|wechat article|wechat reading|paper (?:intake|reading|briefing)|公众号文章|公众号阅读|论文收件箱|论文阅读|所提供材料未说明。?|not stated in the supplied material\.?)$/iu;
 
 function cleanTitle(raw: string): string {
   return raw.replace(/\[([^\]\n]+)\]\(https?:\/\/[^)\s]+\)/giu, "$1")
-    .replace(URL, " ")
+    .replace(URL_PATTERN, ' ')
     .replace(/\{\{[^}]*\}\}|#?\bt[0-9a-f]{10}\b|#null:[^\s]+|\b[a-f0-9]{12,}\b/giu, " ")
     .replace(/[\p{Cf}\p{Cc}]/gu, " ")
     .replace(/^\s*#+\s+|[*_`]+/g, "")
@@ -30,6 +30,10 @@ export function conversationName(task: Pick<Task, "title" | "createdAt"> & Parti
   const readingTitle = template.match(/^(?:阅读并记忆《([^》]+)》|Read and remember “([^”]+)”)/iu);
   const paperTitle = template.match(/^Paper briefing:\s*(.+?)(?: — explain what this paper contributes|$)/iu)?.[1];
   const savedTitle = task.title.match(/^\s*(?:title|文章标题|论文标题)\s*[:：]\s*([^\r\n]+)/iu)?.[1];
+  const generatedLink = task.title.match(/^(?:阅读(?:并(?:记忆|总结|收藏))?「|Read(?: and (?:remember|summarize|save))? “)(https?:\/\/[^」”\s]+)/iu)?.[1];
+  if (generatedLink && !reportTitle && !articleTitle) {
+    try { return clipTitle(`${zh ? '文章阅读' : 'Article'} · ${new URL(generatedLink).hostname}`); } catch { /* truncated address */ }
+  }
   const original = cleanTitle(task.title);
   const request = original
     .replace(/^(?:请(?:你)?(?:帮我|给我)?|麻烦(?:你)?(?:帮我)?|帮我|给我)\s*/u, "")

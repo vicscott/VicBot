@@ -64,6 +64,7 @@ function parsePlan(v: unknown): PlanItem[] | undefined {
         dependsOn: list(p.dependsOn, 6, 24),
         artifacts: list(p.artifacts, 10, 200),
         ...(covers.length ? { covers } : {}),
+        ...(p.previousPart != null ? { previousPart: typeof p.previousPart === 'string' && p.previousPart.length <= 24 ? p.previousPart : '' } : {}),
         ...(p.web === true ? { web: true } : {}),
         ...(p.browser === true ? { browser: true } : {}),
       },

@@ -26,6 +26,7 @@ export interface OutboxPayload {
 }
 
 export interface OutboxItem {
+  receipt?: { id: string; state: 'queued' | 'running' | 'failed' | 'cancelled'; attempt: number; reason?: string | null };
   version: 1;
   /** Server idempotency id. Never regenerated on retry. */
   id: string;
@@ -152,6 +153,7 @@ export function readOutboxItem(raw: unknown): OutboxItem | null {
     revision: revision as number,
     createdAt: r.createdAt as number,
     updatedAt: r.updatedAt as number,
+    ...(r.receipt && typeof r.receipt === 'object' && (r.receipt as {id?:unknown}).id === r.id ? {receipt:r.receipt as OutboxItem['receipt']} : {}),
     state: r.state as OutboxState,
     payload: payload as OutboxPayload,
     device: (r.device as string | null) ?? null,

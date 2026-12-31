@@ -31,6 +31,18 @@ export function candidateOf(meta: Record<string, string>): CandidateId | null {
   return { attemptId, digest: candidateDigest(text) };
 }
 
+/** Remove only the candidate being accepted or superseded by a revision. */
+export function withoutPending(meta: Record<string, string>, owner: string | null = null): Record<string, string> {
+  const next = { ...meta };
+  if (owner !== null && (meta.pendingAttempt ?? null) !== owner) return next;
+  delete next.pendingResult;
+  delete next.pendingAttempt;
+  delete next.pendingSince;
+  delete next.pendingProducerRun;
+  delete next.pendingProducerProof;
+  return next;
+}
+
 /** The card/event form. Short enough for a card data row, unambiguous to parse back. */
 export function candidateToken(candidate: CandidateId | null): string | null {
   return candidate ? `${candidate.attemptId}:${candidate.digest}` : null;

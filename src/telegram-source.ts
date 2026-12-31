@@ -103,6 +103,8 @@ export interface ParsedChannel {
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 export interface PublicFetchDeps {
+  /** When a task owns the read, revalidate before dispatch and before persistence. */
+  authorize?: () => void;
   fetch?: FetchLike;
   now?: () => number;
   timeoutMs?: number;
@@ -755,10 +757,13 @@ export async function refreshTelegramSource(id: string, deps: PublicFetchDeps = 
     throw new Error("this source is read through your own Telegram account and cannot be fetched by the public reader");
   }
   const now = deps.now ?? Date.now;
+  deps.authorize?.();
   try {
     const parsed = await fetchTelegramPublicChannel(row.handle, deps);
+    deps.authorize?.();
     return persistTelegramPosts(row.id, parsed, now());
   } catch (error) {
+    deps.authorize?.();
     handle().query("UPDATE telegram_sources SET last_checked_at = ?, last_error = ? WHERE id = ?").run(now(), (error as Error).message, id);
     throw error;
   }

@@ -19,7 +19,8 @@ export function newestRound<T>(items: T[], key: (item: T) => string): T[] {
 }
 
 /** The current plan, as the server tells it. */
-export const itemsOf = (team: Team): Item[] => newestRound(team.board.items.filter((item): item is Item => !!item.key), (item) => item.key);
+export const planItems = (team: Team): Item[] => team.board.items.filter((item): item is Item => !!item.key && (!item.parentId || item.parentId === team.rootId));
+export const itemsOf = (team: Team): Item[] => newestRound(planItems(team), (item) => item.key);
 
 /** A part older than the task list on this page still has the title the server sent with the plan. */
 export function nameOf(item: Item, team: Team): string {

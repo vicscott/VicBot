@@ -27,7 +27,16 @@ export function abstractRow(task: Task, source: SavedSource) {
   if (db().articleBinding(preview)?.sourceId !== source.id || !articleMessage(task, source, preview)) return null;
   const row = articleMessage(task, source, Number(m.readingAbstractRow));
   // The acquisition worker can replace readingAbstract later. Only index the text actually shown.
-  return row && row.id > preview && row.text.startsWith("论文原文摘要 · ") && m.readingAbstractUrl && row.text.trimEnd().endsWith(m.readingAbstractUrl) ? row : null;
+  if (!row || row.id <= preview || !m.readingAbstractUrl) return null;
+  if (row.text.startsWith('论文原文摘要 · ') && row.text.trimEnd().endsWith(m.readingAbstractUrl)) return row;
+  // A second message can also include other, unrelated sources. Return only
+  // the exact delivered abstract section, never catalogue matches or page excerpts.
+  if (!m.readingAbstract || !m.readingAbstractTitle || !m.readingAbstractProvider ||
+      db().articleBinding(row.id)?.sourceId !== source.id) return null;
+  const zh = row.text.startsWith('公开线索补查\n\n');
+  const section = `${zh ? '论文原文摘要' : 'Paper abstract'} · ${m.readingAbstractProvider}\n${m.readingAbstractTitle}\n\n${m.readingAbstract}\n\n${m.readingAbstractUrl}`;
+  const prefix = `${zh ? '公开线索补查' : 'Public source follow-up'}\n\n${section}`;
+  return row.text === prefix || row.text.startsWith(`${prefix}\n\n`) ? {...row,text:section} : null;
 }
 
 export function articleAbstract(source: SavedSource, allowTask?: (task: Task | null) => boolean): string {

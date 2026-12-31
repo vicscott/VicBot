@@ -10,8 +10,7 @@ import { PiDispatch } from './pi-dispatch';
 import { drive, spawnJsonl, summarize } from "./proc";
 import type { Adapter, HarnessRun, Manifest, RunSpec } from "./types";
 
-const READ_TOOLS = "read,ls,grep,find";
-const EDIT_TOOLS = "read,bash,edit,write,ls,grep,find";
+
 
 /** The SDK version this build embeds. Kept beside the dependency it describes. */
 export const PI_SDK_VERSION = "1.10.0";
@@ -82,11 +81,8 @@ export function piArgv(cmd: string[], spec: RunSpec, file: string | null): strin
   const model = spec.model
     ? [...(spec.model.provider ? ["--provider", spec.model.provider] : []), "--model", spec.model.id]
     : [];
-  // A knowledge-only run on the CLI path cannot host the custom query tool, so it must fall back
-  // to no tools. Falling back to the read set would let a plain question inspect the VicBot home
-  // directory and its session store, which is the restriction this mode exists to enforce.
-  if (spec.policy.tools === "none" || spec.policy.tools === "knowledge") {
-    const argv = [
+  // CLI supports text-only turns. Only the SDK negotiates Code Mode.
+  const argv = [
       ...cmd,
       "-p",
       "--mode",
@@ -101,16 +97,9 @@ export function piArgv(cmd: string[], spec: RunSpec, file: string | null): strin
       "--no-mcp",
       "--no-skills",
       "--no-context-files",
-    ];
-    if (spec.resume) argv.push("--session", spec.resume);
-    if (file) argv.push("--system-prompt", file);
-    argv.push(spec.prompt);
-    return argv;
-  }
-  const argv = [...cmd, "-p", "--mode", "json", "--session-dir", spec.sessionDir, ...model, "--thinking", piThinking(piAgentDir(), spec.model, spec.policy.thinking)];
-  if (spec.resume) argv.push("--session", spec.resume);
-  if (spec.policy.tools !== "all") argv.push("--tools", spec.policy.tools === "read" ? READ_TOOLS : EDIT_TOOLS);
-  if (file) argv.push("--append-system-prompt", file);
+  ];
+  if (spec.resume) argv.push('--session', spec.resume);
+  if (file) argv.push('--system-prompt',file);
   argv.push(spec.prompt);
   return argv;
 }
@@ -211,7 +200,7 @@ export function piSdkProbe(): { available: boolean; version: string | null; prob
  */
 function sdkSpawn(spec: RunSpec): HarnessRun {
   const toolNames = spec.policy.tools === 'none' ? [] : spec.hostTools?.names ?? (spec.knowledgeQuery ? [PI_KNOWLEDGE_TOOL] : []);
-  const wire=wireSpec(spec,spec.hostTools?toolNames:!!spec.knowledgeQuery);
+  const wire=wireSpec(spec,toolNames);
   const prepared = piSdkEnv(spec);
   // The native session directory is this run's own writable root; creating it before the sandbox
   // profile is built lets the rule match the directory the kernel will see.
@@ -241,7 +230,7 @@ function sdkSpawn(spec: RunSpec): HarnessRun {
       proc.write(protocolLine(message));
     } catch {}
   };
-  const gateway=wire.gateway ? new PiDispatch(wire,spec,()=>{stopping=true;proc.kill();}) : null;
+  const gateway=wire.gateway ? new PiDispatch(wire,{...spec,piGateway:spec.piGateway??{script:true,current:()=>!stopping}},()=>{stopping=true;proc.kill();}) : null;
   if(gateway) void proc.exited.then(()=>gateway.dispose(),()=>gateway.dispose());
   proc.write(protocolLine({ t: 'start', spec: wire }));
   let session: string | null = spec.resume;
@@ -278,6 +267,12 @@ function sdkSpawn(spec: RunSpec): HarnessRun {
           yield { kind: "session", id: message.session, state: "live", ...(message.model ? { model: message.model } : {}), ...(message.recovered ? { note: message.recovered } : {}) };
           break;
         }
+        case 'cache_write':
+          spec.onCacheWrite?.(message.tokens);
+          break;
+        case 'prompt_profile':
+          spec.onPromptProfile?.(message.profile);
+          break;
         case 'prompt_check':
           spec.onPromptCheck?.(message.state, message.summarySha256);
           break;
@@ -291,18 +286,7 @@ function sdkSpawn(spec: RunSpec): HarnessRun {
           break;
         }
         case "knowledge_request": {
-          if (!accepted || gateway || !knowledge || stopping || !spec.knowledgeQuery) {
-            send({ t: "knowledge_result", id: message.id, ok: false, error: "knowledge_query is not available for this run" });
-            break;
-          }
-          try {
-            const answer = spec.knowledgeQuery(message.query);
-            const text = String(answer ?? "");
-            const bounded = text.length > PI_KNOWLEDGE_MAX_CHARS ? `${text.slice(0, PI_KNOWLEDGE_MAX_CHARS - 1)}…` : text;
-            send({ t: "knowledge_result", id: message.id, ok: true, result: bounded });
-          } catch (err) {
-            send({ t: "knowledge_result", id: message.id, ok: false, error: (err as Error).message || String(err) });
-          }
+          send({t:'knowledge_result',id:message.id,ok:false,error:'Use Code Mode'});
           break;
         }
         case "tool_request": {
@@ -315,18 +299,7 @@ function sdkSpawn(spec: RunSpec): HarnessRun {
             }
             break;
           }
-          if (!accepted || message.parent || !spec.hostTools || stopping || !toolNames.includes(message.name)) {
-            send({ t: "tool_result", id: message.id, ok: false, error: `${message.name} is not available for this run` });
-            break;
-          }
-          try {
-            const answer = await spec.hostTools.call(message.name, message.input);
-            const text = String(answer ?? "");
-            const bounded = text.length > PI_TOOL_RESULT_MAX_CHARS ? `${text.slice(0, PI_TOOL_RESULT_MAX_CHARS - 1)}…` : text;
-            send({ t: "tool_result", id: message.id, ok: true, result: bounded });
-          } catch (err) {
-            send({ t: "tool_result", id: message.id, ok: false, error: (err as Error).message || String(err) });
-          }
+          send({t:'tool_result',id:message.id,ok:false,error:'Use Code Mode'});
           break;
         }
         case "done":
@@ -361,7 +334,9 @@ export function create(manifest: Manifest): Adapter {
   return {
     manifest,
     spawn(spec): HarnessRun {
-      if (piDriver() === "cli") {
+      if (piDriver() === 'cli') {
+        // The CLI is text-only. It cannot participate in the SDK gateway handshake.
+        spec={...spec,policy:{...spec.policy,tools:'none',network:false,web:false,sandbox:'read-only',trust:'read'}};
         let session: string | null = spec.resume;
         mkdirSync(spec.sessionDir, { recursive: true });
         // pi's long prompt cache is safe with VicBot's stable system prefix and same-task resume only.

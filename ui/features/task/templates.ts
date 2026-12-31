@@ -4,6 +4,16 @@ import { tr } from "../../core/dom";
 export function taskTemplates() {
   return [
     {
+      name: tr('深度讨论', 'Deep discussion'),
+      about: tr('先查研究现状，再比较方案。公开检索需另选资料范围。', 'Compare options in light of prior research. Choose public search separately.'),
+      goal: tr('请结合已有研究深入讨论以下问题，并给出有依据的建议。\n', 'Discuss the following question in depth and recommend a course of action based on prior research.\n'),
+      criteria: tr(
+        '先明确研究问题和判断标准。分别调查各方向和交叉研究，列出实际检索的来源、日期与范围。\n列出代表论文的题名、年份、链接和实际阅读范围。题录、摘要和全文分开，区分直接证据和相邻工作。\n先用一段话说明结论，再比较方案、反例、数据和环境要求，给出最小验证方案。\n没有获准检索或资料不足时明确说明缺口并请求补充。没有检索记录时不得声称已完成现状调查。',
+        'Define the question and decision criteria. Investigate each field and their intersection. Report sources, dates and search scope.\nName representative papers, years, links and what was read. Distinguish catalog records, abstracts and full text, and direct evidence from adjacent work.\nLead with a short conclusion. Compare options, counterexamples, required data and environment, then suggest a minimal validation.\nAsk for missing access or material. Never claim to have surveyed the field without search records.',
+      ),
+      discussion: true,
+    },
+    {
       name: tr("文献综述", "Literature review"),
       about: tr("整理共识、分歧与研究空白", "Map findings, disagreements and gaps"),
       goal: tr("围绕以下研究问题，对比已有文献的结论和证据：", "Compare the findings and evidence for this research question: "),

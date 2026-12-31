@@ -1253,7 +1253,7 @@ const schemas: Record<string, unknown> = {
       closedObject({ kind: { const: "usage" }, input: number(), output: number(), cacheRead: number(), cost: number(), costReported: boolean() }, ["kind", "input", "output", "cacheRead", "cost"]),
       closedObject({ kind: { const: "notice" }, text: string() }, ["kind", "text"]),
       closedObject({ kind: { const: "error" }, text: string() }, ["kind", "text"]),
-      closedObject({ kind: { const: "limit" }, reason: { type: "string", enum: ["budget", "cost", "loop", "time", "usage", "auth", "quota"] }, text: string() }, ["kind", "reason", "text"]),
+      closedObject({ kind: { const: "limit" }, reason: { type: "string", enum: ["budget", "cost", "loop", "time", "usage", "auth", "quota", "busy"] }, text: string() }, ["kind", "reason", "text"]),
       closedObject({ kind: { const: "verdict" }, decision: ref("Decision"), reason: string(), source: ref("VerdictSource") }, ["kind", "decision", "reason", "source"]),
       closedObject({ kind: { const: "keywords" }, terms: arr(string()), source: { type: "string", enum: ["worker", "chair", "plan"] } }, ["kind", "terms", "source"]),
       closedObject({ kind: { const: "triage" }, phase: { const: "locating" } }, ["kind", "phase"]),
@@ -2588,6 +2588,11 @@ const schemas: Record<string, unknown> = {
       visibleClientMs: nullable({ type: "number" }),
       paintedClientMs: nullable({ type: "number" }),
       paintedEstimate: { type: "boolean" },
+      intakeAttempts: {
+        type: 'array', description: 'Durable intake attempts for the same request and digest. Times are Unix milliseconds. Applied means admitted, not answered.',
+        items: closedObject({ attempt: integer(), queued: integer(), started: integer(), ended: nullable(integer()),
+          state: string(), reason: nullable(string()) }, ['attempt','queued','started','ended','state','reason']),
+      },
       stages: { type: "object", additionalProperties: { type: ["number", "null"] } },
       spans: { type: "array", items: { type: "object", additionalProperties: true } },
     },
@@ -2605,10 +2610,10 @@ const schemas: Record<string, unknown> = {
       closedObject({type:{const:'review.catchup'},id:string(),conversationId:string()},['type','id','conversationId']),
       closedObject({type:{type:'string',enum:['branch.pause','branch.resume']},id:string(),conversationId:string(),expectedRevision:integer(),expectedGeneration:integer('The Chair generation the person is acting on. A replaced or revoked generation is refused.')},['type','id','conversationId','expectedRevision']),
       closedObject({type:{const:'talk.create'},id:string(),cwd:string(),project:string('Full scope only. Choose the project for this new Talk without a custom workspace.')},['type','id']),
-      closedObject({type:{const:'task.create'},citationSupport:boolean(),id:string(),goal:string(),cwd:string(),project:string(),web:boolean(),outputs:arr(string()),choices:arr(string()),knowledgeProject:string(),effort:{type:'string',enum:['standard','deep']},strategy:{type:'string',enum:['single','orchestrated']},criteria:arr(string())},['type','id','goal']),
+      closedObject({type:{const:'task.create'},taskWorkspace:{const:true,description:'Create named text outputs exclusively in the task folder. Requires full scope and outputs. An optional cwd supplies read-only inputs.'},citationSupport:boolean(),id:string(),goal:string(),cwd:string(),project:string(),web:boolean(),outputs:arr(string()),choices:arr(string()),knowledgeProject:string(),effort:{type:'string',enum:['standard','deep']},strategy:{type:'string',enum:['single','orchestrated']},criteria:arr(string())},['type','id','goal']),
       closedObject({type:{const:'talk.context.revoke'},id:string(),conversationId:string(),reason:string()},['type','id','conversationId']),
-      closedObject({type:{const:'talk.convert'},citationSupport:boolean(),memoryScope:{const:'conversation'},id:string(),conversationId:string(),goal:string(),expectedRevision:integer(),choices:arr(string()),effort:{type:'string',enum:['standard','deep']},strategy:{type:'string',enum:['single','orchestrated']},criteria:arr(string())},['type','id','goal','conversationId','expectedRevision']),
-      closedObject({ type: { const: "say" }, conversationId:string(), share:boolean(), read:boolean(), id: string(), text: string(), taskId: string(), context: string(), fresh: boolean(), quote: ref("QuoteInput"), route: ref("Route"), effort: ref("Effort"), cwd: string(), mode: ref("Mode"), interrupt: boolean(), attachments: arr(string()), browser: boolean(), browserMode: { type: "string", enum: ["headless", "headful"] }, snapshot: boolean("Capture the target task's working folder before its next worker run. On a new task it sets the choice; on an existing one it switches it on or off."), model: string("An explicit provider/model (or bare model id) for this message's task. It outranks the bot and profile choices and is persisted on the task; a harness that cannot select a model reports the limitation rather than claiming it applied."), clientMsgId: string("The client's own id for this message. It is the trace identity and the dedupe key across retries; the HTTP `id` is used when it is omitted.") }, ["type", "text"]),
+      closedObject({type:{const:'talk.convert'},web:boolean(),citationSupport:boolean(),memoryScope:{const:'conversation'},id:string(),conversationId:string(),goal:string(),expectedRevision:integer(),choices:arr(string()),effort:{type:'string',enum:['standard','deep']},strategy:{type:'string',enum:['single','orchestrated']},criteria:arr(string())},['type','id','goal','conversationId','expectedRevision']),
+      closedObject({ type: { const: "say" }, web:boolean(), conversationId:string(), share:boolean(), read:boolean(), id: string(), text: string(), taskId: string(), context: string(), fresh: boolean(), quote: ref("QuoteInput"), route: ref("Route"), effort: ref("Effort"), cwd: string(), mode: ref("Mode"), interrupt: boolean(), attachments: arr(string()), browser: boolean(), browserMode: { type: "string", enum: ["headless", "headful"] }, snapshot: boolean("Capture the target task's working folder before its next worker run. On a new task it sets the choice; on an existing one it switches it on or off."), model: string("An explicit provider/model (or bare model id) for this message's task. It outranks the bot and profile choices and is persisted on the task; a harness that cannot select a model reports the limitation rather than claiming it applied."), clientMsgId: string("The client's own id for this message. It is the trace identity and the dedupe key across retries; the HTTP `id` is used when it is omitted.") }, ["type", "text"]),
       closedObject({ type: { const: "reframe" }, id: string(), rowId: integer(), to: string("A conversation id, or new.") }, ["type", "rowId", "to"]),
       closedObject({ type: { const: "route" }, id: string(), taskId: string(), route: ref("Route") }, ["type", "taskId", "route"]),
       closedObject({ type: { const: "cancel" }, id: string(), taskId: string() }, ["type", "taskId"]),
@@ -2718,6 +2723,9 @@ const schemas: Record<string, unknown> = {
     },
     ["profile", "use", "configured", "effective"],
   ),
+  HomeContinuation: closedObject({id:string(),target:string(),through:integer()},['id','target','through']),
+  ModelPolicyInput: closedObject({version:string(),policy:{type:'object',additionalProperties:closedObject({model:string(),thinking:string()},[])},preview:{type:'boolean'}},['version','policy']),
+  ModelPolicyView: closedObject({version:string(),defaults:nullable(string()),policy:{type:'object',additionalProperties:true},writable:{type:'boolean'},models:arr(closedObject({ref:string(),levels:arr(string())},['ref','levels'])),operations:arr({type:'object',additionalProperties:true})},['version','defaults','policy','writable','models','operations']),
   ModelSettingsView: closedObject(
     {
       selection: closedObject(
@@ -2744,12 +2752,12 @@ const schemas: Record<string, unknown> = {
   ),
   ModelSelectionInput: closedObject(
     {
-      scope: { type: "string", enum: ["bot", "profile"] },
-      id: string("A bot id or model profile id, depending on scope."),
+      scope: { type: "string", enum: ["bot", "profile", "all"] },
+      id: string("A bot id, a model profile id, or all for the all scope."),
       model: nullable(string("provider/model or a bare model id; null or an empty string restores the inherited default.")),
     },
     ["scope", "id", "model"],
-    "One model override. It is persisted atomically and applies to new runs only.",
+    "Model settings apply to new runs. With scope and id both set to all, a catalog reference replaces all profiles and clears bot overrides in a single write. Null restores engine defaults.",
   ),
   HarnessReload: closedObject(
     {
@@ -3243,6 +3251,10 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     response: ok("BrowserSettingResult"),
     errors: [400, 404],
   },
+  'GET /v1/conversations/memory': {summary:'Read authorized original sources',description:'Pass a conversation id and up to 100 answer row ids. Include opening to request the home continuation offer.',tag:'thread',query:[{name:'id',schema:string()},{name:'answer',schema:arr(integer())},{name:'opening',schema:string()}],response:ok('ConversationPage'),errors:[400]},
+  'POST /v1/conversations/memory': {summary:'Continue a home Talk',description:'Confirm a specific target through the offered row. Does not transfer file access or authorize past actions.',tag:'thread',body:{schema:'HomeContinuation',example:{id:'home',target:'original',through:3}},response:ok('ConversationPage'),errors:[400]},
+  'GET /v1/models/policy': {summary:'Preview effective Pi settings',description:'Operation choices, capability limits and inheritance without credentials.',tag:'harness',response:ok('ModelPolicyView'),errors:[500]},
+  'POST /v1/models/policy': {summary:'Preview or save model settings',description:'Requires full scope and a matching version. Preview does not persist changes. Omit overrides to inherit.',tag:'harness',body:{schema:'ModelPolicyInput',example:{version:'current',policy:{global:{thinking:'auto'}},preview:true}},response:ok('ModelPolicyView'),errors:[400,409]},
   "GET /v1/models": {
     summary: "Read model choices and the deployment model catalog",
     description: "Returns the persisted per-bot and per-profile choices, what each bot currently inherits, Pi's configured startup model and the provider/model entries in the deployment's Pi `models.json`. The catalog never contains credentials or endpoint headers. A harness that does not accept a model selection is listed separately; the settings screen must not show its own default as the configured model. Paired devices may read this.",
@@ -3251,8 +3263,8 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     errors: [500],
   },
   "PUT /v1/models": {
-    summary: "Set or clear one bot or model-profile choice",
-    description: "Persists one override in `model-state.json`: an explicit `provider/model` or a bare model id, or `null`/an empty string to restore inheritance. The order is the task's explicit request, this bot, its model profile, then the engine default. Only full-scope devices may write. Saving a choice does not change a budget, daily cap, provider token or network permission, and it does not enable the separate associative-recall or relation-extraction model calls.",
+    summary: "Set or clear model choices",
+    description: "Use scope=all and id=all to apply a catalog model to every profile and clear all bot overrides atomically. Null or empty restores engine defaults. Individual bots and profiles also accept custom provider/model references or bare ids. Explicit task selections take precedence over bot selections, profile selections and engine defaults. Only full-scope devices may write. Saving does not change budgets, credentials, network permissions, associative recall or relation extraction.",
     tag: "harness",
     body: { schema: "ModelSelectionInput", example: { scope: "bot", id: "reviewer", model: "anthropic/claude-opus-4-5" } },
     response: ok("ModelSettingsView", "The settings after the change."),
@@ -3660,6 +3672,12 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     tag: "research",
     response: ok("CitationView"),
     errors: [404],
+  },
+  'GET /v1/tasks/{id}/delivery-file': {
+    summary:'Download a verified task output', tag:'tasks',
+    description:'Full scope required. Returns only a completed temporary output whose current bytes match both the creation and acceptance receipts.',
+    query:[{name:'name',required:true,schema:{type:'string',minLength:1,maxLength:240},description:'Exact filename from the delivery contract.'}],
+    response:{description:'Verified output bytes',fileTypes:['application/octet-stream']},errors:[403,404,409],
   },
   "GET /v1/tasks/{id}/evidence": {
     summary: "Evidence bundle, bibliography or reading copy",

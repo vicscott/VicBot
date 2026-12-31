@@ -1,10 +1,11 @@
-import { validateReader,readStatus,SCRIPT_MS,SCRIPT_NAME } from './pi-contract';
-import {piToolNames,sameNames,PI_TOOL_RESULT_MAX_CHARS,type PiWireSpec,type PiWorkerMessage} from './pi-protocol';
+import { validateReader,readStatus,scriptDeadline,SCRIPT_NAME } from './pi-contract';
+import {PI_EDIT_TOOL_NAMES,sameNames,PI_TOOL_RESULT_MAX_CHARS,type PiWireSpec,type PiWorkerMessage} from './pi-protocol';
 import type {RunSpec} from './types';
 import type {VEvent} from '../types';
 
 type ToolEvent=Extract<VEvent,{kind:'tool'}>;
-type Invocation={name:string;parent?:string;sent:boolean;ended:boolean;status?:string};
+import {createHash} from 'node:crypto';
+type Invocation={name:string;parent?:string;sent:boolean;ended:boolean;status?:string;pathHash?:string};
 const concurrentScripts=4;
 let reserved=0;
 
@@ -14,16 +15,16 @@ export class PiDispatch {
   private readonly calls=new Map<string,Invocation>();
   private readonly requests=new Set<string>();
   private readonly slots=new Map<string,{deadline:number;timer:ReturnType<typeof setTimeout>}>();
-  private readonly direct:string[];
+
   private readonly readers:string[];
   private ready=false;
   constructor(private readonly wire:PiWireSpec,private readonly run:RunSpec,private readonly terminate:()=>void){
-    this.direct=piToolNames(wire.policy.tools,wire.tools??[]);
+
     this.readers=wire.gateway?.readers??[];
   }
   accept(msg:Extract<PiWorkerMessage,{t:'ready'}>) {
-    const expected=this.readers.length ? [...this.direct,SCRIPT_NAME] : this.direct;
-    if(this.ready || !sameNames(msg.tools,expected) || !sameNames(msg.gateway?.callable,this.direct) ||
+    const expected=this.readers.length ? [SCRIPT_NAME] : [];
+    if(this.ready || !sameNames(msg.tools,expected) || !sameNames(msg.gateway?.callable,[]) ||
       !sameNames(msg.gateway?.readers,this.readers)) return false;
     this.run.piGateway?.accepted?.([...this.readers]);
     return this.ready=true;
@@ -47,7 +48,7 @@ export class PiDispatch {
     if(phase==='start'){
       if(call || this.calls.size>=this.wire.policy.maxToolCalls ||
         (parent!==undefined ? !this.readers.includes(name)||!this.liveParent(parent)
-          : name===SCRIPT_NAME ? !this.readers.length : !this.direct.includes(name))) throw Error('Invalid Pi tool start or budget');
+          : name!==SCRIPT_NAME || !this.readers.length)) throw Error('Invalid Pi tool start or budget');
       this.calls.set(id,{name,parent,sent:false,ended:false});
       return event;
     }
@@ -57,8 +58,9 @@ export class PiDispatch {
     call.ended=true;
     this.release(id);
     const status=call.status;
-    if(event.ok && (name===SCRIPT_NAME || this.wire.tools?.includes(name)) && (!call.sent || !status || status==='failed')) throw Error('Missing Pi host receipt');
-    return {...event,resultState:event.ok ? (name===SCRIPT_NAME ? 'ok' : status??'ok') : 'failed'};
+    if(event.ok && (!call.sent || !status || status==='failed')) throw Error('Missing Pi host receipt');
+    const resultState = !event.ok ? 'failed' : call.pathHash ? 'read-ok:'+call.pathHash : name===SCRIPT_NAME ? 'ok' : status??'ok';
+    return {...event,resultState};
   }
   async dispatch(msg:Extract<PiWorkerMessage,{t:'tool_request'}>,stopped:()=>boolean){
     const {callId,parent,name,input}=msg;
@@ -74,18 +76,37 @@ export class PiDispatch {
     if(name===SCRIPT_NAME){
       if(this.slots.size || reserved>=concurrentScripts) throw Error('Local calculation capacity exhausted');
       ++reserved;
-      this.slots.set(callId,{deadline:Date.now()+SCRIPT_MS,timer:setTimeout(this.terminate,SCRIPT_MS+2000)});
+      const duration=scriptDeadline(this.readers);
+      this.slots.set(callId,{deadline:Date.now()+duration,timer:setTimeout(this.terminate,duration+2000)});
+      call.status='admitted';
+      return {result:'{}',state:'admitted'};
+    }
+    if (parent && (PI_EDIT_TOOL_NAMES as readonly string[]).includes(name) && this.readers.includes(name)) {
+      if(this.wire.gateway?.host)validateReader(name,input,true);
+      call.pathHash=createHash('sha256').update((input as {path:string}).path.replace(/^\.\//,'')).digest('hex');
+      this.run.piGateway?.privateRead?.();
+      // The isolated SDK worker performs the read under its existing filesystem sandbox.
       call.status='admitted';
       return {result:'{}',state:'admitted'};
     }
     const bridge=this.run.hostTools;
     if(!bridge || !this.wire.tools?.includes(name) || !bridge.names.includes(name)) throw Error('Unavailable host tool');
-    validateReader(name,input);
+    validateReader(name,input,parent !== undefined);
     const capture=this.run.piGateway?.capture;
-    const result=await (capture ? capture(callId,()=>bridge.call(name,input)) : bridge.call(name,input));
+    const invoke = () => bridge.call(name, input, {script: !!parent, current: () =>
+      !stopped() && !!this.run.piGateway?.current() && (!parent || this.liveParent(parent))});
+    const result=await (capture ? capture(callId,invoke) : invoke());
     check();
     if(typeof result!=='string'||result.length>PI_TOOL_RESULT_MAX_CHARS) throw Error('Result too large or invalid. Request a smaller range.');
     const state=readStatus(name,result);
+    // Research tools return an untrusted text envelope. The sandbox IPC accepts
+    // JSON only. Preserve that envelope verbatim and leave direct responses alone.
+    if (parent && state === 'text') {
+      const wrapped = JSON.stringify({ok:true,tool:name,result:{text:result}});
+      if (wrapped.length > PI_TOOL_RESULT_MAX_CHARS) throw Error('Result too large for script');
+      call.status = state;
+      return {result:wrapped,state};
+    }
     call.status=state;
     return {result,state};
   }

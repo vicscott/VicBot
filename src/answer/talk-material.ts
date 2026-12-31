@@ -278,8 +278,10 @@ export async function talkDelivery(
   }
   const semantics = decision.value;
   // A reply-side classifier cannot impose a verbatim-only instruction on a request
-  // already bound to a calculation. Still check conflicting field attributions.
-  const rework = restatementIssue(task,request,reply,calculation || decided?.calculatedCount ? {...semantics.reply,repeatRequest:undefined} : semantics.reply);
+  // already bound to a calculation or drawing from recalled earlier records.
+  // Still check conflicting field attributions.
+  const suppressRepeat = calculation || decided?.calculatedCount || decided?.recallEarlierConversation || (suppliedRecall?.hits.length ?? 0) > 0;
+  const rework = restatementIssue(task,request,reply,suppressRepeat ? {...semantics.reply,repeatRequest:undefined} : semantics.reply);
   const risks: TalkRisk[] = talkRisks(request, reply, semantics);
   if (!risks.length) {
     return {

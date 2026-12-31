@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { db } from '../store';
 import { noteForgotten, sourceRefForgotten } from '../governance/tombstones';
+import { memoryObjectId, publishMemoryRevision, revokeMemoryObject } from '../memory/core';
 import { parseNote, writeAtomic, type LongNote } from './memory';
 
 export type LongNoteBackend = 'files' | 'sqlite';
@@ -56,11 +57,25 @@ export function formatNote(n:LongNote) {
 function put(note:LongNote,raw:string,mirror:string|null,operation:string|null,digest:string) {
   const sql=db().db;
   const ref=receipt(note.id,note.version,raw);
+  const now=Date.now();
   sql.query('INSERT INTO long_note_revision(id,version,raw,receipt,operation,digest,created_at) VALUES(?,?,?,?,?,?,?)')
-    .run(note.id,note.version,raw,ref,operation,digest,Date.now());
+    .run(note.id,note.version,raw,ref,operation,digest,now);
   sql.query(`INSERT INTO long_note_head(id,identity,version,mirror_hash) VALUES(?,?,?,?) ON CONFLICT(id)
     DO UPDATE SET version=excluded.version,identity=excluded.identity,mirror_hash=excluded.mirror_hash`)
     .run(note.id,identity(note),note.version,mirror);
+  const scope=note.visibility==='global' || note.project==='global' || note.project==='general' ? 'global' : `project:${note.project}`;
+  publishMemoryRevision({
+    id: note.id,
+    kind: 'note',
+    retention: 'long',
+    scope,
+    project: note.project,
+    version: note.version,
+    digest: hash(raw),
+    locator: `long/notes/${note.id}.md`,
+    recordedAt: now,
+    meta: { topic: note.topic },
+  });
   return ref;
 }
 
@@ -175,6 +190,7 @@ export function externalNoteBody(id:string,root:string,version:number) {
 export function forgetLongNote(id:string,root:string) {
   const sql=db().db;
   sql.query("DELETE FROM memory_effects WHERE target IN (?,?)").run(`long/notes/${id}.md`,`long/history/${id}.md`);
+  revokeMemoryObject(memoryObjectId('note',id),{status:'forgotten',reason:'permanent forget'});
   if(!head(id) && selectedLongNoteBackend(root)==='files')return;
   sql.query('INSERT OR IGNORE INTO long_note_erasure VALUES(?)').run(id);
   sql.query('DELETE FROM long_note_head WHERE id=?').run(id);

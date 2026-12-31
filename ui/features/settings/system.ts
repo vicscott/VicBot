@@ -35,11 +35,11 @@ const overview = (fold: ReturnType<typeof folds>) => ({ counts: n, storage, memo
     ),
   ),
   fold(
-    tr("引擎", "Engines"),
+    tr("运行内核", "Runtime"),
     "",
     harness.length
       ? lines(...harness.map((engine) => line(engine.name || engine.id, [retryText(engine.retryAt), engine.problem].filter(Boolean).join(" · "), stateMark(stateOf(engine.available, engine.state)))))
-      : h("p", "hint", tr("没有装上或载入任何引擎。", "No engine is installed or loaded.")),
+      : h("p", "hint", tr("Pi 执行引擎暂不可用。", "Pi runtime is currently unavailable.")),
   ),
   fold(
     tr("存储", "Storage"),

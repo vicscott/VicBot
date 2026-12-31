@@ -4,10 +4,10 @@
   gap: 12px;
 }
 .figure {
-  padding: 16px 20px 18px;
-  border: 1px solid var(--rule);
-  border-radius: var(--r2);
-  background: var(--raised);
+  padding: var(--vb-space-4) var(--vb-space-5);
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-md);
+  background: var(--well);
 }
 .figure small {
   color: var(--ink-2);

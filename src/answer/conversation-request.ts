@@ -392,6 +392,7 @@ export interface ConversationMediaFailure {
 /** Recorded media counts. Null is unknown; it is never read as zero or as success. */
 export interface ConversationDiagnosisFacts {
   status?: string | null;
+  subject?: "reading" | "task";
   /** Exact failure reason the host recorded, with URL credentials and secret parameters redacted for display. */
   failureReason?: string | null;
   /** Distinct items/images the host discovered, or null when the host did not count them. */
@@ -422,6 +423,7 @@ export interface ConversationDiagnosisFacts {
 
 export interface ConversationDiagnosis {
   status: string | null;
+  subject: "reading" | "task";
   failureReason: string | null;
   discovered: number | null;
   acquired: number | null;
@@ -502,6 +504,7 @@ export function conversationDiagnosis(facts: ConversationDiagnosisFacts): Conver
     .sort((a, b) => a - b);
   return {
     status: recordedEvidence(facts.status),
+    subject: facts.subject === "task" ? "task" : "reading",
     failureReason,
     discovered,
     acquired: recordedCount(facts.acquired),
@@ -539,22 +542,32 @@ function countLine(language: ConversationRequestLanguage, labelZh: string, label
  */
 function leadLine(diagnosis: ConversationDiagnosis, language: ConversationRequestLanguage): string {
   const zh = language === "zh";
+  const isTask = diagnosis.subject === "task";
   switch (diagnosis.status) {
     case "failed":
     case "blocked":
-      return zh ? "这次阅读没有完成。" : "This reading did not complete.";
+      return isTask
+        ? (zh ? "这次任务没有完成。" : "This task did not complete.")
+        : (zh ? "这次阅读没有完成。" : "This reading did not complete.");
     case "cancelled":
-      return zh ? "这次阅读已取消。" : "This reading was cancelled.";
+      return isTask
+        ? (zh ? "这次任务已取消。" : "This task was cancelled.")
+        : (zh ? "这次阅读已取消。" : "This reading was cancelled.");
     case "done":
-      return zh ? "这次阅读已经结束。" : "This reading finished.";
+      return isTask
+        ? (zh ? "这次任务已经结束。" : "This task finished.")
+        : (zh ? "这次阅读已经结束。" : "This reading finished.");
     case null:
+      if (isTask) return zh ? "这次任务的最终状态没有记录。" : "The final status of this task was not recorded.";
       return diagnosis.readingImageNote !== null
         ? (zh
           ? "这次阅读的最终状态没有记录，但宿主留下过下面的历史图片记录。"
           : "The final status of this reading was not recorded, but the host left the historical image note below.")
         : (zh ? "这次阅读的最终状态没有记录。" : "The final status of this reading was not recorded.");
     default:
-      return zh ? "这次阅读还没有结束。" : "This reading is not finished yet.";
+      return isTask
+        ? (zh ? "这次任务还没有结束。" : "This task is not finished yet.")
+        : (zh ? "这次阅读还没有结束。" : "This reading is not finished yet.");
   }
 }
 
@@ -875,6 +888,8 @@ export function parseReadingImageFactsRecord(raw: string | null | undefined): Re
 /** The structural task/source subset the host uses to build diagnosis facts without guessing. */
 export interface ReadingDiagnosisRecord {
   status?: string | null;
+  statusReason?: string | null;
+  subject?: "reading" | "task";
   meta?: Readonly<Record<string, string | undefined>> | null;
   source?: {
     id?: string | null;
@@ -978,9 +993,11 @@ export function readingDiagnosisFacts(record: ReadingDiagnosisRecord): Conversat
   const failures = recorded.failures;
   const failureCount = (stage: "acquisition" | "recognition"): number | null =>
     failures === null ? null : failures.filter((item) => item.stage === stage).length;
+  const subject = record.subject === "task" ? "task" : "reading";
   return {
     status: record.status ?? null,
-    failureReason: recordedSafeEvidence(meta.readingError),
+    subject,
+    failureReason: recordedSafeEvidence(meta.readingError) ?? (subject === "task" ? recordedSafeEvidence(record.statusReason) : null),
     discovered: recordedCount(record.media?.discovered) ?? image?.discovered ?? discovered,
     acquired: recordedCount(record.media?.acquired) ?? image?.downloaded ?? null,
     stored: image?.stored ?? null,

@@ -1,5 +1,6 @@
 import { flag } from "../flags";
 import { currentTrace, linkTrace, openTrace, openTracesForTask } from "../trace";
+import { branchAccessProblem } from './research-access';
 import { db, newId } from "../store";
 import { FINAL, type Role, type Status, type Task } from "../types";
 import type { Capability } from "../context/scope";
@@ -414,6 +415,8 @@ function spent(task: Task): string | null {
  * `verifying` forever.
  */
 export function permissionProblem(task: Task, now = Date.now(), parent: Task | null = task.parentId ? db().task(task.parentId) : null): string | null {
+  const denied = branchAccessProblem(task);
+  if (denied) return denied;
   const withdrawn = withdrawnScopes(task, parent);
   if (withdrawn.length) return `the permissions for this work were withdrawn: ${withdrawn.join(", ")}`;
   const snapshot = currentAttempt(task.id, now);

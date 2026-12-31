@@ -66,7 +66,7 @@ function tidy(text: string): string {
   return text
     .replace(/\r\n?/g, "\n")
     .replace(/[ \t]+\n/g, "\n")
-    .replace(/[ \t]{2,}/g, " ")
+    .replace(/([^\n \t])[ \t]{2,}/g, "$1 ")
     .replace(/\n{3,}/g, "\n\n")
     .replace(/\(\s*\)|（\s*）/g, "")
     .trim();
@@ -180,7 +180,7 @@ export function stripVerdictMarkers(text: string): string {
     .replace(/^[ \t]*::[a-z0-9_-]+\{[^\n]*\}[ \t]*\r?\n?/gim, "")
     .replace(VERDICT_PHRASE, "");
   value = value.replace(/\s+([。；;，,])/gu, "$1");
-  return tidy(masked.restore(value));
+  return masked.restore(tidy(value));
 }
 
 /** Internal memory and daemon paths are not part of an answer. Ordinary repository paths stay. */
@@ -233,6 +233,21 @@ function stripWechatTokens(text: string, markdownLinks: boolean): string {
     .replace(WECHAT_LINK, (url: string) => markdownLinks && safe(url) ? `[${label}](${url})` : label);
 }
 
+// Markdown cells are rendered as text. Keep a single row on screen and in
+// the copied report. Do not interpret HTML or edit code examples.
+function normalizeTableBreaks(text: string): string {
+  if (!/<br[ \t]*\/?>/i.test(text)) return text;
+  const lines = text.split('\n');
+  for (let i = 1; i < lines.length; i++) {
+    // Recognize the same table start and body rows as ui/markdown.ts.
+    if (!/^\s*\|.*\|\s*$/.test(lines[i-1]!) || !/^\s*\|?\s*:?-{2,}/.test(lines[i]!)) continue;
+    for (i++; i < lines.length && /^\s*\|/.test(lines[i]!); i++) {
+      lines[i] = lines[i]!.replace(/(`+).*?\1|<br[ \t]*\/?>/gi, part => part.startsWith('`') ? part : ' ');
+    }
+  }
+  return lines.join('\n');
+}
+
 /**
  * The one text cleaner for a delivered answer.
  *
@@ -247,7 +262,7 @@ export function sanitizeDeliveredText(text: string | null | undefined, options: 
   let value = masked?.text ?? source;
   value = stripVerdictMarkers(value);
   if (!preserveProtocol) {
-    value = stripProtocolBlocks(value);
+    value = normalizeTableBreaks(stripProtocolBlocks(value));
     // Opaque privacy tokens are not user-visible evidence. Never try to reconstruct their values.
     value = value.replace(/\{\{(?:ADDRESS|EMAIL|PHONE|SECRET|PERSON|LOCATION|IP)_[a-z0-9]{6,32}\}\}/gi,
       /\p{Script=Han}/u.test(value) ? '〔已隐去〕' : '[redacted]');

@@ -1,4 +1,4 @@
-import {scriptReaders,scriptEligible,SCRIPT_NAME} from './pi-contract';
+import {hostReaders,SCRIPT_NAME} from './pi-contract';
 import type { HarnessPolicy, RunSpec } from "./types";
 import type { VEvent } from "../types";
 
@@ -12,7 +12,9 @@ import type { VEvent } from "../types";
  */
 
 export interface PiWireSpec {
+  requireHistory?: boolean;
   compactChat?: boolean;
+  hostDirect?: boolean;
   images?: RunSpec["images"];
   runId: string;
   cwd: string;
@@ -26,7 +28,7 @@ export interface PiWireSpec {
   /** The host tool names this run may expose. `knowledge` alone is the legacy single query. */
   tools?: string[];
   /** v2 requires a complete directory acknowledgement before sending a prompt. */
-  gateway?: {version:2; readers:string[]; noteLayout?:true};
+  gateway?: {version:2; readers:string[]; host?:true; noteLayout?:true};
   /** A provider/model the host resolved; absent keeps Pi's configured default. */
   model?: { provider: string | null; id: string } | null;
 }
@@ -60,11 +62,20 @@ function validNames(names:unknown):names is string[] {
 export function sameNames(a:string[]|undefined,b:string[]) {
   return validNames(a) && validNames(b) && a.length===b.length && a.every(n=>b.includes(n));
 }
-export function validGateway(names:string[], readers:string[], policy:HarnessPolicy) {
-  return validNames(names) && names.length<=64 && names.every(n=>![...PI_EDIT_TOOL_NAMES as readonly string[],SCRIPT_NAME].includes(n)) &&
-    validNames(readers) && (!readers.length || (scriptEligible(policy,names) && sameNames(readers,scriptReaders(names))));
+function workerDirectory(names:string[],policy:HarnessPolicy){
+  const granted=names.filter(n=>n!=='ego_read' && (policy.web || !['web_search','paper_search','fetch_content'].includes(n)) &&
+    (policy.tools!=='knowledge'||!['plugin_read','web_search','paper_search','fetch_content'].includes(n)));
+  if((policy.tools==='edit'||policy.tools==='all') && (policy.trust==='read'||policy.sandbox==='read-only'))return [];
+  return piToolNames(policy.tools,granted);
 }
+export function validGateway(names:string[], readers:string[], policy:HarnessPolicy,host=false) {
+  return validNames(names) && names.length<=64 && names.every(n=>![...PI_EDIT_TOOL_NAMES as readonly string[],SCRIPT_NAME].includes(n)) &&
+    validNames(readers) && sameNames(readers,host ? hostReaders(names,policy) : workerDirectory(names,policy));
+}
+import { parsePromptProfile, type PromptProfile } from './prompt-profile';
 export type PiWorkerMessage =
+  | { t: 'cache_write'; tokens: number }
+  | { t: 'prompt_profile'; profile: PromptProfile }
   | { t: "ready"; session: string; resumed: boolean; model?: string; recovered?: string; tools?: string[]; gateway?:{version:2;callable:string[];readers:string[]} }
   | { t: 'prompt_check'; state: 'matched' | 'different' | 'unknown'; summarySha256?: string }
   | { t: "event"; event: VEvent }
@@ -91,24 +102,27 @@ const MAX_PROMPT_CHARS = 2 * 1024 * 1024;
 
 export function wireSpec(spec: RunSpec, knowledge: boolean | readonly string[]): PiWireSpec {
   const tools = spec.policy.tools==='none' ? [] : hostToolNames(knowledge);
-  const gateway = spec.piGateway && spec.policy.tools!=='none' && Array.isArray(knowledge) ? {
-    version:2 as const, readers:spec.piGateway.script && scriptEligible(spec.policy,tools) ? scriptReaders(tools) : [],
-    ...(spec.piGateway.noteLayout && spec.piGateway.script && tools.includes('memory_search') && scriptEligible(spec.policy,tools) ? {noteLayout:true as const} : {}),
+  const gateway = spec.policy.tools!=='none' ? {
+    version:2 as const, ...(spec.piGateway?.host ? {host:true as const} : {}),
+    readers:spec.piGateway?.host ? hostReaders(tools,spec.policy) : workerDirectory(tools,spec.policy),
+    ...(spec.piGateway?.noteLayout && tools.includes('memory_search') ? {noteLayout:true as const} : {}),
   } : undefined;
-  if(gateway && (!sameNames(tools,[...knowledge as string[]]) || !validGateway(tools,gateway.readers,spec.policy))) throw Error('Invalid Pi tool directory');
+  if(gateway && ((Array.isArray(knowledge) && !sameNames(tools,[...knowledge])) || !validGateway(tools,gateway.readers,spec.policy,!!gateway.host))) throw Error('Invalid Pi tool directory');
   return {
     ...(gateway ? {gateway} : {}),
     runId: spec.runId,
     cwd: spec.cwd,
     system: spec.system,
     prompt: spec.prompt,
+    ...(spec.requireHistory ? {requireHistory:true} : {}),
     ...(spec.compactChat ? {compactChat:true} : {}),
+    ...(spec.hostDirect ? {hostDirect:true} : {}),
     ...(spec.images ? { images: spec.images } : {}),
     policy: spec.policy,
     resume: spec.resume,
     sessionDir: spec.sessionDir,
     knowledge: tools.length > 0,
-    ...(Array.isArray(knowledge) ? { tools } : {}),
+    ...(gateway || Array.isArray(knowledge) ? { tools } : {}),
     ...(spec.model ? { model: { provider: spec.model.provider, id: spec.model.id } } : {}),
   };
 }
@@ -137,6 +151,11 @@ export function parseWorkerLine(raw: unknown): PiWorkerMessage | null {
       const gateway=isRecord(g) && g.version===2 && validNames(g.callable) && validNames(g.readers)
         ? {version:2 as const,callable:g.callable,readers:g.readers} : undefined;
       return { t: "ready", ...(gateway ? {gateway} : {}), session: raw.session.slice(0, 200), resumed: raw.resumed, ...(model ? { model } : {}), ...(recovered ? { recovered } : {}), ...(tools ? { tools } : {}) };
+    }
+    case 'cache_write': return typeof raw.tokens === 'number' && Number.isSafeInteger(raw.tokens) && raw.tokens >= 0 ? {t:'cache_write',tokens:raw.tokens} : null;
+    case 'prompt_profile': {
+      const profile = parsePromptProfile(raw.profile);
+      return profile ? { t: 'prompt_profile', profile } : null;
     }
     case 'prompt_check': {
       const digest = raw.summarySha256;
@@ -181,7 +200,9 @@ export function parseStart(raw: unknown): PiWireSpec | null {
   if (typeof s.prompt !== "string" || !s.prompt || s.prompt.length > MAX_PROMPT_CHARS) return null;
   if (s.resume !== null && typeof s.resume !== "string") return null;
   if (typeof s.sessionDir !== "string" || !s.sessionDir) return null;
+  if (s.requireHistory !== undefined && (typeof s.requireHistory !== 'boolean' || (s.requireHistory && !s.resume))) return null;
   if (s.compactChat !== undefined && typeof s.compactChat !== 'boolean') return null;
+  if (s.hostDirect !== undefined && typeof s.hostDirect !== 'boolean') return null;
   if (!isRecord(s.policy)) return null;
   if (s.policy.tools !== "none" && s.policy.tools !== "read" && s.policy.tools !== "knowledge" && s.policy.tools !== "edit" && s.policy.tools !== "all") return null;
   if (s.tools !== undefined && (!Array.isArray(s.tools) || !s.tools.every((name) => typeof name === "string" && name.length > 0 && name.length <= 80))) return null;
@@ -198,8 +219,9 @@ export function parseStart(raw: unknown): PiWireSpec | null {
     images.reduce((n, i) => n + i.data.length, 0) > 16 * 1024 * 1024)) return null;
   const tools = Array.isArray(s.tools) ? [...new Set((s.tools as string[]).slice(0, 64))] : undefined;
   const g=s.gateway;
+  if(s.policy.tools!=='none' && !g)return null;
   if (isRecord(g) && g.noteLayout!==undefined && (g.noteLayout!==true || !Array.isArray(g.readers) || !g.readers.includes('memory_search'))) return null;
-  if (g!==undefined && (!isRecord(g)||g.version!==2||!validNames(s.tools)||!validNames(g.readers)||s.policy.tools==='none'||!validGateway(s.tools,g.readers,s.policy as unknown as HarnessPolicy))) return null;
+  if (g!==undefined && (!isRecord(g)||g.version!==2||!validNames(s.tools)||!validNames(g.readers)||s.policy.tools==='none'||!validGateway(s.tools,g.readers,s.policy as unknown as HarnessPolicy,g.host===true))) return null;
   const knowledge = s.policy.tools !== "none" && (tools ? tools.length > 0 : s.knowledge === true);
   const model = isRecord(s.model)
     ? { provider: s.model.provider === null ? null : (s.model.provider as string), id: s.model.id as string }
@@ -209,14 +231,16 @@ export function parseStart(raw: unknown): PiWireSpec | null {
     cwd: s.cwd,
     system: s.system as string | null,
     prompt: s.prompt,
+    ...(s.requireHistory ? {requireHistory:true} : {}),
     ...(s.compactChat ? {compactChat:true} : {}),
+    ...(s.hostDirect ? {hostDirect:true} : {}),
     ...(images ? { images } : {}),
     policy: s.policy as unknown as HarnessPolicy,
     resume: s.resume as string | null,
     sessionDir: s.sessionDir,
     knowledge,
     ...(tools ? { tools } : {}),
-    ...(g ? {gateway:{version:2 as const,readers:g.readers as string[],...(g.noteLayout===true?{noteLayout:true as const}:{})}} : {}),
+    ...(g ? {gateway:{version:2 as const,...(g.host===true?{host:true as const}:{}),readers:g.readers as string[],...(g.noteLayout===true?{noteLayout:true as const}:{})}} : {}),
     ...(model ? { model } : {}),
   };
 }

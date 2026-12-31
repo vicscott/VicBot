@@ -55,3 +55,13 @@ export function openingNeeds(raw: string | undefined, digest: string): TalkNeeds
       ? {...parsed,noteMethod:method as 'direct'|'singleScript'} : parsed;
   } catch { return; }
 }
+
+/** Follow-up TalkNeeds additionally bound to the exact person thread row id, preventing cross-turn replay. */
+export function turnNeedsForRow(raw: string | undefined, digest: string, rowId: number): TalkNeeds | undefined {
+  if (!raw || !Number.isSafeInteger(rowId) || rowId <= 0) return;
+  try {
+    const entry = JSON.parse(raw);
+    if (entry?.rowId !== rowId) return;
+    return openingNeeds(raw, digest);
+  } catch { return; }
+}

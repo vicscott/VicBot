@@ -5,47 +5,43 @@
 }
 .settings-side {
   min-height: 0;
-  padding: 0 14px 32px;
+  padding: 0 var(--vb-space-4) var(--vb-space-8);
+  border-right: 1px solid var(--line);
   overflow-y: auto;
 }
 .settings-side .bar {
-  min-height: 84px;
-  padding: 0 12px;
+  min-height: 80px;
+  padding: 0 var(--vb-space-3);
 }
 .settings-side h1 {
-  font-size: 24px;
+  font-size: var(--vb-text-xl);
+  letter-spacing: var(--vb-tracking-tight);
 }
 .settings-side h2 {
-  padding: 16px 12px 4px;
+  padding: var(--vb-space-4) var(--vb-space-3) var(--vb-space-1);
   color: var(--ink-3);
-  font: 500 13px/1.5 var(--font);
+  font: var(--vb-weight-medium) var(--vb-text-xs) / 1.5 var(--font);
 }
 .settings-side a {
   display: flex;
   align-items: center;
   min-height: 38px;
-  padding: 0 12px;
-  border-radius: var(--r2);
+  padding: 0 var(--vb-space-3);
+  border-radius: var(--vb-radius-sm);
   color: var(--ink);
-  font-size: 14px;
+  font-size: var(--vb-text-sm);
   text-decoration: none;
+  transition: background-color var(--quick) var(--vb-ease-out), color var(--quick) var(--vb-ease-out);
 }
-.settings-side a:hover {
-  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+@media (hover: hover) and (pointer: fine) {
+  .settings-side a:hover {
+    background: var(--well);
+  }
 }
 .settings-side a[aria-current] {
   background: var(--accent-soft);
   color: var(--accent);
-  font-weight: 600;
-}
-html[data-mode="task"] .settings-side {
-  border-right: 1px solid var(--line-2);
-}
-html[data-mode="task"] .settings-side a {
-  border-radius: 0;
-}
-html[data-mode="task"] .settings-side a[aria-current] {
-  box-shadow: inset 2px 0 var(--ink);
+  font-weight: var(--vb-weight-semibold);
 }
 .settings-body {
   min-height: 0;
@@ -74,6 +70,27 @@ html[data-mode="task"] .settings-side a[aria-current] {
 .settings-body .section:has(.setting-fold) :is(.group, .lines, .tools, .figures):not(.setting-fold *) {
   margin-block-end: 14px;
 }
+.shared-model {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  min-width: 0;
+}
+.model-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+.model-controls select {
+  min-width: 0;
+  width: 100%;
+}
+@media (max-width: 360px) {
+  .model-controls { grid-template-columns: minmax(0, 1fr); }
+}
+.model-ref { overflow-wrap: anywhere; }
+
 .setting-fold {
   min-width: 0;
   border-top: 1px solid var(--line);
@@ -118,18 +135,16 @@ html[data-mode="task"] .settings-side a[aria-current] {
     overflow: visible;
   }
   .settings-side {
-    padding: 0 16px 24px;
-  }
-  html[data-mode="task"] .settings-side {
-    border: 0;
+    padding: 0 var(--vb-gutter-mobile) calc(96px + var(--safe-b));
+    border-right: 0;
   }
   .settings-side .bar {
     min-height: 60px;
     padding: 0;
   }
   .settings-side a {
-    min-height: 52px;
-    padding: 0;
+    min-height: 50px;
+    padding: 0 var(--vb-space-4);
     border-radius: 0;
     font-size: 16px;
   }
@@ -137,22 +152,16 @@ html[data-mode="task"] .settings-side a[aria-current] {
     border-top: 1px solid var(--line);
   }
   .settings-side section > div {
-    border-block: 1px solid var(--line-2);
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--vb-radius-md);
+    background: var(--well);
   }
-  html[data-mode="talk"] .settings-side section > div {
-    padding: 0 18px;
-    border: 0;
-    border-radius: var(--r2);
-    background: var(--raised);
-  }
-  html[data-mode="talk"] .settings-side h2 {
-    padding-inline: 18px;
-  }
-  html[data-mode="task"] .settings-side h2 {
-    padding-inline: 0;
+  .settings-side h2 {
+    padding-inline: var(--vb-space-2);
   }
   .settings-body {
-    padding: 0 16px 32px;
+    padding: 0 var(--vb-gutter-mobile) calc(96px + var(--safe-b));
   }
   .settings-body > .bar {
     min-height: 60px;
@@ -173,9 +182,9 @@ html[data-mode="task"] .settings-side a[aria-current] {
 .qr {
   width: 180px;
   height: 180px;
-  padding: 10px;
+  padding: var(--vb-space-3);
   border-radius: var(--r2);
-  background: #fff;
+  background: var(--vb-qr-bg);
 }
 .offer .code {
   font: 600 26px/1.4 var(--mono);

@@ -61,19 +61,18 @@ export function openCreate(from?: string, preset?: TaskTemplate, saved?: Workflo
   const project = h("input", "field");
   project.value = preset?.project ?? '';
   project.maxLength = 100;
-  const access = h(
-    "select",
-    "field",
-    new Option(tr("仅使用已有资料", "Existing materials"), "default"),
-    new Option(tr("允许联网查找公开资料", "Public web research"), "web"),
-    new Option(tr("指定本机工作目录", "Local working folder"), "folder"),
-  );
+  const web=h('input','');
+  web.type='checkbox';
+  web.checked=full;
+  const temporary=h('input','');
+  temporary.type='checkbox';
   const outputs = h("textarea", "field");
   outputs.rows = 2;
+  const cwdLabel = h("label", "", tr("工作目录", "Working folder"), cwd);
   const folder = h(
     "div",
     "task-folder",
-    h("label", "", tr("工作目录", "Working folder"), cwd),
+    h('label','workflow-toggle',temporary,tr('将结果保存到任务临时目录','Save results in the task workspace')),
     h("label", "", tr("需要保存的文件（每行一个文件名）", "Files to save (one filename per line)"), outputs),
     h(
       "p",
@@ -88,32 +87,30 @@ export function openCreate(from?: string, preset?: TaskTemplate, saved?: Workflo
     strategy.value = saved.strategy;
     effort.value = saved.effort;
     if (saved.outputs.length) {
-      access.value = "folder";
+      temporary.checked = true;
       outputs.value = saved.outputs.join("\n");
     }
   }
   const memoryScope = h('select','field',
     new Option(tr('仅本次对话','This conversation only'),'conversation'),
     new Option(tr('可查阅其他已授权记录','Include other authorized records'),'authorized'));
-  const picker = full && !from ? toolPicker(saved, access) : null;
+  const picker = full && !from ? toolPicker(saved, cwd, temporary, web) : null;
   const inputs = full && !from ? workflowInputs(goal, criteria) : null;
   const accessHint = h("p", "hint");
   const sync = () => {
-    folder.hidden = access.value !== "folder";
-    cwd.required = !folder.hidden;
-    strategy.disabled = !folder.hidden && !!outputs.value.trim();
+    cwd.required = !temporary.checked && !!outputs.value.trim();
+    outputs.required = temporary.checked;
+    folder.querySelector('p')!.hidden = temporary.checked;
+    strategy.disabled = temporary.checked || !!outputs.value.trim();
     if (strategy.disabled) strategy.value = "single";
-    accessHint.textContent = strategy.disabled
+    accessHint.textContent = temporary.checked
+      ? tr('工作目录可留空。填写时只读原文件，结果另存到任务临时目录。','The working folder is optional. Input files stay read-only. Results go to the task workspace.')
+      : strategy.disabled
       ? tr("为避免同时改写文件，由一个执行者完成交付。", "One worker will write the files to avoid conflicting edits.")
-      : access.value === "web"
-        ? tr(
-            "允许发送公开检索词。无法同时选择本机工作目录。",
-            "Allows public search terms. A private folder cannot be used at the same time.",
-          )
-        : " ";
+      : !web.checked ? tr('仅使用已授权的现有资料。','Use existing authorized material only.') : '';
     accessHint.hidden = !accessHint.textContent.trim();
   };
-  access.onchange = outputs.oninput = sync;
+  web.onchange = temporary.onchange = outputs.oninput = sync;
   sync();
   outputs.placeholder = "main.tex\nreply.txt";
   const problem = h("p", "form-error");
@@ -148,7 +145,8 @@ export function openCreate(from?: string, preset?: TaskTemplate, saved?: Workflo
     ),
     h("label", "", h("span", "", tr("目标", "Goal")), goal),
     h("label", "", tr("验收要求（可选）", "Acceptance criteria (optional)"), criteria),
-    h('label','',citationSupport,tr('检查引用是否支持论断（仅用已授权资料）','Check whether citations support claims using authorized material')),
+    full && h('label','workflow-toggle',web,tr('允许联网查找公开资料','Allow public web research')),
+    h('label','workflow-toggle',citationSupport,tr('检查引用是否支持论断（仅用已授权资料）','Check whether citations support claims using authorized material')),
     inputs?.panel,
     h(
       "div",
@@ -161,7 +159,7 @@ export function openCreate(from?: string, preset?: TaskTemplate, saved?: Workflo
       h(
         "div",
         "task-options",
-        h("label", "", tr("资料范围", "Sources"), access),
+        cwdLabel,
         h("label", "", tr("所属项目（可选）", "Project (optional)"), project),
       ),
     from && h('label','',tr('可参考的历史记录','Conversation history'),memoryScope),
@@ -193,7 +191,7 @@ export function openCreate(from?: string, preset?: TaskTemplate, saved?: Workflo
               strategy: strategy.value,
               effort: effort.value,
               choices: picker.value(true) ?? null,
-              outputs: access.value === "folder" ? split(outputs.value) : [],
+              outputs: folder.hidden ? [] : split(outputs.value),
             };
           },
           (w) => {
@@ -217,6 +215,10 @@ export function openCreate(from?: string, preset?: TaskTemplate, saved?: Workflo
   form.onsubmit = async (event) => {
     event.preventDefault();
     if (!goal.value.trim()) return goal.focus();
+    if (preset?.discussion && goal.value.trim() === preset.goal.trim()) {
+      problem.textContent = tr('请在目标中写下要讨论的研究问题。', 'Add your research question to the goal.');
+      return goal.focus();
+    }
     problem.textContent = "";
     form.inert = true;
     try {
@@ -229,6 +231,7 @@ export function openCreate(from?: string, preset?: TaskTemplate, saved?: Workflo
         throw Error(tr("验收要求最多 20 项，每项最多 300 字。", "Use up to 20 criteria, each up to 300 characters."));
       const choices = picker?.value();
       const options = {
+        ...(full ? {web:web.checked} : {}),
         goal: words,
         ...(choices ? { choices } : {}),
         strategy: strategy.value,
@@ -238,9 +241,10 @@ export function openCreate(from?: string, preset?: TaskTemplate, saved?: Workflo
       };
       if (from && !c) throw Error(tr("请重新打开原对话。", "Reopen the original conversation."));
       const files = split(outputs.value);
-      if (access.value === "folder" && !cwd.value.trim()) throw Error(tr("请填写工作目录。", "Enter the working folder."));
+      if (files.length && !temporary.checked && !cwd.value.trim()) throw Error(tr('请选择任务临时目录或填写工作目录。','Choose the task workspace or enter a folder.'));
+      if (temporary.checked && !files.length) throw Error(tr('请填写交付文件名。','Enter a filename to deliver.'));
       if (
-        access.value === "folder" &&
+        !folder.hidden &&
         (new Set(files).size !== files.length || files.some((f) => f.startsWith(".") || /[\\/:\x00-\x1f]/.test(f) || f.length > 240))
       )
         throw Error(tr("文件名不能重复，请去掉目录路径和开头的点。", "Use distinct filenames, without folder paths or leading dots."));
@@ -251,8 +255,9 @@ export function openCreate(from?: string, preset?: TaskTemplate, saved?: Workflo
             type: "task.create",
             ...options,
             ...(project.value.trim() ? { project: project.value.trim() } : {}),
-            ...(access.value === "web" ? { web: true } : {}),
-            ...(access.value === "folder" ? { cwd: cwd.value.trim(), ...(files.length ? { outputs: files } : {}) } : {}),
+            ...(temporary.checked ? { taskWorkspace: true } : {}),
+            ...(files.length ? { outputs:files } : {}),
+            ...(cwd.value.trim() ? {cwd:cwd.value.trim()} : {}),
           };
       const body = JSON.stringify(request);
       if (sent.body !== body) sent = { body, id: crypto.randomUUID() };

@@ -12,9 +12,12 @@
  * by a key, a digest and row/card/trace references; failures carry a bounded code. A diagnostic must
  * not become a second copy of the conversation.
  */
+import { PERSON, validFor } from '../context/delegation';
 import { permissionDigest, grantDigest, type Capability, type Grant } from "../context/scope";
+import {stillAuthorized} from '../pending-say';
 import { db } from "../store";
 import { attemptById, attempts, effectiveGrant, type Attempt } from "../engine/attempt";
+import { historyReadCheck } from '../context/history-access';
 import { sessionReadProblem } from "../governance/read-ledger";
 import { openTracesForTask, traceById } from "../trace";
 import { longNotes } from '../wake/memory';
@@ -97,6 +100,8 @@ export interface RequestEvidenceReadBatch {
   /** A bounded code, never a message, prompt or excerpt. */
   reason: string | null;
   reads: SessionRead[];
+  /** Live validation head after a commit by the same request. Reads remain immutable. */
+  committedHeads?: Record<string,string>;
 }
 
 export interface RequestEvidenceFailure {
@@ -124,6 +129,7 @@ export interface RequestEvidence {
   /** A digest of the newest input for the same request (a card supplement changes this). */
   lastInputDigest: string;
   authorization: RequestEvidenceAuthorization;
+  approvedWrite?: { delegationId:string; permission:string; afterSeq:number };
   needs: RequestEvidenceNeeds;
   /** The newest version of every object this request actually read. */
   reads: SessionRead[];
@@ -514,6 +520,22 @@ export function recordRequestRun(task: Task, key: string, attemptId: string | nu
   return write(record);
 }
 
+/**
+ * Advance a note's recorded version in the active request after an authorized
+ * self-mutation committed by this run so delivery revalidation sees the new version.
+ */
+export function advanceRequestNoteVersion(task: Task, key: string, noteId: string, nextVersion: string): RequestEvidence | null {
+  const record = readRequestEvidence(task, key);
+  if (!record) return null;
+  const live = longNotes().find(n => n.id === noteId && String(n.version) === nextVersion);
+  if (!live) return record;
+  const rewrite = (list: SessionRead[]) => list.map(r => (r.kind === 'note' && r.id === noteId ? { kind: 'note' as const, id: noteId, version: nextVersion } : r));
+  const reads = rewrite(record.reads);
+  const batches = record.batches.map(b => b.reads.some(r=>r.kind==='note' && r.id===noteId && Number(r.version)+1===Number(nextVersion))
+    ? {...b, committedHeads:{...b.committedHeads,[noteId]:nextVersion}} : b);
+  return write({ ...record, reads, batches });
+}
+
 export interface RecordRequestReadsOptions {
   source?: RequestEvidenceReadSource;
   callId?:string;
@@ -607,6 +629,16 @@ function lostPermissions(recorded: RequestEvidenceAuthorization, current: Reques
  * a stored read whose version moved or disappeared, a read that explicitly did not finish, and a
  * newer attempt that now owns the task. It never repairs the text and never widens the scope.
  */
+// Preserve the original ceiling. Only the exact write loan confirmed on this
+// request can authorize a subsequent attempt, and only while it is still live.
+export function bindApprovedWrite(task:Task,key:string,delegationId:string) {
+  const record=readRequestEvidence(task,key);
+  if(!record || task.parentId || record.authorization.caps.write || latestRequestEvidenceForTask(task.id)?.key!==key) return;
+  const grant=effectiveGrant(task).grant;
+  if(!grant.caps.write || permissionDigest({...grant,caps:{...grant.caps,write:false}})!==record.authorization.permission) return;
+  write({...record,approvedWrite:{delegationId,permission:permissionDigest(grant),afterSeq:attempts(task.id)[0]?.seq??0}});
+}
+
 export function requestEvidenceProblem(
   task: Task,
   keyOrRecord: string | RequestEvidence,
@@ -615,11 +647,17 @@ export function requestEvidenceProblem(
   const record = typeof keyOrRecord === "string" ? readRequestEvidence(task, keyOrRecord) : keyOrRecord;
   if (!record || record.taskId !== task.id) return { ok: false, reasons: ['missing request evidence'], record: null };
   const reasons: string[] = [];
+  if(task.meta.actorDevice?.startsWith('d_') && !stillAuthorized({device:task.meta.actorDevice,scope:task.meta.actorScope as 'full'|'standard'|'notify'})) reasons.push('device authorization changed');
   const current = authorizationOf(task, effectiveGrant(task).grant);
   const recorded = record.authorization;
   const attemptId = options.attemptId ?? record.delivery.attemptId ?? record.attempts.at(-1)?.attemptId ?? null;
   const named = attemptId ? record.attempts.find((entry) => entry.attemptId === attemptId) ?? null : null;
   const stage = options.stage ?? "delivery";
+  const approved=record.approvedWrite;
+  const approvedWrite=!!(approved && named && !task.parentId && named.seq>approved.afterSeq && named.caps.write &&
+    named.permission===approved.permission && current.permission===approved.permission &&
+    validFor(task.id).some(d=>d.id===approved.delegationId && d.fromTaskId===PERSON && d.by==='person' &&
+      d.workspace===task.cwd && d.issuedAt<=named.at && d.caps.length===1 && d.caps[0]==='write'));
   if (named) {
     // The producing attempt is the authority that matters. A narrowed live grant can still serve a
     // new attempt opened after the change, but the same attempt must not deliver old work under a
@@ -639,7 +677,7 @@ export function requestEvidenceProblem(
     const widened: string[] = [];
     const upperScopes = new Set(recorded.scopes);
     for (const scope of named.scopes) if (!upperScopes.has(scope)) widened.push(`scope ${scope}`);
-    for (const cap of Object.keys(named.caps) as Capability[]) if (named.caps[cap] && !recorded.caps[cap]) widened.push(`capability ${cap}`);
+    for (const cap of Object.keys(named.caps) as Capability[]) if (named.caps[cap] && !recorded.caps[cap] && !(cap==='write' && approvedWrite)) widened.push(`capability ${cap}`);
     if (named.knowledge && !recorded.knowledge) widened.push("knowledge");
     if (widened.length) reasons.push(`the attempt exceeded the request's authorization: ${widened.join(", ")}`);
   } else if (recorded.permission !== current.permission) {
@@ -672,7 +710,7 @@ export function requestEvidenceProblem(
     if (latest && latest.attemptId !== attemptId) reasons.push(`a newer attempt (${latest.attemptId}) has superseded the result's attempt (${attemptId})`);
   }
 
-  if (named && (named.purpose==='rework' || named.purpose==='verify') && recorded.permission!==named.permission) {
+  if (named && (named.purpose==='rework' || named.purpose==='verify') && recorded.permission!==named.permission && !approvedWrite) {
     reasons.push('the request permission changed before prior evidence could be reused');
   }
   const batches = stage==='resume' || named?.purpose==='rework' || named?.purpose==='verify' ? record.batches : attemptId
@@ -681,14 +719,18 @@ export function requestEvidenceProblem(
   let catalog:ReturnType<typeof longNotes>|undefined;
   const notes=()=>catalog??=longNotes();
   const grant=effectiveGrant(task).grant;
+  const verifyHistory=historyReadCheck(task.id);
   const checked = new Set<string>();
   for (const batch of batches) {
     if (!batch.complete) reasons.push(`the request's ${batch.source} read did not finish${batch.reason ? ` (${batch.reason})` : ""}`);
-    for (const read of batch.reads) {
+    for (const original of batch.reads) {
+      const next = original.kind === 'note' ? batch.committedHeads?.[original.id] : undefined;
+      const read = next && original.kind === 'note' && Number(next) === Number(original.version)+1
+        ? {kind:'note' as const,id:original.id,version:next} : original;
       const ref = `${read.kind}:${read.id}@v${read.version}`;
       if (checked.has(ref)) continue;
       checked.add(ref);
-      const problem = sessionReadProblem(read,notes);
+      const problem = sessionReadProblem(read,notes) ?? verifyHistory(read);
       if (problem) reasons.push(`read ${ref}: ${problem}`);
       if (!problem && read.kind==='message' && !task.parentId && task.role==='chat') {
         const row=db().threadRow(Number(read.id));

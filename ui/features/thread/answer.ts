@@ -24,7 +24,7 @@ export function answerOf(row: ThreadRow, result: string | null | undefined): Ans
   const shown = bodyOf(row);
   const topic = row.pointer?.startsWith("topic:") ? row.pointer : "";
   const recalled = topic === "topic:memory" || topic === "topic:reading-list" || (topic !== "" && topic !== "topic:clarify" && !!row.taskId) || shown.includes("\n来源\n");
-  const line = recalled ? (SOURCES.exec(shown)?.[0] ?? "") : "";
+  const line = recalled || /^(?:其他对话的记忆在这里只能查看|Memories from other conversations are read-only|你之前让我记住：|You asked me to remember: )/.test(shown) ? (SOURCES.exec(shown)?.[0] ?? "") : "";
   let text = line ? shown.replace(line, "").trim() : shown;
   // A Task can have several reports, so only the one that starts with the same words is this one in full.
   if (row.kind === "report" && result && text.endsWith("…")) {
@@ -59,9 +59,9 @@ function records(sections: ReadingListSection[]): HTMLElement {
     "div",
     "records",
     ...sections.flatMap(({ heading, entries, footer }) => [
-      heading && h("p", "", heading),
-      h("ol", "", ...entries.map((entry) => Object.assign(h("li", "", h("span", "", entry.title), entry.source !== "" && h("small", "", ...source(entry.source))), { value: entry.number }))),
-      footer && h("p", "hint", footer),
+      heading && h("p", "", inline(heading)),
+      h("ol", "", ...entries.map((entry) => Object.assign(h("li", "", h("span", "", inline(entry.title)), entry.source !== "" && h("small", "", ...source(entry.source))), { value: entry.number }))),
+      footer && h("p", "hint", inline(footer)),
     ]),
   );
 }
@@ -75,7 +75,7 @@ function glance({ digest }: LongView, link: TaskLink): HTMLElement {
     "glance",
     h("small", "", tr("要点", "In short")),
     conclusion && h("p", "", inline(conclusion, link)),
-    parts.length > 0 && h("ol", "", ...parts.slice(0, most).map((part) => h("li", "", part.title && h("strong", "", part.title), part.lead && h("span", "", inline(part.lead, link))))),
+    parts.length > 0 && h("ol", "", ...parts.slice(0, most).map((part) => h("li", "", part.title && h("strong", "", inline(part.title, link)), part.lead && h("span", "", inline(part.lead, link))))),
     parts.length > most && h("small", "", morePartsLabel(parts.length - most, getLang())),
   );
 }
@@ -113,6 +113,6 @@ export function answerNode(row: ThreadRow, link: TaskLink): { node: HTMLElement;
     draw();
     node.append(more);
   }
-  if (sources.length) node.append(h("p", "rests-on", tr("依据", "Based on"), ...sources.map((id) => jump(id, `#${id}`))));
+  if (sources.length) node.append(h("p", "rests-on", tr("查看原文", "View source"), ...sources.map((id) => jump(id, `#${id}`))));
   return { node, text };
 }

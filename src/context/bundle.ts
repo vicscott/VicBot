@@ -16,6 +16,7 @@ import { fitContext, type Section } from "./budget";
 import { decisionFactsForSelection, type DecisionSnapshot } from "../consistency";
 import { grantForTask } from "./scope";
 import { workspaceForRun, type WorkspaceRunView } from "../workspace";
+import { historyAccess } from './history-access';
 import { currentDecisions, pendingSampleChanges, recentTopics, supersededMessageIds, topicBrief, topicForRoot } from "../recent-topic";
 import { envelope, escapeMarkers } from "./envelope";
 import { relevantLibrarySources, workerLibraryBlock } from "../engine/library-intent";
@@ -556,6 +557,7 @@ function workerRecentTasksBlock(task: Task, now: number): { text: string; refs: 
   const grant = grantForTask(task);
   if (!grant.knowledge || task.meta.continuityBrief || task.meta.actorScope === "notify") return { text: "", refs: [] };
   const project = projectForTask(task).id;
+  let access:ReturnType<typeof historyAccess>|undefined;
   const roots = db()
     .tasks(80)
     .filter(
@@ -570,7 +572,8 @@ function workerRecentTasksBlock(task: Task, now: number): { text: string; refs: 
       // A roster exposes titles, file paths and result excerpts just like a memory hit, so the same
       // rule applies: another project's title does not belong in this turn. The project is derived,
       // never read from a marker that a named project does not write, and it only ever excludes.
-      if (projectForTask(other).id !== project) return false;
+      if (projectForTask(other).id !== project || !(access??=historyAccess()).readableTask(other.id) || other.meta.workspaceOnly==='1' ||
+          other.meta.conversationOnly==='1' || other.meta.actorScope==='notify' || other.meta.memoryScope==='conversation') return false;
       const topic = topicForRoot(other.id);
       return !topic || grant.scopes.includes(topic.scopeId);
     })
@@ -607,8 +610,10 @@ function workerRecentTasksBlock(task: Task, now: number): { text: string; refs: 
 function recentTopicsFor(root: Task, grant: Grant, recallOtherChats: boolean): ReturnType<typeof recentTopics> {
   const mine = projectForTask(root).id;
   const onlyRoot = recallOtherChats ? undefined : root.id;
+  let access:ReturnType<typeof historyAccess>|undefined;
   return recentTopics({ scopes: grant.scopes, onlyRoot, now: Date.now(), limit: 6 }).filter((topic) => {
     if (topic.rootId === root.id) return true;
+    if (!recallOtherChats || !(access??=historyAccess()).readableTask(topic.rootId)) return false;
     const source = db().task(topic.rootId);
     if (!source || source.status==='cancelled' || source.meta.mergedInto || source.meta.conversationOnly==='1' || source.meta.workspaceOnly==='1')return false;
     if(root.meta.projectBound==='1' && (root.meta.project!==source.meta.project || (source.meta.parallel??'')!==(root.meta.parallel??'')))return false;
@@ -656,6 +661,11 @@ function withoutPendingSampleChanges(state: ReturnType<typeof conversationState>
 }
 
 export function buildBundle(input: BundleInput): Bundle {
+  // The roster and the memory block must see the same source revisions.
+  return withNoteSnapshot(()=>assembleBundle(input));
+}
+
+function assembleBundle(input: BundleInput): Bundle {
   const { task, template } = input;
   const now = Date.now();
   if (input.template.role === "triage") {

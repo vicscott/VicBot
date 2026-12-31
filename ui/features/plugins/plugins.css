@@ -13,7 +13,7 @@
 .plug-facts {
   display: block;
   color: var(--ink-3);
-  font-size: 13px;
+  font-size: var(--vb-text-xs);
 }
 .hint.plug-warn,
 .line .plug-warn {
@@ -51,7 +51,7 @@
 }
 .plug-fold h4 {
   margin: 0 0 4px;
-  font-size: 14px;
+  font-size: var(--vb-text-sm);
   font-weight: 600;
 }
 .plug-list {
@@ -74,14 +74,19 @@ ol.plug-list {
 .plug-tag {
   min-height: 28px;
   padding: 0 11px;
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--line);
   border-radius: var(--pill);
+  background: var(--well);
   color: var(--ink-2);
-  font-size: 13px;
+  font-size: var(--vb-text-xs);
+  transition: background var(--vb-dur-fast) var(--vb-ease-out), color var(--vb-dur-fast) var(--vb-ease-out), border-color var(--vb-dur-fast) var(--vb-ease-out);
 }
-.plug-tag:hover {
-  border-color: var(--accent);
-  color: var(--accent);
+@media (hover: hover) and (pointer: fine) {
+  .plug-tag:hover {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
 }
 
 /* A phone zooms into any field whose letters are smaller than 16px. */

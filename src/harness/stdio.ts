@@ -1,3 +1,4 @@
+import { SCRIPT_NAME, SCRIPT_MAX_CHARS, validateReader } from './pi-contract';
 import type { VEvent } from "../types";
 import { externalIsolation } from "./isolation";
 import { spawnJsonl, summarize } from "./proc";
@@ -27,6 +28,11 @@ export function create(manifest: Manifest): Adapter {
   return {
     manifest,
     spawn(spec): HarnessRun {
+      const stop = new AbortController();
+      const readers = spec.policy.tools === 'none' ? [] : [...(spec.hostTools?.names ?? [])];
+      let calls = 0;
+      const budget = spec.policy.maxToolCalls ?? 15;
+      const used = new Set<string>();
       let session: string | null = spec.resume;
       const proc = spawnJsonl(manifest.entry.cmd, { cwd: spec.cwd, keepStdin: true, env: spec.env, isolation: externalIsolation(spec) });
       proc.write(JSON.stringify({ t: "hello", protocol: PROTOCOL, caps: {}, resume: spec.resume }));
@@ -45,9 +51,9 @@ export function create(manifest: Manifest): Adapter {
                 sentTurn = true;
                 const prompt = spec.system ? `${spec.system}\n\n${spec.prompt}` : spec.prompt;
                 // No-widening rule: a run that was authorised with no tools is sent as no tools.
-                // The only tools advertised are the host bridge's own names; a plugin cannot add one.
-                const tools = spec.policy.tools === "none" ? [] : (spec.hostTools?.names ?? []);
-                proc.write(JSON.stringify({ t: "turn", prompt, tools, policy: spec.policy, ...(spec.model ? { model: spec.model } : {}) }));
+                const tools = readers.length ? [SCRIPT_NAME] : [];
+                const instructions = readers.length ? `\nUse codemode with {code: string}. Inside the script use await api(name) and return await tools.NAME(args). Available: ${readers.join(', ')}.` : '';
+                proc.write(JSON.stringify({ t:'turn',prompt,tools,...(readers.length ? {codemode:{readers,instructions}} : {}),policy:spec.policy,...(spec.model ? {model:spec.model} : {}) }));
               }
               break;
             case "session":
@@ -76,19 +82,42 @@ export function create(manifest: Manifest): Adapter {
                 proc.write(JSON.stringify({ t: "tool_result", id, ok: false, error: "invalid tool request" }));
                 break;
               }
-              const allowed = spec.policy.tools !== "none" && !!spec.hostTools && spec.hostTools.names.includes(name);
-              yield { kind: "tool", id, name, input: summarize(input), phase: "start" };
+              const code = (input as {code?:unknown}).code;
+              const allowed = sentTurn && name===SCRIPT_NAME && readers.length && !used.has(id) && ++calls<=budget && typeof code==='string' && code.length>0 && code.length<=SCRIPT_MAX_CHARS;
+              yield { kind:'tool',id,name,input:'',phase:'start' };
               if (!allowed) {
                 yield { kind: "tool", id, name, input: "", phase: "end", ok: false, error: `${name} is not available for this run` };
                 proc.write(JSON.stringify({ t: "tool_result", id, ok: false, error: `${name} is not available for this run` }));
                 break;
               }
+              used.add(id);
+              const trace: VEvent[]=[];
               try {
-                const result = String(await spec.hostTools!.call(name, input) ?? "");
-                const bounded = result.length > 64 * 1024 ? `${result.slice(0, 64 * 1024 - 1)}…` : result;
+                const {codeTool}=await import('./pi-codemode');
+                const tool=codeTool(readers,async()=>{},async(parent,child,args,signal)=>{
+                  const current=()=>!signal.aborted && !stop.signal.aborted && (spec.piGateway?.current() ?? true);
+                  if(!current() || !readers.includes(child) || ++calls>budget) throw Error('Unavailable tool');
+                  validateReader(child,args,true);
+                  const base={kind:'tool' as const,id:crypto.randomUUID(),parentToolCallId:parent,name:child,input:''};
+                  trace.push({...base,phase:'start'});
+                  let ok=false;
+                  try {
+                    const value=await spec.hostTools!.call(child,args,{script:true,current});
+                    if(!current() || typeof value!=='string' || value.length>65536)throw Error('Unavailable result');
+                    const parsed=JSON.parse(value);
+                    ok=true;
+                    return parsed;
+                  } finally {trace.push({...base,phase:'end',ok});}
+                });
+                const answer=await tool.execute(id,{code},stop.signal,undefined,{} as never);
+                const content=answer.content[0];
+                if(content?.type!=='text')throw Error('Missing script result');
+                yield* trace.splice(0);
+                const bounded=content.text;
                 yield { kind: "tool", id, name, input: "", phase: "end", ok: true };
                 proc.write(JSON.stringify({ t: "tool_result", id, ok: true, result: bounded }));
               } catch (err) {
+                yield* trace;
                 const error = ((err as Error).message || String(err)).slice(0, 2000);
                 yield { kind: "tool", id, name, input: "", phase: "end", ok: false, error };
                 proc.write(JSON.stringify({ t: "tool_result", id, ok: false, error }));
@@ -138,7 +167,7 @@ export function create(manifest: Manifest): Adapter {
         }
         yield { kind: "exit", code };
       }
-      return { events: events(), sessionId: () => session, kill: () => proc.kill() };
+      return { events: events(), sessionId: () => session, kill: () => {stop.abort();proc.kill();} };
     },
   };
 }

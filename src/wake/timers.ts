@@ -11,6 +11,7 @@ import { alarmTick } from "../alarms";
 import { db } from "../store";
 import { kick } from "./kick";
 import { runKeeper } from "./keeper";
+import { foregroundBusy } from "./background";
 
 let timer: Timer | null = null;
 let followupCheckedAt = 0;
@@ -29,6 +30,7 @@ export function timerTick(now = Date.now()): number {
     if (!store.fireTimer(t)) continue;
     fired += 1;
     if (t.payload.job === "keeper") {
+      if (foregroundBusy()) continue;
       try {
         runKeeper();
       } catch (err) {
@@ -60,7 +62,7 @@ export function startTimers(): void {
     sourceWatchTick();
     alarmTick();
     const now = Date.now();
-    if (now - followupCheckedAt >= 60_000) {
+    if (now - followupCheckedAt >= 60_000 && !foregroundBusy()) {
       followupCheckedAt=now;
       void prepareFollowup(now).then(()=>prepareSuggestion()).catch(()=>logEvent('error','followup.error',{error:'catalog lookup failed'}));
       try { followupTick(now); } catch (err) { logEvent('error','followup.error',{error: String(err)}); }

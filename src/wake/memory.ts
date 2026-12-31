@@ -9,7 +9,9 @@ import { stem, terms } from "../semantic";
 import { noteForgotten } from "../governance/tombstones";
 import { sampleNoteReplaced } from "../sample-correction";
 import { db, newId } from "../store";
+import { ownsMemory } from '../memory/owner';
 import type { MemoryArea, MemoryChunk, MemoryEffectRow, MemoryHitView, MemoryIndexView, MemoryOrigin, MemorySearchView, MemoryView, MemoryWrite, ShortMemoryView, Task } from "../types";
+import { extractMemoryTopic, isOpaqueMemoryKey, topicMatchScore } from "../memory/topic";
 import { selectLongNoteBackend, selectedLongNoteBackend, sqliteLongNote, sqliteLongNotes, publishLongNote, type LongNoteBackend } from "./long-note-sqlite";
 
 const dir = () => process.env.VICBOT_MEMORY_DIR ?? MEMORY_DIR;
@@ -84,7 +86,7 @@ export function namedProject(text: string): string | null {
       label = next;
     }
     if (label.length < 2) continue;
-    if (GENERIC_PROJECT.has(label)) continue;
+    if (/^(?:(?:刚才|之前|上次)的?)?那个$/u.test(label) || GENERIC_PROJECT.has(label)) continue;
     if (/^(新开|另开|一个|这个|该|本|此|多个|两个|三个|独立|整个|本次|新的|常规|长期|模拟|综合|研究|实验|分析|数据|样本|结果|方法|工作|任务)/u.test(label)) continue;
     return label;
   }
@@ -470,6 +472,8 @@ export interface LongNote {
   key: string;
   title: string;
   subject: string;
+  /** Concise extracted topic label for multi-experiment recall and disambiguation. */
+  topic: string;
   text: string;
   updated: string;
   source: string;
@@ -498,6 +502,19 @@ function identifier(value: string, max = 120): string {
   return /^[\x00-\x7f]*$/.test(clean) ? safe(clean) : clean;
 }
 
+// Only refresh labels derived from the old body. Independently supplied
+// subjects and topics carry user intent and must survive a body correction.
+export function correctedNoteLabels(note:LongNote, text:string):Record<string,string> {
+  const labels:Record<string,string>={};
+  if(note.subject!==identifier(note.text,120)) return labels;
+  labels.subject=identifier(text,120);
+  if(note.topic===extractMemoryTopic(note.text,{subject:note.subject,key:note.key})) {
+    labels.topic=extractMemoryTopic(text,{subject:labels.subject,key:note.key});
+    if(isOpaqueMemoryKey(note.key) && note.title===note.topic) labels.title=labels.topic;
+  }
+  return labels;
+}
+
 export function parseNote(fileId: string, raw: string): LongNote {
   const fm = /^---\n([\s\S]*?)\n---\n?/.exec(raw);
   const meta: Record<string, string> = {};
@@ -512,14 +529,19 @@ export function parseNote(fileId: string, raw: string): LongNote {
   const area: MemoryArea = meta.area === "research" || meta.area === "life" ? meta.area : "general";
   const origin: MemoryOrigin = ["person", "model", "plugin", "external"].includes(meta.origin ?? "") ? meta.origin as MemoryOrigin : "legacy";
   const version = Number.isInteger(Number(meta.version)) && Number(meta.version) > 0 ? Number(meta.version) : 1;
+  const bodyText = raw.slice(fm?.[0].length ?? 0).trim();
+  const parsedSubject = oneLine(meta.subject ?? key);
+  const parsedTopic = oneLine(meta.topic ?? "", 80) || extractMemoryTopic(bodyText, { subject: parsedSubject, key });
+  const rawTitle = oneLine(meta.title ?? key);
   return {
     id: /^mn_[a-z0-9-]+$/i.test(meta.id ?? "") ? meta.id! : fileId,
     key,
-    title: oneLine(meta.title ?? key),
-    subject: oneLine(meta.subject ?? key),
+    title: isOpaqueMemoryKey(rawTitle) ? parsedTopic : rawTitle,
+    subject: parsedSubject,
+    topic: parsedTopic,
     updated: meta.updated ?? "",
     source: meta.source ?? "",
-    text: raw.slice(fm?.[0].length ?? 0).trim(),
+    text: bodyText,
     project,
     projectLabel: oneLine(meta.projectLabel ?? (project === "general" ? "General" : project), 80),
     visibility,
@@ -706,6 +728,7 @@ export function factsFor(task: Pick<Task, "id" | "rootId">): string {
 
 /** One fact per file for long memory; short memory facts go to the task's facts.md. */
 export function remember(taskId: string, w: MemoryWrite, correctionRef?: string): string {
+  if(!taskId.trim() || /[\p{Cc}\u2028\u2029]/u.test(taskId)) return '';
   const text = redactCredentials(cleanKnowledgeText(w.text)).slice(0, 2000);
   if (!text) return "";
   if (w.scope === "short") {
@@ -723,22 +746,35 @@ export function remember(taskId: string, w: MemoryWrite, correctionRef?: string)
   }
   const task = db().task(taskId);
   const inferred = task ? projectForTask(task) : { id: "general", label: "General" };
-  const explicitProject = w.project ? projectIdForLabel(w.project) : null;
+  const explicitProject = w.projectId
+    ? { id: oneLine(w.projectId, 80), label: oneLine(w.project ?? inferred.label, 80) || inferred.label }
+    : w.project ? projectIdForLabel(w.project) : null;
   const visibility: "project" | "global" = w.visibility === "global" ? "global" : "project";
   const project = visibility === "global" ? "global" : (explicitProject?.id ?? inferred.id);
   const projectLabel = visibility === "global" ? "Global" : (explicitProject?.label ?? inferred.label);
   const key = identifier(w.key, 120);
   if (!key) return "";
-  const title = key;
   const subject = identifier(w.subject ?? w.key, 120);
+  const topic = extractMemoryTopic(text, { topic: w.topic, subject, key });
+  const title = isOpaqueMemoryKey(key) ? topic : key;
   const area: MemoryArea = w.area === "research" || w.area === "life" ? w.area : "general";
   const origin: MemoryOrigin = w.origin ?? "model";
   const sourceRef = w.sourceRef?.trim().slice(0, 300) || taskId;
   // A permanent forget must not be undone by a later model, plugin or external extraction from raw
   // material that is still present. A person can deliberately remember the same thing again.
   if (origin !== "person" && noteForgotten({ key, project, visibility, text })) return "";
-  const existing = longNotes().find((n) => n.key === key && n.project === project && n.visibility === visibility);
-  if (existing?.deleted) return "";
+  const notes = longNotes();
+  const existing = notes.find((n) => n.key === key && n.project === project && n.visibility === visibility);
+  // This low-level writer also imports offline records whose original execution
+  // is not in this store. Only that exact source may revise its own import.
+  // All live writes go through commitMemory and require a conversation binding.
+  const sameImport = existing?.source===taskId && !task && !existing.sourceRef?.startsWith('row:');
+  if (existing && (existing.deleted || (!sameImport && !ownsMemory(taskId, existing)))) return '';
+  if (correctionRef) {
+    const prior = notes.find(n => `${n.id}@v${n.version}` === correctionRef.split('#')[0]);
+    if (!prior || !ownsMemory(taskId, prior)) return '';
+  }
+  if (sourceRef.startsWith('row:') && !ownsMemory(taskId,{source:taskId,sourceRef})) return '';
   const sqlite=selectedLongNoteBackend(dir())==='sqlite';
   const corrects = correctionRef ?? existing?.corrects ?? null;
   // ASCII slugs keep their historical filename, so an external edit to an old note is still the
@@ -749,7 +785,7 @@ export function remember(taskId: string, w: MemoryWrite, correctionRef?: string)
   const current = !sqlite && existsSync(path) ? read(path) : null;
   const version = (existing && Number.isInteger(existing.version) ? existing.version : 0) + 1;
   const updated = new Date().toISOString();
-  const note: LongNote = { id, key, title, subject, text, project, projectLabel, visibility, area, origin, sourceRef, recall: w.recall === false || existing?.recall === false ? false : true, corrects, version, updated, source: safe(taskId), legacy: false };
+  const note: LongNote = { id, key, title, subject, topic, text, project, projectLabel, visibility, area, origin, sourceRef, recall: w.recall === false || existing?.recall === false ? false : true, corrects, version, updated, source: taskId, legacy: false };
   if (sqlite) {
     const result = publishLongNote(note, existing?.version ?? null, dir(), /^row:\d+$/u.test(sourceRef)?`${taskId}:${sourceRef}`:undefined);
     if (!result.ok) throw Error(`Long note publication failed: ${result.reason}`);
@@ -762,13 +798,29 @@ export function remember(taskId: string, w: MemoryWrite, correctionRef?: string)
       enqueue({ kind: "write", target: join("long", "history", `${id}.md`), content: history + entry,
         baseHash: existsSync(historyPath) ? contentHash(history) : null, source: taskId });
     }
+    const rawContent = `---\nid: ${id}\nkey: ${key}\ntitle: ${title}\nsubject: ${subject}\ntopic: ${topic}\nproject: ${project}\nprojectLabel: ${projectLabel}\nvisibility: ${visibility}\narea: ${area}\norigin: ${origin}\nsourceRef: ${sourceRef}\nrecall: ${note.recall ? "true" : "false"}\ncorrects: ${corrects ?? ""}\nversion: ${version}\nupdated: ${updated}\nsource: ${taskId}\n---\n${text}\n`;
     enqueue({
       kind: "write",
       target: join("long", "notes", `${id}.md`),
-      content: `---\nid: ${id}\nkey: ${key}\ntitle: ${title}\nsubject: ${subject}\nproject: ${project}\nprojectLabel: ${projectLabel}\nvisibility: ${visibility}\narea: ${area}\norigin: ${origin}\nsourceRef: ${sourceRef}\nrecall: ${note.recall ? "true" : "false"}\ncorrects: ${corrects ?? ""}\nversion: ${version}\nupdated: ${updated}\nsource: ${safe(taskId)}\n---\n${text}\n`,
+      content: rawContent,
       baseHash: current === null ? null : contentHash(current),
       source: taskId,
     });
+    try {
+      const { digestContent, publishMemoryRevision } = require("../memory/core") as typeof import("../memory/core");
+      const scope = visibility === "global" || project === "general" || project === "global" ? "global" : `project:${project}`;
+      publishMemoryRevision({
+        id,
+        kind: "note",
+        retention: "long",
+        scope,
+        project,
+        version,
+        digest: digestContent(rawContent),
+        locator: `long/notes/${id}.md`,
+        meta: { topic },
+      });
+    } catch {}
   }
   // Rewriting an existing note is a correction, not a new fact. Derived graph objects and migrated
   // pages stop being current until they are rebuilt from this version. Loaded lazily because the
@@ -1033,8 +1085,9 @@ function noteVisible(note: LongNote, query: string, project?: MemoryProject, are
   // A person explicitly naming another stored project (or one of its notes) may compare it. This
   // is the only path that lets another project's body enter the prompt, and the name must appear
   // in the current request. Key names matter because "青梧" may be a note key, not a project label.
-  const named = [note.projectLabel, note.key, note.subject, note.title].filter((name) => name.length >= 2);
+  const named = [note.projectLabel, note.key, note.subject, note.title, note.topic].filter((name) => name.length >= 2);
   if (named.some((name) => (CJK.test(name) ? query.includes(name) : lower.includes(name.toLowerCase())))) return true;
+  if (note.topic && topicMatchScore(query, note.topic) >= 5) return true;
   if (!project) return true;
   return note.project === project.id;
 }
@@ -1411,7 +1464,7 @@ function containsWordRun(hay: string[], needle: string[]): boolean {
  */
 function nameScore(text: string, words: Set<string>, runs: string[], note: LongNote): number {
   let score = 0;
-  for (const name of [note.key, note.subject]) {
+  for (const name of [note.key, note.subject, note.topic]) {
     const nameRun = nameWords(name);
     if (!nameRun.length) continue;
     if (CJK.test(name) ? text.includes(name) : containsWordRun(runs, nameRun)) {
@@ -1422,6 +1475,8 @@ function nameScore(text: string, words: Set<string>, runs: string[], note: LongN
     const shared = distinctive.filter((word) => words.has(word));
     if (shared.length >= 2 || (nameRun.length === 1 && shared.length === 1)) score = Math.max(score, shared.length);
   }
+  const topicBonus = note.topic ? topicMatchScore(text, note.topic) : 0;
+  if (topicBonus >= 5) score = Math.max(score, 20 + topicBonus);
   return score;
 }
 

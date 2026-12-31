@@ -313,7 +313,13 @@ export async function readWechatArticle(url: string, deps: ArticleFetchDeps = {}
   const clean = normalizeUrl(url);
   const empty = (note: string): WechatArticle => ({ url: clean ?? url, title: null, excerpt: "", paperUrl: null, fetched: false, note });
   if (!clean || !isWechatArticleUrl(clean)) return empty("not a public WeChat article URL");
-  const doFetch = deps.fetch ?? fetch;
+  if (!deps.fetch) {
+    const { readLink, readerMarkup } = await import('./link-reader');
+    const page = await readLink(url, { timeoutMs: deps.timeoutMs });
+    const html = readerMarkup(page);
+    return html ? wechatArticleFromHtml(html, clean) : empty('获取失败');
+  }
+  const doFetch = deps.fetch;
   const timeoutMs = Math.max(500, Math.min(15_000, deps.timeoutMs ?? 3500));
   let current = clean;
   let res: Response | null = null;

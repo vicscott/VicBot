@@ -8,11 +8,12 @@ import { data } from "../../core/store";
 export interface Options {
   route: Route | "";
   effort: Effort | "";
+  web?: boolean;
   browser: boolean;
   snapshot: boolean;
 }
 
-export const usualOptions = (): Options => ({ route: "", effort: "", browser: false, snapshot: !!data.meta?.capabilities.snapshots?.enabled });
+export const usualOptions = (): Options => ({ route: "", effort: "", web:true, browser: false, snapshot: !!data.meta?.capabilities.snapshots?.enabled });
 
 const ROUTE: Record<Route, () => string> = { explore: () => tr("研究", "Research"), build: () => tr("编程", "Build"), operate: () => tr("执行", "Operate") };
 const EFFORT: Record<Effort, () => string> = { quick: () => tr("快速", "Quick"), standard: () => tr("标准", "Standard"), deep: () => tr("深度", "Deep") };
@@ -22,6 +23,7 @@ export const effortName = (effort: Effort): string => EFFORT[effort]();
 /** What differs from the usual, in words. */
 export function changesOf(options: Options): { key: keyof Options; label: string }[] {
   const found: { key: keyof Options; label: string }[] = [];
+  if(options.web===false)found.push({key:'web',label:tr('不联网查找','Web research off')});
   if (options.route) found.push({ key: "route", label: routeName(options.route) });
   if (options.effort) found.push({ key: "effort", label: effortName(options.effort) });
   if (options.browser) found.push({ key: "browser", label: tr("可以用浏览器", "May use a browser") });
@@ -102,7 +104,7 @@ export function openOptions({ options, set, message, leave }: Asked): void {
     set &&
       (can?.browser?.enabled || can?.snapshots) &&
       lines(
-        can.browser?.enabled && flip("browser", tr("可以用浏览器", "May use a browser"), tr("需要登录或点按的网页会在主机上打开。", "Pages that need a sign-in or a click open on the host.")),
+        now.web!==false && can.browser?.enabled && flip("browser", tr("可以用浏览器", "May use a browser"), tr("需要登录或点按的网页会在主机上打开。", "Pages that need a sign-in or a click open on the host.")),
         can.snapshots && flip("snapshot", tr("动手前留一份快照", "Take a snapshot first"), tr("记下文件夹原来的样子，改坏了可以对照。", "Keeps what the folder looked like, to compare against.")),
       ),
     group(set ? tr("先看看会怎样", "See it first") : "", tr("不会开工，但可能要请模型读一遍这段话。", "Nothing starts, though a model may have to read the message once."), h("div", "tools", look), outcome),
