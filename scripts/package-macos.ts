@@ -5,7 +5,7 @@
  *   bun scripts/package-macos.ts [--arch=arm64|x64]
  */
 
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "..");
@@ -142,11 +142,29 @@ writeFileSync(
   ].join("\n"),
 );
 
-// 6. Create compressed UDZO DMG.
+// 6. Size the uncompressed volume from logical bytes. Allocated blocks on the
+// staging disk can undercount cloned or compressed files. Never follow the
+// Applications link into the runner's installed applications.
+const mib = 1024 * 1024;
+function payloadSize(directory: string): number {
+  let bytes = 0;
+  for (const name of readdirSync(directory)) {
+    const path = join(directory, name);
+    const entry = lstatSync(path);
+    if (entry.isDirectory()) bytes += payloadSize(path);
+    else if (entry.isFile()) bytes += entry.size;
+  }
+  return bytes;
+}
+const payloadBytes = payloadSize(dmgContent);
+const volumeMiB = Math.ceil(payloadBytes / mib * 1.2) + 64;
+console.log(`DMG payload: ${payloadBytes} bytes, volume: ${volumeMiB} MiB`);
 if (existsSync(DMG_PATH)) rmSync(DMG_PATH, { force: true });
 run([
   "/usr/bin/hdiutil",
   "create",
+  "-fs", "HFS+",
+  "-size", `${volumeMiB}m`,
   "-volname",
   `VicBot ${VERSION}`,
   "-srcfolder",
