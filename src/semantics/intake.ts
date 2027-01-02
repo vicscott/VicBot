@@ -345,14 +345,23 @@ export function conversationWritable(task: Task | null, actor: Actor, current: b
 }
 
 /**
- * A reading is writable by its own app device or by a device it was explicitly handed to. A
- * local full actor remains the host's own trusted browser; paired devices do not borrow that.
+ * A reading is writable by its own app device, by the host computer ('local'), by any paired app
+ * device continuing a host-owned ('local') or legacy ownerless reading, or by a device that
+ * redeemed an explicit handoff. External channels and distinct paired devices stay isolated.
  */
 export function readingWritable(task: Task, actor: Actor): boolean {
-  if (task.meta.articleReading !== "1" || actor.device === "local") return true;
-  const own = task.meta.readingOwner === actor.device &&
-    (task.meta.readingChannel !== "app" || task.meta.readingConversationId === actor.device);
-  return own || readingHandoffAllows(task.id, actor.device);
+  if (task.meta.articleReading !== "1") return true;
+  if (actor.scope === "notify") return false;
+  const channel = (task.meta.readingChannel ?? "").trim();
+  const owner = (task.meta.readingOwner ?? "").trim();
+  if (actor.device === "local") return !channel || channel === "app";
+  const own = owner === actor.device &&
+    (channel !== "app" || task.meta.readingConversationId === actor.device);
+  if (own) return true;
+  if (!externalChannelActor(actor) && (!channel || channel === "app") && (!owner || owner === "local")) {
+    return true;
+  }
+  return readingHandoffAllows(task.id, actor.device);
 }
 
 /** The scopes in the task's grant that actually name this conversation, its owner or its project. */

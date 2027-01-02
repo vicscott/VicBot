@@ -12,6 +12,10 @@ docs/loop-comms-session.md
 # compiled binary output
 dist/
 
+# desktop build outputs
+desktop/node_modules/
+desktop/resources/
+
 # mobile build outputs (generated cleanly from ui/ + Capacitor)
 mobile/node_modules/
 mobile/www/

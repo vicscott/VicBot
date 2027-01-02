@@ -39,3 +39,18 @@ export function relayPairLink(raw: string): { base: string; code: string } {
   if (route !== null && (base !== DEFAULT_RELAY_URL || !/^[a-f0-9]{64}$/.test(route))) throw new Error("Invalid Relay host.");
   return { base: route ? `${base}/h/${route}` : base, code };
 }
+
+/** Parses both Official/custom Relay pairing QR links and direct LAN/HTTPS pairing QR links. */
+export function pairLink(raw: string): { base: string; code: string } {
+  const text = raw.trim();
+  const url = new URL(text);
+  const path = url.pathname.replace(/\/+$/, "");
+  if (path === RELAY_PATH) return relayPairLink(text);
+  const params = new URLSearchParams(url.hash.slice(1));
+  const code = params.get("pair")?.trim().toUpperCase() ?? "";
+  if (!/^[A-Z2-9]{8}$/.test(code) || path !== "" || params.has("host")) {
+    throw new Error("A valid VicBot pairing link is required.");
+  }
+  url.hash = "";
+  return { base: connectionBase(url.href), code };
+}

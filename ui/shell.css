@@ -1,6 +1,14 @@
 @import "./core/tokens.css";
 
-
+/*
+ * VicBot Core — Application Shell
+ * Direction: 03 · Atmospheric Focus Studio (通透沉浸聚焦室)
+ * Source of truth: /DESIGN.md
+ *
+ * Talk & Task share one serene, luminous visual language (Cool Mist ground,
+ * floating 24px white stage sheet, Deep Sea Teal brand accent, restrained frosted
+ * floating chrome), differing smoothly in density rather than switching skins.
+ */
 
 /* ── base ─────────────────────────────────────────────────────────────── */
 
@@ -16,10 +24,18 @@ body {
 [hidden] {
   display: none !important;
 }
+:root {
+  --rail-w: var(--vb-rail-desktop);
+}
+html[data-rail="collapsed"] {
+  --rail-w: 68px;
+}
 body {
   margin: 0;
   height: var(--height, 100dvh);
-  padding: 60px var(--vb-space-5) var(--vb-space-5) 80px;
+  display: grid;
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  padding: 56px var(--vb-space-4) var(--vb-space-4) 0;
   overflow: hidden;
   background: var(--ground);
   color: var(--ink);
@@ -28,11 +44,29 @@ body {
   text-rendering: optimizeLegibility;
   -webkit-tap-highlight-color: transparent;
   text-size-adjust: 100%;
+  transition: grid-template-columns var(--vb-dur-base) var(--vb-ease-out);
 }
 @media (max-width: 1024px) and (min-width: 761px) {
-  body {
-    padding: 56px var(--vb-space-4) var(--vb-space-4) 76px;
+  :root {
+    --rail-w: var(--vb-rail-tablet);
   }
+  body {
+    padding: 52px var(--vb-space-3) var(--vb-space-3) 0;
+  }
+}
+html[data-desktop="electron"] body::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 48px;
+  -webkit-app-region: drag;
+  z-index: calc(var(--vb-z-sticky) - 1);
+  pointer-events: none;
+}
+html[data-desktop="electron"] :is(button, a, input, select, textarea, summary, .island, .workspace-trigger) {
+  -webkit-app-region: no-drag;
 }
 h1,
 h2,
@@ -418,57 +452,64 @@ html[data-mode] .menu .btn {
   margin-top: var(--vb-space-4);
 }
 
-/* ── rail (Quiet architectural navigation dock, nested radius) ────────── */
+/* ── rail (Atmospheric Focus Studio Workbench Sidebar) ────────────────── */
 
 .rail {
-  position: fixed;
-  left: var(--vb-space-4);
-  top: 50%;
-  transform: translateY(-50%);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: calc(100% + 56px);
+  margin-top: -56px;
+  padding: var(--vb-space-4) var(--vb-space-3) var(--vb-space-3);
+  gap: var(--vb-space-3);
+  background: transparent;
   z-index: var(--vb-z-overlay);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--vb-space-1);
-  width: 48px;
-  padding: var(--vb-space-1);
-  border: 1px solid var(--line);
-  border-radius: var(--vb-radius-md);
-  background: var(--sheet);
-  box-shadow: var(--lift);
 }
-.rail-head,
-.rail-group,
-.rail-tools {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--vb-space-1);
-  width: 100%;
+@media (max-width: 1024px) and (min-width: 761px) {
+  .rail {
+    height: calc(100% + 52px);
+    margin-top: -52px;
+  }
 }
-.rail-divider {
-  width: 24px;
-  height: 1px;
-  margin: var(--vb-space-1) 0;
-  background: var(--line);
+html[data-desktop="electron"][data-platform="darwin"] .rail {
+  padding-top: 44px;
+}
+.rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--vb-space-2);
+  padding: 0 var(--vb-space-1);
+  flex: none;
+  -webkit-app-region: drag;
 }
 .brand {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  border-radius: var(--vb-radius-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vb-space-2);
+  min-width: 0;
   text-decoration: none;
+  color: var(--ink);
+  border-radius: var(--vb-radius-sm);
   transition: transform var(--vb-dur-press) var(--vb-ease-out);
 }
 .brand:active {
-  transform: scale(0.96);
+  transform: scale(0.97);
+}
+.brand-name {
+  font-size: 16px;
+  font-weight: var(--vb-weight-semibold);
+  letter-spacing: var(--vb-tracking-tight);
+  white-space: nowrap;
 }
 .mark {
-  width: 36px;
-  height: 36px;
-  padding: var(--vb-space-2);
-  border-radius: var(--vb-radius-sm);
+  width: 30px;
+  height: 30px;
+  padding: 6px;
+  flex: none;
+  border-radius: var(--vb-radius-xs);
   background: var(--fill);
   fill: none;
   stroke: var(--fill-ink);
@@ -478,6 +519,32 @@ html[data-mode] .menu .btn {
 }
 .mark .drafted {
   display: none;
+}
+.rail-toggle {
+  width: 32px;
+  min-height: 32px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+}
+@media (hover: hover) and (pointer: fine) {
+  .rail-toggle:hover {
+    background: var(--well);
+    color: var(--ink);
+  }
+}
+.rail-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: none;
+}
+.rail-group,
+.rail-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
 }
 .nav-link {
   display: flex;
@@ -498,17 +565,45 @@ html[data-mode] .menu .btn {
     transform var(--vb-dur-press) var(--vb-ease-out);
 }
 .nav-link .icon {
-  width: 18px;
-  height: 18px;
+  width: 17px;
+  height: 17px;
+}
+.rail .rail-nav-item {
+  position: relative;
+  justify-content: flex-start;
+  min-height: 36px;
+  padding: 0 var(--vb-space-3);
+  border-radius: var(--vb-radius-sm);
+  color: var(--ink-2);
+}
+.rail .rail-nav-item .nav-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rail .rail-nav-item:active {
+  transform: scale(0.98);
+}
+@media (hover: hover) and (pointer: fine) {
+  .rail .rail-nav-item:hover {
+    background: var(--well);
+    color: var(--ink);
+  }
+}
+.rail .rail-nav-item[aria-current] {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--vb-weight-semibold);
 }
 .rail .rail-dot,
 html .rail .btn.rail-dot {
   position: relative;
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 36px;
-  min-height: 36px;
+  width: 34px;
+  height: 34px;
+  min-height: 34px;
   padding: 0;
   border: 0;
   border-radius: var(--vb-radius-sm);
@@ -526,81 +621,40 @@ html .rail .btn.rail-dot:active {
     color: var(--ink);
   }
 }
-.rail .rail-dot[aria-current],
-.rail .rail-dot.active {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-.rail .rail-dot .badge {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: var(--vb-radius-xs);
-  background: var(--accent);
-  color: var(--fill-ink);
-  font-size: 10px;
-  line-height: 16px;
-}
 
-/* ── Slide-Over List Drawer ───────────────────────────────────────────── */
-
-.drawer-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: calc(var(--vb-z-overlay) + 1);
-  background: transparent;
-}
-.rail-drawer {
-  position: fixed;
-  left: 80px;
-  top: 60px;
-  bottom: var(--vb-space-5);
-  z-index: calc(var(--vb-z-overlay) + 2);
-  width: min(296px, calc(100vw - 104px));
+/* Inline Recent Conversations / Tasks List inside Sidebar */
+.rail-section {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
-  border: 1px solid var(--line-2);
-  border-radius: var(--vb-radius-lg);
-  background: var(--raised);
-  box-shadow: var(--lift-2);
-  animation: slide-drawer 180ms var(--vb-ease-out);
+  flex: 1;
+  min-height: 0;
+  margin-top: var(--vb-space-1);
+  border-top: 1px solid var(--line);
+  padding-top: var(--vb-space-3);
 }
-@keyframes slide-drawer {
-  from {
-    opacity: 0;
-    transform: translateX(-8px);
-  }
-}
-.rail-drawer-head {
+.rail-section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: var(--vb-space-3) var(--vb-space-3) var(--vb-space-3) var(--vb-space-4);
-  border-bottom: 1px solid var(--line);
+  padding: 0 var(--vb-space-2) var(--vb-space-2);
+  flex: none;
 }
-.rail-drawer-head h2 {
-  font-size: var(--vb-text-base);
+.rail-section-title {
+  font-size: var(--vb-text-xs);
   font-weight: var(--vb-weight-semibold);
-}
-.rail-drawer-head .btn {
-  border-color: transparent;
-  background: transparent;
+  color: var(--ink-3);
 }
 .rail-list {
   flex: 1;
   min-height: 0;
-  padding: var(--vb-space-3);
+  padding: 0 2px;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
 .rail-new {
   width: 100%;
   justify-content: flex-start;
-  min-height: var(--vb-control-md);
+  min-height: 36px;
   margin-bottom: var(--vb-space-2);
   padding: 0 var(--vb-space-3);
   border-color: transparent;
@@ -616,19 +670,79 @@ html .rail .btn.rail-dot:active {
   }
 }
 
+/* Sidebar Bottom Dock (Workspace Switcher + Utilities) */
+.rail-footer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--vb-space-2);
+  padding-top: var(--vb-space-2);
+  border-top: 1px solid var(--line);
+  flex: none;
+}
+.rail-footer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--vb-space-1);
+}
+.rail-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-1);
+}
+
+/* Collapsed sidebar mode */
+html[data-rail="collapsed"] .rail {
+  align-items: center;
+  padding-inline: var(--vb-space-2);
+}
+html[data-rail="collapsed"] .rail-head {
+  flex-direction: column;
+  gap: var(--vb-space-2);
+  padding: 0;
+}
+html[data-rail="collapsed"] .brand-name,
+html[data-rail="collapsed"] .rail-section,
+html[data-rail="collapsed"] .rail .rail-nav-item .nav-label {
+  display: none;
+}
+html[data-rail="collapsed"] .rail .rail-nav-item {
+  justify-content: center;
+  width: 40px;
+  padding: 0;
+  margin-inline: auto;
+}
+html[data-rail="collapsed"] .rail .rail-nav-item .badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  font-size: 10px;
+  line-height: 15px;
+}
+html[data-rail="collapsed"] .rail-footer {
+  width: 100%;
+  align-items: center;
+}
+html[data-rail="collapsed"] .rail-footer-bar {
+  flex-direction: column;
+}
+
 /* ── Top-Center Quiet Status Bar ──────────────────────────────────────── */
 
 .island-wrap {
   position: fixed;
   top: var(--vb-space-3);
-  left: 50%;
+  left: calc(var(--rail-w) + (100vw - var(--rail-w)) / 2);
   transform: translateX(-50%);
   z-index: var(--vb-z-sticky);
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: var(--vb-space-2);
-  max-width: calc(100vw - var(--vb-space-8));
+  max-width: calc(100vw - var(--rail-w) - var(--vb-space-8));
 }
 .island {
   display: inline-flex;

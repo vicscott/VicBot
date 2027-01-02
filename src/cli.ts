@@ -774,6 +774,11 @@ async function main(argv: string[]): Promise<void> {
     runPiWorker();
     return;
   }
+  if (argv[0] === "__pi-native-tool") {
+    const { runEmbeddedNativeTool } = await import("./pi-native-tool");
+    await runEmbeddedNativeTool(argv[1] ?? "", argv[2] ?? "");
+    return;
+  }
   if (argv[0] === "mail") {
     const { mailCommand } = await import("./mailbox-cli");
     await mailCommand(argv.slice(1));
@@ -872,6 +877,11 @@ async function main(argv: string[]): Promise<void> {
     console.warn(`Ignoring the outbound proxy: ${(error as Error).message}`);
   }
   switch (cmd) {
+    case "url": {
+      const { localDaemonOpenUrl } = await import("./daemon/control");
+      console.log(localDaemonOpenUrl());
+      return;
+    }
     case "start":
     case "stop": {
       if (rest.length) throw new Error(`用法：vicbot ${cmd}`);

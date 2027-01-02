@@ -154,18 +154,40 @@ export async function managePi(input: Record<string, unknown>, device: string) {
   if (op === "install") {
     if (!/^(?:@[a-z0-9_-]+\/)?[a-z0-9][a-z0-9_.-]*@[0-9]+\.[0-9]+\.[0-9]+$/.test(id))
       throw Error("Specify an npm package with exact version, e.g. pi-web-access@0.47.0");
-    const pi = Bun.which("pi");
-    if (!pi) throw Error("Pi CLI unavailable");
     if (process.env.VICBOT_PI_PACKAGES_DIR) throw Error("Custom package directory configured. Install using its own Pi agent.");
-    const agent = process.env.VICBOT_PI_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-    try {
-      await promisify(execFile)(pi, ["install", "npm:" + id, "--no-approve"], {
-        cwd: homedir(),
-        env: { HOME: homedir(), PATH: process.env.PATH, PI_CODING_AGENT_DIR: agent },
-        timeout: 120000,
-      });
-    } catch {
-      throw Error("Pi could not install this npm package. Check the name, version and registry.");
+    const pi = Bun.which("pi");
+    if (pi) {
+      const agent = process.env.VICBOT_PI_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+      try {
+        await promisify(execFile)(pi, ["install", "npm:" + id, "--no-approve"], {
+          cwd: homedir(),
+          env: { HOME: homedir(), PATH: process.env.PATH, PI_CODING_AGENT_DIR: agent },
+          timeout: 120000,
+        });
+      } catch {
+        throw Error("Pi could not install this npm package. Check the name, version and registry.");
+      }
+    } else {
+      // Standalone install without external Pi CLI: install into VicBot's own Pi npm directory
+      // so `roots()` in src/pi-ecosystem.ts discovers it automatically.
+      const pkgDir = join(HOME, "pi", "agent", "npm");
+      mkdirSync(pkgDir, { recursive: true, mode: 0o700 });
+      const pkgJson = join(pkgDir, "package.json");
+      if (!existsSync(pkgJson)) writeFileSync(pkgJson, '{"name":"vicbot-pi-packages","private":true}\n', { mode: 0o600 });
+      const bunBin = Bun.which("bun");
+      const npmBin = Bun.which("npm");
+      if (!bunBin && !npmBin) {
+        throw Error("No Pi CLI, bun, or npm found on PATH to install external npm packages.");
+      }
+      try {
+        await promisify(execFile)(
+          bunBin ?? npmBin!,
+          bunBin ? ["add", "--exact", id] : ["install", "--no-save", "--exact", id],
+          { cwd: pkgDir, env: { HOME: homedir(), PATH: process.env.PATH }, timeout: 120000 },
+        );
+      } catch {
+        throw Error("Could not install this npm package. Check the name, version and registry.");
+      }
     }
   } else if (op === "revoke") {
     save(grants().filter((a) => a.id !== id));

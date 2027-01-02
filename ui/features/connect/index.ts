@@ -1,6 +1,6 @@
 import "./connect.css";
 import jsQR from "jsqr";
-import { connectionBase, directAddress, relayPairLink } from "../../../src/connection";
+import { connectionBase, directAddress, pairLink } from "../../../src/connection";
 import { buildCloudAuthUrl, capacitorBrowser, injectedCloudOrigin, openCloudAuth, rememberCloudOrigin, savedCloudOrigin, workspaceIdentity, type CloudAction } from "../../cloud";
 import { base, changeConnection, hosted, isNative, pair, token } from "../../core/connection";
 import { button, h, icon, iconButton, patch, svg, toast, tr } from "../../core/dom";
@@ -44,7 +44,7 @@ async function join(to: string, how: "pair" | "login", body: object): Promise<vo
 
 function readLink(text: string): { base: string; code: string } {
   try {
-    return relayPairLink(text);
+    return pairLink(text);
   } catch {
     throw new Error(tr("这不是 VicBot 的配对链接。", "This is not a VicBot pairing link."));
   }
@@ -195,7 +195,7 @@ const WAYS = {
     const launch = given && location.pathname === "/relay/" ? button("", tr("在 VicBot App 中打开", "Open in VicBot app"), () => {
       location.href = `vicbot://connect?link=${encodeURIComponent(given)}`;
     }) : null;
-    return h("div", "connect-pane", h("p", "hint", tr("在电脑端打开“设置 → 设备与连接”，生成官方中继二维码。扫码后确认连接，手机和电脑无需在同一网络。", "Open Settings → Devices and connections on your computer and create an official Relay code. Scan and confirm to connect across networks.")), scanner(take), fields, launch);
+    return h("div", "connect-pane", h("p", "hint", tr("在电脑端打开“设置 → 设备与连接”，生成局域网二维码（同一 Wi-Fi）或官方中继二维码（跨网络）。扫码后确认连接。", "Open Settings → Devices and connections on your computer and create a LAN QR code (same Wi-Fi) or Official Relay QR code (cross-network). Scan and confirm to connect.")), scanner(take), fields, launch);
   },
   direct: () =>
     form(
@@ -345,7 +345,7 @@ function buildMobileOnboarding(given: string, news: HTMLElement): HTMLElement {
         "div",
         "",
         h("h2", "", tr("已有电脑端主机", "Pair your desktop host")),
-        h("p", "", tr("在电脑端打开「设置 → 设备与连接」生成中继二维码", "Open Settings → Devices & connections on your computer")),
+        h("p", "", tr("在电脑端打开「设置 → 设备与连接」生成局域网或中继二维码", "Open Settings → Devices & connections on your computer")),
       ),
     ),
     scanner(take, tr("扫码配对主机", "Scan QR to pair")),

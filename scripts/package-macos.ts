@@ -52,9 +52,8 @@ if [ -d "$HOME/.nvm/versions/node" ]; then
   [ -n "$LATEST_NODE" ] && export PATH="$HOME/.nvm/versions/node/$LATEST_NODE/bin:$PATH"
 fi
 
-PORT="\${VICBOT_PORT:-7420}"
-URL="http://127.0.0.1:$PORT"
 "$APP_DIR/vic" start
+URL="$("$APP_DIR/vic" url 2>/dev/null || echo "http://127.0.0.1:\${VICBOT_PORT:-7420}")"
 open "$URL"
 `;
 const launcherPath = join(MACOS_DIR, "VicBot");
@@ -131,13 +130,12 @@ writeFileSync(
     `VicBot ${VERSION} (macOS ${ARCH})`,
     "",
     "1. 将 VicBot.app 拖入 Applications 文件夹。",
-    "2. 双击 VicBot.app 启动本地后台服务并自动打开浏览器页面 (http://127.0.0.1:7420)。",
+    "2. 双击 VicBot.app 启动本地后台服务并自动打开本机局域网地址（可在「设置 → 设备与连接」修改监听地址与端口）。",
     "3. 若 macOS 提示来自未识别开发者，请在「系统设置 → 隐私与安全性」中点击「仍要打开」。",
     "4. 手机连接电脑上的 VicBot：",
-    "   - 电脑终端执行：/Applications/VicBot.app/Contents/MacOS/vic pair",
-    "   - 如需局域网访问，以 VICBOT_HOST=0.0.0.0 VICBOT_ALLOW_PUBLIC=1 启动服务。",
-    "   - 手机 App 点击「主机连接」，填入电脑局域网 IP:7420 与配对码即可。",
-    "5. 命令行可用 /Applications/VicBot.app/Contents/MacOS/vic start、status、stop、help。",
+    "   - 打开 VicBot 页面「设置 → 设备与连接」，默认已自动识别本机局域网 IP，可直接生成局域网二维码或启用官方中继二维码供手机扫码连接。",
+    "5. 首次使用模型：在「设置 → 模型」直接填写服务商 API Key 即可使用内置 Pi SDK，无需单独安装 Pi。",
+    "6. 命令行可用 /Applications/VicBot.app/Contents/MacOS/vic start、status、stop、url、help。",
     "",
   ].join("\n"),
 );

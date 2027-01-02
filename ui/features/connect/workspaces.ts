@@ -1,28 +1,47 @@
 import "./workspaces.css";
+import { isRelayBase } from "../../../src/connection";
 import { current, directory, isNative, switchTo } from "../../core/connection";
-import { button, h, tr } from "../../core/dom";
+import { desktopBridge } from "../../core/desktop";
+import { button, h, icon, tr } from "../../core/dom";
 import { confirmed, dialog, form } from "../../core/kit";
 import { PREFIX, sameSession, summaryOf, WorkspaceError, type Summary, type Workspace } from "../../workspaces";
 import { href } from "../../core/router";
 
 const address = (w: Workspace) => (w.base ? new URL(w.base).host : location.host);
-const label = (w: Workspace) => w.alias || (w.base ? address(w) : tr("本机", "Local"));
-const source = (w: Workspace) => [address(w), w.hostId?.slice(-8), w.device?.slice(-6)].filter(Boolean).join(" · ");
+const transportKind = (w: Workspace): "local" | "relay" | "lan" =>
+  !w.base ? "local" : isRelayBase(w.base) ? "relay" : "lan";
+const transportLabel = (w: Workspace) =>
+  !w.base
+    ? tr("本机", "Local")
+    : isRelayBase(w.base)
+      ? tr("官方中继", "Official Relay")
+      : address(w);
+const label = (w: Workspace) =>
+  w.alias ||
+  w.hostName ||
+  (!w.base ? tr("本机", "Local") : isRelayBase(w.base) ? tr("远程主机", "Remote host") : address(w));
+const source = (w: Workspace) => [transportLabel(w), w.hostId?.slice(-8), w.device?.slice(-6)].filter(Boolean).join(" · ");
 const summaries = new Map<string, Summary | "offline" | "expired">();
 const busy = new Set<string>();
 
 export function mobileWorkspaceButton() {
-  const source = document.querySelector<HTMLButtonElement>('.workspace-trigger');
-  if (!source) return null;
-  const control = button('ws-mobile', '', () => window.dispatchEvent(new Event('vicbot:workspaces')));
-  control.ariaLabel = tr('切换工作区', 'Switch workspace');
-  control.replaceChildren(h('span', 'mobile-workspace-name', source.textContent));
+  const active = directory.get(current.id) ?? current;
+  const control = button("ws-mobile", "", () => window.dispatchEvent(new Event("vicbot:workspaces")));
+  control.ariaLabel = tr("切换工作区", "Switch workspace");
+  control.replaceChildren(h("span", "mobile-workspace-name", `${label(active)} ▾`));
   return control;
 }
 
 export function savedChoices() {
   const others = directory.list().filter((w) => w.id !== current.id && !w.expired);
   return h("div", "saved-choices", ...others.map((w) => button("", `${label(w)} · ${source(w)}`, () => switchTo(w))));
+}
+
+function stateTone(s: ReturnType<typeof summaries.get>): "ok" | "bad" | "warn" | "run" {
+  if (!s) return "run";
+  if (s === "offline") return "bad";
+  if (s === "expired") return "warn";
+  return s.pending ? "warn" : "ok";
 }
 
 function status(s: ReturnType<typeof summaries.get>) {
@@ -40,26 +59,59 @@ function status(s: ReturnType<typeof summaries.get>) {
 }
 
 export function workspaceButton(add: () => void) {
-  const trigger = button("workspace-trigger", "", open);
+  const dot = h("i", "ws-dot ok");
+  const iconWrap = h("span", "ws-icon", icon("operator"));
+  const nameEl = h("strong", "ws-name");
+  const subEl = h("span", "ws-sub");
+  const badgeEl = h("b", "badge ws-badge");
+  badgeEl.hidden = true;
+  const chevron = h("span", "ws-caret", icon("chevron"));
+  const trigger = h(
+    "button",
+    "workspace-trigger",
+    iconWrap,
+    h("span", "ws-meta", h("span", "ws-name-row", dot, nameEl), subEl),
+    badgeEl,
+    chevron,
+  );
+  trigger.type = "button";
+  trigger.onclick = open;
+
   const list = h("div", "workspace-list");
   let panel: HTMLDialogElement | undefined;
+
   function refresh() {
     const rows = directory.list();
-    let count = 0;
+    let otherAttention = 0;
     for (const w of rows) {
       const s = summaries.get(w.id);
-      if (w.id !== current.id && s && typeof s !== "string") count += s.unread + s.pending;
+      if (w.id !== current.id && s && typeof s !== "string") otherAttention += s.unread + s.pending;
     }
-    const title = `${label(directory.get(current.id) ?? current)}${count ? ` · ${count}` : ""} ▾`;
-    trigger.textContent = title;
-    trigger.ariaLabel = `${tr("切换工作区", "Switch workspace")} · ${title}`;
-    for (const el of document.querySelectorAll(".mobile-workspace-name")) el.textContent = title;
+    const activeRow = directory.get(current.id) ?? current;
+    const activeSummary = activeRow.expired ? "expired" : summaries.get(activeRow.id);
+    const activeName = label(activeRow);
+    const activeTransport = transportLabel(activeRow);
+
+    dot.className = `ws-dot ${stateTone(activeSummary)}`;
+    iconWrap.replaceChildren(icon(transportKind(activeRow) === "relay" ? "cloud" : "operator"));
+    nameEl.textContent = activeName;
+    subEl.textContent = activeTransport;
+    badgeEl.hidden = otherAttention <= 0;
+    badgeEl.textContent = otherAttention > 99 ? "99+" : String(otherAttention);
+
+    const compactTitle = `${activeName}${otherAttention ? ` · ${otherAttention}` : ""} ▾`;
+    trigger.dataset.compactTitle = compactTitle;
+    trigger.title = `${activeName} · ${activeTransport}`;
+    trigger.ariaLabel = `${tr("切换工作区", "Switch workspace")} · ${compactTitle}`;
+    for (const el of document.querySelectorAll(".mobile-workspace-name")) el.textContent = compactTitle;
+
     if (!panel?.open) return;
     const focused = document.activeElement instanceof HTMLElement ? document.activeElement.dataset.ws : "";
     list.replaceChildren(
       ...rows.map((row) => {
         const s = row.expired ? "expired" : summaries.get(row.id);
         const active = row.id === current.id;
+        const kind = transportKind(row);
         const choose = button("ws-select", "", () => {
           panel?.close();
           if (!active) switchTo(row);
@@ -67,15 +119,32 @@ export function workspaceButton(add: () => void) {
         });
         choose.dataset.ws = row.id;
         choose.setAttribute("aria-current", String(active));
+
+        const badges: HTMLElement[] = [
+          h("span", `ws-pill ws-pill-${kind}`, kind === "local" ? tr("本机", "Local") : kind === "relay" ? tr("官方中继", "Relay") : tr("局域网", "LAN")),
+        ];
+        if (row.pinned) badges.push(h("span", "ws-pill", tr("置顶", "Pinned")));
+        if (directory.preferred === row.id) badges.push(h("span", "ws-pill", tr("默认", "Default")));
+
         const detail = [
-          label(row) !== address(row) && address(row),
+          kind === "lan" && label(row) !== address(row) && address(row),
           row.hostId?.slice(-8),
-          row.pinned && tr("置顶", "Pinned"),
-          directory.preferred === row.id && tr("默认", "Default"),
+          rows.some((other) => other.id !== row.id && other.hostId === row.hostId) && row.device?.slice(-6),
         ].filter(Boolean);
-        if (rows.some((other) => other.id !== row.id && other.hostId === row.hostId)) detail.push(row.device?.slice(-6));
+
         choose.title = source(row);
-        choose.replaceChildren(h("strong", "", label(row)), h("span", "", detail.join(" · ")), h("span", "ws-status", status(s)));
+        const rowChildren: HTMLElement[] = [
+          h(
+            "span",
+            "ws-row-head",
+            h("i", `ws-dot ${stateTone(s)}`),
+            h("strong", "", label(row)),
+            ...badges,
+          ),
+        ];
+        if (detail.length) rowChildren.push(h("span", "ws-row-detail", detail.join(" · ")));
+        rowChildren.push(h("span", "ws-status", status(s)));
+        choose.replaceChildren(...rowChildren);
         const options = button("small", tr("管理", "Manage"), () => manage(row));
         options.dataset.ws = `edit-${row.id}`;
         const jump =
@@ -96,6 +165,7 @@ export function workspaceButton(add: () => void) {
         .find((b) => b.dataset.ws === focused)
         ?.focus({ preventScroll: true });
   }
+
   function manage(row: Workspace) {
     const close = () => {
       edit.close();
@@ -135,23 +205,35 @@ export function workspaceButton(add: () => void) {
       ),
     );
   }
+
   function open() {
     if (panel?.open) return;
+    const desktop = desktopBridge();
+    const homeRow = directory.get("home");
+    const returnLocalBtn =
+      current.id !== "home" && (homeRow || desktop)
+        ? button("", tr("返回本机", "Return to Local"), () => {
+            panel?.close();
+            if (homeRow) switchTo(homeRow);
+            else void desktop?.returnHome();
+          })
+        : null;
     panel = dialog(
-      tr("工作区", "Workspaces"),
+      tr("主机与工作区", "Hosts & Workspaces"),
       list,
       h(
         "div",
         "tools",
         button(
           "primary",
-          tr("添加 VicBot 服务", "Add VicBot service"),
+          tr("添加主机 / 扫码连接", "Add host / Scan QR"),
           () => {
             panel?.close();
             add();
           },
           "plus",
         ),
+        returnLocalBtn,
         button("", tr("运行状态", "Activity"), () => {
           panel?.close();
           window.dispatchEvent(new Event("vicbot:status-open"));
@@ -161,6 +243,7 @@ export function workspaceButton(add: () => void) {
     refresh();
     poll();
   }
+
   function poll() {
     if (document.hidden) return;
     for (const row of directory.list()) {
@@ -168,7 +251,14 @@ export function workspaceButton(add: () => void) {
       busy.add(row.id);
       void summaryOf(row)
         .then((s) => {
-          if (sameSession(row, directory.get(row.id))) summaries.set(row.id, s);
+          const latest = directory.get(row.id);
+          if (sameSession(row, latest)) {
+            summaries.set(row.id, s);
+            if (s.hostName && latest && latest.hostName !== s.hostName) {
+              directory.update(latest, { hostName: s.hostName });
+              if (row.id === current.id) current.hostName = s.hostName;
+            }
+          }
         })
         .catch((err) => {
           if (!sameSession(row, directory.get(row.id))) return;
@@ -185,6 +275,7 @@ export function workspaceButton(add: () => void) {
         });
     }
   }
+
   window.addEventListener("vicbot:workspaces", open);
   window.addEventListener("storage", (event) => {
     if (event.key?.startsWith(PREFIX)) {

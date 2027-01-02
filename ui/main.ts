@@ -3,6 +3,7 @@ import "./shell.css";
 import "./features/index";
 import { applyRootAttrs, onUiPrefsChange } from "./i18n";
 import { hosted, isNative, onSignedOut, workspaceQuery } from "./core/connection";
+import { applyDesktopAttrs, desktopBridge } from "./core/desktop";
 import { workspaceButton } from './features/connect/workspaces';
 import { button, errorText, h, icon, iconButton, patch, svg, toast, tr, type Entry } from "./core/dom";
 import { registry, usable, type Page, type View } from "./core/feature";
@@ -35,9 +36,9 @@ function navLink(page: Page, current: boolean, compact = false): HTMLElement {
   const n = count(page);
   const link = h(
     "a",
-    compact ? "nav-link rail-dot" : "nav-link",
+    compact ? "nav-link rail-nav-item" : "nav-link",
     icon(page.icon),
-    h("span", compact ? "sr" : "", page.title()),
+    h("span", "nav-label", page.title()),
     n > 0 && h("b", "badge", String(n)),
   );
   link.href = href(page.id);
@@ -47,52 +48,65 @@ function navLink(page: Page, current: boolean, compact = false): HTMLElement {
   return link;
 }
 
+// ── frame (Direction 03 · Atmospheric Focus Studio Workbench Sidebar) ──
 
+const RAIL_STORAGE = "vicbot.railCollapsed";
+let railCollapsed = false;
+try {
+  railCollapsed = localStorage.getItem(RAIL_STORAGE) === "1";
+} catch {}
 
-const brand = h("a", "brand", mark(), h("span", "sr", "VicBot"));
+function setRailCollapsed(next: boolean): void {
+  railCollapsed = next;
+  document.documentElement.dataset.rail = next ? "collapsed" : "expanded";
+  collapseBtn.setAttribute("aria-expanded", String(!next));
+  collapseBtn.title = next ? tr("展开侧栏 (⌘\\)", "Expand sidebar (⌘\\)") : tr("收起侧栏 (⌘\\)", "Collapse sidebar (⌘\\)");
+  collapseBtn.setAttribute("aria-label", collapseBtn.title);
+  try {
+    localStorage.setItem(RAIL_STORAGE, next ? "1" : "0");
+  } catch {}
+}
+
+const brand = h("a", "brand", mark(), h("span", "brand-name", "VicBot"));
 brand.href = href("talk");
 brand.title = "VicBot";
 brand.setAttribute("aria-label", "VicBot");
 
+const collapseBtn = iconButton("record", tr("收起侧栏", "Toggle sidebar"), () => setRailCollapsed(!railCollapsed));
+collapseBtn.classList.add("rail-toggle");
+
 const worlds = h("div", "rail-group");
 const tools = h("div", "rail-tools");
-const offered = h("div", "rail-group");
-const themeSlot = h("div", "rail-group");
+const offered = h("div", "rail-footer-actions");
+const themeSlot = h("div", "rail-footer-actions");
 
-let drawerOpen = false;
-const drawerBtn = iconButton("record", tr("会话与任务列表", "Conversations & tasks"), () => setDrawer(!drawerOpen));
-drawerBtn.classList.add("rail-dot");
-
-const drawerBackdrop = h("div", "drawer-backdrop");
-drawerBackdrop.hidden = true;
-const drawerTitle = h("h2", "");
-const drawerClose = iconButton("close", tr("收起列表", "Close list"), () => setDrawer(false));
+const listTitle = h("span", "rail-section-title");
 const list = h("div", "rail-list");
-const railDrawer = h("aside", "rail-drawer", h("header", "rail-drawer-head", drawerTitle, drawerClose), list);
-railDrawer.hidden = true;
+const listSection = h("section", "rail-section", h("header", "rail-section-head", listTitle), list);
 
-function setDrawer(open: boolean): void {
-  drawerOpen = open;
-  railDrawer.hidden = !open;
-  drawerBackdrop.hidden = !open;
-  drawerBtn.setAttribute("aria-expanded", String(open));
-  drawerBtn.classList.toggle("active", open);
-}
-drawerBackdrop.addEventListener("click", () => setDrawer(false));
-list.addEventListener("click", (e) => {
-  if ((e.target as HTMLElement).closest("a[href], button.rail-new")) setDrawer(false);
-});
+const wsSlot = !hosted ? workspaceButton(openConnect) : null;
+const desktop = desktopBridge();
+const openBrowserBtn = desktop
+  ? iconButton("globe", tr("在浏览器中打开", "Open in browser"), () => void desktop.openInBrowser())
+  : null;
+if (openBrowserBtn) openBrowserBtn.classList.add("rail-dot");
+
+const railFooter = h(
+  "div",
+  "rail-footer",
+  wsSlot,
+  h("div", "rail-footer-bar", offered, themeSlot, openBrowserBtn),
+);
 
 rail.append(
-  h("div", "rail-head", brand),
-  h("div", "rail-divider"),
-  worlds,
-  drawerBtn,
-  tools,
-  h("div", "rail-divider"),
-  offered,
-  themeSlot,
+  h("div", "rail-head", brand, collapseBtn),
+  h("div", "rail-nav", worlds, tools),
+  listSection,
+  railFooter,
 );
+
+setRailCollapsed(railCollapsed);
+applyDesktopAttrs();
 
 // ── Top-Center Dynamic Status Island ────────────────────────────────────
 
@@ -117,8 +131,8 @@ islandDrawer.hidden = true;
 const islandScrim = h("div", "island-scrim");
 islandScrim.hidden = true;
 
-const updateSlot = h('div', 'update-slot');
-const islandWrap = h("div", "island-wrap", h('div','workspace-bar',!hosted && workspaceButton(openConnect),islandTrigger,updateSlot), islandDrawer);
+const updateSlot = h("div", "update-slot");
+const islandWrap = h("div", "island-wrap", h("div", "workspace-bar", islandTrigger, updateSlot), islandDrawer);
 
 function setIsland(open: boolean): void {
   islandOpen = open;
@@ -142,15 +156,16 @@ document.addEventListener("click", (e) => {
   if (islandOpen && !islandWrap.contains(e.target as Node)) setIsland(false);
 });
 window.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") {
-    if (islandOpen) setIsland(false);
-    if (drawerOpen) setDrawer(false);
+  if (e.key === "Escape" && islandOpen) setIsland(false);
+  if ((e.metaKey || e.ctrlKey) && e.key === "\\") {
+    e.preventDefault();
+    setRailCollapsed(!railCollapsed);
   }
 });
 
 const notice = h("div", "notice");
 notice.setAttribute("role", "status");
-document.body.append(drawerBackdrop, railDrawer, islandScrim, islandWrap, notice);
+document.body.append(islandScrim, islandWrap, notice);
 
 let page: Page | null = null;
 let view: View | null = null;
@@ -282,17 +297,18 @@ function frame(): void {
       key: "light",
       sig: `${isDark()}${tr("zh", "en")}`,
       make: () => {
-        const btn = iconButton(isDark() ? "sun" : "moon", isDark() ? tr("切换浅色", "Day mode") : tr("切换深色", "Night mode"), () =>
-          setBrightness(isDark() ? "light" : "dark"),
-        );
+        const btn = iconButton(isDark() ? "sun" : "moon", isDark() ? tr("切换浅色", "Day mode") : tr("切换深色", "Night mode"), () => {
+          const next = isDark() ? "light" : "dark";
+          setBrightness(next);
+          desktopBridge()?.setTitleBarTheme(next === "dark");
+        });
         btn.classList.add("rail-dot");
         return btn;
       },
     },
   ]);
-  drawerTitle.textContent = world() === "task" ? tr("任务列表", "Tasks") : tr("对话列表", "Talks");
-  drawerBtn.title = drawerTitle.textContent;
-  drawerBtn.setAttribute("aria-label", drawerTitle.textContent);
+  desktopBridge()?.setTitleBarTheme(isDark());
+  listTitle.textContent = world() === "task" ? tr("任务", "Tasks") : tr("最近对话", "Recent talks");
   patch(tabs, pages().filter((item) => !item.corner && !item.secondary).map(tabNav));
   const notices = registry.services.flatMap(service => service.notices?.() ?? []);
   const updateEntries = path().join('/') === 'settings/devices' ? [] : notices.filter(item => item.key === 'update');

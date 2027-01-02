@@ -3,6 +3,7 @@ import { uuid } from "./core/uuid";
 
 export interface Summary {
   hostId: string;
+  hostName?: string;
   device: string;
   unread: number;
   running: number;
@@ -14,6 +15,7 @@ export interface Workspace {
   base: string;
   credential: string | null;
   hostId?: string;
+  hostName?: string;
   device?: string;
   alias?: string;
   pinned?: boolean;
@@ -106,6 +108,7 @@ export class Directory {
       base,
       credential,
       hostId: summary.hostId,
+      hostName: summary.hostName || prior?.hostName,
       device: summary.device,
       alias: prior?.alias,
       pinned: prior?.pinned,

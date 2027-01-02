@@ -8,6 +8,8 @@ export type LogEventName =
   | "workspace.chairs.adopted"
   | "daemon.started"
   | "daemon.start_failed"
+  | "daemon.rebound"
+  | "daemon.rebind_failed"
   | "daemon.stopping"
   | "daemon.stopped"
   | "relay.disconnected"
@@ -37,6 +39,7 @@ export interface LogDetails {
   count?: number;
   recovered?: number;
   durationMs?: number;
+  host?: string;
   port?: number;
 }
 
@@ -53,6 +56,7 @@ const DETAIL_KEYS: readonly (keyof LogDetails)[] = [
   "count",
   "recovered",
   "durationMs",
+  "host",
   "port",
 ];
 

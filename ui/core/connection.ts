@@ -1,4 +1,5 @@
 import { connectionBase } from "../../src/connection";
+import { desktopBridge } from "./desktop";
 import { Directory, PREFIX, sameSession, scopedPath, summaryOf, WorkspaceError, type Workspace } from "../workspaces";
 import { relayStream } from "../relay-stream";
 import { uuid } from "./uuid";
@@ -42,7 +43,12 @@ export function switchTo(row: Workspace, route?: string, separate = false) {
   const target = route ?? sessionStorage.getItem(savedRoute(row)) ?? "#/talk";
   const url = `${location.pathname}?workspace=${row.id}${target.startsWith("#/") ? target : "#/talk"}`;
   if (separate) {
-    window.open(url, "_blank", "noopener,noreferrer");
+    const desktop = desktopBridge();
+    if (desktop) {
+      void desktop.openWorkspaceWindow(new URL(url, location.href).href);
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
     return;
   }
   if (location.hash.startsWith("#/")) {
@@ -90,7 +96,13 @@ function verify() {
   return (ready ??= summaryOf(current)
     .then((s) => {
       if (!valid()) throw new WorkspaceError(409);
-      if (!current.hostId) Object.assign(current, directory.update(current, { hostId: s.hostId, device: s.device }));
+      if (!current.hostId || (s.hostName && current.hostName !== s.hostName)) {
+        Object.assign(current, directory.update(current, {
+          hostId: s.hostId,
+          device: s.device,
+          ...(s.hostName ? { hostName: s.hostName } : {}),
+        }));
+      }
       resolveScope(JSON.stringify([current.id, s.hostId, s.device]));
     })
     .catch((err) => {

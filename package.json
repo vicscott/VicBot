@@ -1,18 +1,30 @@
 {
   "name": "vicbot",
-  "version": "1.7.0",
-  "private": true,
+  "version": "1.8.0",
   "type": "module",
   "bin": {
-    "vic": "src/cli.ts",
-    "vicbot": "src/cli.ts"
+    "vic": "bin/vicbot.mjs",
+    "vicbot": "bin/vicbot.mjs"
   },
+  "files": [
+    "bin",
+    "src",
+    "ui",
+    "harness",
+    "templates",
+    "packs",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "start": "bun src/cli.ts serve",
     "build": "bun run build:core --outfile dist/vicbot",
     "build:core": "bun build --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig src/cli.ts src/harness/codemode-worker.ts",
     "package:macos": "bun scripts/package-macos.ts",
     "package:windows": "bun scripts/package-windows.ts",
+    "package:desktop": "bun scripts/package-desktop.ts",
+    "desktop:dev": "bun --cwd desktop run dev",
+    "package:npm": "bun scripts/package-npm.ts",
     "package:mobile:web": "bun scripts/build-mobile-web.ts",
     "plugin:check": "bun scripts/check-plugin.ts",
     "test": "bun test",

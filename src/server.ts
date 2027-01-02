@@ -31,15 +31,17 @@ import { exploreIdea, ideaReports } from './ideas';
 import {localExtensions,manageExtension} from './extensions';
 import { followupView, updatePreferences } from './followups';
 import { piActions, piWebEntry } from './pi-ecosystem';
-import { watchDaemonControl } from "./daemon/control";
+import { watchDaemonControl, updateDaemonOwnerBinding } from "./daemon/control";
 import { RELAY_HEADER, relayConfig, startRelay } from "./daemon/relay";
 import { directConnectionInfo, loginDirect, setDirectLogin } from "./direct-login";
+import { currentHost, currentPort, networkSettingsView, preferredOpenUrl, setActiveBinding, updateNetworkSettings } from "./network";
+import { deletePiProvider, importFromUserPi, piProvidersView, upsertPiProvider } from "./bots/pi-providers";
 import { startProjectIndexer } from './knowledge/background-index';
 import { installLifecycle, restartDaemon, shutdown, shutdownSignal, stopping } from "./daemon/lifecycle";
 import { analyzeFrame, conversationOf } from "./engine/frame";
 import { applyOutboundProxy } from "./outbound";
 import { markPainted, markVisible, messageDigest, recordRefusedIntake, traceByClientMessage, traceById, traceView } from "./trace";
-import { checkConversationTarget, traceReplayAllowed } from "./semantics/intake";
+import { checkConversationTarget, readingWritable as canWriteReading, traceReplayAllowed } from "./semantics/intake";
 import { conversationName } from "./conversation-name";
 import { controlMemory, setMemoryDeleted, correctMemory, memoryRevisions, reviewMemoryCandidate } from "./memory-commit";
 import { openCard, withQuote } from "./engine/host";
@@ -621,26 +623,20 @@ export function sayOptions(b: Record<string, unknown>, actor: Actor): IntakeOpti
   const c = typeof b.conversationId==='string' ? destination(b.conversationId,actor) : null;
   if(!c && actor.scope!=='full' && [b.taskId,b.context].some(id=>typeof id==='string' && db().task(id)?.meta.projectBound==='1'))
     throw new HttpError(403,'full scope required for a project Talk');
-  const readingWritable = (taskId: string | undefined) => {
+  const readingAllowed = (taskId: string | undefined) => {
     const task = taskId ? db().task(taskId) : null;
-    if (!task || task.meta.articleReading !== '1' || actor.device === 'local') return true;
-    const own = task.meta.readingOwner === actor.device
-      && (task.meta.readingChannel !== 'app' || task.meta.readingConversationId === actor.device);
-    return own || readingHandoffAllows(task.id, actor.device);
+    return !task || canWriteReading(task, actor);
   };
-  if (!readingWritable(typeof b.taskId === 'string' ? b.taskId : undefined) ||
-      (!c && !readingWritable(typeof b.context === 'string' ? b.context : undefined)))
+  if (!readingAllowed(typeof b.taskId === 'string' ? b.taskId : undefined) ||
+      (!c && !readingAllowed(typeof b.context === 'string' ? b.context : undefined)))
     throw new HttpError(403, 'reading belongs to another device or channel');
   if (c && (!id || b.taskId || b.context || b.fresh || b.interrupt || b.cwd || (c.cwd && actor.scope!=='full'))) throw new HttpError(400,'use conversationId and id without routing overrides');
   if (c?.executionId) {
     const task = db().task(c.executionId);
     if (task?.meta.articleReading === '1') {
-      const ownDevice = task.meta.readingOwner === actor.device
-        && task.meta.readingChannel === 'app'
-        && task.meta.readingConversationId === actor.device;
-      // A redeemed handoff is this device's only way into another device's reading. The original
-      // owner keeps its own access; an unredeemed code grants nothing.
-      if (!ownDevice && !readingHandoffAllows(task.id, actor.device) && !readingHandoffAllowsConversation(c.id, actor.device))
+      // Local host and paired app devices continuing a host-owned reading work seamlessly;
+      // external channels and distinct non-local paired devices require a redeemed handoff.
+      if (!canWriteReading(task, actor) && !readingHandoffAllowsConversation(c.id, actor.device))
         throw new HttpError(403, 'reading belongs to another device or channel');
     }
   }
@@ -1377,6 +1373,45 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         db().ledger({ taskId: null, runId: null, action: "harness.reload", initiator: "person", device: actor.device, detail: { ids: found.map((h) => h.manifest.id) } });
         const view = harnessView();
         return { reloadedAt: Date.now(), harness: view, harnesses: view, mapping: harnessMapping() };
+      }, { scope: "full" }),
+    },
+    "/v1/models/providers": {
+      GET: api(() => piProvidersView(), { scope: "full" }),
+      POST: api(async (req) => {
+        const input = await body(req);
+        try {
+          return upsertPiProvider({
+            id: str(input.id, "id"),
+            name: typeof input.name === "string" ? input.name : undefined,
+            baseUrl: str(input.baseUrl, "baseUrl"),
+            api: typeof input.api === "string" ? input.api : undefined,
+            apiKey: typeof input.apiKey === "string" ? input.apiKey : undefined,
+            models: Array.isArray(input.models) ? input.models : [],
+            defaultModel: typeof input.defaultModel === "string" ? input.defaultModel : undefined,
+            setDefault: input.setDefault === true,
+          });
+        } catch (err) {
+          throw new HttpError(400, err instanceof Error ? err.message : "Invalid provider settings");
+        }
+      }, { scope: "full" }),
+    },
+    "/v1/models/providers/import": {
+      POST: api((_req, actor) => {
+        if (actor.device !== "local") throw new HttpError(403, "Import local Pi config on the host computer.");
+        try {
+          return importFromUserPi();
+        } catch (err) {
+          throw new HttpError(400, err instanceof Error ? err.message : "Could not import Pi config");
+        }
+      }, { scope: "full" }),
+    },
+    "/v1/models/providers/:id": {
+      DELETE: api((req) => {
+        try {
+          return deletePiProvider(req.params.id!);
+        } catch (err) {
+          throw new HttpError(400, err instanceof Error ? err.message : "Invalid provider id");
+        }
       }, { scope: "full" }),
     },
     /** Provider/model choices per bot and per model profile. Paired devices read; full scope writes. */
@@ -2902,6 +2937,24 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       POST: api(async (req, actor) => mailPost(await body(req), actor), { scope: "full" }),
     },
     "/v1/events": { POST: api(postEvent) },
+    "/v1/network": {
+      GET: api(() => networkSettingsView(), { scope: "full" }),
+      POST: api(async (req, actor) => {
+        const input = await body(req);
+        try {
+          const result = updateNetworkSettings(input, actor.device === "local");
+          const nextUrl = preferredOpenUrl(result.nextHost, result.nextPort);
+          if (result.rebindRequired && activeRebind) {
+            const rebind = activeRebind;
+            setTimeout(() => rebind(result.nextHost, result.nextPort), 150);
+          }
+          return { ...result.view, rebinding: result.rebindRequired && !!activeRebind, nextUrl };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Invalid network settings";
+          throw new HttpError(msg.includes("host computer") ? 403 : 400, msg);
+        }
+      }, { scope: "full" }),
+    },
     "/v1/devices": api(() => db().devices(), { scope: "full" }),
     "/v1/devices/relay": {
       GET: api(() => officialStatus(), { scope: "full" }),
@@ -3012,6 +3065,9 @@ function servedRoutes(setWechatInstalled: (installed: boolean) => void): Record<
 }
 
 import { startHostPublisher } from './engine/host-publisher';
+
+let activeRebind: ((host: string, port: number) => void) | null = null;
+
 export async function serve() {
   // Before any outbound request: a host behind a local proxy cannot reach the network without this,
   // and every connector would fail with a certificate error that names no cause.
@@ -3126,18 +3182,45 @@ export async function serve() {
     } catch (err) {
       console.warn("VicBot: could not drain the wiki queue:", err instanceof Error ? err.message : err);
     }
-    server = Bun.serve({
-      hostname: HOST,
-      port: PORT,
+    const bindHost = currentHost();
+    const bindPort = currentPort();
+    const serveOptions = (hostname: string, port: number) => ({
+      hostname,
+      port,
       idleTimeout: 0,
       // The library-import upload is raw bytes and is the largest body this daemon accepts.
       maxRequestBodySize: Math.max(ATTACHMENTS.maxRequestBytes, transcriptionConfig()?.maxBytes ?? 0, LIBRARY_IMPORT_MAX_BYTES) + 1024,
       routes: servedRoutes(wechat.setInstalled) as never,
-      fetch: (req) => (req.method === "OPTIONS" ? corsPreflight(req) : new Response("Not found", { status: 404 })),
+      fetch: (req: Request) => (req.method === "OPTIONS" ? corsPreflight(req) : new Response("Not found", { status: 404 })),
       // Explicit: Bun defaults `development` to true when NODE_ENV is unset, which turns on the dev
       // server and its error pages. Production is the default here; VICBOT_DEV=1 opts in.
       development: process.env.VICBOT_DEV === "1" ? { hmr: true } : false,
     });
+    server = Bun.serve(serveOptions(bindHost, bindPort));
+    setActiveBinding(bindHost, bindPort);
+    updateDaemonOwnerBinding(bindHost, bindPort);
+    activeRebind = (nextHost: string, nextPort: number) => {
+      const prevHost = currentHost();
+      const prevPort = currentPort();
+      if (nextHost === prevHost && nextPort === prevPort) return;
+      try {
+        server?.stop(false);
+        server = Bun.serve(serveOptions(nextHost, nextPort));
+        setActiveBinding(nextHost, nextPort);
+        updateDaemonOwnerBinding(nextHost, nextPort);
+        logEvent("info", "daemon.rebound", { host: nextHost, port: nextPort });
+        console.log(`VicBot ${VERSION} rebound to ${preferredOpenUrl(nextHost, nextPort)} (bind ${nextHost}:${nextPort})`);
+      } catch (err) {
+        logEvent("error", "daemon.rebind_failed", { host: nextHost, port: nextPort, error: err instanceof Error ? err.message : String(err) });
+        try {
+          server = Bun.serve(serveOptions(prevHost, prevPort));
+          setActiveBinding(prevHost, prevPort);
+          updateDaemonOwnerBinding(prevHost, prevPort);
+        } catch (rollbackErr) {
+          console.error("VicBot: rebind rollback failed:", rollbackErr);
+        }
+      }
+    };
     startWorker();
     for(const card of db().cards({open:true}))if(card.data?.disclosure)db().putCard({...card,status:'expired'});
     recoverMessages(processSavedSay);
@@ -3155,10 +3238,11 @@ export async function serve() {
     wechat.start();
     feishuPlugin.start();
     stopUpdateCheck = scheduleStartupUpdateCheck();
-    console.log(`VicBot ${VERSION} on ${server.url}`);
+    const openUrl = preferredOpenUrl(bindHost, bindPort);
+    console.log(`VicBot ${VERSION} on ${openUrl}${bindHost === "0.0.0.0" || bindHost === "::" ? ` (listening on ${bindHost}:${bindPort})` : ""}`);
     for (const h of found) console.log(`  ${h.available ? "✓" : "✗"} ${h.manifest.id}${h.version ? ` (${h.version})` : ""}${h.problem ? ` — ${h.problem}` : ""}`);
     if (orphans) console.log(`Recovering ${orphans} task(s) that were running when VicBot stopped.`);
-    if (HOST !== "127.0.0.1" && HOST !== "localhost") console.log("Listening beyond loopback: remote clients need a paired device token (vic pair).");
+    if (bindHost !== "127.0.0.1" && bindHost !== "localhost") console.log("Listening beyond loopback: remote clients need a paired device token (vic pair).");
     logEvent("info", "daemon.started", { version: VERSION, count: found.filter((h) => h.available).length, recovered: orphans });
     return server;
   } catch (err) {

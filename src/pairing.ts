@@ -1,7 +1,8 @@
 import { networkInterfaces } from "node:os";
-import { EXTRA_HOSTS, HOST, PORT } from "./config";
+import { EXTRA_HOSTS } from "./config";
 import { DEFAULT_RELAY_URL } from "./connection";
 import { relayConfig } from "./daemon/relay";
+import { currentHost, currentPort, detectLanInterfaces } from "./network";
 import type { PairingAddress, PairingOffer } from "./types";
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost", "0:0:0:0:0:0:0:1"]);
@@ -56,8 +57,8 @@ export interface PairingAddressOptions {
  * allowed host, never guessed from the Host header of a loopback request.
  */
 export function pairingAddresses(opts: PairingAddressOptions = {}): { addresses: PairingAddress[]; warning: string | null } {
-  const host = opts.host ?? HOST;
-  const port = opts.port ?? PORT;
+  const host = opts.host ?? currentHost();
+  const port = opts.port ?? currentPort();
   const extra = opts.extraHosts ?? EXTRA_HOSTS;
   const publicUrl = opts.publicUrl ?? process.env.VICBOT_PUBLIC_URL ?? "";
   const interfaces = opts.interfaces ?? networkInterfaces();
@@ -87,7 +88,10 @@ export function pairingAddresses(opts: PairingAddressOptions = {}): { addresses:
     add(`http://${bound.includes(":") && !bound.startsWith("[") ? `[${bound}]` : bound}:${port}`, "主机地址", "host");
   }
   if (wildcard) {
-    for (const ip of lanIPv4(interfaces)) add(`http://${ip}:${port}`, "局域网", "lan");
+    const detected = detectLanInterfaces(interfaces);
+    for (const item of detected) {
+      add(`http://${item.address}:${port}`, item.kind === "tailscale" ? "Tailscale" : "局域网", "lan", item.name);
+    }
   }
   if (opts.requestUrl) {
     try {
@@ -102,9 +106,9 @@ export function pairingAddresses(opts: PairingAddressOptions = {}): { addresses:
   });
   const loopbackOnly = (wildcard === false && isLoopbackHost(bound) && !addresses.some((a) => a.reachable)) || (!addresses.some((a) => a.reachable) && !opts.requestUrl);
   const warning = loopbackOnly
-    ? "主机当前只监听本机地址，手机无法直接连接。请用 Tailscale/HTTPS 代理地址，或设置 VICBOT_HOST=0.0.0.0（或局域网 IP）后重启，再生成新的配对码。"
+    ? "主机当前只监听本机地址，手机无法直接连接。请在「设置 → 设备与连接」切换为自动识别本机 IP，或启用官方中继。"
     : !addresses.some((a) => a.reachable && a.secure) && addresses.some((a) => a.reachable)
-      ? "这是 HTTP 地址，手机浏览器可以使用；若要在 iPhone/Android 上安装成应用，需要 HTTPS。"
+      ? "这是 HTTP 地址，手机 App 和局域网浏览器均可直接连接；跨网络访问建议启用官方中继或 HTTPS。"
       : null;
   return { addresses, warning };
 }

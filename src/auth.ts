@@ -1,22 +1,25 @@
 import { localAddress } from './local-address';
 import { networkInterfaces } from "node:os";
-import { EXTRA_HOSTS, HOST, PORT, TIMERS } from "./config";
+import { EXTRA_HOSTS, TIMERS } from "./config";
 import { RELAY_HEADER, relayConfig } from "./daemon/relay";
 import type { Actor } from "./engine/tasks";
+import { currentHost, currentPort } from "./network";
 import { db, newId } from "./store";
 import { closeStreams } from "./streams";
 import type { Device, Scope } from "./types";
 
 const ALNUM = [[48, 10], [65, 26], [97, 26]].flatMap(([start, n]) => Array.from({ length: n! }, (_, i) => String.fromCharCode(start! + i))).join("");
 const LOOPBACK_IPS = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
-const LOOPBACK_HOSTS = [`127.0.0.1:${PORT}`, `localhost:${PORT}`, `[::1]:${PORT}`];
+const loopbackHosts = (port: number) => [`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`];
 
 export function allowedHosts(): string[] {
-  const endpoints = HOST === "0.0.0.0" || HOST === "::"
+  const host = currentHost();
+  const port = currentPort();
+  const endpoints = host === "0.0.0.0" || host === "::"
     ? Object.values(networkInterfaces()).flatMap((rows) => (rows ?? []).map((row) => row.address))
-    : [HOST];
+    : [host];
   const relay = relayConfig();
-  return [...new Set([...LOOPBACK_HOSTS, ...endpoints.map((host) => `${host.includes(":") ? `[${host}]` : host}:${PORT}`),
+  return [...new Set([...loopbackHosts(port), ...endpoints.map((h) => `${h.includes(":") ? `[${h}]` : h}:${port}`),
     ...EXTRA_HOSTS, ...(relay ? [new URL(relay.url).host] : [])])];
 }
 
@@ -113,10 +116,12 @@ function directLocal(req: Request, peer: string, host: string): boolean {
   for (const name of req.headers.keys()) {
     if (name.startsWith('x-forwarded-') || ['forwarded','via','x-real-ip','cf-connecting-ip','true-client-ip'].includes(name)) return false;
   }
-  if (LOOPBACK_IPS.has(peer)) return LOOPBACK_HOSTS.includes(host);
+  const boundHost = currentHost();
+  const boundPort = currentPort();
+  if (LOOPBACK_IPS.has(peer)) return loopbackHosts(boundPort).includes(host);
   const ip = localAddress(peer);
-  return !!ip && (HOST === ip || HOST === '0.0.0.0' || HOST === '::') &&
-    host === `${ip.includes(':') ? `[${ip}]` : ip}:${PORT}`;
+  return !!ip && (boundHost === ip || boundHost === '0.0.0.0' || boundHost === '::') &&
+    host === `${ip.includes(':') ? `[${ip}]` : ip}:${boundPort}`;
 }
 export function authenticate(req: Request, ip: string | null): Actor | null {
   const relayed = req.headers.has(RELAY_HEADER);

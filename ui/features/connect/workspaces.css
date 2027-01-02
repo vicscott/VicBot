@@ -1,3 +1,5 @@
+/* ── Multi-Workspace Switcher & Host Hub ─────────────────────────────── */
+
 .workspace-bar,
 .ws-row,
 .ws-actions,
@@ -10,22 +12,128 @@
 .workspace-bar .island {
   min-width: 0;
 }
-.workspace-bar .workspace-trigger,
+
+/* Sidebar bottom host switcher card (codex-host inspired, Atmospheric Focus Studio tokens) */
+.workspace-trigger {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-2);
+  width: 100%;
+  min-height: 48px;
+  padding: var(--vb-space-2) var(--vb-space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-sm);
+  background: var(--raised);
+  color: var(--ink);
+  text-align: left;
+  transition:
+    background-color var(--quick) var(--vb-ease-out),
+    border-color var(--quick) var(--vb-ease-out),
+    transform var(--vb-dur-press) var(--vb-ease-out);
+}
+.workspace-trigger:active {
+  transform: scale(0.98);
+}
+@media (hover: hover) and (pointer: fine) {
+  .workspace-trigger:hover {
+    border-color: var(--line-2);
+    background: var(--well);
+  }
+}
+.ws-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: var(--vb-radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.ws-icon .icon {
+  width: 16px;
+  height: 16px;
+}
+.ws-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  gap: 2px;
+}
+.ws-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ws-name {
+  font-size: var(--vb-text-sm);
+  font-weight: var(--vb-weight-semibold);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-sub {
+  font-size: var(--vb-text-xs);
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-caret {
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--ink-3);
+  transform: rotate(90deg);
+}
+.ws-caret .icon {
+  width: 14px;
+  height: 14px;
+}
+.ws-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.ws-dot.warn {
+  background: var(--warn);
+}
+.ws-dot.bad {
+  background: var(--bad);
+}
+.ws-dot.run {
+  background: var(--run);
+}
+
+/* Collapsed sidebar mode: compact icon trigger */
+html[data-rail="collapsed"] .workspace-trigger {
+  justify-content: center;
+  padding: var(--vb-space-1);
+  min-height: 40px;
+  border-color: transparent;
+  background: transparent;
+}
+html[data-rail="collapsed"] .workspace-trigger .ws-meta,
+html[data-rail="collapsed"] .workspace-trigger .ws-caret,
+html[data-rail="collapsed"] .workspace-trigger .ws-badge {
+  display: none;
+}
+
 .mobile-workspace-name {
-  max-width: min(22vw, var(--vb-rail-tablet));
+  max-width: min(36vw, var(--vb-rail-tablet));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font: var(--vb-weight-medium) var(--vb-text-sm) / var(--vb-leading-normal) var(--font);
   color: var(--accent);
 }
-.workspace-bar .workspace-trigger {
-  display: block;
-  background: var(--accent-soft);
-  height: var(--vb-control-md);
-  padding: 0 var(--vb-space-3);
-  border-radius: var(--vb-radius-sm);
-}
+
+/* Workspace Hub Dialog */
 .workspace-list,
 .saved-choices {
   flex-direction: column;
@@ -39,9 +147,13 @@
 }
 .ws-row {
   padding: var(--vb-space-2);
+  border: 1px solid var(--line);
   border-radius: var(--vb-radius-md);
+  background: var(--raised);
+  transition: background-color var(--quick) var(--vb-ease-out), border-color var(--quick) var(--vb-ease-out);
 }
 .ws-row.selected {
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
   background: var(--accent-soft);
 }
 .ws-row .ws-select {
@@ -61,28 +173,58 @@
   overflow-wrap: anywhere;
   box-shadow: none;
 }
-.ws-select span {
-  font-size: var(--vb-text-xs);
+.ws-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ws-row-head strong {
+  font-size: var(--vb-text-base);
+  font-weight: var(--vb-weight-semibold);
+}
+.ws-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--vb-radius-xs);
+  background: var(--well);
   color: var(--ink-2);
+  font-size: 11px;
+  font-weight: var(--vb-weight-medium);
+}
+.ws-pill-local {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+.ws-pill-relay {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.ws-pill-lan {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.ws-row-detail {
+  font-size: var(--vb-text-xs);
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
 }
 .ws-select .ws-status {
-  font-size: var(--vb-text-sm);
+  font-size: var(--vb-text-xs);
   color: var(--accent);
+  font-weight: var(--vb-weight-medium);
   font-variant-numeric: tabular-nums;
 }
 dialog.sheet:has(.workspace-list, .ws-management) button {
   min-width: var(--vb-control-touch);
   min-height: var(--vb-control-touch);
 }
-@media (pointer: coarse), (max-width: 1024px) {
-  .workspace-bar .workspace-trigger,
-  button:has(.mobile-workspace-name) {
-    min-height: var(--vb-control-touch);
-  }
-}
 @media (hover: hover) and (pointer: fine) {
   .ws-row:not(.selected):hover {
     background: var(--well);
+    border-color: var(--line-2);
   }
 }
 .btn.ws-mobile {
@@ -91,7 +233,8 @@ dialog.sheet:has(.workspace-list, .ws-management) button {
 @media (max-width: 760px) {
   .btn.ws-mobile {
     display: inline-flex;
-    max-width: 30vw;
+    min-height: var(--vb-control-touch);
+    max-width: 34vw;
     padding-inline: var(--vb-space-2);
     background: var(--accent-soft);
     border: 0;

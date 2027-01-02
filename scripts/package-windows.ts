@@ -66,29 +66,21 @@ run(["bun", "build", "--compile", "--target=bun-windows-x64", "--no-compile-auto
 const png192 = readFileSync(join(ROOT, "ui", "icons", "icon-192.png"));
 writeFileSync(join(STAGE_DIR, "AppIcon.ico"), buildIcoFromPngs([{ size: 192, data: png192 }]));
 
-// 3. Silent VBS launcher (starts `vic.exe serve` in background without flashing cmd window, then opens UI).
+// 3. Silent VBS launcher (starts daemon via `vic.exe start` and opens the dynamically resolved machine URL).
 const vbs = [
   'Set sh = CreateObject("WScript.Shell")',
   'Set fso = CreateObject("Scripting.FileSystemObject")',
   'dir = fso.GetParentFolderName(WScript.ScriptFullName)',
   'exe = dir & "\\vic.exe"',
+  'sh.Run """" & exe & """ start", 0, True',
   'url = "http://127.0.0.1:7420"',
-  'Function IsAlive()',
-  '  On Error Resume Next',
-  '  Set http = CreateObject("MSXML2.ServerXMLHTTP.6.0")',
-  '  http.setTimeouts 500, 500, 500, 500',
-  '  http.open "GET", url & "/healthz", False',
-  '  http.send',
-  '  IsAlive = (Err.Number = 0 And http.status = 200)',
-  '  Err.Clear',
-  'End Function',
-  'If Not IsAlive() Then',
-  '  sh.Run """" & exe & """ serve", 0, False',
-  '  For i = 1 To 40',
-  '    WScript.Sleep 250',
-  '    If IsAlive() Then Exit For',
-  '  Next',
+  'On Error Resume Next',
+  'Set execObj = sh.Exec("""" & exe & """ url")',
+  'If Err.Number = 0 Then',
+  '  out = Trim(execObj.StdOut.ReadLine())',
+  '  If Left(out, 7) = "http://" Or Left(out, 8) = "https://" Then url = out',
   'End If',
+  'Err.Clear',
   'sh.Run url, 1, False',
   "",
 ].join("\r\n");
@@ -125,11 +117,11 @@ writeFileSync(
     `VicBot ${VERSION} (Windows x64)`,
     "",
     "快速启动：",
-    "1. 双击 VicBot.vbs（静默在后台启动服务并打开浏览器页面 http://127.0.0.1:7420）。",
+    "1. 双击 VicBot.vbs（静默在后台启动服务并自动打开本机局域网地址，可在「设置 → 设备与连接」修改监听地址与端口）。",
     "2. 或双击 VicBot-Console.bat 查看实时运行日志。",
-    "   在安装目录的命令提示符可运行 vicbot start、status、stop、help。",
-    "3. 手机连接此电脑：双击 VicBot-Pair.bat 获取配对码，并在手机 App 的「主机连接」中输入电脑局域网 IP:7420 与配对码。",
-    "   （如需局域网访问，请在命令行设置 VICBOT_HOST=0.0.0.0 和 VICBOT_ALLOW_PUBLIC=1 后运行 vic.exe serve）",
+    "   在安装目录的命令提示符可运行 vicbot start、status、stop、url、help。",
+    "3. 手机连接此电脑：打开 VicBot 页面「设置 → 设备与连接」即可直接扫码连接（默认已自动识别本机局域网 IP，也支持一键开启官方中继跨网访问）。",
+    "4. 首次使用模型：在「设置 → 模型」填写 API Key 即可使用内置 Pi SDK，无需单独下载 Pi agent。",
     "",
   ].join("\r\n"),
 );

@@ -1,9 +1,10 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { resolveConfiguredBind } from "./network";
 import type { Budget, Effort, Route, Trust } from "./types";
 
 /** Keep in sync with package.json; tests/units.test.ts asserts it. */
-export const VERSION = "1.7.0";
+export const VERSION = "1.8.0";
 
 export const ROOT = resolve(import.meta.dir, "..");
 /** True inside a `bun build --compile` executable, whose bundle paths are not real directories. */
@@ -83,8 +84,9 @@ export const SNAPSHOT = {
   excludedNames: [".git", ".hg", ".svn", ".vicbot", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", ".next", ".nuxt"],
 };
 
-export const HOST = process.env.VICBOT_HOST ?? "127.0.0.1";
-export const PORT = Number(process.env.VICBOT_PORT ?? 7420);
+const initialBind = resolveConfiguredBind();
+export const HOST = initialBind.host;
+export const PORT = initialBind.port;
 export const EXTRA_HOSTS = (process.env.VICBOT_ALLOWED_HOSTS ?? "").split(",").filter(Boolean);
 
 /** Per-run ceilings by effort (§13 Bounds). A root task owns one budget of the same size. */

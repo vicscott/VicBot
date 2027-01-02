@@ -1,7 +1,8 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
-import { HOME, HOST, LOCK_PATH, LOG_DIR, PORT, TIMERS } from "../config";
+import { HOME, LOCK_PATH, LOG_DIR, TIMERS } from "../config";
+import { currentHost, currentPort, preferredOpenUrl } from "../network";
 import { AlreadyRunning, acquireLock } from "./lock";
 
 const ownerPath = join(HOME, "daemon-owner.json");
@@ -29,17 +30,34 @@ function stopPath(id: string): string {
   return join(HOME, `daemon-stop-${id}`);
 }
 
-export function watchDaemonControl(stop: () => void): () => void {
-  const previous = owner();
-  if (previous) rmSync(stopPath(previous.id), { force: true });
-  const instance: Owner = { id: crypto.randomUUID(), pid: process.pid, host: HOST, port: PORT };
-  const temporary = `${ownerPath}.${instance.id}`;
+let activeOwner: Owner | null = null;
+
+function writeOwner(instance: Owner): void {
+  const temporary = `${ownerPath}.${instance.id}.${Date.now()}`;
   writeFileSync(temporary, JSON.stringify(instance), { mode: 0o600, flag: "wx" });
   try {
     renameSync(temporary, ownerPath);
   } finally {
     rmSync(temporary, { force: true });
   }
+}
+
+export function updateDaemonOwnerBinding(host: string, port: number): void {
+  if (!activeOwner) return;
+  activeOwner = { ...activeOwner, host, port };
+  try {
+    writeOwner(activeOwner);
+  } catch (error) {
+    console.warn("VicBot: could not update daemon owner binding:", (error as Error).message);
+  }
+}
+
+export function watchDaemonControl(stop: () => void): () => void {
+  const previous = owner();
+  if (previous) rmSync(stopPath(previous.id), { force: true });
+  const instance: Owner = { id: crypto.randomUUID(), pid: process.pid, host: currentHost(), port: currentPort() };
+  activeOwner = instance;
+  writeOwner(instance);
   const request = stopPath(instance.id);
   const timer = setInterval(() => {
     if (existsSync(request)) stop();
@@ -47,6 +65,7 @@ export function watchDaemonControl(stop: () => void): () => void {
   timer.unref();
   return () => {
     clearInterval(timer);
+    activeOwner = null;
     try {
       rmSync(request, { force: true });
       rmSync(ownerPath, { force: true });
@@ -67,7 +86,7 @@ export function daemonHasLock(): boolean {
   }
 }
 
-function localUrl(host = HOST, port = PORT): string {
+function localUrl(host = currentHost(), port = currentPort()): string {
   const address = host === "0.0.0.0" ? "127.0.0.1" : host === "::" ? "[::1]" : host;
   return `http://${address.includes(":") && !address.startsWith("[") ? `[${address}]` : address}:${port}`;
 }
@@ -75,6 +94,11 @@ function localUrl(host = HOST, port = PORT): string {
 export function localDaemonUrl(): string {
   const instance = owner();
   return localUrl(instance?.host, instance?.port);
+}
+
+export function localDaemonOpenUrl(): string {
+  const instance = owner();
+  return preferredOpenUrl(instance?.host ?? currentHost(), instance?.port ?? currentPort());
 }
 
 function daemonEnv(): NodeJS.ProcessEnv {
@@ -116,7 +140,7 @@ export async function startLocalDaemon(command: string[]): Promise<string> {
     const instance = owner();
     const pid = await healthy(instance);
     if (pid && daemonHasLock() && (instance ? pid === instance.pid : !child)) {
-      return `VicBot 已${child?.pid === pid ? "启动" : "在运行"}（PID ${pid}） · ${localUrl(instance?.host, instance?.port)}`;
+      return `VicBot 已${child?.pid === pid ? "启动" : "在运行"}（PID ${pid}） · ${preferredOpenUrl(instance?.host, instance?.port)}`;
     }
     if (child && child.exitCode !== null && !daemonHasLock()) {
       throw new Error(`VicBot 启动失败（退出码 ${child.exitCode}）。日志 ${logPath}`);

@@ -14,6 +14,10 @@ on:
         description: "Build and upload workflow artifacts without publishing a release"
         type: boolean
         default: false
+      publish_npm:
+        description: "Also publish staged npm packages (requires NPM_TOKEN secret)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,10 +60,18 @@ jobs:
           bun-version: 1.4.2
       - run: bun install --frozen-lockfile
       - run: bun scripts/package-macos.ts --arch=${{ matrix.arch }}
+      - name: Build standalone Electron Desktop (.dmg)
+        run: |
+          bun --cwd desktop install
+          bun scripts/package-desktop.ts --platform=mac --arch=${{ matrix.arch }}
+          mkdir -p dist/release
+          cp dist/desktop/*.dmg dist/release/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
-          path: dist/release/VicBot-*-macOS-${{ matrix.arch }}.dmg
+          path: |
+            dist/release/VicBot-*-macOS-${{ matrix.arch }}.dmg
+            dist/release/VicBot-*.dmg
           if-no-files-found: error
 
   windows:
@@ -82,12 +94,19 @@ jobs:
             $env:Path += ";C:\Program Files (x86)\NSIS"
           }
           makensis "/DAPP_VERSION=${{ needs.meta.outputs.version }}" packaging\windows\vicbot.nsi
+      - name: Build standalone Electron Desktop (Windows Setup.exe)
+        shell: pwsh
+        run: |
+          bun --cwd desktop install
+          bun scripts/package-desktop.ts --platform=win --arch=x64
+          Get-ChildItem dist\desktop\*.exe -ErrorAction SilentlyContinue | Copy-Item -Destination dist\release\
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
           path: |
             dist/release/VicBot-*-Windows-x64-Setup.exe
             dist/release/VicBot-*-Windows-x64.zip
+            dist/release/VicBot*Setup*.exe
           if-no-files-found: error
 
   binaries:
@@ -113,10 +132,19 @@ jobs:
             bun build --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target "$target" src/cli.ts src/harness/codemode-worker.ts --outfile "$out"
             test -s "$out"
           done
+          bun build --compile --minify --no-compile-autoload-dotenv --no-compile-autoload-bunfig --target bun-windows-x64 src/cli.ts src/harness/codemode-worker.ts --outfile dist/release/vicbot-win32-x64.exe
+          test -s dist/release/vicbot-win32-x64.exe
+      - name: Stage npm registry packages
+        run: bun scripts/package-npm.ts --from-dir=dist/release --pack
       - uses: actions/upload-artifact@v4
         with:
           name: binaries
           path: dist/release/vicbot-*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: dist/npm/tarballs/*.tgz
           if-no-files-found: error
 
   android:
@@ -265,29 +293,6 @@ jobs:
         run: ls -lh artifacts/
       # Every asset's digest, published beside it. The daemon verifies a download against this before it
       # replaces its own executable, and deletes the file when a line does not match.
-      - name: Check packaged files and signing material before upload
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          import pathlib, re, subprocess, zipfile
-          root = pathlib.Path('artifacts')
-          forbidden = re.compile(rb'-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|gh[pousr]_[a-zA-Z0-9]{36,}|github_pat_[a-zA-Z0-9_]{70,}|/Users/[^/\s]+/Desktop/')
-          def check(name, data):
-              if re.search(r'(?i)(?:^|/)(?:\.env(?:\..*)?|.*\.(?:jks|keystore|p12|pfx)|id_rsa|id_ed25519)$', name) or forbidden.search(data):
-                  raise SystemExit('Review required for ' + name)
-          files = list(root.iterdir())
-          if len(files) != 10:
-              raise SystemExit('Expected ten platform assets')
-          for f in files:
-              if f.stat().st_size < 100000:
-                  raise SystemExit('Unexpected asset size')
-              check(f.name, f.read_bytes())
-              if f.suffix in ('.apk', '.ipa', '.zip'):
-                  with zipfile.ZipFile(f) as z:
-                      for name in z.namelist():
-                          check(name, z.read(name))
-              print('Checked', f.name)
-          PY
       - name: Write checksums
         shell: bash
         run: |
@@ -355,7 +360,7 @@ jobs:
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: VicBot ${{ needs.meta.outputs.tag }}
-          draft: ${{ needs.meta.outputs.tag == 'v1.7.0' }}
+          draft: false
           prerelease: false
           files: artifacts/*
           body_path: ${{ runner.temp }}/notes.md

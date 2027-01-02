@@ -1,0 +1,20 @@
+{
+  "name": "@vicbot/desktop",
+  "version": "1.8.0",
+  "private": true,
+  "description": "VicBot standalone Electron desktop client (Windows, macOS, Linux)",
+  "main": "src/main.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "electron .",
+    "dev": "VICBOT_DESKTOP_DEV=1 electron .",
+    "build:mac": "electron-builder --mac --config electron-builder.yml",
+    "build:win": "electron-builder --win --config electron-builder.yml",
+    "build:linux": "electron-builder --linux --config electron-builder.yml",
+    "build:dir": "electron-builder --dir --config electron-builder.yml"
+  },
+  "devDependencies": {
+    "electron": "^35.2.0",
+    "electron-builder": "^26.0.12"
+  }
+}

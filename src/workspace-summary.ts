@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { canRead, HOST_REPLY_SQL } from "./conversation-read";
 import { decisionsView } from "./engine/decisions";
 import type { Actor } from "./engine/tasks";
+import { hostDisplayName } from "./network";
 import { db } from "./store";
 import type { Status } from "./types";
 
@@ -18,6 +19,8 @@ import type { Status } from "./types";
  */
 export interface WorkspaceSummary {
   hostId: string;
+  /** Human-readable machine or user-configured display name for this Core host. */
+  hostName: string;
   device: string;
   /** Unread host replies in conversations this device may read. */
   unread: number;
@@ -160,6 +163,7 @@ export function workspaceSummary(actor: Actor): WorkspaceSummary {
   const conversationId = pending.conversationId ?? newest?.conversationId;
   return {
     hostId: hostId(),
+    hostName: hostDisplayName(),
     device: actor.device,
     unread: unread.reduce((total, row) => total + row.unread, 0),
     running: runningCount(actor),

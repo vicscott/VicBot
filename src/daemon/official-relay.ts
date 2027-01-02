@@ -1,13 +1,17 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes, createHash } from "node:crypto";
-import { HOME, HOST, PORT } from "../config";
+import { HOME } from "../config";
 import { DEFAULT_RELAY_URL } from "../connection";
+import { currentHost, currentPort } from "../network";
 import { RELAY_HEADER } from "./relay";
 
 const file = join(HOME, "official-relay.key");
-const host = HOST === "0.0.0.0" ? "127.0.0.1" : HOST === "::" ? "::1" : HOST;
-const local = `http://${host.includes(":") ? `[${host}]` : host}:${PORT}`;
+function localOrigin(): string {
+  const bound = currentHost();
+  const host = bound === "0.0.0.0" ? "127.0.0.1" : bound === "::" ? "::1" : bound;
+  return `http://${host.includes(":") ? `[${host}]` : host}:${currentPort()}`;
+}
 
 type Call = { id: string; path: string; method: string; type?: string; authorization: string; name?: string; body: string };
 
@@ -38,7 +42,7 @@ async function forward(socket: WebSocket, call: Call, signal: AbortSignal, origi
   }
 }
 
-export function tunnel(secret: string, endpoint = DEFAULT_RELAY_URL.replace(/^https:/, "wss:") + "/tunnel", origin = local) {
+export function tunnel(secret: string, endpoint = DEFAULT_RELAY_URL.replace(/^https:/, "wss:") + "/tunnel", origin?: string) {
   const route = createHash("sha256").update(secret).digest("hex");
   let stopped = false, online = false, delay = 500;
   let socket: WebSocket;
@@ -64,7 +68,7 @@ export function tunnel(secret: string, endpoint = DEFAULT_RELAY_URL.replace(/^ht
         if (calls.size >= 32 || calls.has(msg.id)) return ws.close();
         const controller = new AbortController();
         calls.set(msg.id, controller);
-        void forward(ws, msg, controller.signal, origin).finally(() => calls.delete(msg.id));
+        void forward(ws, msg, controller.signal, origin ?? localOrigin()).finally(() => calls.delete(msg.id));
       } catch { ws.close(); }
     };
     ws.onclose = () => {

@@ -1,4 +1,4 @@
-
+/* ── ledger (Direction 03 · Atmospheric Focus Studio Workspace) ─────────── */
 
 .task-home {
   --columns: 144px minmax(0, 1fr) 88px 104px 72px;
@@ -590,6 +590,7 @@
   }
 }
 .rail .ledger-row,
+.rail-list .ledger-row,
 .rail-drawer .ledger-row {
   grid-template: "title time" auto "status parts" auto / minmax(0, 1fr) auto;
   gap: 4px 10px;
@@ -599,21 +600,25 @@
   border-radius: var(--vb-radius-sm);
 }
 .rail .ledger-row strong,
+.rail-list .ledger-row strong,
 .rail-drawer .ledger-row strong {
   grid-area: title;
   font-size: var(--vb-text-sm);
   font-weight: var(--vb-weight-medium);
 }
 .rail .ledger-row time,
+.rail-list .ledger-row time,
 .rail-drawer .ledger-row time {
   grid-area: time;
 }
 .rail .ledger-row .status,
+.rail-list .ledger-row .status,
 .rail-drawer .ledger-row .status {
   grid-area: status;
   font-size: var(--vb-text-xs);
 }
 .rail .ledger-row .progress,
+.rail-list .ledger-row .progress,
 .rail-drawer .ledger-row .progress {
   grid-area: parts;
   justify-self: end;
@@ -621,17 +626,22 @@
 .rail .ledger-last,
 .rail .ledger-used,
 .rail .ledger-row .unread,
+.rail-list .ledger-last,
+.rail-list .ledger-used,
+.rail-list .ledger-row .unread,
 .rail-drawer .ledger-last,
 .rail-drawer .ledger-used,
 .rail-drawer .ledger-row .unread {
   display: none;
 }
 .rail .ledger-row[aria-current],
+.rail-list .ledger-row[aria-current],
 .rail-drawer .ledger-row[aria-current] {
   background: var(--raised);
   box-shadow: var(--lift);
 }
 .rail .ledger-row[aria-current] strong,
+.rail-list .ledger-row[aria-current] strong,
 .rail-drawer .ledger-row[aria-current] strong {
   color: var(--accent);
   font-weight: var(--vb-weight-semibold);

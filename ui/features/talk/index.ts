@@ -162,7 +162,7 @@ function home(host: HTMLElement, panel?: string): View {
       statusDot.classList.add("ok");
       statusLabel.textContent = "VicBot";
     }
-    if (workspace) statusLabel.textContent = workspace.textContent;
+    if (workspace) statusLabel.textContent = workspace.dataset.compactTitle || workspace.textContent;
   };
   draw();
   if (!matchMedia("(pointer: coarse)").matches) composer.focus();

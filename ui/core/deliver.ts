@@ -30,7 +30,13 @@ export interface Link {
 }
 
 const statusOf = (err: unknown): number => (err as { status?: number } | null)?.status ?? 0;
-const reason = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const reason = (err: unknown): string => {
+  const text = err instanceof Error ? err.message : String(err);
+  if (text === "reading belongs to another device or channel") {
+    return "该阅读会话属于另一台已配对设备或外部渠道，请在原设备发起接续或新建对话。";
+  }
+  return text;
+};
 
 /**
  * One try at one saved message. Every path ends in a state the person can trust: sent, still here,
