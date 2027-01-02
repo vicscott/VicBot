@@ -349,6 +349,31 @@ describe("the prompt and the pre-read", () => {
     expect(triage.volatile).toContain("geminipro18");
   });
 
+  test('planned refresh checks the live parent before each public request and before saving', async () => {
+    const source = seedPublicSource();
+    seedPublicSource('secondPublic');
+    const parent = createTask({ goal: 'compare', route: 'explore', effort: 'quick', web: true });
+    const part = createTask({ parent, planKey: '0:read', goal: 'read', route: 'explore', effort: 'quick', web: true });
+    const actor = ctx({ taskId: part.id, taskRole: 'explore', runRole: 'worker', initiator: 'engine' });
+    const received: string[] = [];
+    const read = () => runPluginAction('telegram', 'sources', [source, 'secondPublic', '--refresh'], actor, {
+      fetch: async url => {
+        received.push(url);
+        db().patchTask(parent.id, { web: false });
+        return new Response(channelPage('geminipro18', '7777'), { headers: { 'content-type': 'text/html' } });
+      },
+    });
+    db().patchTask(parent.id, { web: false });
+    await expect(read()).rejects.toThrow('authorization');
+    expect(received).toEqual([]);
+    db().patchTask(parent.id, { web: true });
+    await expect(read()).rejects.toThrow('authorization');
+    expect(received).toEqual(['https://t.me/s/geminipro18']);
+    expect(JSON.stringify(listTelegramSources({ includePersonal: false }))).not.toContain('/7777');
+    await expect(read()).rejects.toThrow('authorization');
+    expect(received).toHaveLength(1);
+  });
+
   test("the host pre-read reaches the same source and its observation is marked external in the prompt", async () => {
     seedPublicSource();
     const task = createTask({ goal: "现在telegram频道里有哪些商品", route: "explore", effort: "quick" });

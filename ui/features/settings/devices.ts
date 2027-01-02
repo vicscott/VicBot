@@ -28,21 +28,51 @@ export const devices: Section = {
     const direct = h("div");
     let scope: Scope = "standard";
     const note = h("p", "hint", SCOPE[scope]()[1]);
+    const local = data.meta?.you.device === "local";
+    const status = h("div", "tools");
+    type RelayStatus = { enabled: boolean; online: boolean };
+    const relay = (enabled?: boolean) => api<RelayStatus>("/v1/devices/relay", enabled === undefined ? {} : { body: { enabled } });
+    const render = (state: RelayStatus) => {
+      status.replaceChildren();
+      if (!state.enabled) return;
+      status.append(h("span", "hint", state.online ? tr("官方中继已连接", "Official Relay connected") : tr("正在重连官方中继", "Reconnecting to Relay")),
+        confirmed("small", tr("关闭中继", "Disable Relay"), tr("再点一次关闭，重新开启后需重新配对", "Press again to disable. Pair again after enabling."), async () => {
+          render(await relay(false));
+          offer.replaceChildren();
+        }));
+    };
+    if (local) void relay().then(render).catch(() => {});
+    let revision = 0;
+    async function create(official: boolean) {
+      const request = ++revision;
+      const access = scope;
+      offer.replaceChildren();
+      if (official) {
+        const state = await relay(true);
+        render(state);
+        if (!state.online) throw new Error(tr("暂时连不上官方中继，请检查网络后重试。", "Cannot reach Relay. Check the network and try again."));
+      }
+      if (request !== revision) return;
+      const result = await api<PairingOffer>("/v1/devices/code", { body: { scope: access, official } });
+      if (request === revision) offer.replaceChildren(...offerNodes(result));
+    }
     host.append(
-      group(tr("已配对的设备", "Paired devices"), "", known),
-      fold(
-        tr("配对新设备", "Pair a new device"),
-        "",
+      group(
+        tr("手机扫码连接", "Connect a phone"),
+        local ? tr("启用后，主机会持续连接官方中继。手机可跨网络访问，中继服务器可读取转发内容。", "Your host stays connected to the official Relay across networks. The relay server can read forwarded data.") : "",
         choice<Scope>("scope", tr("权限", "Access"), (["standard", "notify", "full"] as const).map((key) => [key, SCOPE[key]()[0]]), scope, (next) => {
+          revision++;
           scope = next;
           note.textContent = SCOPE[next]()[1];
           // A code already on screen was made for the access chosen before.
           offer.replaceChildren();
         }),
         note,
-        h("div", "tools", action("primary", tr("生成配对码", "Create a pairing code"), async () => offer.replaceChildren(...offerNodes(await api<PairingOffer>("/v1/devices/code", { body: { scope } }))))),
-        offer,
+        h("div", "tools", local && action("primary", tr("启用官方中继并生成二维码", "Enable Relay and show QR code"), () => create(true)),
+          action(local ? "" : "primary", tr("生成普通配对码", "Create pairing code"), () => create(false))),
+        offer, status,
       ),
+      group(tr("已配对的设备", "Paired devices"), "", known),
       direct,
     );
     const list = loaded(known, () => api<Device[]>("/v1/devices"), (devices) => {
@@ -96,7 +126,7 @@ export const devices: Section = {
 function offerNodes(offer: PairingOffer): HTMLElement[] {
   const qr = offer.qrDataUrl ? Object.assign(h("img", "qr"), { src: offer.qrDataUrl, alt: tr("设备配对二维码", "Pairing QR code") }) : null;
   return [
-    h("div", "offer", qr, h("div", "", h("p", "code", offer.code), h("p", "hint", tr(`${clock(offer.expiresAt)} 前有效，只能用一次。`, `Valid until ${clock(offer.expiresAt)}, for one device.`)), qr && h("p", "hint", tr("用手机相机扫描，或在手机的 VicBot 里填这个码。", "Scan it with a phone camera, or enter the code in VicBot on the phone.")), offer.pairUrl && action("small", tr("复制配对链接", "Copy pairing link"), async () => toast((await copyToClipboard(offer.pairUrl!)) ? tr("已复制", "Copied") : tr("没能复制，请手动填写配对码。", "Could not copy. Enter the code by hand.")), "copy"))),
+    h("div", "offer", qr, h("div", "", h("p", "code", offer.code), h("p", "hint", tr(`${clock(offer.expiresAt)} 前有效，只能用一次。`, `Valid until ${clock(offer.expiresAt)}, for one device.`)), qr && h("p", "hint", tr("用手机相机扫描，或复制配对链接到手机。", "Scan with your phone camera or copy the pairing link to your phone.")), offer.pairUrl && action("small", tr("复制配对链接", "Copy pairing link"), async () => toast((await copyToClipboard(offer.pairUrl!)) ? tr("已复制", "Copied") : tr("没能复制，请手动填写配对码。", "Could not copy. Enter the code by hand.")), "copy"))),
     ...(offer.warning ? [h("p", "form-error", offer.warning)] : []),
     ...(offer.addresses.length
       ? [h("details", "", h("summary", "", tr("主机地址", "Host addresses")), lines(...offer.addresses.map((address) => line(h("code", "", address.url), [address.label, !address.reachable && tr("手机连不到", "Not reachable from a phone"), address.note].filter(Boolean).join(" · ")))))]

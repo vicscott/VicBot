@@ -132,13 +132,14 @@ select.field {
 
 .toggle {
   position: relative;
-  width: 46px;
+  width: 48px;
   height: 28px;
   flex: none;
   padding: 3px;
-  border: 1.5px solid var(--ink-3);
+  border: 0;
   border-radius: var(--pill);
-  transition: background var(--quick) var(--ease), border-color var(--quick) var(--ease);
+  background: var(--line-2);
+  transition: background-color var(--quick) var(--vb-ease-out);
 }
 /* The track is small on purpose; what a finger can hit is not. */
 .toggle::after {
@@ -148,35 +149,46 @@ select.field {
 }
 .toggle i {
   display: block;
-  width: 19px;
-  height: 19px;
+  width: 22px;
+  height: 22px;
   border-radius: var(--pill);
-  background: var(--ink-3);
-  transition: transform var(--quick) var(--ease);
+  background: var(--knob);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  transition: transform var(--quick) var(--vb-ease-out);
 }
 .toggle[aria-checked="true"] {
-  border-color: var(--fill);
   background: var(--fill);
 }
 .toggle[aria-checked="true"] i {
   background: var(--fill-ink);
-  transform: translateX(18px);
+  transform: translateX(20px);
 }
 
 .choice {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  display: grid;
+  gap: var(--vb-space-2);
 }
 .choice legend {
-  margin-bottom: 10px;
+  margin-bottom: var(--vb-space-2);
   padding: 0;
-  font: 600 1em/1.5 var(--display);
+  color: var(--ink-2);
+  font: var(--vb-weight-semibold) var(--vb-text-sm) / 1.4 var(--display);
 }
 .group .group h3,
 .group > .choice:not(:first-child) legend {
   color: var(--ink-2);
-  font: 500 14px/1.5 var(--font);
+  font: var(--vb-weight-medium) var(--vb-text-sm) / 1.4 var(--font);
+}
+.choice-track {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-md);
+  background: var(--well);
 }
 .choice label {
   position: relative;
@@ -188,20 +200,27 @@ select.field {
 .choice span {
   display: grid;
   place-items: center;
-  min-width: 80px;
-  min-height: 40px;
+  min-width: 84px;
+  min-height: 36px;
   padding: 0 var(--vb-space-4);
-  border: 1px solid var(--line-2);
+  border: 1px solid transparent;
   border-radius: var(--vb-radius-sm);
-  background: var(--raised);
+  background: transparent;
+  color: var(--ink-2);
+  font-size: var(--vb-text-sm);
+  font-weight: var(--vb-weight-medium);
   cursor: pointer;
-  transition: background-color var(--quick) var(--vb-ease-out), color var(--quick) var(--vb-ease-out), border-color var(--quick) var(--vb-ease-out);
+  transition:
+    background-color var(--quick) var(--vb-ease-out),
+    color var(--quick) var(--vb-ease-out),
+    box-shadow var(--quick) var(--vb-ease-out);
 }
 .choice :checked + span {
-  border-color: var(--accent);
-  background: var(--accent-soft);
+  border-color: var(--line);
+  background: var(--seg-active);
   color: var(--accent);
-  font-weight: 600;
+  font-weight: var(--vb-weight-semibold);
+  box-shadow: var(--lift);
 }
 .choice :focus-visible + span {
   outline: 2px solid var(--accent);
@@ -513,5 +532,57 @@ html[lang^="zh"] .md em {
 @media (pointer: coarse) {
   .field {
     min-height: 46px;
+  }
+}
+
+@media (max-width: 760px) {
+  .lines,
+  html[data-mode="talk"] .lines {
+    padding: 0 var(--vb-space-4);
+    border: 1px solid var(--line);
+    border-radius: var(--vb-radius-md);
+    background: var(--raised);
+    box-shadow: var(--lift);
+  }
+  .line {
+    min-height: 54px;
+    padding: var(--vb-space-3) 0;
+  }
+  .choice-track {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    width: 100%;
+  }
+  .choice span {
+    min-width: 0;
+    min-height: 40px;
+    padding: 0 var(--vb-space-2);
+  }
+  .facts {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0;
+    padding: var(--vb-space-1) var(--vb-space-4);
+    border: 1px solid var(--line);
+    border-radius: var(--vb-radius-md);
+    background: var(--raised);
+    box-shadow: var(--lift);
+  }
+  .facts dt,
+  .facts dd {
+    padding: var(--vb-space-3) 0;
+  }
+  .facts dt {
+    padding-right: var(--vb-space-4);
+  }
+  .facts dt:not(:first-of-type),
+  .facts dd:not(:first-of-type) {
+    border-top: 1px solid var(--line);
+  }
+  .facts dd {
+    color: var(--ink);
+    font-weight: var(--vb-weight-medium);
+    text-align: right;
   }
 }

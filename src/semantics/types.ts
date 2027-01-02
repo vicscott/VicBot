@@ -118,6 +118,7 @@ export const CONVERSATION_REQUEST_ACTIONS = [
   "diagnose",
   "status",
   "media",
+  "retry-reading",
   "retry-images",
   "recognize-images",
   "remove-source",

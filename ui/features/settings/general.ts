@@ -28,7 +28,7 @@ export const general: Section = {
   group: "app",
   title: () => tr("通用", "General"),
   mount(host) {
-    const facts = h("div");
+    const facts = h("div", "group");
     host.append(
       choice<Brightness>("theme", tr("明暗", "Brightness"), [["auto", tr("跟随系统", "System")], ["light", tr("日间", "Day")], ["dark", tr("夜间", "Night")]], brightness(), setBrightness),
       choice<Lang>("lang", tr("语言", "Language"), [["zh", "中文"], ["en", "English"]], getLang(), setLang),

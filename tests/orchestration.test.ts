@@ -189,6 +189,74 @@ test("an orchestrated task synthesizes completed parts once before review instea
   expect(db().runs(parent.id).map((run) => run.purpose)).toEqual(["work", "verify"]);
 });
 
+test('a team synthesis unwraps its delivery even if the request had no output constraint at planning time',async()=>{
+  const {beginRequestEvidence,recordRequestNeeds}=await import('../src/continuity/request-evidence');
+  const parent=createTask({goal:'Summarize the count.',route:'explore',effort:'standard',shape:'orchestrated',
+    cwd:mkdtempSync(join(tmpdir(),'vicbot-synthesis-envelope-')),
+    contract:{acceptance:[{id:'review',kind:'judge',rubric:'Check the count.'}],constraints:[],artifacts:[]},contractTier:'edited'});
+  const evidence=beginRequestEvidence(parent,{purpose:'plan',requestText:parent.goal});
+  recordRequestNeeds(parent,evidence.key,{output:null});
+  const pass='<verdict>{"decision":"pass","reason":"checked"}</verdict>';
+  setHarnesses([discussionHarness('synthesizer',['worker','verify'],prompt=>/^ROLE: verify$/m.test(prompt)?pass:
+    `<delivery>There are seventeen records in total.</delivery>\n${pass}`)]);
+  expect(createChildren(parent,[plannedParts[0]!])).toBeNull();
+  const child=db().children(parent.id)[0]!;
+  settle(child.id,'done','recorded',{result:'Seventeen records.'});
+  await wake(parent.id,db().claimInbox(parent.id));
+  const root=db().task(parent.id)!;
+  db().patchTask(parent.id,{meta:{...root.meta,teamExchanges:'[]'}});
+  await wake(parent.id,db().claimInbox(parent.id));
+  expect(db().task(parent.id)?.result).toBe('There are seventeen records in total.');
+});
+
+for (const response of ['attest', 'missing', 'reject'] as const) {
+  test(`a synthesis verdict retry checks the original draft once without writing a replacement (${response})`, async () => {
+    const parent = createTask({
+      goal: 'Summarize the result after correction.', route: 'explore', effort: 'standard', shape: 'orchestrated',
+      cwd: mkdtempSync(join(tmpdir(), 'vicbot-synthesis-verdict-')),
+      contract: {acceptance: [{id:'review',kind:'judge',rubric:'Check the corrected result.'}],constraints:[],artifacts:[]},
+      contractTier: 'edited',
+    });
+    const draft = `${'Recorded observation for reconciliation. '.repeat(36)}The corrected result is 17, after removing three duplicate records.`;
+    const prompts: string[] = [];
+    const reviews: string[] = [];
+    const pass = '<verdict>{"decision":"pass","reason":"checked"}</verdict>';
+    setHarnesses([discussionHarness('synthesizer', ['worker','verify'], prompt => {
+      if (/^ROLE: verify$/m.test(prompt)) {
+        reviews.push(prompt);
+        return pass;
+      }
+      prompts.push(prompt);
+      if (prompts.length === 1) return draft;
+      if (response === 'reject') return '<verdict>{"decision":"fail","reason":"draft rejected"}</verdict>';
+      return response === 'attest'
+        ? '<verdict>{"decision":"pass","reason":"checked","communication":{"to":["missing-recipient"],"kind":"notice","body":"unexpected"}}</verdict>'
+        : 'Another unverified draft.';
+    })]);
+    expect(createChildren(parent,[plannedParts[0]!])).toBeNull();
+    const child = db().children(parent.id)[0]!;
+    settle(child.id,'done','recorded',{result:'20 gross, 3 duplicates.'});
+    await wake(parent.id,db().claimInbox(parent.id));
+    await wake(parent.id,db().claimInbox(parent.id));
+    expect(prompts).toHaveLength(2);
+    expect(prompts[0]).toContain('## Final synthesis');
+    expect(prompts[1]).not.toContain('Produce the final integrated deliverable');
+    expect(prompts[1]).not.toContain('Merge the completed parts');
+    expect(prompts[1]).toContain('Do not redo the work');
+    expect(prompts[1]).toContain(draft);
+    const final = db().task(parent.id)!;
+    if (response === 'attest') {
+      expect(reviews).toHaveLength(1);
+      expect(reviews[0]).toContain(draft);
+      expect(final.status).toBe('done');
+      expect(final.result).toContain(draft);
+    } else {
+      expect(final.status).not.toBe('done');
+      expect(reviews).toHaveLength(0);
+    }
+  });
+}
+
 test("a structured plan's reviewer must be outside the entire cast", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "vicbot-plan-review-"));
   const parent = planParent(cwd);

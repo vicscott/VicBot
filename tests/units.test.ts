@@ -126,14 +126,18 @@ test("policy decides trust and zero-tool mode; argv only translates it", () => {
   const spec = { runId: "r", cwd: "/tmp", system: "S", prompt: "P", policy: read, resume: null, sessionDir: "/tmp/s" };
   expect(codexArgv(["codex"], spec)).toContain("read-only");
   expect(codexArgv(["codex"], { ...spec, resume: "abc", policy: policyFor("deep", "workspace", { toolCalls: 300, minutes: 60, cost: 1 }) })).toEqual(expect.arrayContaining(["resume", "abc", 'sandbox_mode="workspace-write"']));
-  expect(piArgv(["pi"], spec, "/f")).toEqual(expect.arrayContaining(["--tools", "read,ls,grep,find", "--append-system-prompt", "/f"]));
+  for (const tools of ['read','edit','all'] as const) {
+    const args = piArgv(['pi'],{...spec,policy:{...spec.policy,tools}},'/f');
+    expect(args).toEqual(expect.arrayContaining(['--no-tools','--no-extensions','--no-mcp','--system-prompt','/f']));
+    expect(args).not.toContain('--tools');
+  }
   const none = policyFor("quick", "read", { toolCalls: 15, minutes: 3, cost: 1 }, false, "none");
   expect(none).toMatchObject({ tools: "none", network: false, web: false, maxToolCalls: 0 });
   expect(piArgv(["pi"], { ...spec, policy: none }, "/f")).toEqual(expect.arrayContaining(["--no-tools", "--no-extensions", "--no-mcp", "--no-skills", "--no-context-files", "--thinking", "minimal", "--system-prompt", "/f"]));
   expect(ompArgv(["omp"], { ...spec, policy: none }, "/f")).toEqual(expect.arrayContaining(["--no-tools", "--thinking=minimal", "--system-prompt=/f"]));
   expect(piSpawnEnv({ EXTRA: "kept" }).PI_CACHE_RETENTION).toBe(process.env.PI_CACHE_RETENTION || "long");
   expect(piSpawnEnv({ PI_CACHE_RETENTION: "short" }).PI_CACHE_RETENTION).toBe("short");
-  expect(ompArgv(["omp"], { ...spec, resume: "s1" }, null)).toEqual(expect.arrayContaining(["--resume=s1", "--tools=read,grep,glob", "--cwd=/tmp"]));
+  expect(ompArgv(['omp'],{...spec,resume:'s1'},null)).toEqual(expect.arrayContaining(['--resume=s1','--no-tools','--cwd=/tmp']));
   expect(lowerTrust("read", "workspace")).toBe("read");
   expect(lowerTrust("full", "workspace")).toBe("workspace");
 });
@@ -192,6 +196,11 @@ test("verdicts are validated and capped; the tag is a fallback", () => {
   const text = 'done\n<verdict>{"decision":"pass","reason":"ok"}</verdict>';
   expect(readVerdict("/nonexistent-dir", Date.now(), text).source).toBe("tag");
   expect(stripVerdict(text)).toBe("done");
+});
+
+test('verdict cleanup preserves indentation, empty calls and literal spaces in delivered code', () => {
+  const sample = '```ts\nfunction run() {\n  if (ready()) {\n    log("a  b");\n  }\n}\n```';
+  expect(stripVerdict(`${sample}\n<verdict>{"decision":"pass","reason":"ok"}</verdict>`)).toEqual(sample);
 });
 
 test("untrusted text cannot close its envelope or forge a verdict", () => {
@@ -413,7 +422,8 @@ test("web tasks prefer a declared web harness and otherwise fall back to Pi", ()
   expect(selectHarness({ route: "explore", effort: "standard", role: "worker", web: true })?.manifest.id).toBe("pi");
   expect(selectHarness({ route: "explore", effort: "standard", role: "verify", web: true, designated: "codex" })?.manifest.id).toBe("codex");
   const spec = { runId: "r", cwd: "/tmp", system: "S", prompt: "P", policy: policyFor("standard", "read", { toolCalls: 80, minutes: 15, cost: 1 }, true), resume: null, sessionDir: "/tmp/s" };
-  expect(ompArgv(["omp"], spec, null)).toContain("--tools=read,grep,glob,web_search");
+  expect(ompArgv(['omp'],spec,null)).toContain('--no-tools');
+  expect(ompArgv(['omp'],spec,null).some(arg=>arg.startsWith('--tools='))).toBeFalse();
   expect(codexArgv(["codex"], spec)).toContain('web_search="live"');
 });
 

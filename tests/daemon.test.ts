@@ -60,6 +60,7 @@ test("CLI start, status and stop manage one background daemon across invocations
 });
 
 function daemon(dataDir: string, port: number, harness = "null", extraEnv: Record<string, string> = {}, preload?:string): ReturnType<typeof Bun.spawn> {
+  if(['echo','slow','stubborn'].includes(harness)) preload=join(ROOT,'tests/fixtures/harness-registry.ts');
   const child = Bun.spawn([process.execPath, ...(preload?['--preload',preload]:[]), join(ROOT, "src/cli.ts"), "serve"], {
     cwd: ROOT,
     env: {

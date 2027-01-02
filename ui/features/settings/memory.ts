@@ -1,5 +1,6 @@
 import type { AgentProposalSummary, pendingProposalDetail } from '../../../src/knowledge/proposals';
 import { folds } from "./folds";
+import { uuid } from '../../core/uuid';
 import "./memory.css";
 import type { MemoryArea, MemoryCandidate, MemoryHitView, MemoryNoteView, MemoryRevision, MemorySearchView, MemoryView, ShortMemoryView } from "../../../src/types";
 import { api, ApiError } from "../../core/connection";
@@ -283,7 +284,7 @@ export const memory: Section = {
         if (!project || !topic) throw Error(tr('请填写项目和主题。', 'Enter a project and topic.'));
         const goal = tr(`整理项目 Wiki 中的“${topic}”。使用 project_context、wiki_search 和 knowledge_query 查找已有页面及项目证据，逐项核对来源和版本，区分已确认的决定、冲突和待确认项。仅通过 wiki_propose 提交带来源的草稿，更新时注明 expectedVersion。无可核对的证据时说明缺口，停止提交。`,
           `Organize the project Wiki for “${topic}”. Use project_context, wiki_search and knowledge_query to check existing pages, project evidence and versions. Separate confirmed decisions, conflicts and open questions. Submit a sourced draft via wiki_propose only, including expectedVersion for updates. If evidence is missing, report the gap and skip submission.`);
-        if (last.goal !== goal || last.project !== project) last = { goal, project, id: crypto.randomUUID() };
+        if (last.goal !== goal || last.project !== project) last = { goal, project, id: uuid() };
         await api('/v1/events', { body: { type: 'task.create', id: last.id, knowledgeProject: project, goal } });
         sheet.close();
         toast(tr('已启动任务。完成后回到记忆设置审核提案。', 'Task started. Return to Memory to review its proposal.'));

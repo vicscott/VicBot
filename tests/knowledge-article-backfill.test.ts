@@ -26,6 +26,19 @@ function fixture() {
   const task = db().patchTask(t.id,{status:"done",meta:{...t.meta,articleSourceId:source.id,articleReading:"1",actorDevice:"local",readingDoi:source.doi!,readingPhase:"stop",previewRequestId:"a",articleRequestId:"b",previewRowId:String(preview.id),readingAbstractRequest:"a",readingAbstractRow:String(abstract.id),readingAbstractUrl:url}})!;
   return {task,source,preview,abstract};
 }
+test('a combined follow-up indexes only the delivered abstract as paper text', () => {
+  const {task,source} = fixture();
+  const title = 'Study title';
+  const text = 'Original abstract on pangenome.';
+  const row = hostSay(`Public source follow-up\n\nPaper abstract · PubMed\n${title}\n\n${text}\n\n${task.meta.readingAbstractUrl}\n\nOther book and video excerpts.`,task.id,'say',source.id);
+  const meta = {...task.meta,readingAbstractRow:String(row.id),readingAbstractTitle:title,readingAbstractProvider:'PubMed',readingAbstract:text};
+  db().patchTask(task.id,{meta});
+  expect(articleAbstract(source)).toContain(text);
+  expect(articleAbstract(source)).not.toContain('Other book');
+  db().patchTask(task.id,{meta:{...meta,readingAbstract:'Changed publication'}});
+  expect(articleAbstract(source)).toBe('');
+});
+
 function inferred() {
   return knowledgeQuery({query:"泛基因组",grant:grantForContext(null),includeStarts:true}).starts.find(p => p.node.label === "泛基因组")?.node.verification;
 }

@@ -345,7 +345,7 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
   if (m.t === "hello") write({ t: "ready", session: "stdio-source-1" });
   if (m.t === "turn") {
     write({ t: "text", d: "tools:" + m.tools.join(",") });
-    write({ t: "tool_request", id: "s1", name: "source_search", input: { query: "pangenome" } });
+    write({ t:'tool_request',id:'s1',name:'codemode',input:{code:'return await tools.source_search({query:"pangenome"})'} });
   }
   if (m.t === "tool_result") {
     write({ t: "text", d: "result:" + (m.ok ? m.result : m.error) });
@@ -376,7 +376,7 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
   });
   const texts: string[] = [];
   for await (const event of run.events) if (event.kind === "text") texts.push(event.text);
-  expect(texts[0]).toContain("source_search");
+  expect(texts[0]).toBe('tools:codemode');
   const result = texts.find((text) => text.startsWith("result:")) ?? "";
   expect(result).toContain('"tool":"source_search"');
   expect(result).toContain('"ok":true');

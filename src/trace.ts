@@ -448,6 +448,7 @@ export function messageDigest(text: string, options: object = {}): string {
     // turned on is a different request: one of them writes a baseline of the folder and the other does
     // not, so replaying the first answer would answer a question the person did not ask twice.
     pick("snapshot"),
+    ...(source.connections===true ? ['connections:once'] : []),
     ...(typeof source.web==='boolean' ? [`web:${source.web}`] : []),
     pick("browser"),
     pick("browserMode"),

@@ -1,5 +1,6 @@
 import "./kit.css";
 import { ApiError } from "./connection";
+import { uuid } from './uuid';
 import { button, errorText, h, iconButton, swap, toast, tr, type IconName, type Kid } from "./dom";
 import type { View } from "./feature";
 
@@ -95,14 +96,18 @@ export function choice<T extends string>(name: string, label: string, options: [
     "fieldset",
     "choice",
     h("legend", "", label),
-    ...options.map(([value, text]) => {
-      const input = h("input");
-      input.type = "radio";
-      input.name = name;
-      input.checked = value === current;
-      input.onchange = () => pick(value);
-      return h("label", "", input, h("span", "", text));
-    }),
+    h(
+      "div",
+      "choice-track",
+      ...options.map(([value, text]) => {
+        const input = h("input");
+        input.type = "radio";
+        input.name = name;
+        input.checked = value === current;
+        input.onchange = () => pick(value);
+        return h("label", "", input, h("span", "", text));
+      }),
+    ),
   );
 }
 
@@ -216,7 +221,7 @@ export function save(name: string, data: Blob): void {
 /** A window over the page. It closes on Escape, on a press outside, or by its own button. */
 export function dialog(title: string, ...body: Kid[]): HTMLDialogElement {
   const heading = h("h2", "", title);
-  heading.id = `d${crypto.randomUUID()}`;
+  heading.id = `d${uuid()}`;
   const node = h("dialog", "sheet", h("div", "sheet-body", h("header", "bar", heading, iconButton("close", tr("关闭", "Close"), () => node.close())), ...body));
   node.setAttribute("aria-labelledby", heading.id);
   // A handler that returns false cancels the press, and with it a submit button inside.

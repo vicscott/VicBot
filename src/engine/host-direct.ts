@@ -31,7 +31,7 @@ export interface HostRunReceipts {
   readonlyRefusals: Array<{ id: string; version: string }>;
   confirmRequired: Array<{ action: string; id?: string }>;
   usedMemoryQuery: boolean;
-  evidence?: Array<{kind:string;id:string;version:string;text:string;editableHere?:boolean;sourceTitle?:string}>;
+  evidence?: Array<{kind:string;id:string;version:string;text:string;editableHere?:boolean;sourceTitle?:string;current?:(task:Task)=>boolean}>;
   review?: {kind:string;refs:number[]} | null;
 }
 
@@ -75,11 +75,11 @@ export function eligibleHostPlanC(text: string, opts: IntakeOptions, actor: Acto
   if (opts.attachments?.length || opts.quote || opts.route || opts.effort || opts.browser || opts.interrupt || opts.snapshot || opts.mode === 'unattended') {
     return false;
   }
-  if (URL_OR_DOI.test(clean) || EXPLICIT_TARGET.test(clean) || xhsShareMessage(clean) || isWechatUrl(clean)) {
-    return false;
-  }
+  if (EXPLICIT_TARGET.test(clean)) return false;
+  // An explicit service turn handles shared URLs via the granted connectors only.
+  if (!opts.connections && (URL_OR_DOI.test(clean) || xhsShareMessage(clean) || isWechatUrl(clean))) return false;
   const lang = detectLanguage(clean);
-  if (recognizeCapability(clean, lang)) return false;
+  if (!opts.connections && recognizeCapability(clean, lang)) return false;
 
   const targetId = opts.taskId ?? (!opts.fresh && opts.context ? opts.context : null);
   if (targetId) {
@@ -193,7 +193,11 @@ export function verifyHostPlanCDelivery(opts: {
     }
   }
 
-  if (receipts.evidence?.some(ref => !sourceCurrent(opts.task,ref) && !(ref.kind==='note' && receipts.review?.kind==='update' && receipts.writeCommits.some(c=>c.action==='update' && c.id===ref.id && Number(c.version)===Number(ref.version)+1)))) {
+  const current = (ref:NonNullable<HostRunReceipts['evidence']>[number]) => {
+    if(ref.kind!=='connection') return sourceCurrent(opts.task,ref);
+    try { return ref.current?.(opts.task)===true; } catch { return false; }
+  };
+  if (receipts.evidence?.some(ref => !current(ref) && !(ref.kind==='note' && receipts.review?.kind==='update' && receipts.writeCommits.some(c=>c.action==='update' && c.id===ref.id && Number(c.version)===Number(ref.version)+1)))) {
     return {ok:false,action:'block',code:'source-invalidated',userMessage:zh?'资料已发生变化，请重新查询。':'The source changed. Please try again.'};
   }
   // Replace the draft entirely. An empty search proves only that this lookup
@@ -209,9 +213,9 @@ export function verifyHostPlanCDelivery(opts: {
   const supported = refs.length > 0 && refs.every(ref => ref && ref.text?.trim() && (decision === 'read'
     ? ref.kind !== 'note' || receipts.readNotes.some(n => n.id === ref.id && n.version === ref.version)
     : ref.kind === 'note' && receipts.writeCommits.some(c => c.action === decision && c.id === ref.id && c.version === ref.version)));
-  const backed = (decision === 'plain' && !receipts.writeCommits.length && !receipts.usedMemoryQuery && !refs.length) ||
+  const backed = (decision === 'plain' && !receipts.evidence?.length && !receipts.writeCommits.length && !receipts.usedMemoryQuery && !refs.length) ||
     (limited && !receipts.writeCommits.length && refs.every(r=>r?.editableHere===false)) ||
-    (decision === 'read' && opts.allowRecall && supported) ||
+    (decision === 'read' && supported && (opts.allowRecall || refs.every(ref=>ref?.kind==='connection'))) ||
     ((decision === 'add' || decision === 'update') && supported);
   if (!backed || (refused && !limited)) return {
     ok:false,action:'block',code:'unverified-host-reply',detail:'No matching authorized evidence for the proposed response.',
@@ -268,6 +272,16 @@ export function commitHostPlanC(
   const targetId = opts.taskId ?? (!opts.fresh && opts.context ? opts.context : null);
   const existing = targetId ? store.task(targetId) : null;
   const allowRecall = opts.planCAllowRecall !== false && isRecallAllowedForTurn(existing, clean);
+  function turnMeta(task:Task,row:ThreadRow) {
+    const meta={...task.meta,personRowId:String(row.id)} as Record<string,string>;
+    delete meta.connectionRow;
+    delete meta.connectionNetwork;
+    if(opts.connections && actor.scope==='full' && !externalChannelActor(actor)) {
+      meta.connectionRow=String(row.id);
+      meta.connectionNetwork=opts.web===false?'0':'1';
+    }
+    return meta;
+  }
 
   if (existing && existing.status !== 'cancelled' && !existing.parentId && existing.role === 'chat') {
     const nextMeta: Record<string, string> = {
@@ -297,7 +311,7 @@ export function commitHostPlanC(
       noteId: note.id,
     }, []);
     const latest = store.task(existing.id) ?? existing;
-    store.patchTask(existing.id, { meta: { ...latest.meta, personRowId: String(row.id) } });
+    store.patchTask(existing.id, { meta: turnMeta(latest,row) });
     if (!store.inbox(existing.id).some(e => e.kind === 'note' && e.payload.noteId === note.id && e.status !== 'done')) {
       store.enqueue(existing.id, 'note', { noteId: note.id, initiator: 'person' }, `note:${note.id}`);
     }
@@ -335,7 +349,7 @@ export function commitHostPlanC(
         alt: null,
         noteId: null,
       }, []);
-      store.patchTask(t.id, { meta: { ...t.meta, personRowId: String(row.id) } });
+      store.patchTask(t.id, { meta: turnMeta(t,row) });
     },
   });
   return { task: store.task(task.id) ?? task, row };

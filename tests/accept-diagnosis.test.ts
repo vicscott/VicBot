@@ -229,6 +229,16 @@ describe("error redaction and privacy", () => {
     expect(facts.failureReason).not.toContain("pass-value");
     expect(facts.failureReason).not.toContain("SECRET-TOKEN");
     expect(facts.failureReason).not.toContain("PRIVATE");
+
+    const taskFacts = readingDiagnosisFacts({
+      status: "blocked",
+      statusReason: "Requirement extraction unavailable (timeout).",
+      subject: "task",
+    });
+    const taskStatus = conversationDiagnosisReply("status", taskFacts, "zh");
+    expect(taskStatus).toContain("这次任务没有完成。");
+    expect(taskStatus).not.toContain("这次阅读没有完成");
+    expect(taskStatus).toContain("Requirement extraction unavailable (timeout).");
   });
 
   test("the intake stores a sanitized reading error and no image address or secret", async () => {

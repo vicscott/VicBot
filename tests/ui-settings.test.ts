@@ -28,7 +28,8 @@ async function load() {
       import(`${at}/devices`) as Promise<typeof import("../ui/features/settings/devices")>,
       import(`${at}/feedback`) as Promise<typeof import("../ui/features/settings/feedback")>,
     ]);
-    return { ...profile, ...memory, ...engines, ...reading, ...watches, ...alarms, ...system, ...devices, ...feedback };
+    const picker = await import("../ui/features/settings/model-picker");
+    return { ...profile, ...memory, ...engines, ...picker, ...reading, ...watches, ...alarms, ...system, ...devices, ...feedback };
   } finally {
     for (const [name, had] of own) {
       if (had) Object.defineProperty(page, name, had);
@@ -55,6 +56,30 @@ test("an engine that can no longer serve stays in the list it was chosen from, a
   expect(ui.picks(all, ["omp"], "", fits)).toEqual([["", tr("自动", "Automatic")], ["pi", "PI"], ["codex", gone("CODEX")]]);
   // Turned off, meant for other work, and not installed any more.
   for (const [saved, name] of [["omp", "OMP"], ["dsh", "DSH"], ["lost", "lost"]] as const) expect(ui.picks(all, ["omp"], saved, fits).at(-1)).toEqual([saved, gone(name)]);
+});
+
+test("model options distinguish same-name variants and providers while retaining exact ids", () => {
+  const models = [{ id: "group/a", name: "Chat" }, { id: "group/b", name: "Chat" }];
+  expect(ui.catalogOptions({ source: null, problem: null, providers: [
+    { id: "one", name: "One", models: [...models, models[0]!] },
+    { id: "two", name: "Two", models: [models[0]!] },
+  ] })).toEqual([["one/group/a", "one/group/a"], ["one/group/b", "one/group/b"], ["two/group/a", "Chat · two"]]);
+  expect(ui.catalogOptions({ source: null, problem: "invalid", providers: [] })).toEqual([]);
+});
+
+test("the shared picker distinguishes inherited, unified, overridden and legacy extraction choices", () => {
+  const ref = "local/group/luna";
+  const view = {
+    defaults: { provider: "local", model: "group/luna", ref },
+    bots: [{ id: "host", name: "Host", profile: "fast", configured: null, effective: { model: ref, source: "default", inheritedFrom: null } }] as const,
+  };
+  const current = (bots: Record<string, string>, profiles: Record<string, string>) => ui.commonModel({ ...view, bots: [...view.bots], selection: { bots, profiles } });
+  expect(current({}, {})).toBe("");
+  expect(current({}, { fast: ref, extraction: ref })).toBe(ref);
+  expect(current({ host: ref, librarian: ref }, {})).toBe(ref);
+  expect(current({ host: ref, librarian: "p/old" }, {})).toBe("mixed settings");
+  expect(current({ host: ref }, { fast: "p/hidden" })).toBe("mixed settings");
+  expect(current({}, { extraction: "p/special" })).toBe("mixed settings");
 });
 
 test("a paused engine is not called available, and one turned off here is neither", () => {

@@ -96,6 +96,25 @@ test('typed reading URLs keep device ownership on replay without granting anothe
   await post({ ...event, id: crypto.randomUUID() }, second.token, 403);
 });
 
+test('an ordinary second typed reading gets its own execution, is replayable and stays scoped after restart', async () => {
+  choose(null);
+  const conversationId = await talk();
+  const say = (name: string) => ({ type: 'say', id: crypto.randomUUID(), conversationId, text: `请阅读 https://mp.weixin.qq.com/s/${name}` });
+  const first = await post(say('entry'));
+  const event = say('another');
+  const next = await post(event);
+  expect(next.row.conversationId).toBe(conversationId);
+  expect(next.row.taskId).not.toBe(first.row.taskId);
+  expect(db().task(next.row.taskId)?.meta).toMatchObject({ articleLookup: '0', readingOwner: device, readingPhase: 'preview' });
+  expect(conversation(conversationId).executionId).toBe(first.row.taskId);
+  closeDb();
+  open();
+  expect((await post(event)).row.id).toBe(next.row.id);
+  expect(db().conversationRows(conversationId, 0).filter(r => r.author === 'person')).toHaveLength(2);
+  const other = redeemPairCode(createPairCode('standard').code, 'other');
+  await post(say('third'), other.token, 403);
+});
+
 for (const convert of [false, true])
   test(`app conversationId resolves the second share ${convert ? "after promotion" : "inside standalone Talk"}`, async () => {
     const id = await talk();

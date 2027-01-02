@@ -1,5 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import { bus } from "./bus";
+import { retryReadingTask } from './reading-task';
+import { failedWechatRead } from './wechat-recovery';
+import { resolveContentReading } from './content-policy';
 import { readingAbstractText } from "./reading-abstract";
 import { readingReport } from "./reading-report";
 import { readingCardText, routeReading } from "./reading-flow";
@@ -1077,9 +1080,34 @@ async function handleWecomKfMessageInner(
   // Check if the user is answering an open question/approval card in their current conversation.
   const pendingCards = typed ? pendingCardsForRoot(target, state) : [];
   const current = currentRoot(state, target);
+  const resumeReading = (id: string): string => {
+    const actor = actorFor(target.externalUserId);
+    const task = db().task(id);
+    const owner = task && targetForRoot(state, id);
+    if (!task || !owner || !isAllowedSender(cfg, target) || targetKey(owner) !== targetKey(target) ||
+        task.meta.actorDevice !== actor.device || task.meta.actorScope !== actor.scope ||
+        task.meta.parallel !== incomingOptions.parallel || !failedWechatRead(task)) {
+      return '没有匹配的可重试阅读，请核对暂停消息或重新转发文章。';
+    }
+    if (!resolveContentReading('wechat-article').allowed) return '内容读取已在设置中禁用，请启用后再试。';
+    if (retryReadingTask(id, actor)?.status !== 'queued') return '任务状态已变更，请查询最新进度。';
+    bindTarget(state, id, target);
+    return `正在重新读取《${clip(task.title, 100)}》。`;
+  };
   const removalPending = typed && current && currentRemoval({context: current, parallel: 'kf:' + sceneHash(targetKey(target))}, actorFor(target.externalUserId));
   if (typed && !removalPending && !/^\/(?:new|paper|read)\b/i.test(rawText)) {
     if (msg.msgtype === "text") {
+      // Only the explicit command printed in a pause report bypasses semantic intake.
+      const retry = /^重试阅读\s*#([\w-]+)$/u.exec(rawText.trim());
+      if (retry && current && cfg.chat) {
+        const actor = actorFor(target.externalUserId);
+        const parallel = 'kf:' + sceneHash(targetKey(target));
+        const window = captureConversationTargetWindow({ context: current, parallel }, actor);
+        const id = window?.recoveryCandidates?.find(t => t.taskId === retry[1])?.taskId;
+        const reply = id ? resumeReading(id) : '没有匹配的可重试阅读，请核对暂停消息或重新转发文章。';
+        await queueWecomKfSend(state, id ?? current, () => send(target, reply));
+        return reply;
+      }
       const decision = routeReading(rawText, actorFor(target.externalUserId), id => {
         const owner = targetForRoot(state, id);
         return !!owner && targetKey(owner) === targetKey(target);
@@ -1159,13 +1187,24 @@ async function handleWecomKfMessageInner(
           // by intake, never a second model call.
           let mediaTurn = false;
           let mediaWindow: ConversationTargetWindow | null = null;
+          let recoveryReply: string | undefined;
           entry.conversationHandler = async input => {
+            if (input.resolution.action === 'retry-reading') {
+              if (removalPending || pendingCards.length) return refuseConversationAction(input.plan);
+              recoveryReply = resumeReading(input.resolution.target.taskId);
+              return { ...input.plan, action: 'answer', answerTaskId: entry.context ?? null, targetTaskId: null, answerReply: recoveryReply, capabilityIds: [] };
+            }
             if (input.resolution.action !== 'media' && input.resolution.action !== 'retry-images') return refuseConversationAction(input.plan);
             mediaTurn = true;
             mediaWindow = input.window;
             return prepareMediaPlan(input);
           };
           const plan = await planChannelTurn(body, entry, actor);
+          if (recoveryReply) {
+            abandonIntakeTask(plan.ownerTaskId);
+            await send(target, recoveryReply);
+            return recoveryReply;
+          }
           if (hasPreparedMedia(plan)) {
             const receiptScope = operationReceiptScope(mediaWindow);
             const mediaOperationId = receiptScope

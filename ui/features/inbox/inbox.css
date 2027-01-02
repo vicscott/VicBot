@@ -1,21 +1,36 @@
 .inbox {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--vb-space-5);
+  gap: var(--vb-space-4);
+}
+.inbox > li {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-lg);
+  background: var(--raised);
+  box-shadow: var(--lift);
 }
 .inbox header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: var(--vb-space-4);
-  margin-bottom: var(--vb-space-2);
-  padding: 0 var(--vb-space-1);
-  font-size: var(--vb-text-sm);
+  gap: var(--vb-space-3);
+  padding: var(--vb-space-2) var(--vb-space-3) var(--vb-space-2) var(--vb-space-4);
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--well) 55%, var(--raised));
+  font-size: var(--vb-text-xs);
+}
+.inbox > li > .card {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
 .inbox .from {
   overflow: hidden;
   padding-block: 4px;
   color: var(--ink-2);
+  font-weight: var(--vb-weight-medium);
   text-decoration: none;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -35,20 +50,69 @@
 .decision-tools > div {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: var(--vb-space-1);
   white-space: nowrap;
   color: var(--accent);
-  font-size: 13px;
+  font-size: var(--vb-text-xs);
+  font-weight: var(--vb-weight-semibold);
+}
+.decision-tools .btn.icon-only {
+  width: 32px;
+  min-height: 32px;
+  border-color: transparent;
+  border-radius: var(--vb-radius-pill);
+  background: transparent;
+  color: var(--ink-3);
+}
+.decision-tools .btn.icon-only:active {
+  background: var(--well);
+  color: var(--ink);
 }
 .decision-history {
-  margin: 0 0 22px;
+  margin: 0 0 var(--vb-space-5);
   color: var(--ink-2);
 }
 .decision-history summary {
   cursor: pointer;
-  padding: 12px 0;
+  padding: var(--vb-space-3) 0;
   border-bottom: 1px solid var(--line);
+  font-size: var(--vb-text-sm);
+  font-weight: var(--vb-weight-medium);
 }
-@media (max-width: 520px) {
-  .inbox header { gap: 6px; font-size: 12px; }
+@media (max-width: 760px) {
+  .page:has(.inbox) {
+    padding-bottom: calc(84px + var(--safe-b));
+  }
+  .page:has(.inbox) > .bar h1 {
+    font-size: 20px;
+  }
+  .page:has(.inbox) > .bar > .btn.small {
+    width: 36px;
+    min-height: 36px;
+    padding: 0;
+    border-color: transparent;
+    border-radius: var(--vb-radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .page:has(.inbox) > .bar > .btn.small > span {
+    display: none;
+  }
+  .inbox header {
+    gap: var(--vb-space-2);
+    padding: var(--vb-space-2) var(--vb-space-2) var(--vb-space-2) var(--vb-space-4);
+  }
+  .inbox > li > .card {
+    padding: var(--vb-space-4);
+  }
+  .inbox .card-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--vb-space-2);
+    padding-top: var(--vb-space-1);
+  }
+  .inbox .card-options .btn {
+    min-width: 88px;
+    border-radius: var(--vb-radius-sm);
+  }
 }

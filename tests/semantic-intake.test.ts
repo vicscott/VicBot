@@ -18,7 +18,7 @@ import { registerIntentCapability, intentCapability } from "../src/capabilities/
 import { setSemanticServiceForTest } from "../src/semantics";
 import { isolateSemanticMemory } from './semantic-memory-fixture';
 import { ensureMemory, longNotes, remember, setLongNoteBackend } from '../src/wake/memory';
-import { semanticTestService } from "./semantic-stub";
+import { semanticTestProvider, semanticTestService } from "./semantic-stub";
 import { SemanticService } from "../src/semantics/service";
 import {
   SemanticProviderError,
@@ -86,6 +86,121 @@ describe("the semantic entry", () => {
   });
   afterEach(() => {
     setSemanticServiceForTest(semanticTestService());
+  });
+
+  for (const claimed of [false,true]) test(`routing an amendment cannot borrow the queued synthesis attempt (claimed=${claimed})`, async () => {
+    const task = createTask({goal:'Prepare a report',route:'explore',shape:'orchestrated',effort:'standard',
+      meta:{actorDevice:ACTOR.device,actorScope:'full',synthesized:'1'}});
+    db().enqueue(task.id,'start',{synthesis:true},`synthesize:${task.id}:0`);
+    if (claimed) db().claimInbox(task.id);
+    let ownerKind: string | undefined;
+    const provider = scripted(request => {
+      ownerKind = db().task(request.authorization.taskId!)?.meta.kind;
+      return understanding({relation:'followup'});
+    });
+    install(provider);
+    await planMessage('Use the revised counts.', {taskId:task.id,followup:true}, ACTOR);
+    expect(provider.calls[0]!.authorization.taskId).not.toBe(task.id);
+    expect(ownerKind).toBe('semantic-intake');
+    expect(db().inbox(task.id).map(event=>event.status)).toEqual([claimed?'claimed':'pending']);
+  });
+
+  test('typed reading in an existing Talk keeps the anchor, earlier answers and distinct reading requests', async () => {
+    const anchor = createTask({ goal: 'hi', route: 'explore', role: 'chat', effort: 'quick', meta: { actorDevice: ACTOR.device, actorScope: 'full' } });
+    db().patchTask(anchor.id, { status: 'done', result: 'Hi!' });
+    const conversationId = (createConversation({ type: 'talk.create' }, ACTOR) as { conversation: { id: string } }).conversation.id;
+    attachTurn(conversationId, { task: anchor } as IntakeResult, ACTOR);
+    const entry = scripted({ execution: { route: 'explore', effort: 'quick', shape: 'single', web: true, research: false, chat: true } });
+    install({ id: 'reading-entry', run: call => call.request.operation === 'understand' ? entry.run(call) : semanticTestProvider.run(call) });
+    const read = async (text: string) => {
+      const out = await intakeMessage(text, { conversationId, context: anchor.id }, ACTOR);
+      attachTurn(conversationId, out, ACTOR);
+      expect(out.row?.conversationId).toBe(conversationId);
+      return db().task(out.row!.taskId!)!;
+    };
+    const link = 'https://mp.weixin.qq.com/s/route-fixture';
+    const first = await read(`请阅读并总结 ${link}`);
+    expect(first.meta).toMatchObject({ capability: 'article-reading', readingPhase: 'preview', articleLookup: '1', articleUrl: link });
+    expect(first.id).not.toBe(anchor.id);
+    const second = await read('请阅读 https://mp.weixin.qq.com/s/second ，只读原文，不要补查');
+    expect(second.meta.articleLookup).toBe('0');
+    expect(second.meta.articleRequestId).not.toBe(first.meta.articleRequestId);
+    expect(db().task(first.id)?.meta.articleUrl).toBe(link);
+    expect(db().task(anchor.id)?.result).toBe('Hi!');
+    expect(db().notes(anchor.id)).toHaveLength(0);
+    expect((await read('只收藏 https://mp.weixin.qq.com/s/save')).meta).toMatchObject({ articleDelivery: 'save', articleLookup: '0' });
+    expect((await read(`不要打开或阅读 ${link}`)).meta.articleReading).toBeUndefined();
+    expect((await read(`比较 ${link} 和 https://mp.weixin.qq.com/s/second`)).meta.articleReading).toBeUndefined();
+  });
+
+  test('a maintenance follow-up with a sample link stays in the original offline Talk', async () => {
+    const anchor = createTask({ goal: '排查阅读暂停', route: 'explore', role: 'chat', web: false, effort: 'quick', meta: { actorDevice: ACTOR.device, actorScope: 'full' } });
+    db().patchTask(anchor.id, { status: 'done', result: '请提供运行证据。' });
+    const conversationId = (createConversation({ type: 'talk.create' }, ACTOR) as { conversation: { id: string } }).conversation.id;
+    attachTurn(conversationId, { task: anchor } as IntakeResult, ACTOR);
+    const entry = scripted({relation:'followup',intents:[{kind:'request',confidence:0.99}],
+      execution:{route:'explore',effort:'standard',shape:'single',web:false,research:false,chat:true}});
+    install({id:'maintenance',run:call=>call.request.operation === 'understand' ? entry.run(call) : semanticTestProvider.run(call)});
+    const code = "补充运行证据。阅读暂停，写回归测试。\n```ts\nconst req = await prepare(task);\n```\nqueueWechatReading('https://mp.weixin.qq.com/s/public-sample','阅读',actor) 返回 {id}。";
+    const out = await intakeMessage(code, { conversationId, context: anchor.id }, ACTOR);
+    expect(out.row?.taskId).toBe(anchor.id);
+    expect(out.row?.text).toBe(code);
+    expect(db().task(anchor.id)?.web).toBe(false);
+    expect(db().tasks().some(task => task.meta.articleReading === '1')).toBe(false);
+  });
+
+  test('a bare WeChat share follows the automatic reader even when the model asks for clarification', async () => {
+    const previous = process.env.VICBOT_WECOM_READ_ARTICLES;
+    const url = 'https://mp.weixin.qq.com/s/typed-bare-share';
+    const conversationId = (createConversation({ type: 'talk.create' }, ACTOR) as { conversation: { id: string } }).conversation.id;
+    const anchor = createTask({ goal: 'hi', route: 'explore', role: 'chat', effort: 'quick', meta: { actorDevice: ACTOR.device, actorScope: 'full' } });
+    db().patchTask(anchor.id, { status: 'done', result: 'Hi!' });
+    attachTurn(conversationId, { task: anchor } as IntakeResult, ACTOR);
+    const opts = { conversationId, context: anchor.id };
+    const ambiguous = scripted({ relation: 'ambiguous', needsClarification: true, clarification: 'What should I do with this link?',
+      execution: { route: 'explore', effort: 'quick', shape: 'single', web: false, research: false, chat: true } });
+    install({ id: 'ambiguous-link', run: call => call.request.operation === 'understand' ? ambiguous.run(call) : semanticTestProvider.run(call) });
+    try {
+      process.env.VICBOT_WECOM_READ_ARTICLES = '1';
+      const existing = await intakeMessage(url, opts, ACTOR);
+      attachTurn(conversationId, existing, ACTOR);
+      expect(existing.task?.meta).toMatchObject({ articleUrl: url, articleLookup: '0', readingPhase: 'preview' });
+      expect(existing.task?.id).not.toBe(anchor.id);
+      expect(existing.row?.conversationId).toBe(conversationId);
+      expect(db().task(anchor.id)?.result).toBe('Hi!');
+      const fresh = (createConversation({ type: 'talk.create' }, ACTOR) as { conversation: { id: string } }).conversation.id;
+      expect((await intakeMessage(url, { fresh: true, conversationId: fresh }, ACTOR)).task?.meta.readingPhase).toBe('preview');
+      const switched = scripted({ relation: 'topic-switch', intents: [{ kind: 'ambiguous', confidence: 0.96 }],
+        needsClarification: true, clarification: 'What would you like me to do with this link?',
+        execution: { route: 'explore', effort: 'quick', shape: 'single', web: false, research: false, chat: true } });
+      install({ id: 'topic-switch-link', run: call => call.request.operation === 'understand' ? switched.run(call) : semanticTestProvider.run(call) });
+      const change = await intakeMessage(url, opts, ACTOR);
+      expect(change.task?.meta).toMatchObject({ articleUrl: url, articleLookup: '0', readingPhase: 'preview' });
+      expect(change.task?.id).not.toBe(existing.task?.id);
+      for (const other of [`仅作引用 ${url}`, `不要打开 ${url}`, `${url} ${url}`, 'https://name:password@mp.weixin.qq.com/s/test']) {
+        expect((await intakeMessage(other, opts, ACTOR)).task?.meta.articleReading).toBeUndefined();
+      }
+      process.env.VICBOT_WECOM_READ_ARTICLES = '0';
+      expect((await intakeMessage(url, opts, ACTOR)).task?.meta.articleReading).toBeUndefined();
+      const decided = scripted({ execution: { route: 'explore', effort: 'quick', shape: 'single', web: true, research: false, chat: true } });
+      install({ id: 'unambiguous-link', run: call => call.request.operation === 'understand' ? decided.run(call) : semanticTestProvider.run(call) });
+      const manual = await intakeMessage(url, opts, ACTOR);
+      expect(manual.task?.meta.articleReading).toBeUndefined();
+      expect(manual.answer?.text).toContain('阅读');
+    } finally {
+      if (previous === undefined) delete process.env.VICBOT_WECOM_READ_ARTICLES;
+      else process.env.VICBOT_WECOM_READ_ARTICLES = previous;
+    }
+  });
+
+  test('an empty Talk respects the same article scope and does not open a citation or denied URL', async () => {
+    install(scripted({ execution: { route: 'explore', effort: 'quick', shape: 'single', web: true, research: false, chat: true } }));
+    const url = 'https://mp.weixin.qq.com/s/entry';
+    const read = async (text: string) => (await intakeMessage(text, { fresh: true }, ACTOR)).task?.meta;
+    expect(await read(`请阅读 ${url}`)).toMatchObject({ readingPhase: 'preview', articleLookup: '1' });
+    expect((await read(`Read ${url} without external research`))?.articleLookup).toBe('0');
+    expect((await read(`Do not read ${url}`))?.articleReading).toBeUndefined();
+    expect((await read(`仅作引用，别人说“阅读 ${url} ”`))?.articleReading).toBeUndefined();
   });
 
   test("an ordinal in a delivered chat answer continues that chat without opening a missing Library view", async () => {
@@ -1117,6 +1232,21 @@ describe("the semantic entry", () => {
     if(sent)expect(db().cards({taskId:first.task!.id,open:true})[0]?.body).toContain('上传');
   });
 
+  for(const operation of ['integer','quantity','999'])test(`opening numeric format is source-bound and never accepts a model-supplied value (${operation})`,async()=>{
+    const {conversation:c}=createConversation({type:'talk.create'},ACTOR) as {conversation:{id:string}};
+    const quote='只回答计算结果';
+    let extra=0;
+    install({id:'single-format',async run({request}){
+      if(request.operation==='understand')return {output:{...understanding({relation:'new',execution:{route:'explore',effort:'quick',shape:'single',web:false,research:false,chat:true},output:{quantityOnly:quote}}),numericOperation:operation}};
+      if(request.operation==='extract' && request.requestId.endsWith(':numeric-output')){extra++;return {output:{values:{operation:'other'}}};}
+      throw Error('unexpected reading');
+    }});
+    const plan=await planMessage(`12 × 3，${quote}。`,{conversationId:c.id,fresh:true},ACTOR);
+    expect(plan.understanding.output).toEqual(operation==='integer'?{countOnly:quote}:operation==='quantity'?{quantityOnly:quote}:undefined);
+    expect(extra).toBe(operation==='999'?1:0);
+    expect(plan.answerReply).toBeUndefined();
+  });
+
   test('a verified result quote on the opening input supersedes a guessed full recap',async()=>{
     const {conversation:c}=createConversation({type:'talk.create'},ACTOR) as {conversation:{id:string}};
     const quote='只报有效人数';
@@ -1278,6 +1408,35 @@ describe("the semantic entry", () => {
     expect(db().notes(id)).toHaveLength(1);
   });
 
+  test('a prepared follow-up cannot commit after the project changes',async()=>{
+    const {conversation:c}=createConversation({type:'talk.create'},ACTOR) as {conversation:{id:string}};
+    const execution={route:'explore',effort:'quick',shape:'single',web:false,research:false,chat:true} as const;
+    install(scripted({execution}));
+    const first=await intakeMessage('预算 80 元。',{fresh:true,conversationId:c.id},ACTOR);
+    attachTurn(c.id,first,ACTOR);
+    const task=first.task!;
+    db().patchTask(task.id,{status:'done',result:'收到。'});
+    install(scripted({execution,relation:'followup'}));
+    const opts={conversationId:c.id,context:task.id},text='刚才的预算是多少？';
+    const plan=await planMessage(text,opts,ACTOR);
+    expect(plan.contextBinding?.identity.task).toBe(task.id);
+    db().patchTask(task.id,{meta:{...task.meta,project:'另一个项目',projectBound:'1'}});
+    const rows=db().threadFor([task.id]);
+    expect(()=>intake(text,{...opts,semantic:plan},ACTOR)).toThrow(/permissions changed|权限已更改/);
+    expect(db().threadFor([task.id])).toEqual(rows);
+  });
+
+  test('a question about an explicitly referenced missing table retains its answer card',async()=>{
+    const {conversation:c}=createConversation({type:'talk.create'},ACTOR) as {conversation:{id:string}};
+    const execution={route:'explore',effort:'quick',shape:'single',web:false,research:false,chat:true,knowledgeOnly:true} as const;
+    const talkNeeds={plugin:false,memory:false,needsMaterial:true,refersToFile:false,wantsImage:false,conferenceSchedule:false,recallEarlierConversation:false};
+    install(scripted({execution,talkNeeds,relation:'ambiguous',intents:[{kind:'question',confidence:0.9}],
+      entities:[{text:'表',type:'other'}],references:[{text:'这个表',targetId:null}],needsClarification:true,clarification:'请贴出表格。'}));
+    const first=await intakeMessage('帮我瞅瞅这个表呗，哪组掉得最厉害啊',{fresh:true,conversationId:c.id},ACTOR);
+    expect(first.task).toBeDefined();
+    expect(db().cards({taskId:first.task!.id,open:true}).map(card=>card.body)).toEqual(['请贴出表格。']);
+  });
+
   test('an ambiguous edit does not become a missing-upload conversation',async()=>{
     const execution={route:'explore',effort:'quick',shape:'single',web:false,research:false,chat:true} as const;
     const talkNeeds={plugin:false,memory:false,needsMaterial:true,refersToFile:true,wantsImage:false,conferenceSchedule:false,recallEarlierConversation:false};
@@ -1397,5 +1556,63 @@ describe("the semantic entry", () => {
     expect(ran).toBeFalse();
     expect(result.answer?.text).toContain("确认");
     expect(intentCapability("test.side-effect")?.sideEffects).toBeTrue();
+  });
+
+  test("localImageChange policy treats explicit new-version replacement as conversation scope and preserves it across follow-up turns", async () => {
+    const { conversation: c } = createConversation({ type: "talk.create" }, ACTOR) as { conversation: { id: string } };
+    const makePng = async (version: number) => {
+      const bytes = new Uint8Array(40);
+      bytes.set([137, 80, 78, 71, 13, 10, 26, 10]);
+      bytes.set([73, 72, 68, 82], 12);
+      bytes[39] = version;
+      return uploadAttachment(new Request("http://test.local/", {
+        method: "POST",
+        headers: { "content-type": "image/png", "x-vicbot-name": "survey.png" },
+        body: bytes,
+      }), ACTOR);
+    };
+    const v1 = await makePng(1), v2 = await makePng(2);
+    const execution = { route: "explore", effort: "quick", shape: "single", web: false, research: false, chat: true } as const;
+    install(scripted({ execution, intents: [{ kind: "request", confidence: 1 }] }));
+    const opened = await intakeMessage("按刚发的校友活动回访表，报有效份数。", { conversationId: c.id, fresh: true, attachments: [v1.id] }, ACTOR);
+    attachTurn(c.id, opened, ACTOR);
+    const id = opened.task!.id;
+    db().finishAttachment(v1.id, { status: "ready", text: "收到 168 份，无效 13 份", textChars: 13, pages: null, error: null, textTruncated: false });
+    db().patchTask(id, { status: "done", result: "155 份" });
+
+    const text = "图片替换为这张，只用新版。";
+    let sawPolicy = "";
+    install({
+      id: "image-replace-version",
+      async run({ request }) {
+        if (request.operation === "understand") {
+          return {
+            output: understanding({
+              intents: [{ kind: "correction", confidence: 0.92 }],
+              relation: "correction",
+              correctionScope: "conversation",
+              execution,
+              talkNeeds: { needsMaterial: true, refersToFile: true, wantsImage: false, plugin: false, memory: false, recallEarlierConversation: false, conferenceSchedule: false },
+            }),
+          };
+        }
+        if (request.operation === "extract" && request.requestId.includes(":image-use:")) {
+          sawPolicy = request.text;
+          return { output: { values: { use: "replace", scope: "conversation", immediate: "只用新版", source: text } } };
+        }
+        throw new Error(`unexpected op ${request.operation}`);
+      },
+    });
+    const plan = await planMessage(text, { context: id, conversationId: c.id, attachments: [v2.id] }, ACTOR);
+    expect(sawPolicy).toContain("supersedes the old image for this conversation");
+    expect(sawPolicy).not.toContain("No future instruction means turn");
+    expect(plan.imageChange?.scope).toBe("conversation");
+    const replaced = intake(text, { context: id, conversationId: c.id, attachments: [v2.id], semantic: plan }, ACTOR);
+    attachTurn(c.id, replaced, ACTOR);
+    db().finishAttachment(v2.id, { status: "ready", text: "收到 173 份，无效 13 份", textChars: 13, pages: null, error: null, textTruncated: false });
+    // Next turn in the same conversation must still see ONLY v2 and keep v1 superseded.
+    db().addThread({ author: "person", kind: "say", taskId: id, text: "只按最新那一版图片回答：收到多少份、无效多少份、有效多少份？", pointer: `task:${id}`, cardId: null, delivery: "sent" });
+    expect(promptsForTurn(id).manifest.map((a) => a.id)).toEqual([v2.id]);
+    expect(promptsForTurn(id).excerpts.map((a) => a.excerpt)).toEqual(["收到 173 份，无效 13 份"]);
   });
 });

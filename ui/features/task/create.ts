@@ -3,6 +3,7 @@ import type { Workflow } from "../../../src/workflows";
 import { saveWorkflow, toolPicker } from "./workflows";
 import type { TaskTemplate } from "./templates";
 import type { Task } from "../../../src/types";
+import { uuid } from '../../core/uuid';
 import { api } from "../../core/connection";
 import { button, errorText, h, iconButton, tr } from "../../core/dom";
 import { go } from "../../core/router";
@@ -260,7 +261,7 @@ export function openCreate(from?: string, preset?: TaskTemplate, saved?: Workflo
             ...(cwd.value.trim() ? {cwd:cwd.value.trim()} : {}),
           };
       const body = JSON.stringify(request);
-      if (sent.body !== body) sent = { body, id: crypto.randomUUID() };
+      if (sent.body !== body) sent = { body, id: uuid() };
       const made = await api<{ conversation: Conversation; task: Task }>("/v1/events", { body: { ...request, id: sent.id } });
       addTask(made.task);
       addConversation(made.conversation);

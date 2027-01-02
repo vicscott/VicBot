@@ -1,14 +1,354 @@
+/* ── Connect & Native Mobile Full-Screen Onboarding ──────────────────── */
+
 .connect-ways {
   display: grid;
   gap: var(--vb-space-4);
 }
-.connect-ways video {
-  width: 100%;
-  max-height: 46vh;
-  border-radius: var(--r3);
+.connect-pane {
+  display: grid;
+  gap: var(--vb-space-4);
+}
+
+/* Scanner viewfinder with modern corner reticle */
+.scanner-box {
+  display: grid;
+  gap: var(--vb-space-3);
+}
+.scan-frame {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--vb-radius-lg);
   background: var(--vb-scrim-mask);
+}
+.scan-frame video {
+  display: block;
+  width: 100%;
+  max-height: 44vh;
   object-fit: cover;
 }
-.connect-ways .tools {
-  margin: var(--vb-space-3) 0;
+.scan-reticle {
+  position: absolute;
+  inset: 18%;
+  pointer-events: none;
+}
+.scan-reticle span {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-color: var(--accent);
+  border-style: solid;
+  border-width: 0;
+}
+.scan-reticle span:nth-child(1) { top: 0; left: 0; border-top-width: 3px; border-left-width: 3px; border-top-left-radius: 8px; }
+.scan-reticle span:nth-child(2) { top: 0; right: 0; border-top-width: 3px; border-right-width: 3px; border-top-right-radius: 8px; }
+.scan-reticle span:nth-child(3) { bottom: 0; left: 0; border-bottom-width: 3px; border-left-width: 3px; border-bottom-left-radius: 8px; }
+.scan-reticle span:nth-child(4) { bottom: 0; right: 0; border-bottom-width: 3px; border-right-width: 3px; border-bottom-right-radius: 8px; }
+
+.scan-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--vb-space-2);
+  margin: 0;
+}
+.scan-cta {
+  min-height: 48px;
+  border-radius: var(--vb-radius-md);
+  font-size: 15px;
+  font-weight: var(--vb-weight-semibold);
+}
+.scan-album {
+  min-height: 48px;
+  padding: 0 var(--vb-space-3);
+  border-radius: var(--vb-radius-md);
+}
+
+/* Cloud auth dual-action panel */
+.cloud-auth-panel {
+  display: grid;
+  gap: var(--vb-space-3);
+}
+.cloud-addr-field {
+  display: grid;
+  gap: 6px;
+  font-size: var(--vb-text-sm);
+  font-weight: var(--vb-weight-medium);
+}
+.cloud-addr-field .field {
+  font-size: 16px;
+  font-weight: var(--vb-weight-regular);
+}
+.cloud-addr-saved {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--vb-space-2);
+  padding: var(--vb-space-2) var(--vb-space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-sm);
+  background: var(--well);
+  color: var(--ink-2);
+  font-size: var(--vb-text-sm);
+}
+.cloud-addr-saved > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cloud-auth-buttons {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--vb-space-2);
+}
+.cloud-auth-buttons .btn {
+  min-height: 46px;
+  border-radius: var(--vb-radius-md);
+  font-weight: var(--vb-weight-semibold);
+}
+
+/* Full-screen Native Mobile Welcome & Onboarding Dialog */
+dialog.sheet.onboarding {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: var(--height, 100dvh);
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background:
+    radial-gradient(120% 52% at 50% -10%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 68%),
+    var(--ground);
+  color: var(--ink);
+  box-shadow: none;
+  overflow: hidden;
+  animation: none;
+}
+dialog.sheet.onboarding::before {
+  display: none;
+}
+dialog.sheet.onboarding::backdrop {
+  background: var(--ground);
+  backdrop-filter: none;
+}
+
+.onboard-screen {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  padding-top: var(--safe-t);
+}
+.onboard-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 56px;
+  padding: 0 var(--vb-gutter-mobile);
+  flex: none;
+}
+.onboard-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vb-space-2);
+  font-size: 16px;
+  font-weight: var(--vb-weight-semibold);
+  letter-spacing: var(--vb-tracking-tight);
+}
+.onboard-mark {
+  width: 26px;
+  height: 26px;
+  padding: 5px;
+  border-radius: var(--vb-radius-xs);
+  background: var(--fill);
+  fill: none;
+  stroke: var(--fill-ink);
+  stroke-width: 3.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.onboard-top-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-2);
+}
+.onboard-chip {
+  min-height: 32px;
+  padding: 0 var(--vb-space-3);
+  border-radius: var(--vb-radius-pill);
+  background: var(--raised);
+  border-color: var(--line);
+  font-size: var(--vb-text-xs);
+  font-weight: var(--vb-weight-semibold);
+}
+.onboard-icon-btn {
+  width: 34px;
+  min-height: 34px;
+  border-radius: var(--vb-radius-pill);
+  background: var(--raised);
+  border-color: var(--line);
+  color: var(--ink-2);
+}
+
+.onboard-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  width: 100%;
+  max-width: 440px;
+  margin-inline: auto;
+  padding: var(--vb-space-3) var(--vb-gutter-mobile) calc(var(--vb-space-8) + var(--safe-b));
+  display: grid;
+  align-content: start;
+  gap: var(--vb-space-4);
+}
+.onboard-news:empty {
+  display: none;
+}
+
+.onboard-hero {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  padding: var(--vb-space-3) var(--vb-space-2) var(--vb-space-2);
+}
+.onboard-prism {
+  margin-bottom: var(--vb-space-3);
+}
+.onboard-hero h1 {
+  font-size: clamp(22px, 6.2vw, 26px);
+  font-weight: var(--vb-weight-semibold);
+  line-height: var(--vb-leading-tight);
+  letter-spacing: -0.02em;
+}
+.onboard-hero p {
+  max-width: 28em;
+  margin-top: var(--vb-space-2);
+  color: var(--ink-2);
+  font-size: var(--vb-text-sm);
+  line-height: 1.55;
+}
+
+.onboard-card {
+  display: grid;
+  gap: var(--vb-space-4);
+  padding: var(--vb-space-5);
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-lg);
+  background: var(--raised);
+  box-shadow: var(--lift);
+}
+.onboard-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-3);
+}
+.onboard-badge {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: var(--vb-radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.onboard-badge .icon {
+  width: 20px;
+  height: 20px;
+}
+.onboard-card-head h2 {
+  font-size: 16px;
+  font-weight: var(--vb-weight-semibold);
+  line-height: 1.3;
+}
+.onboard-card-head p {
+  margin-top: 2px;
+  color: var(--ink-2);
+  font-size: var(--vb-text-xs);
+  line-height: 1.45;
+}
+
+.onboard-more {
+  border-top: 1px solid var(--line);
+  padding-top: var(--vb-space-3);
+}
+.onboard-more summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--vb-text-sm);
+  font-weight: var(--vb-weight-medium);
+  list-style: none;
+  cursor: pointer;
+}
+.onboard-more summary::-webkit-details-marker {
+  display: none;
+}
+.onboard-more summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid var(--ink-3);
+  border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+  transition: transform var(--quick) var(--vb-ease-out);
+}
+.onboard-more[open] summary::after {
+  transform: rotate(135deg);
+}
+.onboard-more-body {
+  display: grid;
+  gap: var(--vb-space-4);
+  padding-top: var(--vb-space-4);
+}
+.onboard-sub-divider {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-3);
+  color: var(--ink-3);
+  font-size: var(--vb-text-xs);
+}
+.onboard-sub-divider::before,
+.onboard-sub-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+.onboard-or {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-3);
+  color: var(--ink-3);
+  font-size: var(--vb-text-xs);
+}
+.onboard-or::before,
+.onboard-or::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+@media (max-width: 760px) {
+  .connect-ways :is(.btn, .choice label span),
+  .settings-body .section:has(.pair-offer) :is(.btn, .choice label span) {
+    min-height: var(--vb-control-touch);
+  }
+  .connect-ways .choice label {
+    flex: 1 1 auto;
+  }
+  .connect-ways .choice label span {
+    justify-content: center;
+  }
+  .onboard-card .form footer .btn {
+    width: 100%;
+  }
 }

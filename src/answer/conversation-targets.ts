@@ -78,6 +78,7 @@ export const CONVERSATION_PRIOR_ROOT_SCAN = 80;
 const PRIOR_POST_CODE = "h1";
 
 /** Only a WeChat conversation is one person's sequence of sibling roots. */
+import { failedWechatRead } from '../wechat-recovery';
 const WECHAT_DEVICE = /^(?:wecom-kf|wechat):/;
 
 /** The transcript scan is bounded by rows, never by a re-sorted task list. */
@@ -160,6 +161,9 @@ export interface ConversationTargetWindow {
   /** Digest of the channel-bound grant at authorization time. */
   permission: string;
   memoryEpoch: string;
+  /** Host-only. Failed readings often have no delivered preview to use as a post target. */
+  recoveryCandidates?: readonly { taskId: string; permission: string; request: string; sourceId: string; version: string; attempt: string }[];
+  readingHistory?: readonly { taskId: string; permission: string; request: string; sourceId: string; version: string }[];
   targets: readonly CapturedConversationTarget[];
   /** The code an omitted request defaults to: newest valid post, otherwise the conversation. */
   currentCode: string;
@@ -496,14 +500,14 @@ function rootAnchor(taskId: string, deps: ResolvedDeps): number {
  * The immediately preceding root in the same WeChat device, lane, project and grant revision. The
  * candidate window is bounded; selection is by creation/forward order and never by completion time.
  */
-function priorRoot(
+function priorRoots(
   root: Task,
   context: ContextResolution,
   actor: Actor,
   parallel: string,
   deps: ResolvedDeps,
-): Task | null {
-  if (!WECHAT_DEVICE.test(actor.device)) return null;
+): Task[] {
+  if (!parallel || !WECHAT_DEVICE.test(actor.device)) return [];
   const anchors = new Map<string, number>();
   const anchor = (task: Task): number => {
     const known = anchors.get(task.id);
@@ -522,7 +526,10 @@ function priorRoot(
     .filter((candidate) => candidate.meta.actorScope === actor.scope)
     .filter((candidate) => deps.project(candidate) === context.projectId)
     .filter((candidate) => deps.access(candidate, actor, parallel))
-    .filter((candidate) => roleOfTask(candidate) === roleOfTask(root))
+    // A chat can resume its own channel's failed reading. The post/media projection
+    // below still requires role equality and cannot inherit this exception.
+    .filter(candidate => roleOfTask(candidate) === roleOfTask(root) ||
+      (roleOfTask(root) === 'host' && roleOfTask(candidate) === 'researcher' && failedWechatRead(candidate)))
     .filter((candidate) => (candidate.meta.grantRev ?? "1") === (root.meta.grantRev ?? "1"))
     .filter((candidate) => {
       if (candidate.createdAt < root.createdAt) return true;
@@ -530,7 +537,7 @@ function priorRoot(
       return anchor(candidate) < currentOrder();
     })
     .sort((a, b) => b.createdAt - a.createdAt || anchor(b) - anchor(a));
-  return candidates[0] ?? null;
+  return candidates;
 }
 
 /**
@@ -541,7 +548,7 @@ function priorRoot(
  * cannot be re-pointed at the current duplicate.
  */
 function priorPostTarget(
-  root: Task,
+  previousRoot: Task | undefined,
   slots: readonly PostSlot[],
   context: ContextResolution,
   actor: Actor,
@@ -550,7 +557,6 @@ function priorPostTarget(
 ): CapturedConversationTarget | null {
   const parallel = (opts.parallel ?? "").trim();
   if (!parallel || !WECHAT_DEVICE.test(actor.device)) return null;
-  const previousRoot = priorRoot(root, context, actor, parallel, deps);
   if (!previousRoot) return null;
   // The newest slot is the only previous post. Older duplicate hostSay rows for the same source never
   // become h2/h3, and an invalid newest slot stays a gap instead of promoting one of them.
@@ -625,7 +631,20 @@ export function captureConversationTargets(
   const slots = postSlots(context.root, host);
   const conversation = { ...conversationTarget(context.root.id, !slots[0]?.target), permission: context.permission };
   const localTargets = targetFlags(slots).map((target) => ({ ...target, permission: context.permission }));
-  const prior = priorPostTarget(context.root, slots, context, actor, opts, host);
+  const parallel = (opts.parallel ?? '').trim();
+  const history = priorRoots(context.root, context, actor, parallel, host);
+  const prior = priorPostTarget(history.find(item => roleOfTask(item) === roleOfTask(context.root)), slots, context, actor, opts, host);
+  const readingAccess = historyAccess(context.root, actor, parallel);
+  const readings = [context.root, ...history].flatMap(task => {
+    if (task.id !== context.root.id && !readingAccess.allowed(task)) return [];
+    if (task.meta.articleReading !== '1' || !task.meta.articleSourceId || !task.meta.articleRequestId) return [];
+    const source = host.savedSource(task.meta.articleSourceId);
+    const permission = host.permission(task.id, actor, parallel);
+    return source && permission ? [{ taskId: task.id, permission, request: task.meta.articleRequestId, sourceId: source.id, version: sourceVersion(source),
+      attempt: task.meta.readingAttempts ?? '', failed: failedWechatRead(task) }] : [];
+  });
+  const readingHistory = readings.filter(item => item.taskId !== context.root.id);
+  const recoveryCandidates = readings.filter(item => item.failed);
   // Reserve the cross-root h1 slot: local posts fill the remaining budget newest-first, so h1 is
   // never truncated by a long local history. Slots keep their original codes; dropping an older
   // local target never renumbers a newer one.
@@ -646,6 +665,8 @@ export function captureConversationTargets(
       rootTaskId: context.root.id,
       permission: context.permission,
       memoryEpoch: context.epoch,
+      recoveryCandidates,
+      readingHistory,
       targets,
       currentCode: currentCode(slots, conversation),
       previousCode: previousCode(slots, offeredPrior),

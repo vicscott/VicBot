@@ -1,3 +1,4 @@
+import { localAddress } from './local-address';
 import { networkInterfaces } from "node:os";
 import { EXTRA_HOSTS, HOST, PORT, TIMERS } from "./config";
 import { RELAY_HEADER, relayConfig } from "./daemon/relay";
@@ -102,14 +103,25 @@ function fromProviders(req: Request, ip: string | null): Actor | null {
   return null;
 }
 
-/**
- * The local browser and CLI on this machine are trusted as a full-scope device: the request must come
- * from a loopback address with a loopback Host header. Everything else needs a paired device token.
- */
+// A proxy on this machine can have a local socket peer. Never infer local authority
+// from forwarded traffic, cross-origin requests, or a caller-supplied Host alone.
+function directLocal(req: Request, peer: string, host: string): boolean {
+  const origin = req.headers.get('origin');
+  const site = req.headers.get('sec-fetch-site');
+  if (origin !== null && origin !== `${new URL(req.url).protocol}//${host}`) return false;
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  for (const name of req.headers.keys()) {
+    if (name.startsWith('x-forwarded-') || ['forwarded','via','x-real-ip','cf-connecting-ip','true-client-ip'].includes(name)) return false;
+  }
+  if (LOOPBACK_IPS.has(peer)) return LOOPBACK_HOSTS.includes(host);
+  const ip = localAddress(peer);
+  return !!ip && (HOST === ip || HOST === '0.0.0.0' || HOST === '::') &&
+    host === `${ip.includes(':') ? `[${ip}]` : ip}:${PORT}`;
+}
 export function authenticate(req: Request, ip: string | null): Actor | null {
   const relayed = req.headers.has(RELAY_HEADER);
   const host = req.headers.get("host") ?? "";
-  if (!relayed && ip && LOOPBACK_IPS.has(ip) && LOOPBACK_HOSTS.includes(host) && process.env.VICBOT_LOCAL_TRUST !== "0") return { device: "local", scope: "full" };
+  if (!relayed && ip && process.env.VICBOT_LOCAL_TRUST !== '0' && directLocal(req, ip, host)) return { device: "local", scope: "full" };
   const header = req.headers.get("authorization");
   const token = header?.startsWith("Bearer ") ? header.slice(7) : relayed ? null : new URL(req.url).searchParams.get("token");
   if (!token) return relayed ? null : fromProviders(req, ip);

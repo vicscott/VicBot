@@ -2,6 +2,7 @@ import type { Quote } from "../../../src/types";
 import { DRAFT_MAX_QUOTE, DRAFT_STORAGE_KEY, draftKey, parseDrafts, serializeDrafts, type ComposerDraft } from "../../draft";
 import { button, errorText, h, icon, iconButton, moreButton, patch, toast, tr } from "../../core/dom";
 import type { View } from "../../core/feature";
+import { current } from '../../core/connection';
 import { go } from "../../core/router";
 import { say, type Message } from "../../core/send";
 import { conversationOfTask, data, plain, taskOf } from "../../core/store";
@@ -15,11 +16,12 @@ const touch = matchMedia("(pointer: coarse)");
 function drafts(change?: (all: Map<string, ComposerDraft>) => void): Map<string, ComposerDraft> {
   const device = data.meta?.you.device;
   if (!device) return new Map();
-  const all = parseDrafts(sessionStorage.getItem(DRAFT_STORAGE_KEY), device, Date.now());
+  const key = DRAFT_STORAGE_KEY + JSON.stringify([current.id,current.hostId,device]);
+  const all = parseDrafts(sessionStorage.getItem(key), device, Date.now());
   if (change) {
     change(all);
     try {
-      sessionStorage.setItem(DRAFT_STORAGE_KEY, serializeDrafts(device, all, Date.now()));
+      sessionStorage.setItem(key, serializeDrafts(device, all, Date.now()));
     } catch {
       // The words are still in the box; only a reload would lose them.
     }
@@ -75,12 +77,17 @@ export function mountComposer(host: HTMLElement, id: string | null, placeholder:
   const tray = mountTray(() => fit());
   const above = h("div", "with", notes, tray.node);
 
+  const connectionsToggle=button('', '',()=>{
+    options.connections=!options.connections;
+    fit();
+  });
   const searchToggle=button('', '',()=>{
     options.web=options.web===false;
     if(!options.web)options.browser=false;
     fit();
   });
   function fit(): void {
+    connectionsToggle.textContent=options.connections ? tr('本条不使用已连接服务','Disable connected services for this message') : tr('本条使用已连接服务','Use connected services for this message');
     searchToggle.textContent=options.web===false ? tr('允许本条联网查找','Allow web research for this message') : tr('本条关闭联网查找','Turn off web research for this message');
     const text = input.value.trim();
     input.placeholder = tray.size() && !text ? tr("想拿这些文件做什么？", "What should be done with these files?") : placeholder;
@@ -110,6 +117,9 @@ export function mountComposer(host: HTMLElement, id: string | null, placeholder:
     if (problem) return toast(problem);
     const files = tray.ready();
     const quote = quoted;
+    if(options.connections && (quote || files.length || options.browser || options.route || options.effort || options.snapshot!==usualOptions().snapshot || text.startsWith('/'))) {
+      return toast(tr('请单独发送连接请求，去掉引用、附件、命令和其他执行选项。','Remove quotes, files, commands and execution options to use connected services.'));
+    }
     busy = true;
     fit();
     try {
@@ -187,6 +197,7 @@ export function mountComposer(host: HTMLElement, id: string | null, placeholder:
   const add = moreButton(
     tr("添加", "Add"),
     [
+      ...(talk && data.meta?.you.scope==='full' && data.meta.capabilities.integrations ? [connectionsToggle] : []),
       ...(talk ? [searchToggle] : []),
       ...(canAttach() ? [button("", tr("添加文件", "Add files"), () => picker.click(), "file")] : []),
       ...(canSpeak() ? [button("", tr("用说的", "Speak"), speak, "mic")] : []),

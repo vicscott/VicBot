@@ -555,7 +555,14 @@ export async function pubmedAbstractRecord(key: { pmid?: string; doi?: string; t
     const label = /\bLabel="([^"]+)"/.exec(m[1]!)?.[1];
     return htmlToText((label ? label + ": " : "") + m[2]);
   }).filter(Boolean).join("\n\n");
-  return { pmid: id, title, doi, abstract };
+  const front = article.split('<ReferenceList')[0]!;
+  const field = (xml:string, key:string) => htmlToText(new RegExp(`<${key}\\b[^>]*>([\\s\\S]*?)</${key}>`).exec(xml)?.[1] ?? '');
+  const authors = [...front.matchAll(/<Author\b[^>]*>([\s\S]*?)<\/Author>/g)].map(([,a]) =>
+    [field(a!, 'ForeName'),field(a!, 'LastName')].filter(Boolean).join(' ') || field(a!, 'CollectiveName')).filter(Boolean);
+  const affiliations = [...new Set([...front.matchAll(/<Affiliation>([\s\S]*?)<\/Affiliation>/g)].map(m=>htmlToText(m[1]!)))];
+  const pmcid = /<ArticleId\b[^>]*IdType="pmc"[^>]*>(PMC\d+)</i.exec(front)?.[1] ?? null;
+  const year = yearFrom(/<PubDate>[\s\S]*?<(?:Year|MedlineDate)>(\d{4})/.exec(front)?.[1]);
+  return { pmid: id, title, doi, abstract, authors, affiliations, pmcid, year, venue:field(front,'Title') || null };
 }
 
 function concat(chunks: Uint8Array[]): Uint8Array {
@@ -972,6 +979,7 @@ export async function lookupPapers(raw: unknown, deps: LookupDeps = {}): Promise
  */
 export interface LookupStudyRecord {
   candidate: PaperCandidate;
+  affiliations?: string[];
   abstract: string;
 }
 
@@ -1019,7 +1027,9 @@ function abstractText(value: unknown): string {
 function crossrefStudy(value: unknown, match: PaperLookupParsed["kind"]): LookupStudyRecord | null {
   const work = asRecord(value);
   const candidate = work ? crossrefCandidate(work, match) : null;
-  return candidate ? { candidate, abstract: abstractText(work?.abstract) } : null;
+  const affiliations = asArray(work?.author).flatMap(author => asArray(asRecord(author)?.affiliation)
+    .map(a => clean(asRecord(a)?.name, 300))).filter(Boolean);
+  return candidate ? { candidate, abstract: abstractText(work?.abstract), affiliations:[...new Set(affiliations)] } : null;
 }
 
 /** Confirm an explicit title against at most three Crossref records. */

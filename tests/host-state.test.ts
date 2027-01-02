@@ -80,6 +80,24 @@ test('only check an asserted count equation against current Host facts in an exp
   say(t,'new source');expect(calculationFailure(t,'193 - 28 = 165',host)).toContain('changed');
 });
 
+test('a requested total can use verified subtotals, never a suffix of a different expression',()=>{
+  const t=task(), request='Calculate the total and hand it to the buyer.';
+  say(t,'4 boxes, each costs 7, 3 crates, each costs 11, fee 5.'); say(t,request);
+  const host=bindHostInputs(effectiveConversation(t)!,{equationSource:'Calculate the total',activeSourceIds:['s1','s2','s3','s4','s5']},[request])!;
+  const items='4 × 7 = 28\n3 × 11 = 33\n';
+  const total='28 ＋ 33 + 5 ＝ **67 units**';
+  expect(calculationFailure(t,items+total,host)).toContain('66');
+  expect(calculationFailure(t,'4 × 7 = **27**',host)).toContain('28');
+  expect(calculationFailure(t,items+'28 + 33 − 5 = 55',host)).toContain('56');
+  for (const other of ['28 + 33 + 5 = 66', '28 + 33 + 5 = 67%', '28 + 33 + 5 = 67.8', '28 + 33 + 5 = 67 / 2',
+    '28 + 33 + 5 = 67 × 2', '2 × 28 + 33 + 5 = 67', '4.28 + 33 + 5 = 67', '28 + 33 + 5 ≈ 67',
+    '2 + 33 + 5 = 67', '28 + 33 + 5 = 67 = 68', '“'+total+'”', '`'+total+'`', '```txt\n'+total+'\n```']) {
+    expect(calculationFailure(t,items+other,host)).toBeNull();
+  }
+  expect(calculationFailure(t,total,host)).toBeNull();
+  expect(calculationFailure(t,items+total,{...host,equationSource:undefined})).toBeNull();
+});
+
 test('review framing repair needs exactly one complete tagged coverage object and cannot apply to workers',()=>{
   const raw=JSON.stringify({decision:'pass',reason:'checked',coverage:{form:'completed',items:[{id:1,status:'met',evidence:'42',finding:'answer contains requested count'}],missing:[]}});
   const tag=(s:string)=>`<verdict>${s}</verdict>`;
@@ -169,4 +187,24 @@ test('branch notices invalidate old work without transferring private parent or 
   expect(currentState(first.lease)).toBeFalse();
   expect(checkoutState(child,'explore')!.text).not.toContain('new condition');
   db().patchTask(parent.id,{status:'cancelled'});expect(checkoutState(child,'explore')).toBeNull();
+});
+
+test('repeated table cell literals bind only when exact multiplicity matches all source occurrences',()=>{
+  const t=task();
+  const prompt='甲：2023，样本量 120，未披露失访率；乙：2024，样本量 260，未披露失访率；丙：2025，样本量 95，未披露失访率';
+  say(t,prompt);
+  const view=effectiveConversation(t)!;
+  const full=bindHostInputs(view,{
+    activeFacts:['甲：2023','样本量 120','未披露失访率','乙：2024','样本量 260','未披露失访率','丙：2025','样本量 95','未披露失访率'],
+    factLabels:['样本量','样本量','样本量'],
+    factValues:['120','260','95'],
+  },[prompt]);
+  expect(full).not.toBeNull();
+  expect(full!.facts).toHaveLength(9);
+  const missingStarts=full!.facts.filter(f=>prompt.slice(f.start,f.end)==='未披露失访率').map(f=>f.start);
+  expect(missingStarts).toHaveLength(3);
+  expect(new Set(missingStarts).size).toBe(3);
+  // Partial multiplicity stays ambiguous and fails closed.
+  const partial=bindHostInputs(view,{activeFacts:['甲：2023','未披露失访率']},[prompt]);
+  expect(partial).toBeNull();
 });

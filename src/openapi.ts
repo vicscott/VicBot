@@ -129,8 +129,8 @@ const enums = {
 
 const schemas: Record<string, unknown> = {
   ...enums,
-  Error: closedObject({ error: string(), code: { type: "string", enum: ["intake_timeout", "intake_unavailable"], description: "A pre-commit message failure. Retry with the same delivery and client message ids." } }, ["error"], "The JSON error envelope returned by api handlers. A bad Host or Origin is rejected as plain text before an api handler runs."),
-  Scope: { type: "string", enum: ["full", "standard", "notify"], description: "Device authority. full includes standard; standard includes notify. The loopback machine actor is always full unless VICBOT_LOCAL_TRUST=0." },
+  Error: closedObject({ error: string(), code: { type: "string", enum: ["intake_timeout", "intake_unavailable", "workspace_changed"], description: "A stable machine code for a pre-commit intake failure or for a request pinned to a replaced workspace identity." } }, ["error"], "The JSON error envelope returned by api handlers. A bad Host or Origin is rejected as plain text before an api handler runs."),
+  Scope: { type: "string", enum: ["full", "standard", "notify"], description: "Device authority. full includes standard; standard includes notify. The direct local machine actor is full unless VICBOT_LOCAL_TRUST=0." },
   Health: closedObject(
     {
       ok: boolean(),
@@ -143,6 +143,18 @@ const schemas: Record<string, unknown> = {
     "Liveness response. Reveals no private data.",
   ),
   Budget: closedObject({ toolCalls: integer(), minutes: integer(), cost: number() }, ["toolCalls", "minutes", "cost"]),
+  WorkspaceSummary: closedObject(
+    {
+      hostId: string("Random identity persisted under VICBOT_HOME. It changes only when a new home is created."),
+      device: string("The authenticated device id."),
+      unread: integer("Unread host replies across conversations this device may read."),
+      running: integer("Visible root tasks with a queued, working or verifying task among their parts."),
+      pending: integer("Visible cards, waiting tasks and manual decisions."),
+      conversationId: string("The visible conversation to resume: the first waiting decision, otherwise the newest conversation with unread replies. Absent when there is nothing to resume."),
+    },
+    ["hostId", "device", "unread", "running", "pending"],
+    "Workspace identity and attention counts, already filtered by the calling device's permission and read state.",
+  ),
   HarnessHealth: object(
     {
       state: { type: "string", enum: ["ok", "degraded", "blocked", "trial"], description: "ok, degraded after one or two start failures, blocked during a cooldown, or trial after the cooldown elapsed." },
@@ -174,7 +186,7 @@ const schemas: Record<string, unknown> = {
   Meta: object(
     {
       version: string(),
-      you: closedObject({ device: string(), scope: ref("Scope") }, ["device", "scope"], "The authenticated actor. A loopback request is device \"local\"."),
+      you: closedObject({ device: string(), scope: ref("Scope") }, ["device", "scope"], "The authenticated actor. A trusted direct request from this machine is device \"local\"."),
       harness: arr(ref("Harness")),
       harnesses: { ...arr(ref("Harness")), deprecated: true, description: "Pre-rename alias of `harness`; the same array. New clients read `harness`." },
       mapping: { type: "object", description: "Route/effort key to selected harness id, or null.", additionalProperties: { type: ["string", "null"] } },
@@ -2305,6 +2317,8 @@ const schemas: Record<string, unknown> = {
   IdeaRequest:closedObject({ids:arr(string()),topic:string(),includeMemory:boolean()},['ids']),
   ObjectiveChange:closedObject({op:{type:'string',enum:['create','pause','resume','revise','retry']},id:string(),revision:integer(),project:string(),key:string(),goal:string(),criteria:arr(string()),after:integer(),stages:arr(closedObject({key:string(),parent:string(),goal:string(),criteria:arr(string()),after:integer()},['key','goal','criteria']))},['op']),
   WorkflowChange:closedObject({op:{type:'string',enum:['save','delete']},id:string(),revision:integer(),name:string(),goal:string(),effort:{type:'string',enum:['standard','deep']},strategy:{type:'string',enum:['single','orchestrated']},criteria:arr(string()),choices:nullable(arr(string())),outputs:arr(string())},['op']),
+  ReferenceConnection:closedObject({id:{type:'string',enum:['zotero','endnote']},connected:boolean(),token:string('Use the selected library token to connect or the current revision to disconnect.')},['id','connected','token']),
+  DraftReview:closedObject({id:string(),version:integer(),send:boolean()},['id','version','send']),
   ExtensionChange:closedObject({op:{type:'string',enum:['install','inspect','approve','revoke','professional']},id:string(),enabled:boolean(),sha256:string(),tool:string(),web:boolean()},['op','id']),
   FollowupPatch: closedObject({ level:{type:'string',enum:['off','low','standard','high']}, project:string(), quietFrom:integer(), quietTo:integer(), suggestResearch:boolean(),lookupMinutes:integer(),dailyLimit:integer(), snoozeUntil:integer(), egoFallback:boolean(),researchTask:string(),publicQuery:string(),task:string(),due:nullable(integer()) }),
   WechatPluginInput: closedObject({ installed: boolean() }, ["installed"]),
@@ -2613,7 +2627,7 @@ const schemas: Record<string, unknown> = {
       closedObject({type:{const:'task.create'},taskWorkspace:{const:true,description:'Create named text outputs exclusively in the task folder. Requires full scope and outputs. An optional cwd supplies read-only inputs.'},citationSupport:boolean(),id:string(),goal:string(),cwd:string(),project:string(),web:boolean(),outputs:arr(string()),choices:arr(string()),knowledgeProject:string(),effort:{type:'string',enum:['standard','deep']},strategy:{type:'string',enum:['single','orchestrated']},criteria:arr(string())},['type','id','goal']),
       closedObject({type:{const:'talk.context.revoke'},id:string(),conversationId:string(),reason:string()},['type','id','conversationId']),
       closedObject({type:{const:'talk.convert'},web:boolean(),citationSupport:boolean(),memoryScope:{const:'conversation'},id:string(),conversationId:string(),goal:string(),expectedRevision:integer(),choices:arr(string()),effort:{type:'string',enum:['standard','deep']},strategy:{type:'string',enum:['single','orchestrated']},criteria:arr(string())},['type','id','goal','conversationId','expectedRevision']),
-      closedObject({ type: { const: "say" }, web:boolean(), conversationId:string(), share:boolean(), read:boolean(), id: string(), text: string(), taskId: string(), context: string(), fresh: boolean(), quote: ref("QuoteInput"), route: ref("Route"), effort: ref("Effort"), cwd: string(), mode: ref("Mode"), interrupt: boolean(), attachments: arr(string()), browser: boolean(), browserMode: { type: "string", enum: ["headless", "headful"] }, snapshot: boolean("Capture the target task's working folder before its next worker run. On a new task it sets the choice; on an existing one it switches it on or off."), model: string("An explicit provider/model (or bare model id) for this message's task. It outranks the bot and profile choices and is persisted on the task; a harness that cannot select a model reports the limitation rather than claiming it applied."), clientMsgId: string("The client's own id for this message. It is the trace identity and the dedupe key across retries; the HTTP `id` is used when it is omitted.") }, ["type", "text"]),
+      closedObject({ type: { const: "say" }, connections:boolean('Opt into previously approved connections for this Talk message only.'), web:boolean(), conversationId:string(), share:boolean(), read:boolean(), id: string(), text: string(), taskId: string(), context: string(), fresh: boolean(), quote: ref("QuoteInput"), route: ref("Route"), effort: ref("Effort"), cwd: string(), mode: ref("Mode"), interrupt: boolean(), attachments: arr(string()), browser: boolean(), browserMode: { type: "string", enum: ["headless", "headful"] }, snapshot: boolean("Capture the target task's working folder before its next worker run. On a new task it sets the choice; on an existing one it switches it on or off."), model: string("An explicit provider/model (or bare model id) for this message's task. It outranks the bot and profile choices and is persisted on the task; a harness that cannot select a model reports the limitation rather than claiming it applied."), clientMsgId: string("The client's own id for this message. It is the trace identity and the dedupe key across retries; the HTTP `id` is used when it is omitted.") }, ["type", "text"]),
       closedObject({ type: { const: "reframe" }, id: string(), rowId: integer(), to: string("A conversation id, or new.") }, ["type", "rowId", "to"]),
       closedObject({ type: { const: "route" }, id: string(), taskId: string(), route: ref("Route") }, ["type", "taskId", "route"]),
       closedObject({ type: { const: "cancel" }, id: string(), taskId: string() }, ["type", "taskId"]),
@@ -2851,6 +2865,7 @@ const schemas: Record<string, unknown> = {
   UpdateInstallAction: closedObject(
     {
       action: { type: "string", enum: ["start", "cancel"], description: "Defaults to start." },
+      version: string('Only install this previously offered release tag. A changed offer returns 409.'),
       allowUnverified: boolean("Install even though the release publishes no SHA256SUMS. Refused by default."),
     },
     [],
@@ -2913,7 +2928,9 @@ const schemas: Record<string, unknown> = {
   DirectConnectionInfo: closedObject({ username: nullable(string()), addresses: arr(string()) }, ["username", "addresses"]),
   DirectLoginInput: closedObject({ username: string(), password: string(), name: string() }, ["username", "password"]),
   PairResult: closedObject({ device: ref("Device"), token: string("Shown once. store it as a secret; only its SHA-256 hash is kept on the host.") }, ["device", "token"]),
-  PairCodeInput: closedObject({ scope: ref("Scope") }, []),
+  OfficialRelay: closedObject({ enabled: boolean(), online: boolean() }, ["enabled", "online"]),
+  RelayInput: closedObject({ enabled: boolean() }, ["enabled"]),
+  PairCodeInput: closedObject({ scope: ref("Scope"), official: boolean() }, []),
   ReadingHandoff: closedObject(
     {
       id: string(),
@@ -3210,6 +3227,15 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     tag: "system",
     response: ok("Meta"),
   },
+  "GET /v1/workspace": {
+    summary: "Workspace identity and attention summary",
+    description:
+      "Returns this host's persisted random id, the calling device, and three counts already filtered the way the client is: unread host replies, root tasks with active work, and decisions waiting for a person. An explicit project Talk is excluded for a standard device. `conversationId` is the first visible waiting decision, otherwise the newest conversation with unread replies. A client may pin the pair on later requests with `_workspace=<hostId>:<device>`; a mismatch answers 409 `workspace_changed`, so a cached credential is never reused against a replaced host or device.",
+    tag: "system",
+    query: [{ name: "_workspace", schema: string(), description: "Optional `<hostId>:<device>` from an earlier response. A mismatch returns 409 workspace_changed." }],
+    response: ok("WorkspaceSummary"),
+    errors: [409],
+  },
   "GET /v1/academic-access": {
     summary: "Check institutional access",
     description: "Returns publisher hosts and the last verified full-text access time. Credentials and login pages stay in Ego-Lite. Spaces using the same profile share sign-ins.",
@@ -3335,7 +3361,8 @@ export const OPERATIONS: Record<string, OperationSpec> = {
   },
   "POST /v1/update/check": {
     summary: "Check GitHub for updates",
-    description: "Runs `git fetch` for the upstream branch and compares it with HEAD. Never changes the working tree. Full scope.",
+    description: 'Check tagged installers at launch or manually. Without a trigger, use the configured CLI update channel. Full scope.',
+    query: [{ name: 'trigger', schema: { type: 'string', enum: ['open', 'manual'] } }],
     tag: "system",
     response: ok("UpdateCheck"),
   },
@@ -3379,8 +3406,10 @@ export const OPERATIONS: Record<string, OperationSpec> = {
     tag: "thread",
     query: [
       { name: "cursor", schema: { type: "integer", minimum: 0 }, description: "Last thread-row id already seen. 0 or absent means no replay." },
+      { name: "_workspace", schema: string(), description: "Optional `<hostId>:<device>` workspace pin. A mismatch answers 409 workspace_changed instead of opening the stream." },
     ],
     response: { sse: true, description: "BusMessage frames. A frame is `data: <json>\\n\\n`; comments are ignored by EventSource." },
+    errors: [409],
   },
   "GET /v1/thread": {
     summary: "Thread rows after a cursor",
@@ -4335,6 +4364,11 @@ export const OPERATIONS: Record<string, OperationSpec> = {
   'POST /v1/workflows':{tag:'market',summary:'Save or remove a workflow',description:'Updates require the current revision.',body:{schema:'WorkflowChange',example:{op:'delete',id:'w1',revision:1}},response:ok(undefined,'Saved workflow or deletion confirmation')},
   'GET /v1/ideas':{tag:'market',summary:'Project reports for discussion',description:'Eligible completed reports only.',response:ok(undefined,'Recent report titles')},
   'POST /v1/ideas':{tag:'market',summary:'Explore a research question',description:'Compare selected reports and optionally retrieve relevant authorized knowledge.',body:{schema:'IdeaRequest',example:{ids:['t1','t2']}},response:ok(undefined,'Idea with excerpts or null')},
+  'GET /v1/connections':{tag:'market',summary:'Connection status',description:'Inspect service readiness without disclosing credentials or account addresses.',response:ok(undefined,'Connection status by service')},
+  'GET /v1/connections/references':{tag:'market',summary:'Detect reference libraries',description:'Check local library compatibility and whether read-only access has been granted.',response:ok(undefined,'Library availability and permissions')},
+  'POST /v1/connections/references':{tag:'market',summary:'Set library access',description:'Allow or revoke read-only access to one host-selected library and its stored PDFs.',body:{schema:'ReferenceConnection',example:{id:'zotero',connected:true,token:'use-the-discovered-library-token'}},response:ok(undefined,'Updated library permissions')},
+  'GET /v1/connections/drafts':{tag:'market',summary:'Review outgoing drafts',description:'Show drafts belonging to the requesting device, including uncertain deliveries.',response:ok(undefined,'Local drafts and versions')},
+  'POST /v1/connections/drafts':{tag:'market',summary:'Decide on one outgoing draft',description:'Discard a pending version or explicitly approve delivery. Check unknown outcomes in the original service.',body:{schema:'DraftReview',example:{id:'example',version:1,send:false}},response:ok(undefined,'Discarded, sent or unknown outcome')},
   'GET /v1/extensions':{tag:'market',summary:'Local plugins and skills',description:'Discover VicBot professional plugins, Pi tools and skills without loading code.',response:ok(undefined,'Installed items and approval status')},
   'POST /v1/extensions':{tag:'market',summary:'Manage local plugins and skills',description:'Local owner only. Inspecting a package executes its entry.',body:{schema:'ExtensionChange',example:{op:'revoke',id:'demo'}},response:ok(undefined,'Tool list or updated state')},
   'GET /v1/followups': {summary:'Follow-up preferences and Pi tool availability', description:'Owner-only local notifications, deadlines and approved Pi tool names.',tag:'watches',response:ok(undefined,'Current settings')},
@@ -4475,9 +4509,16 @@ export const OPERATIONS: Record<string, OperationSpec> = {
   },
   "GET /v1/devices": {
     summary: "Paired devices",
-    description: "Device records without token hashes. The loopback local actor is not a device row and cannot be listed or revoked.",
+    description: "Device records without token hashes. The trusted local actor is not a device row and cannot be listed or revoked.",
     tag: "devices",
     response: { schema: arr(ref("Device")), description: "An array of Device." },
+  },
+  "GET /v1/devices/relay": {
+    summary: "Official Relay connection status", description: "Available to full-scope devices.", tag: "devices", response: ok("OfficialRelay"),
+  },
+  "POST /v1/devices/relay": {
+    summary: "Enable or disconnect Official Relay", description: "Only the local host can change this setting. Disconnecting removes the route.", tag: "devices",
+    body: { schema: "RelayInput", example: { enabled: true } }, response: ok("OfficialRelay"),
   },
   "POST /v1/devices/code": {
     summary: "Create a pairing code",
@@ -4667,7 +4708,7 @@ function components(): Record<string, unknown> {
   const responses: Record<string, unknown> = {};
   const descriptions: Record<number, string> = {
     400: "Request validation or handler error.",
-    401: "No valid device token (and not the trusted loopback machine actor).",
+    401: "No valid device token or trusted local identity.",
     403: "Bad Host or Origin (plain text), or the device scope is insufficient (JSON).",
     404: "The referenced resource does not exist.",
     409: "The file or attachment is already claimed, the conversation is cancelled or over its file cap, or the store is full.",
@@ -4729,7 +4770,7 @@ export function openApiDocument(routeMap: Record<string, unknown>): Record<strin
       description: [
         "VicBot is one daemon serving the web shell, `/v1` JSON and SSE. It is local-first: it binds loopback by default, has no multi-tenant accounts, and has no built-in TLS.",
         "**Base URL.** `http://<host>:<port>` with `VICBOT_HOST` and `VICBOT_PORT`; defaults are 127.0.0.1:7420.",
-        "**Authentication.** A loopback request with an exact loopback Host and `VICBOT_LOCAL_TRUST` not `0` is the full-scope device `local` and needs no token. Other clients redeem a pairing code and send `Authorization: Bearer vb_…` (or `?token=` where headers are impossible).",
+        "**Authentication.** Direct same-machine requests with matching loopback or interface IP and Host are the full-scope device `local` unless `VICBOT_LOCAL_TRUST=0`. Proxies must mark forwarded traffic or disable local trust. Other clients redeem a pairing code and send `Authorization: Bearer vb_…` (or `?token=` where headers are impossible).",
         "**Scopes.** `full` includes `standard`, which includes `notify`. Each operation carries `x-vicbot-scope` with the minimum scope. A notify device can read and answer question/approval cards; it cannot write anything else.",
         "**Errors.** api handlers return `{error}` JSON with the listed status. A bad Host or Origin is plain text and is rejected before authentication. Unknown paths are plain-text `Not found` and are not part of this contract.",
         "**Compatibility.** `/v1` fields are additive: clients must ignore unknown object fields. Removing a field or changing its meaning requires a new path prefix. The evidence bundle carries its own `format` version. OpenAPI is generated from the live route table; `tests/api-contract.test.ts` fails on route/scope drift.",

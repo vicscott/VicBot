@@ -6,13 +6,16 @@ import { LIMITS } from "../src/config";
 import { createTask } from "../src/engine/create";
 import { openCard } from "../src/engine/host";
 import { wake } from "../src/engine/loop";
-import { planAmendmentHeld, planAmendments, schedulePlanAmendmentReplan } from "../src/engine/plan-amendment";
+import { planAmendmentHeld, planAmendments, revisitDeliveredPlan, revisionComparison, schedulePlanAmendmentReplan } from "../src/engine/plan-amendment";
+import { inheritedBrief } from '../src/engine/chair-state';
+import { normalize } from '../src/engine/verdict';
 import { coordinate, createChildren } from "../src/engine/plan";
 import { settle } from "../src/engine/settle";
 import { answerCard, cancel, editContract, message, withdraw } from "../src/engine/tasks";
 import { db, Store, useStore } from "../src/store";
 import { seedTemplates } from "../src/templates";
 import type { PlanItem, Run, Task } from "../src/types";
+import { makeRun } from './workspace-comm-support';
 import { ensureMemory } from "../src/wake/memory";
 
 const me = { device: "test", scope: "full" as const };
@@ -52,6 +55,240 @@ function donePlan(meta: Record<string, string> = {}): { parent: Task; kids: Task
   for (const kid of plan.kids) settle(kid.id, "done", "part complete", { result: `${kid.planKey} result` });
   return { parent: db().task(plan.parent.id)!, kids: db().children(plan.parent.id) };
 }
+
+test('a correction can revisit a delivered read-only plan once, keeping the old results and trace', () => {
+  const {parent,kids} = donePlan({deliveryCoverage:'1',synthesized:'1'});
+  db().finishInboxFor(parent.id);
+  settle(parent.id,'done','review passed',{result:'old comparison'});
+  const delivered=db().task(parent.id)!;
+  const note=message(parent.id,'Return to the evidence discussion and revise the conclusion.','push',me);
+  expect(db().task(parent.id)!.status).toBe('done');
+  expect(revisitDeliveredPlan(delivered,note,me)).toBe(true);
+  expect(revisitDeliveredPlan(delivered,note,me)).toBe(false);
+  coordinate(db().task(parent.id)!);
+  const next=db().task(parent.id)!;
+  expect(next.renewals).toBe(1);
+  expect(db().children(parent.id).map(k=>k.result)).toEqual(kids.map(k=>k.result));
+  const starts=db().inbox(parent.id).filter(e=>e.kind==='start'&&e.payload.plan);
+  expect(starts).toHaveLength(1);
+  expect(starts[0]!.payload.evidence).toContain('old comparison');
+  expect(starts[0]!.payload.evidence).toContain('Reopen the named discussion');
+  expect(starts[0]!.payload.evidence).toContain('[["collect","write"]]');
+  expect(starts[0]!.traceId).toBe(note.traceId??null);
+});
+
+test('a written revisit after a rejected synthesis replaces only that failed review and its open card',()=>{
+  const {parent,kids}=donePlan({deliveryCoverage:'1',synthesized:'1',actorDevice:me.device,actorScope:me.scope});
+  const store=db();
+  store.finishInboxFor(parent.id);
+  const meta={...parent.meta,pendingAttempt:'review-a',pendingResult:'rejected synthesis',pendingSince:'20',pendingProducerRun:'old-worker',pendingProducerProof:'old-proof'};
+  store.patchTask(parent.id,{meta,contract:{...parent.contract,acceptance:[{id:'review',kind:'judge',rubric:'Check the table'}]}});
+  settle(parent.id,'blocked','review failed twice',{result:null});
+  const card=openCard({taskId:parent.id,kind:'blocked',title:'Paused',body:'review failed twice',allowText:true,
+    options:[{id:'retry',label:'Retry'},{id:'close',label:'Close'}]});
+  const live=()=>store.task(parent.id)!;
+  const queued=message(parent.id,'Update the table, then have the presenter revise the conclusion.','push',me);
+  const note=store.putNote({...queued,correctionScope:'conversation',traceId:'trace-correction'});
+  const revisit=()=>revisitDeliveredPlan(live(),note,me);
+  expect(revisit()).toBeFalse();
+  store.putRun(makeRun(parent.id,{purpose:'verify',outcome:'fail',attemptId:'wrong',startedAt:30,endedAt:40}));
+  expect(revisit()).toBeFalse();
+  store.putRun(makeRun(parent.id,{purpose:'verify',outcome:'fail',attemptId:meta.pendingAttempt,startedAt:50,endedAt:60}));
+  store.putRun(makeRun(parent.id,{purpose:'work',outcome:'semantics-read',startedAt:70,endedAt:80}));
+  store.patchTask(kids[0]!.id,{web:true});
+  expect(revisit()).toBeFalse();
+  store.patchTask(kids[0]!.id,{web:false});
+  expect(revisitDeliveredPlan(live(),note,{...me,scope:'notify'})).toBeFalse();
+  expect(store.cards({taskId:parent.id,open:true})).toHaveLength(1);
+  expect(revisit()).toBeTrue();
+  expect(revisit()).toBeFalse();
+  expect(live().status).toBe('waiting_child');
+  expect(()=>answerCard(card.id,'retry',null,me)).toThrow();
+  coordinate(live());
+  expect(live().renewals).toBe(1);
+  for(const name of Object.keys(meta).filter(n=>n.startsWith('pending')))expect(live().meta[name]).toBeUndefined();
+  const starts=store.inbox(parent.id).filter(e=>e.kind==='start'&&e.payload.plan);
+  expect(starts).toHaveLength(1);
+  expect(starts[0]!.traceId).toBe('trace-correction');
+  expect(starts[0]!.payload.evidence).toContain(note.text);
+  expect(starts[0]!.payload.evidence).not.toContain('rejected synthesis');
+  expect(store.children(parent.id).map(k=>k.result)).toEqual(kids.map(k=>k.result));
+});
+
+test('a revisit compares current table entries only against the delivered revision under its original grant',()=>{
+  const {parent}=donePlan({deliveryCoverage:'1',synthesized:'1'});
+  const old='| Ref | Route |\n|---|---|\n| SKY | Plane |\n| ROAD | Truck |\n\nEarlier wording only.';
+  const draft=old.replace('SKY','ROAD-A').replace('Plane','Coach').replace('Earlier wording only.','Current text.');
+  db().finishInboxFor(parent.id);
+  settle(parent.id,'done','review passed',{result:old});
+  const delivered=db().task(parent.id)!;
+  const row=db().threadFor([parent.id]).find(r=>r.kind==='report'&&r.text===old)!;
+  expect(row).toBeDefined();
+  const note=message(parent.id,'Revisit the comparison. Keep the truck entry.','push',me);
+  expect(revisitDeliveredPlan(delivered,note,me)).toBe(true);
+  coordinate(db().task(parent.id)!);
+  const next=db().task(parent.id)!;
+  expect(createChildren(next,parts)).toBeNull();
+  const live=db().patchTask(parent.id,{status:'verifying',result:draft})!;
+  const summary=revisionComparison(live,draft);
+  expect(summary).toContain('ROAD-A');expect(summary).toContain('Coach');
+  for(const hidden of ['SKY','Plane','Earlier wording only.','Truck'])expect(summary).not.toContain(hidden);
+  expect(revisionComparison(delivered,draft)).toBe('');
+  expect(revisionComparison({...live,renewals:2},draft)).toBe('');
+  expect(revisionComparison({...live,meta:{...live.meta,grantRev:'2'}},draft)).toBe('');
+  expect(revisionComparison({...live,meta:{...live.meta,actorScope:'notify'}},draft)).toBe('');
+  expect(revisionComparison({...live,parentId:'another'},draft)).toBe('');
+  db().db.query('update thread set text=? where id=?').run('tampered',row.id);
+  expect(revisionComparison(live,draft)).toBe('');
+  db().db.query("update thread set text=?, delivery='suppressed' where id=?").run(old,row.id);
+  expect(revisionComparison(live,draft)).toBe('');
+});
+
+test('a downstream-only change receives the exact named draft without rerunning its author',()=>{
+  const {parent,kids}=donePlan({deliveryCoverage:'1'});
+  const source=kids[0]!;
+  const draft='Record key\n```js\nconst value = `r:${round}`;\n```';
+  db().patchTask(source.id,{result:draft});
+  message(parent.id,'Keep the original key. Add the replay check.','push',me);
+  coordinate(db().task(parent.id)!);
+  const next=db().task(parent.id)!;
+  const plan=normalize({decision:'pass',reason:'acceptance only',plan:[{...parts[1]!,dependsOn:[],previousPart:'collect'}]})!.plan!;
+  expect(createChildren(next,plan)).toBeNull();
+  const changed=db().children(parent.id).filter(c=>c.planKey?.startsWith('1:'));
+  expect(changed.map(c=>c.planKey)).toEqual(['1:write']);
+  const consumer=changed[0]!;
+  expect(consumer.status).toBe('queued');
+  expect(consumer.result).toBeNull();
+  expect(inheritedBrief(consumer)?.previousDraft).toMatchObject({key:'0:collect',text:draft});
+  expect(inheritedBrief({...consumer,meta:{...consumer.meta,grantRev:'2'}})).toBeNull();
+  db().patchTask(source.id,{result:'different key'});
+  expect(inheritedBrief(consumer)).toBeNull();
+});
+
+for(const problem of ['unknown','revoked','invalid','withdrawn','external','changed','dependent','ambiguous'] as const) test(`an unavailable draft cannot become an amended input (${problem})`,()=>{
+  const {parent,kids}=donePlan({deliveryCoverage:'1'});
+  if(problem==='external')db().patchTask(kids[0]!.id,{route:'operate'});
+  if(problem==='invalid')db().patchTask(kids[0]!.id,{result:'<verdict>{"decision":"pass"}</verdict>'});
+  if(problem==='withdrawn')db().patchTask(kids[0]!.id,{meta:{...kids[0]!.meta,deliveryInvalid:'1'}});
+  if(problem==='ambiguous')db().patchTask(kids[1]!.id,{planKey:'0:collect',dependsOn:[]});
+  message(parent.id,'Revise the evidence table.','push',me);
+  coordinate(db().task(parent.id)!);
+  const next=db().task(parent.id)!;
+  if(problem==='revoked')db().patchTask(parent.id,{meta:{...next.meta,grantRev:'3'}});
+  if(problem==='changed')db().patchTask(kids[0]!.id,{result:'another answer'});
+  const previousPart=problem==='unknown'?'missing':problem==='dependent'?'write':'collect';
+  expect(createChildren(db().task(parent.id)!,[{...parts[0]!,previousPart}])).toContain('previousPart');
+  expect(db().children(parent.id).filter(c=>c.planKey?.startsWith('1:'))).toHaveLength(0);
+});
+
+test('successive revisions expose only the last independent draft and recheck its original source',()=>{
+  const {parent,kids}=donePlan({deliveryCoverage:'1'});
+  const live=()=>db().task(parent.id)!;
+  const revise=()=>{
+    message(parent.id,'Revise the table again, preserving the codes.','push',me);
+    coordinate(live());
+    expect(createChildren(live(),[{...parts[0]!,previousPart:'collect'},parts[1]!])).toBeNull();
+    return db().children(parent.id).filter(k=>k.planKey?.startsWith(`${live().renewals}:`));
+  };
+  const first=revise();
+  const source=first.find(k=>k.planKey==='1:collect')!;
+  expect(inheritedBrief(source)?.previousDraft?.text).toBe('0:collect result');
+  for(const kid of first)settle(kid.id,'done','revised',{result:`revision of ${kid.planKey}`});
+  const second=revise();
+  const next=second.find(k=>k.planKey==='2:collect')!;
+  expect(inheritedBrief(next)?.previousDraft).toMatchObject({key:'1:collect',text:'revision of 1:collect'});
+  expect(inheritedBrief(second.find(k=>k.dependsOn.length)!)?.previousDraft).toBeUndefined();
+  const root=kids.find(k=>k.planKey==='0:collect')!;
+  db().patchTask(root.id,{meta:{...root.meta,grantRev:'2'}});
+  expect(inheritedBrief(next)).toBeNull();
+  db().patchTask(root.id,{meta:root.meta});
+  expect(inheritedBrief(next)?.previousDraft?.key).toBe('1:collect');
+  db().patchTask(source.id,{meta:{...source.meta,previousDraft:next.meta.previousDraft!}});
+  expect(inheritedBrief(next)).toBeNull();
+  db().patchTask(source.id,{meta:source.meta});
+  db().patchTask(root.id,{result:'replaced'});
+  expect(inheritedBrief(next)).toBeNull();
+});
+
+test('a downstream assignment receives only the revised input even if the plan also names its old draft',()=>{
+  const {parent}=donePlan({deliveryCoverage:'1'});
+  message(parent.id,'Revise the table and use the new table in the report.','push',me);
+  coordinate(db().task(parent.id)!);
+  const next=db().task(parent.id)!;
+  expect(createChildren(next,parts.map(part=>({...part,previousPart:part.key})))).toBeNull();
+  const [producer,consumer]=db().children(parent.id).filter(c=>c.planKey?.startsWith('1:')).sort((a,b)=>a.dependsOn.length-b.dependsOn.length);
+  expect(inheritedBrief(producer!)?.previousDraft?.text).toBe('0:collect result');
+  expect(inheritedBrief(consumer!)?.previousDraft).toBeUndefined();
+  expect(db().inbox(consumer!.id)).toHaveLength(0);
+  settle(producer!.id,'done','updated',{result:'revised evidence'});
+  coordinate(db().task(parent.id)!);
+  const packet=JSON.stringify(db().inbox(consumer!.id).filter(e=>e.kind==='start'));
+  expect(packet).toContain('revised evidence');
+  expect(packet).not.toContain('0:write result');
+});
+
+test('a still unanswered correction prevents the old plan publishing a stale report',()=>{
+  const {parent}=donePlan({deliveryCoverage:'1'});
+  const row={taskId:parent.id,author:'person' as const,kind:'say' as const,cardId:null,pointer:null,delivery:'sent' as const};
+  db().addThread({...row,text:'The identifiers cannot be matched',frame:{decision:'ack',reason:'stopped',taskId:parent.id,confidence:1,noteId:null,alt:null,unappliedChange:'clarify'}});
+  for(let i=0;i<24;i++)db().addThread({...row,author:'host',kind:'status',text:'working'});
+  settle(parent.id,'done','review passed',{result:'Two matching records.'});
+  expect(db().task(parent.id)!.status).toBe('blocked');
+  expect(db().task(parent.id)!.result).toBeNull();
+  expect(db().threadFor([parent.id]).some(r=>r.text.includes('Two matching records.'))).toBeFalse();
+  db().addThread({...row,text:'Count names only.'});
+  db().transition(parent.id,['blocked'],'working',{},'clarification received');
+  settle(parent.id,'done','review passed',{result:'Two equal names, identity unknown.'});
+  expect(db().task(parent.id)!.status).toBe('done');
+});
+
+test('a bound clarification can restart a withheld synthesis once without publishing its pending draft',()=>{
+  const {parent,kids}=donePlan({deliveryCoverage:'1',synthesized:'1',actorDevice:me.device,actorScope:me.scope});
+  const store=db(),live=()=>store.task(parent.id)!;
+  const row={taskId:parent.id,author:'person' as const,kind:'say' as const,cardId:null,pointer:null,delivery:'sent' as const};
+  store.finishInboxFor(parent.id);
+  store.patchTask(parent.id,{meta:{...parent.meta,pendingAttempt:'a1',pendingResult:'obsolete matching claim'},
+    contract:{...parent.contract,acceptance:[{id:'review',kind:'judge',rubric:'Check the revision'}]}});
+  store.addThread({...row,text:'The codes are local',frame:{decision:'ack',reason:'stopped',taskId:parent.id,confidence:1,noteId:null,alt:null,unappliedChange:'clarify'}});
+  store.putRun(makeRun(parent.id,{purpose:'verify',outcome:'pass',attemptId:'a1',startedAt:30,endedAt:40}));
+  settle(parent.id,'done','review passed',{result:'obsolete matching claim'});
+  const held=live();
+  expect(held.status).toBe('blocked');
+  expect(held.result).toBeNull();
+  const text='Only one pair is confirmed. Have the table owner revise it, then the presenter use the table.';
+  const note=store.putNote({...message(parent.id,text,'push',me),correctionScope:'conversation',traceId:'new-trace'});
+  const revisit=()=>revisitDeliveredPlan(live(),note,me);
+  expect(revisit()).toBeFalse();
+  store.addThread({...row,text,frame:{decision:'continue',reason:'explicit',taskId:parent.id,confidence:1,noteId:note.id,alt:null}});
+  store.patchTask(parent.id,{statusReason:'authorization needed'});
+  expect(revisit()).toBeFalse();
+  store.patchTask(parent.id,{statusReason:held.statusReason});
+  store.patchTask(kids[0]!.id,{web:true});expect(revisit()).toBeFalse();store.patchTask(kids[0]!.id,{web:false});
+  store.putNote({...note,correctionScope:'turn'});expect(revisit()).toBeFalse();store.putNote(note);
+  expect(revisitDeliveredPlan(live(),note,{...me,scope:'notify'})).toBeFalse();
+  expect(revisit()).toBeTrue();
+  expect(revisit()).toBeFalse();
+  coordinate(live());
+  expect(live().renewals).toBe(1);
+  expect(live().meta.pendingResult).toBeUndefined();
+  const starts=store.inbox(parent.id).filter(e=>e.kind==='start'&&e.payload.plan);
+  expect(starts).toHaveLength(1);
+  expect(starts[0]!.traceId).toBe('new-trace');
+  expect(starts[0]!.payload.evidence).toContain(text);
+  expect(starts[0]!.payload.evidence).not.toContain('obsolete matching claim');
+  expect(store.threadFor([parent.id]).some(r=>r.text.includes('obsolete matching claim'))).toBeFalse();
+  expect(store.children(parent.id).map(k=>k.result)).toEqual(kids.map(k=>k.result));
+});
+
+test('a delivered plan with privileged operations cannot reopen through a correction', () => {
+  const {parent,kids}=donePlan({deliveryCoverage:'1',synthesized:'1'});
+  db().patchTask(kids[0]!.id,{route:'operate'});
+  settle(parent.id,'done','review passed',{result:'complete'});
+  const note=message(parent.id,'Amend the comparison.','push',me);
+  expect(revisitDeliveredPlan(db().task(parent.id)!,note,me)).toBe(false);
+  expect(db().task(parent.id)!.status).toBe('done');
+  expect(planAmendments(db().task(parent.id)!)).toHaveLength(0);
+});
 
 function blockedCard(taskId: string, data: Record<string, string>): ReturnType<typeof openCard> {
   return openCard({
@@ -165,6 +402,19 @@ test('a paused branch and late old-round completion cannot close the revised goa
   expect(db().task(parent.id)).toMatchObject({status:'waiting_child',renewals:1});
   expect(db().task(parent.id)?.contract.constraints).toEqual(['Keep the existing requirements.',`[Plan amendment ${planAmendments(revised)[0]!.id}] Include the revised appendix`]);
   expect(db().children(parent.id).filter(t=>!kids.some(k=>k.id===t.id))).toHaveLength(2);
+});
+
+test('a Task follow-up intake is never the handoff child, including while its decision is in flight', () => {
+  const { parent, kids } = installedPlan();
+  const draft = createTask({ goal: 'Update the sample', route: 'explore', effort: 'quick', parent, cwd: parent.cwd, meta: { kind: 'semantic-intake' } });
+  settle(kids[0]!.id, 'done', 'collected', { result: 'original sample' });
+  coordinate(db().task(parent.id)!);
+  expect(db().inbox(kids[1]!.id).some(e => e.kind === 'start')).toBeTrue();
+  message(parent.id, 'Use the corrected sample.', 'push', me);
+  db().patchTask(draft.id, { status: 'cancelled', meta: { ...draft.meta, mergedInto: parent.id } });
+  coordinate(db().task(parent.id)!);
+  expect(db().task(parent.id)).toMatchObject({ status: 'queued', renewals: 1 });
+  expect(db().inbox(parent.id).filter(e => e.payload.plan)).toHaveLength(1);
 });
 
 test("a failure renewal folds amendments into its one existing renewal", () => {

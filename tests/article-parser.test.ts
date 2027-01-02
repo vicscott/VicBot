@@ -121,6 +121,15 @@ test("structured JSON extraction tolerates tags, fences and verdicts without swa
   expect(() => extractJsonObject(`{"unfinished":`)).toThrow("incomplete JSON");
 });
 
+test('code and article markup inside a JSON string stay in the outer response', () => {
+  const result = { candidateReply: '```ts\nfunction merge() { return []; }\n```\n```json\n{"web":true}\n```\n<verdict>literal</verdict><article-understanding>{}</article-understanding>', execution: { web: false } };
+  const json = JSON.stringify(result);
+  for (const raw of [json, `${json}\n<verdict>{"decision":"pass"}</verdict>`, '```json\n' + json + '\n```']) {
+    expect(extractJsonObject(raw)).toEqual(result);
+  }
+  expect(() => extractJsonObject(json.slice(0,-1))).toThrow('incomplete JSON');
+});
+
 test("metadata parser handles absent optional values without crashing", () => {
   const metadata = parseWechatMetadata("<html><head></head><body></body></html>");
   expect(metadata.title).toBeNull();

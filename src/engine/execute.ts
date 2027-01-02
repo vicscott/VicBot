@@ -371,12 +371,14 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
     },
   } : memoryTools;
   let privateContext=!!(projectedReads.length || session.reads?.length || run.readRefs?.length || run.talkHistory?.recall || run.talkHistory?.overview || run.talkHistory?.noteLayout);
-  const extraTools = h.manifest.id==='pi' && !knowledgeOnly ? researchBridge(task,run,spec,()=>{
+  const connectedTurn = spec.hostDirect && latestPersonRow && task.meta.connectionRow===String(latestPersonRow.id)
+    ? {id:latestPersonRow.id,text:latestPersonRow.text,receipts:runReceipts} : undefined;
+  const extraTools = h.manifest.id==='pi' && (!knowledgeOnly || connectedTurn) ? researchBridge(task,run,spec,()=>{
     const now=store.task(task.id);
     if(!now || cancelledNow() || out.refused || out.limit || out.trip || out.streamBroken || store.run(run.id)?.status!=='running' ||
        !permitFor(now,{attemptId}).ok || submissionProblem(task.id,attemptId) || permissionProblem(now)) return null;
     return now;
-  },()=>privateContext || !!session.reads?.length || !!run.readRefs?.length) : null;
+  },()=>privateContext || !!session.reads?.length || !!run.readRefs?.length,connectedTurn) : null;
   const delivery = task.meta.taskWorkspace==='1' && !run.initiator?.startsWith('model-call:') && run.purpose!=='verify';
   if(delivery && (h.manifest.id!=='pi' || h.manifest.entry.kind!=='in-process' || !['work','continue','rework','verdict'].includes(run.purpose) || !attemptId || spec.policy.tools!=='edit' || spec.policy.trust!=='workspace')) {
     out.refused='File delivery requires the authorized Pi workspace adapter';
@@ -405,6 +407,10 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
   } : baseTools ?? undefined;
   if(extraTools) spec={...spec,system:[spec.system,extraTools.instructions].filter(Boolean).join('\n\n')};
   let activeSpec = knowledgeOnly ? knowledgeOnlyRunSpec(spec, h.manifest.id, h.manifest.capabilities.hostTools === true) : spec;
+  if(knowledgeOnly && connectedTurn && extraTools?.names.includes('plugins__query')) {
+    activeSpec={...activeSpec,policy:{...activeSpec.policy,connectedTalk:true},
+      system:`${spec.system??''}\nThis message grants the listed host-managed connections and any listed paper tools. No filesystem, session, shell or general network access. Use only the requested services. Never substitute a guessed answer for a plugin result.`};
+  }
   if(task.meta.knowledgeMaintenance==='1' && run.purpose!=='verify') {
     if(!hostTools || !hostTools.names.includes('memory_propose') || (h.manifest.id!=='pi' && !h.manifest.capabilities.hostTools)) {
       out.refused='authorized project governance tools unavailable';
@@ -476,7 +482,7 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
     store.event(task.id, run.id, {
       kind: "notice",
       text:
-        activePolicy.tools === "knowledge"
+        activePolicy.connectedTalk ? 'This Talk message grants host-managed connections. Workspace and general network access remain disabled.' : activePolicy.tools === "knowledge"
           ? `knowledge-only run: only host memory and knowledge tools may be exposed; filesystem, session and database inspection is disabled${activeSpec.resume ? " (continuing this task's knowledge-only session)" : " (fresh native session; earlier file history is not resumed)"}`
           : "knowledge-only run: no tools are available on this harness; filesystem, session and database inspection is disabled",
     });
@@ -517,7 +523,7 @@ export async function execute(task: Task, h: Installed, run: Run, spec: RunSpec,
         // rather than bloating the tool schema with 20 legacy memory_* / context_* duplicates.
         const bridge=hostTools;
         const baseNames = isPlanC
-          ? (bridge?.names ?? []).filter(n => n === 'attachment_read' || n === 'web_search' || n === 'paper_search' || n === 'fetch_content' || n === 'plugin_read')
+          ? (bridge?.names ?? []).filter(n => n === 'attachment_read' || n === 'web_search' || ['extract','paper_search','paper_metadata','paper_read'].includes(n) || n === 'fetch_content' || n === 'plugin_read' || n.startsWith('plugins__'))
           : (bridge?.names ?? []);
         const existing=new Set(baseNames);
         const legacyCtx = isPlanC ? [] : Object.keys(contextTools).filter(name=>!existing.has(name));

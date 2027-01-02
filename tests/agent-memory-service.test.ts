@@ -471,7 +471,8 @@ test("the Pi wire carries the host tool names and never widens a no-tools policy
   expect(parsed.tools).toEqual(["memory_search", "knowledge_query"]);
   expect(piToolNames("knowledge", parsed.tools!)).toEqual(["memory_search", "knowledge_query"]);
   expect(piToolNames("read", ["memory_search"])).toEqual(["read", "ls", "grep", "find", "memory_search"]);
-  const noTools = parseStart({ t: "start", spec: { ...wire, policy: { ...policy(), tools: "none" }, knowledge: true } })!;
+  expect(parseStart({t:'start',spec:{...wire,policy:{...policy(),tools:'none'}}})).toBeNull();
+  const noTools = parseStart({ t: 'start', spec: wireSpec({...run,policy:{...policy(),tools:'none'}},['memory_search']) })!;
   expect(noTools.knowledge).toBe(false);
   expect(piToolNames(noTools.policy.tools, noTools.tools ?? [])).toEqual([]);
 });
@@ -485,9 +486,11 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
   if (m.t === "hello") write({ t: "ready", session: "stdio-memory-1" });
   if (m.t === "turn") {
     write({ t: "text", d: "tools:" + m.tools.join(",") });
-    write({ t: "tool_request", id: "q1", name: "knowledge_query", input: { query: "Alpha" } });
+    write({ t:'tool_request', id:'direct', name:'knowledge_query', input:{query:'forbidden'} });
+    write({ t:'tool_request', id:'q1', name:'codemode', input:{code:'return await tools.knowledge_query({query:"Alpha"})'} });
   }
   if (m.t === "tool_result") {
+    if(m.id==='direct'){write({t:'text',d:'direct:'+m.ok});continue;}
     write({ t: "text", d: "result:" + (m.ok ? m.result : m.error) });
     write({ t: "done", text: "" });
   }
@@ -521,7 +524,8 @@ for await (const line of createInterface({ input: process.stdin, terminal: false
   });
   const texts: string[] = [];
   for await (const event of run.events) if (event.kind === "text") texts.push(event.text);
-  expect(texts).toContain("tools:knowledge_query");
+  expect(texts).toContain('tools:codemode');
+  expect(texts).toContain('direct:false');
   expect(texts).toContain("result:" + JSON.stringify({ ok: true, result: "alpha evidence" }));
   expect(calls).toEqual(["knowledge_query:Alpha"]);
 });

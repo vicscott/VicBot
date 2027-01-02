@@ -12,7 +12,8 @@ import type { PersonalQuery } from "../src/answer/personal-query";
 import type { SemanticPlan } from "../src/semantics/intake";
 import type { SemanticProvider, SemanticProviderCall, SemanticUnderstanding } from "../src/semantics/types";
 import { Store, db, useStore } from "../src/store";
-import { createConversation } from '../src/conversations';
+import { attachTurn, createConversation } from '../src/conversations';
+import { correctMemory, readOnlyCorrectionSources } from '../src/memory-commit';
 import { talkProjectMeta } from '../src/context/talk-project';
 import { ensureMemory, longNotes, projectForTask, remember, searchMemory } from "../src/wake/memory";
 import type { Task } from "../src/types";
@@ -427,6 +428,38 @@ describe("project facts are not Library counts", () => {
     expect(personNotes()).toHaveLength(0);
   });
 
+  test('fresh stage question wins over a proposed Library search with no sources', async()=>{
+    const source='请长期记住《山雀迁徙》初筛80份，复核后剩47份';
+    const owner=task('t_stage_route',source);db().putTask(owner);
+    commitPersonMemory(owner,source,ACTOR,'row:1');
+    install(async()=>({output:understanding({relation:'followup',entities:[{text:'山雀迁徙',type:'topic'}],
+      informationNeed:'复核后剩余数量',capabilityIds:[],personalQuery:{...countQuery(),operation:'search',include:[['山雀迁徙']]}})}));
+    const {conversation}=createConversation({type:'talk.create',home:true},ACTOR) as {conversation:{id:string}};
+    const result=await intakeMessage('之前那个山雀迁徙啊，复核过完还剩多少呀',{fresh:true,conversationId:conversation.id},ACTOR);
+    expect(result.answer?.text).toContain('47');
+    expect(db().db.query('SELECT note_id FROM answer_note_source WHERE answer_id=?').get(result.answer!.id)).toBeTruthy();
+  });
+
+  test('recall a named stage without treating an unrelated Library count as a study value',()=>{
+    const source='请长期记住《山雀迁徙》初筛80份，复核后剩47份';
+    const owner=task('t_named_stage',source);db().putTask(owner);
+    commitPersonMemory(owner,source,ACTOR,'row:1');
+    const plan={language:'zh',understanding:{entities:[],personalQuery:null}} as unknown as SemanticPlan;
+    const ask=(text:string)=>rememberedCountAnswer(text,plan,{},ACTOR,true);
+    expect(ask('之前那个山雀迁徙啊，复核过完还剩多少呀')?.reply).toContain('47');
+    expect(ask('之前那个山雀迁徙啊，复核后还有多少篇未读') ).toBeNull();
+    expect(ask('另一个项目复核后还剩多少')).toBeNull();
+    expect(ask('山雀迁徙随访后剩多少')).toBeNull();
+    expect(ask('那个山雀迁徙我有点忘了，最后留下来多少份来着')?.reply).toBe('最后留下了47份。');
+    expect(ask('那个山雀迁徙最后保留了几人')).toBeNull();
+    expect(ask('那个山雀迁徙资料库最后剩几份')).toBeNull();
+    expect(ask('另一个项目最后留下多少份')).toBeNull();
+    const other=task('t_another_stage','请长期记住《山雀迁徙》初筛90份，复核完剩66份');
+    db().putTask(other);
+    commitPersonMemory(other,other.goal,ACTOR,'row:2');
+    expect(ask('山雀迁徙最后留下来多少份')).toBeNull();
+  });
+
   test("another project's note and a non-owner channel are not used as the answer", () => {
     const other = task("t_other_project", "请长期记住我的丁香项目采用 17 颗校准星", { project: "丁香", projectLabel: "丁香" });
     db().putTask(other);
@@ -453,6 +486,36 @@ describe("project facts are not Library counts", () => {
       expect(searchMemory(text,{project:projectForTask(current)})).toHaveLength(expected);
       expect(rememberedPersonNotes(text,plan,opts,ACTOR)).toHaveLength(expected);
       expect(rememberedPersonNotes(text,{...plan,answerTaskId:current.id},{...opts,fresh:false,context:current.id},ACTOR)).toHaveLength(expected);
+    }
+  });
+
+  test('manual corrections replace derived subjects without rewriting independent labels or logging the fact',()=>{
+    const original='《初雪》初筛63份，复核完剩51份';
+    const current='《初雪》初筛63份，复核完剩49份';
+    const t=db().putTask(task('t_manual',original));
+    for(const [key,subject] of [['person-aaaa1111',original],['person-bbbb2222','复核说明']] as const){
+      remember(t.id,{key,subject,text:original,scope:'long',visibility:'global',area:'research',origin:'person'});
+      const note=longNotes().find(n=>n.key===key)!;
+      correctMemory(note.id,current,ACTOR);
+      const updated=longNotes().find(n=>n.id===note.id)!;
+      expect(updated.subject).toBe(subject===original?current:subject);
+      expect(updated.version).toBe(2);
+      expect(updated.text).toBe(current);
+    }
+    expect(JSON.stringify(db().ledgerRows(t.id).filter(row=>row.action==='memory.correct'))).not.toContain('49份');
+  });
+
+  test('a fresh correction cannot discover another project through a read-only source link',()=>{
+    const text='紫杉季度复核共有 39 份记录';
+    const owner=db().putTask(task('t_scope_owner',text,{project:'南组'}));
+    const {conversation}=createConversation({type:'talk.create'},ACTOR) as {conversation:{id:string}};
+    attachTurn(conversation.id,{task:owner},ACTOR);
+    remember(owner.id,{key:'review',subject:'紫杉季度复核',text,scope:'long',visibility:'project',area:'research',origin:'person'});
+    for(const project of ['南组','北组','']) {
+      const execution=task('t_scope_reader','更正复核记录',{project});
+      expect(readOnlyCorrectionSources(null,execution,text,ACTOR)).toHaveLength(project==='南组'?1:0);
+      execution.meta.conversationOnly='1';
+      expect(readOnlyCorrectionSources(null,execution,text,ACTOR)).toHaveLength(0);
     }
   });
 

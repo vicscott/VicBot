@@ -500,7 +500,7 @@ export function xhsReadReply(saved: SavedXhsShare[], reads: XhsReadView[], langu
   if (!view) return xhsSavedReply(saved, language);
   const name = clip(oneLine(view.title ?? displayName(share)), 200);
   const zh = language === "zh";
-  if (view.reason === "plugin-disabled") return zh ? "已收藏链接。请在设置的插件市场启用小红书后再读取。" : "Saved the link. Enable Xiaohongshu in the plugin marketplace to read it.";
+  if (view.reason === "plugin-disabled") return zh ? "已收藏链接。请在「设置 → 连接与扩展 → 其他服务」启用小红书后再读取。" : "Saved the link. Enable Xiaohongshu in Settings → Connections and extensions → Other services to read it.";
   if (view.reason === "content-reading-disabled") return zh ? "已收藏链接。内容读取已在设置中禁用，本次没有读取正文。" : "Saved the link. Content reading is disabled in Settings, so the page was not read.";
   const preview = view.read ? xhsNotePreview(share, language) : "";
   const detail = preview ? `\n${preview}` : "";

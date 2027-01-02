@@ -1,3 +1,4 @@
+import { networkInterfaces } from 'node:os';
 import { beforeEach, expect, test } from "bun:test";
 import { createTask } from "../src/engine/create";
 import { validateContract } from "../src/engine/contract";
@@ -71,7 +72,7 @@ test("retrieval resolves answer-defined markers and fails closed without cited U
 });
 
 test("URL policy blocks private, loopback, link-local, metadata and non-standard ports", async () => {
-  for (const url of ["http://127.0.0.1/", "http://10.1.2.3/", "http://172.16.0.1/", "http://192.168.1.1/", "http://169.254.169.254/latest", "http://100.64.0.1/", "http://192.0.0.192/", "http://192.0.2.1/", "http://198.51.100.1/", "http://printer.local/", "http://[::1]/", "http://[fe80::1]/"]) {
+  for (const url of ["http://127.0.0.1/", "http://10.1.2.3/", "http://172.16.0.1/", "http://192.168.1.1/", "http://169.254.169.254/latest", "http://100.64.0.1/", "http://192.0.0.192/", "http://127.0.01/", "http://localhost/", "http://[fd7a:115c:a1e0::1]/", "http://printer.local/", "http://[::1]/", "http://[fe80::1]/"]) {
     await expect(assertPublicUrl(url)).rejects.toThrow("blocked");
   }
   await expect(assertPublicUrl("https://public.example:8443/")).rejects.toThrow("port");
@@ -79,7 +80,10 @@ test("URL policy blocks private, loopback, link-local, metadata and non-standard
   await expect(assertPublicUrl("https://public.example/", async () => [{ address: "10.0.0.9" }])).rejects.toThrow("private");
   expect(privateAddress("1.1.1.1")).toBe(false);
   expect(privateAddress("192.0.0.192")).toBe(true);
-  expect(privateAddress("203.0.113.10")).toBe(true);
+  for (const ip of ['192.0.2.1', '198.51.100.1', '203.0.113.10', '198.18.1.134', '198.19.255.254', '2001:db8::123']) {
+    expect(privateAddress(ip)).toBe(false);
+    expect((await assertPublicUrl('https://example.org/', async () => [{ address: ip }])).hostname).toBe('example.org');
+  }
   expect(privateAddress("::ffff:7f00:1")).toBe(true);
   expect(privateAddress("::ffff:0:7f00:1")).toBe(true);
   expect(privateAddress("::127.0.0.1")).toBe(true);
@@ -90,6 +94,31 @@ test("URL policy blocks private, loopback, link-local, metadata and non-standard
   expect(privateAddress("::ffff:8.8.8.8")).toBe(false);
   expect(privateAddress("64:ff9b::8.8.8.8")).toBe(false);
   expect(privateAddress("2002:0808:0808::")).toBe(false);
+});
+
+test('local interfaces and operator-specified IPs are protected for literals, DNS and redirects', async () => {
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const { address } of entries ?? []) expect(privateAddress(address)).toBe(true);
+  }
+  const previous = process.env.VICBOT_BLOCKED_IPS;
+  try {
+    process.env.VICBOT_BLOCKED_IPS = '198.18.1.134, 2001:db8::abcd';
+    expect(privateAddress('::ffff:198.18.1.134')).toBe(true);
+    expect(privateAddress('2001:0db8:0:0:0:0:0:abcd')).toBe(true);
+    expect(privateAddress('198.18.1.135')).toBe(false);
+    await expect(assertPublicUrl('https://198.18.1.134/', async () => [{address:'1.1.1.1'}])).rejects.toThrow('blocked');
+    await expect(assertPublicUrl('https://example.org/', async () => [{address:'1.1.1.1'}, {address:'198.18.1.134'}])).rejects.toThrow('blocked');
+    let calls = 0;
+    const page = await fetchPage('https://example.org/', { lookup: async () => [{address:'1.1.1.1'}], request: async () => {
+      calls++;
+      return Response.redirect('https://198.18.1.134/');
+    } });
+    expect(calls).toBe(1);
+    expect(page.blocked).toBe(true);
+  } finally {
+    if (previous === undefined) delete process.env.VICBOT_BLOCKED_IPS;
+    else process.env.VICBOT_BLOCKED_IPS = previous;
+  }
 });
 
 test("fetch guards redirects, timeouts, content types and size", async () => {

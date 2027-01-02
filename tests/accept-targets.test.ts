@@ -248,7 +248,9 @@ describe("conversationRequest.subject", () => {
 describe("the model-facing target contract", () => {
   test("the prompt separates this turn's projection from legacy conversation candidates", async () => {
     let prompt = "";
+    let system = "";
     const provider = new PiSemanticProvider(async (call) => {
+      system = call.system;
       prompt = call.prompt;
       return {
         ok: true,
@@ -277,10 +279,11 @@ describe("the model-facing target contract", () => {
     expect(prompt).toContain('"code":"p1"');
     expect(prompt).toContain('"current":true');
     expect(prompt).toContain('"delivered":true');
-    expect(prompt).toContain("Legacy conversation candidates");
-    expect(prompt).toContain("most recent successful delivery");
-    expect(prompt).toContain("subject=last-operation");
-    expect(prompt).toContain('"subject":null|"last-operation"');
+    expect(system).toContain("Legacy conversation candidates");
+    expect(system).toContain("most recent successful delivery");
+    expect(system).toContain("subject=last-operation");
+    expect(system).toContain('"subject":null|"last-operation"');
+    expect(system).not.toContain('legacy-task');
     const block = prompt.slice(prompt.lastIndexOf("<conversation_targets>"), prompt.lastIndexOf("</conversation_targets>"));
     expect(block).not.toContain("legacy-task");
   });

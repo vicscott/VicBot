@@ -132,14 +132,21 @@ test("documented scope, security and SSE details match the served handlers", () 
     [
       "DELETE /v1/academic-access",
       "GET /v1/academic-access",
+      "GET /v1/tasks/:id/delivery-file",
       "GET /v1/devices",
       'GET /v1/objectives','POST /v1/objectives',
       'GET /v1/workflows','POST /v1/workflows','GET /v1/ideas','POST /v1/ideas',
+      "GET /v1/connections",
+      "GET /v1/connections/drafts",
+      "POST /v1/connections/drafts",
+      "GET /v1/connections/references",
+      "POST /v1/connections/references",
       "GET /v1/extensions",
       "POST /v1/extensions",
       "GET /v1/followups",
       "PUT /v1/followups",
       "GET /v1/devices/direct",
+      "GET /v1/devices/relay",
       "GET /v1/memory/proposals/:id/review",
       "GET /v1/knowledge/candidates",
       "GET /v1/memory/forget",
@@ -150,11 +157,13 @@ test("documented scope, security and SSE details match the served handlers", () 
       "POST /v1/devices/:id/revoke",
       "POST /v1/devices/code",
       "POST /v1/devices/direct",
+      "POST /v1/devices/relay",
       "POST /v1/harness/:id/disable",
       "POST /v1/harness/:id/enable",
       "POST /v1/harness/reload",
       "PUT /v1/content/policy",
       "PUT /v1/harness/roles",
+      "POST /v1/models/policy",
       "PUT /v1/models",
       "PUT /v1/harness/settings",
       "PUT /v1/market/wechat-connection",
@@ -331,7 +340,7 @@ test("request bodies document the fields the handlers actually read", () => {
   expect(properties(body("/v1/market/{id}/enable"))).toEqual(["enabled"]);
   expect(properties(body("/v1/watches"))).toEqual(expect.arrayContaining(["goal", "cadence", "at", "weekday", "delivery"]));
   expect(properties(body("/v1/watches/{id}/delivery"))).toEqual(["delivery"]);
-  expect(properties(body("/v1/devices/code"))).toEqual(["scope"]);
+  expect(properties(body("/v1/devices/code"))).toEqual(["scope", "official"]);
   expect(properties(body("/v1/devices/pair"))).toEqual(["code", "name"]);
   const settings = doc.paths["/v1/harness/settings"].put as Json;
   expect(settings.requestBody.content["application/json"].schema.$ref).toBe("#/components/schemas/HarnessPreferenceInput");

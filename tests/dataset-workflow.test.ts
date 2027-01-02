@@ -129,8 +129,8 @@ test("triage, handoff, and chair plans propagate browser and web capabilities", 
   expect(handoffChild.route).toBe("operate");
   expect(browserEnabled(handoffChild)).toBe(true);
 
-  // Chair plan with per-part web and browser flags sets them on children.
-  const orchestrated = createTask({ goal: "Multi-stage dataset pipeline", route: "explore", effort: "standard", shape: "orchestrated" });
+  // A plan can select the capabilities the person already granted on the root.
+  const orchestrated = createTask({ goal: "Multi-stage dataset pipeline", route: "explore", effort: "standard", shape: "orchestrated", web: true, meta: { browser: '1' } });
   const pv = normalize({
     decision: "pass",
     reason: "planned 2 parts",
@@ -292,7 +292,7 @@ test("provider 402 quota errors block cleanly with a retryable card instead of s
       const sid = `s_${spawns}`;
       async function* events(): AsyncGenerator<VEvent> {
         yield { kind: "session", id: sid, state: "live" };
-        yield { kind: 'error', text: spawns === 3 ? '403 permission_error RAW_PRIVATE' : '429: {"code":"insufficient_quota","message":"RAW_PRIVATE https://example.com/offer"}' };
+        yield { kind: 'error', text: spawns === 4 ? 'harouter: {"code":"upstream_busy","message":"RAW_PRIVATE"}' : spawns === 3 ? '403 permission_error RAW_PRIVATE' : '429: {"code":"insufficient_quota","message":"RAW_PRIVATE https://example.com/offer"}' };
         yield { kind: "exit", code: 1 };
       }
       return { events: events(), kill() {}, sessionId: () => sid };
@@ -311,7 +311,7 @@ test("provider 402 quota errors block cleanly with a retryable card instead of s
   expect(card.kind).toBe("blocked");
   expect(card.title).toContain("quota exhausted");
   expect(JSON.stringify([card,afterTriage.statusReason,afterTriage.pause])).not.toContain('RAW_PRIVATE');
-  for (const title of ['额度','访问']) {
+  for (const title of ['额度','访问','繁忙']) {
     const task=createTask({goal:'请汇总这份调查',route:'explore',effort:'quick',role:'chat'});
     await wake(task.id,[{id:spawns+1,taskId:task.id,kind:'start',payload:{},dedupe:null,status:'claimed',createdAt:Date.now()}]);
     const paused=db().cards({open:true}).find(c=>c.taskId===task.id)!;
@@ -319,8 +319,37 @@ test("provider 402 quota errors block cleanly with a retryable card instead of s
     expect(paused.options[0]?.label).toBe('重试');
     const report=db().threadFor([task.id],20).find(row=>row.kind==='report')!;
     expect(report.text).toContain(title);
+    if(title==='繁忙') {
+      expect(paused.options.map(o=>o.id)).toEqual(['retry','close']);
+      expect(report.text).not.toMatch(/预算|额度/);
+      answerCard(paused.id,'retry',null,{device:'local',scope:'full'});
+      expect(db().task(task.id)?.status).toBe('queued');
+    }
     expect(JSON.stringify([paused,report.text,db().task(task.id)?.statusReason])).not.toMatch(/RAW_PRIVATE|example\.com|permission_error|insufficient_quota|缺少输入/);
   }
+
+  // A silent time ceiling must keep its time outcome and never add budget on retry.
+  const silent=createTask({goal:'帮忙比较两个小组的降幅',route:'explore',effort:'quick',role:'chat',web:false});
+  const budget={...silent.budget,minutes:0.06};
+  db().patchTask(silent.id,{budget});
+  adapter.spawn=()=>{
+    const stop=Promise.withResolvers<void>();
+    async function* events():AsyncGenerator<VEvent>{
+      yield {kind:'session',id:'silent-turn',state:'live'};
+      await stop.promise;
+      yield {kind:'usage',input:0,output:0,cacheRead:0,cost:0,costReported:true};
+      yield {kind:'exit',code:0};
+    }
+    return {events:events(),kill(){stop.resolve()},sessionId:()=> 'silent-turn'};
+  };
+  await wake(silent.id,[{id:9,taskId:silent.id,kind:'start',payload:{},dedupe:null,status:'claimed',createdAt:Date.now()}]);
+  const retry=db().cards({open:true}).find(c=>c.taskId===silent.id)!;
+  expect(retry.title).toContain('超时');
+  expect(retry.options.map(o=>o.id)).toEqual(['retry','close']);
+  expect(db().runs(silent.id).some(r=>r.outcome==='time')).toBeTrue();
+  answerCard(retry.id,'retry',null,{device:'local',scope:'full'});
+  expect(db().task(silent.id)?.budget).toEqual(budget);
+  expect(db().task(silent.id)?.status).toBe('queued');
 
   // 2. Answering "Try again" on a blocked fresh triage task enqueues a clean start (no synthetic retry note).
   answerCard(card.id, "retry", null, { device: "local", scope: "full" });

@@ -1,5 +1,6 @@
 import { networkInterfaces } from "node:os";
 import { EXTRA_HOSTS, HOST, PORT } from "./config";
+import { DEFAULT_RELAY_URL } from "./connection";
 import { relayConfig } from "./daemon/relay";
 import type { PairingAddress, PairingOffer } from "./types";
 
@@ -112,16 +113,17 @@ export function pairingAddresses(opts: PairingAddressOptions = {}): { addresses:
 export async function pairingOffer(
   req: { url: string; headers: { get(name: string): string | null } } | null,
   code: { code: string; expiresAt: number },
+  route: string | null = null,
 ): Promise<PairingOffer> {
   const requestUrl = req ? new URL(req.url).origin : null;
-  const { addresses, warning } = pairingAddresses({ requestUrl });
+  const { addresses, warning } = pairingAddresses({ requestUrl, relayUrl: route ? DEFAULT_RELAY_URL : undefined });
   const best = addresses.find((a) => a.reachable) ?? null;
-  const pairUrl = best ? `${best.url}/#pair=${encodeURIComponent(code.code)}` : null;
+  const pairUrl = best ? `${best.url}/#pair=${encodeURIComponent(code.code)}${route ? `&host=${route}` : ""}` : null;
   let qrDataUrl: string | null = null;
   if (pairUrl) {
     try {
       const QRCode = (await import("qrcode")).default;
-      qrDataUrl = await QRCode.toDataURL(pairUrl, { width: 360, margin: 1, errorCorrectionLevel: "M" });
+      qrDataUrl = await QRCode.toDataURL(pairUrl, { width: 360, margin: 4, errorCorrectionLevel: "M" });
     } catch {
       qrDataUrl = null;
     }

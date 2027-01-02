@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { HOME } from "../src/config";
 import { articleReadingMeta, articleReadingRequest } from "../src/article-reading";
 import { WECHAT_PAGE_UA, paperUrlFromArticleText, prepareArticleReading } from "../src/article-intake";
+import { addReadingAbstract } from "../src/reading-abstract";
+import { pauseReading } from '../src/reading-flow';
 import { emptyArticleRecord, makeArticleEvidence } from "../src/article-store";
 import { type ContentPrimary } from "../src/content-plan";
 import { createTask } from "../src/engine/create";
@@ -18,6 +20,22 @@ import { semanticTestProvider, semanticTestService } from "./semantic-stub";
 
 const wechat = "https://mp.weixin.qq.com/s/reading-test";
 const paperUrl = "https://www.nature.com/articles/s41467-026-79367-y";
+test('links supplied as programming examples are inert, including in incomplete snippets', () => {
+  for (const text of [
+    `请定位阅读暂停的回归问题。调用函数 fetchSample('${wechat}','阅读', actor) 返回 {id}。`,
+    `Review this code:\n\`\`\`ts\nconst url = "${wechat}";\n\`\`\``,
+    `Review the diff:\n~~~diff\n+read(${wechat})`,
+    `分析断言 \`expect(url).toBe('${wechat}')\` 为什么失败`,
+    `Explain this setting: {"article": "${wechat}"}`,
+    `请分析提取逻辑。\n\`\`\`\n${wechat}\n\`\`\``,
+    `请分析 trace 的归属，不联网。${wechat}`,
+    `Review the reader's failure without accessing the web. ${wechat}`,
+  ]) expect(articleReadingRequest(text)).toBeNull();
+  expect(articleReadingRequest(`请帮我阅读这篇文章 ${wechat}`)?.url).toBe(wechat);
+  expect(articleReadingRequest(`Read [this paper](${paperUrl})`)?.url).toBe(paperUrl);
+  expect(articleReadingRequest(wechat)?.url).toBe(wechat);
+});
+
 const paperHtml = `<html><head>
   <meta name="citation_title" content="Precision functional imaging in infants using multi-echo fMRI at 7T">
   <meta name="citation_author" content="Julia Moser">
@@ -139,6 +157,67 @@ test("an explicit link reopens a finished research task and clears its old plan"
   expect(db().task(child.id)?.status).toBe("cancelled");
   expect(db().timers()).toEqual([]);
   expect(db().cards({ taskId: old.id, open: true })).toEqual([]);
+});
+
+test("articleLookup=0 reads and delivers the article without optional paper lookups", async () => {
+  saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" });
+  const source = db().savedSources()[0]!;
+  const task = createTask({
+    goal: `阅读「${wechat}」。`, route: "explore", effort: "standard", shape: "single", web: true,
+    meta: { ...articleReadingMeta({ url: wechat, language: "zh", delivery: "summarize", text: wechat }), articleSourceId: source.id, articleLookup: "0", actorDevice: actor.device, actorScope: actor.scope },
+  });
+  let externalLookups = 0;
+  const deps = { request: async () => { externalLookups += 1; throw new Error("unexpected public lookup"); } };
+  await addReadingAbstract(task, { ...emptyArticleRecord(), evidence: makeArticleEvidence([{ section: "body", text: "文章公开列出论文 DOI 10.1038/s41467-026-79367-y。" }], wechat) }, deps);
+  await prepareArticleReading(task, {
+    lookup: deps,
+    page: async url => page(url, wechatPage("婴儿脑功能图谱", "文章公开列出论文 DOI 10.1038/s41467-026-79367-y。")),
+  });
+  expect(externalLookups).toBe(0);
+  expect(db().savedSource(source.id)?.articleEvidence?.length).toBeGreaterThan(0);
+});
+
+test("articleLookup=1 rejects non-full scope before any optional lookup", async () => {
+  saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" });
+  const source = db().savedSources()[0]!;
+  const task = createTask({
+    goal: `阅读「${wechat}」。`, route: "explore", effort: "standard", shape: "single", web: true,
+    meta: { ...articleReadingMeta({ url: wechat, language: "zh", delivery: "summarize", text: wechat }), articleSourceId: source.id, articleLookup: "1", actorDevice: "paired", actorScope: "standard" },
+  });
+  let externalLookups = 0;
+  await addReadingAbstract(task, { ...emptyArticleRecord(), evidence: makeArticleEvidence([{ section: "body", text: "Article cites DOI 10.1038/s41467-026-79367-y." }], wechat) }, { request: async () => { externalLookups += 1; throw new Error("unexpected lookup"); } });
+  expect(externalLookups).toBe(0);
+  expect(db().task(task.id)?.meta.readingAbstractRequest).toBeUndefined();
+});
+
+test("the authorized second lookup appends one explicit failure result after the reading is waiting", async () => {
+  const source = saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" }).item;
+  const task = createTask({ goal: `阅读「${wechat}」。`, route: "explore", effort: "standard", web: true,
+    meta: { ...articleReadingMeta({ url: wechat, language: "zh", delivery: "summarize", text: wechat }), articleSourceId: source.id, articleLookup: "1", actorDevice: actor.device, actorScope: actor.scope } });
+  const waiting = pauseReading(task,'choice','首答已经交付');
+  const record = { ...emptyArticleRecord(), paper: { doi: "10.1038/s41467-026-79367-y", pmid: null, arxiv: null, title: "Precision functional imaging in infants using multi-echo fMRI at 7T", authors: [], year: 2026, venue: null, type: "journal", url: "https://doi.org/10.1038/s41467-026-79367-y", volume: null, issue: null, pages: null, firstAuthor: null, correspondingAuthors: [], affiliations: [], firstAffiliation: null }, evidence: makeArticleEvidence([{ section: "body", text: "文章公开列出 DOI 10.1038/s41467-026-79367-y。" }], wechat) };
+  await addReadingAbstract(waiting, record, { lookupHost:async()=>[{address:'1.1.1.1'}], request: async () => { throw new Error('offline fixture'); } }, true);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(db().task(task.id)?.meta.readingAbstractRequest).toBe(task.meta.articleRequestId);
+  expect(db().thread().some(row => row.taskId === task.id && row.text.includes("公开线索补查"))).toBe(true);
+  expect(db().task(task.id)?.meta.readingSummary).toBe("首答已经交付");
+});
+
+test("a cancelled authorized second lookup cannot append a late message", async () => {
+  const source = saveSource({ url: wechat, articleUrl: wechat, title: "婴儿脑功能图谱" }).item;
+  const task = createTask({ goal: `阅读「${wechat}」。`, route: "explore", effort: "standard", web: true,
+    meta: { ...articleReadingMeta({ url: wechat, language: "zh", delivery: "summarize", text: wechat }), articleSourceId: source.id, articleLookup: "1", actorDevice: actor.device, actorScope: actor.scope } });
+  const waiting = pauseReading(task,'choice','先读到的原文');
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const started = Promise.withResolvers<void>();
+  const lookup = addReadingAbstract(waiting, { ...emptyArticleRecord(), evidence: makeArticleEvidence([{ section: 'body', text: 'DOI 10.1038/s41467-026-79367-y' }], wechat) }, {lookupHost:async()=>[{address:'1.1.1.1'}], request: async () => { started.resolve(); await pending; throw new Error('cancelled'); } }, true);
+  await started.promise;
+  db().patchTask(task.id, { status: "cancelled" });
+  release();
+  await lookup;
+  expect(db().task(task.id)?.meta.readingAbstractRequest).toBeUndefined();
+  expect(db().thread().some(row => row.taskId === task.id && row.text.includes("补查"))).toBe(false);
 });
 
 test("a direct academic page falls back to its PDF without fetching the HTML twice", async () => {

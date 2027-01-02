@@ -8,16 +8,16 @@ import { action, confirmed, form, group, line, lines, loaded, problemText, selec
 import { data } from "../../core/store";
 import { go } from "../../core/router";
 
-const MODE: Record<ContentPolicyMode, () => string> = {
+export const MODE: Record<ContentPolicyMode, () => string> = {
   inherit: () => tr("跟随默认", "Follow the default"),
   auto: () => tr("自动读取", "Read automatically"),
   manual: () => tr("我要求时才读", "Only when I ask"),
   disabled: () => tr("不读取", "Never read"),
 };
-const SOURCE: Record<ContentPolicySource, () => string> = {
+export const SOURCE: Record<ContentPolicySource, () => string> = {
   "plugin-override": () => tr("它自己的设置", "its own setting"),
   "plugin-setting": () => tr("仍在生效的旧插件设置", "an older plugin setting that still applies"),
-  policy: () => tr("上面的默认", "the default above"),
+  policy: () => tr("内容读取设置", "content reading settings"),
   channel: () => tr("通道的设置", "the channel's setting"),
   environment: () => tr("主机的环境变量", "the host's environment"),
   default: () => tr("内置的默认值", "the built-in default"),

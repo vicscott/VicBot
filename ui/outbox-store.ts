@@ -33,7 +33,7 @@ function failure(request: IDBRequest | IDBTransaction): Error {
   return err instanceof Error ? err : new Error("the outbox store failed");
 }
 
-function open(): Promise<IDBDatabase> {
+function open(scope: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (typeof indexedDB === "undefined") {
       reject(new Error("this browser has no IndexedDB"));
@@ -41,7 +41,7 @@ function open(): Promise<IDBDatabase> {
     }
     let req: IDBOpenDBRequest;
     try {
-      req = indexedDB.open(DB_NAME, VERSION);
+      req = indexedDB.open(scope ? `${DB_NAME}:${scope}` : DB_NAME, VERSION);
     } catch (err) {
       reject(err);
       return;
@@ -60,8 +60,8 @@ function open(): Promise<IDBDatabase> {
   });
 }
 
-export async function openOutboxStore(): Promise<OutboxStore> {
-  const db = await open();
+export async function openOutboxStore(scope = ''): Promise<OutboxStore> {
+  const db = await open(scope);
   const done = (tx: IDBTransaction): Promise<void> =>
     new Promise((resolve, reject) => {
       tx.oncomplete = () => resolve();

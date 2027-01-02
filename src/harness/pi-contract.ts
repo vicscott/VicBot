@@ -1,7 +1,8 @@
+import { pluginTools, pluginParams } from './plugin-contract';
 import { Type, type TSchema } from 'typebox';
 import { Value } from 'typebox/value';
 import {agentTool, type AgentToolParam} from '../knowledge/agent-tools';
-import { researchTool } from './research-tools';
+import { paperTools, researchTool } from './research-tools';
 import type { HarnessPolicy } from './types';
 
 // This is an explicit opt-in, not the complement of a list of known writes. Adding an
@@ -18,9 +19,9 @@ const reads = new Map<string, TSchema>([
   ['source_search', Type.Object({sources:Type.Array(Type.Object(versioned))})],
   ['source_read', Type.Object(versioned)],
 ]);
-const publicReads = new Set(['fetch_content', 'paper_search', 'web_search']);
+const publicReads = new Set(['fetch_content', ...paperTools, 'web_search']);
 export const SCRIPT_MS = 10_000;
-export const scriptDeadline=(readers:readonly string[])=>readers.some(n=>publicReads.has(n))?60_000:SCRIPT_MS;
+export const scriptDeadline=(readers:readonly string[])=>readers.some(n=>publicReads.has(n)||n==='plugins__query')?60_000:SCRIPT_MS;
 export const SCRIPT_MAX_CHARS = 16_384;
 export const SCRIPT_NAME = 'codemode';
 export const scriptReaders = (names: readonly string[], policy?: HarnessPolicy) => {
@@ -73,11 +74,12 @@ export function hostReaders(names:readonly string[],policy:HarnessPolicy) {
     return names.filter(n=>reads.has(n) || knowledgeReads.has(n) || memoryProposals.has(n) || memoryCrudWrites.has(n));
   }
   if(policy.trust!=='read' || policy.network || policy.sandbox!=='read-only' || policy.maxToolCalls<2) return [];
-  if(policy.tools==='knowledge') return names.filter(n=>reads.has(n) || knowledgeReads.has(n) || memoryCrudWrites.has(n));
+  if(policy.tools==='knowledge') return names.filter(n=>reads.has(n) || knowledgeReads.has(n) || memoryCrudWrites.has(n) || (policy.connectedTalk===true && (Object.hasOwn(pluginTools,n) || paperTools.includes(n))));
   if(policy.tools!=='read') return [];
-  return ['read', ...names.filter(n=>(policy.web && publicReads.has(n)) || n==='attachment_read' || reads.has(n) || knowledgeReads.has(n) || memoryProposals.has(n) || memoryCrudWrites.has(n) || n==='plugin_read')];
+  return ['read', ...names.filter(n=>(policy.web && publicReads.has(n)) || n==='attachment_read' || reads.has(n) || knowledgeReads.has(n) || memoryProposals.has(n) || memoryCrudWrites.has(n) || Object.hasOwn(pluginTools,n) || n==='plugin_read')];
 }
 export function toolParams(name: string): readonly AgentToolParam[] {
+  if(Object.hasOwn(pluginTools,name)) return pluginParams(name);
   if (Object.hasOwn(contextCrudTools, name)) {
     if (name === 'context__query') return [
       {name:'view',type:'string',enum:['current','facts','history','conflicts'],description:'State view to inspect'},
@@ -190,7 +192,7 @@ export function parameters(params:readonly AgentToolParam[]) {
 }
 export function outputSchema(name:string) {
   if(Object.hasOwn(contextTools,name) || Object.hasOwn(contextCrudTools,name)) return Type.Object({ok:Type.Literal(true),tool:Type.Literal(name),result:Type.Object({version:Type.String()},{additionalProperties:true})});
-  if(Object.hasOwn(memoryCrudTools,name)) return Type.Object({ok:Type.Literal(true),tool:Type.Literal(name),result:Type.Object({},{additionalProperties:true})});
+  if(paperTools.includes(name) || Object.hasOwn(memoryCrudTools,name) || Object.hasOwn(pluginTools,name)) return Type.Object({ok:Type.Literal(true),tool:Type.Literal(name),result:Type.Object({},{additionalProperties:true})});
   if(name==='attachment_read')return Type.Object({ok:Type.Literal(true),tool:Type.Literal(name),result:Type.Object({id:Type.String(),version:Type.String(),text:Type.String()})});
   if(name==='deliver_file')return Type.Object({ok:Type.Literal(true),tool:Type.Literal(name),result:Type.Object({path:Type.String(),sha256:Type.String(),bytes:Type.Number(),replay:Type.Boolean()})});
   const result=reads.get(name) ?? (knowledgeReads.has(name) || memoryProposals.has(name) ? Type.Object({}, {additionalProperties:true}) : undefined);
@@ -207,7 +209,8 @@ export function validateReader(name:string,input:unknown, nested = false) {
   if (Object.hasOwn(memoryCrudTools,name) && !nested) throw Error('Use Code Mode for memory');
   if (name==='deliver_file' && !nested) throw Error('Use Code Mode for file delivery');
   if(name==='attachment_read' && !nested)throw Error('Use Code Mode for attachments');
-  if (!schema && name!=='attachment_read' && name!=='deliver_file' && !publicReads.has(name) && name !== 'plugin_read' && name!=='read' && !knowledgeReads.has(name) && !memoryProposals.has(name) && !memoryCrudWrites.has(name)) return;
+  if (Object.hasOwn(pluginTools,name) && !nested) throw Error('Use Code Mode for plugins');
+  if (!schema && !Object.hasOwn(pluginTools,name) && name!=='attachment_read' && name!=='deliver_file' && !publicReads.has(name) && name !== 'plugin_read' && name!=='read' && !knowledgeReads.has(name) && !memoryProposals.has(name) && !memoryCrudWrites.has(name)) return;
   const params = toolParams(name);
   if (!Value.Check(parameters(params), input) || Object.values(input as object).some(v =>
     (typeof v==='number' && !Number.isSafeInteger(v)) || (typeof v==='string' && !v.trim()))) throw Error('Invalid local read arguments');

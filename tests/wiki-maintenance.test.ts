@@ -113,7 +113,7 @@ test("a model's suggestion is only a suggestion, and a secret is not a claim", (
   expect(valid.problem).toBeNull();
   const noSource = validateSuggestion({ kind: "topics", title: "建议页", body: "没有来源的建议内容。", sources: [] });
   expect(noSource.problem).toContain("sources");
-  const secret = validateSuggestion({ kind: "topics", title: "凭据", body: "api_key = <test>", sources: [{ id: "t1", kind: "task", version: "1" }] });
+  const secret = validateSuggestion({ kind: "topics", title: "凭据", body: "api_key = sk-1234567890", sources: [{ id: "t1", kind: "task", version: "1" }] });
   expect(secret.problem).toContain("secret");
 });
 

@@ -125,6 +125,8 @@ export interface IntakeOptions {
   /** Capture the target task's working folder before its next worker run. Omitted keeps the default. */
   /** Whether this message permits public search. An omitted value permits normal routing. */
   web?: boolean;
+  /** One explicit Talk turn, independent of general web and workspace access. */
+  connections?: boolean;
   snapshot?: boolean;
   /**
    * The id the client gave this message. It is the trace identity: a retried request with the same id

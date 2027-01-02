@@ -249,6 +249,35 @@ test("a revoke keeps a source-bound archive and restore brings back exactly that
   });
 });
 
+test('an added presentation constraint can apply to multiple existing obligations without replacing any', async () => {
+  const root = strictParent();
+  const format = 'Put both replies in a table';
+  let reads = 0;
+  setSemanticServiceForTest(new SemanticService({provider:scripted({
+    extract:() => ++reads === 1 ? initial() : changed({action:'replace',target:'',quote:format,test:'Two table rows'}),
+    resolve:() => ({id:'keep-active'}),
+  })}));
+  await established(root);
+  const state = assertState(await resolveRequirementState(db().task(root.id)!,format,'format-change'));
+  expect(state.items.map(i=>i.requirement)).toEqual([...lines,format]);
+  expect(state.changes?.at(-1)).toMatchObject({action:'add',source:{kind:'request'}});
+  expect(state.retiredItems).toBeUndefined();
+});
+
+test('an ambiguous reference to a compatible addition must still stop for clarification', async () => {
+  const root = strictParent();
+  const update = 'Change that section to a table';
+  let reads = 0;
+  setSemanticServiceForTest(new SemanticService({provider:scripted({
+    extract:() => ++reads === 1 ? initial() : changed({action:'replace',target:'',quote:update,test:'A table'}),
+    resolve:() => ({id:'keep-active', alternatives:['2']}),
+  })}));
+  await established(root);
+  const result = await resolveRequirementState(db().task(root.id)!,update,'ambiguous-change');
+  expect('clarification' in result && result.clarification?.candidates.map(i=>i.id)).toEqual(['1','2','3']);
+  expect(stateOf(root).items.map(i=>i.requirement)).toEqual(lines);
+});
+
 test("an ambiguous reference persists a question and the next turn applies the original change to the named obligation", async () => {
   const task = strictParent();
   let reply: { id: string | null; alternatives?: string[] } = { id: null, alternatives: ["1", "2", "3"] };

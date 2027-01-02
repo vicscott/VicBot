@@ -203,7 +203,9 @@ describe("host action validation", () => {
 
   test("the understand prompt keeps hostAction and bounded conversation context", async () => {
     const prompts: string[] = [];
+    const instructions: string[] = [];
     const provider = new PiSemanticProvider(async (call) => {
+      instructions.push(call.system);
       prompts.push(call.prompt);
       return { ok: true, text: JSON.stringify(understanding()), reason: null, detail: null, retryable: false, runId: null, model: "test", usage: null };
     });
@@ -216,7 +218,9 @@ describe("host action validation", () => {
       timeoutMs: 30_000,
     });
     expect(prompts[0]).toContain("<conversation_context>");
-    expect(prompts[0]).toContain('"hostAction"');
+    expect(instructions[0]).toContain('"hostAction"');
+    expect(instructions[0]).toContain('retry-reading');
+    expect(instructions[0]).not.toContain('t_conversation');
     expect(prompts[0]).not.toContain("confirmedRow");
   });
 });

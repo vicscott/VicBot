@@ -109,9 +109,11 @@ async function prepare(text: string): Promise<string> {
   }).item;
   const started = intake(text, { fresh: true }, actor);
   const taskId = started.task!.id;
+  // Legacy rows predate both the preview and the per-request research scope.
+  const { articleLookup: _newScope, ...legacy } = started.task!.meta;
   db().patchTask(taskId, {
     // Exercise delivery for previously queued, single-phase reads.
-    meta: { ...started.task!.meta, readingPhase: "", articleSourceId: source.id, articleUnderstanding: source.id, articleLanguage: "zh", articleDelivery: delivery },
+    meta: { ...legacy, readingPhase: "", articleSourceId: source.id, articleUnderstanding: source.id, articleLanguage: "zh", articleDelivery: delivery },
   });
   const prepared = await prepareArticleReading(db().task(taskId)!, {
     page: async (target) => page(target, paperHtml),

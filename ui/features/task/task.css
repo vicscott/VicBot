@@ -1,4 +1,4 @@
-/* ── ledger  ─────────── */
+
 
 .task-home {
   --columns: 144px minmax(0, 1fr) 88px 104px 72px;
@@ -21,14 +21,39 @@
   line-height: var(--vb-leading-tight);
   letter-spacing: var(--vb-tracking-tight);
 }
-.task-home > .hint {
-  margin-bottom: var(--vb-space-4);
+.task-empty-card {
+  display: grid;
+  justify-items: start;
+  gap: var(--vb-space-2);
+  margin-bottom: var(--vb-space-5);
   padding: var(--vb-space-5);
-  border: 1px dashed var(--line-2);
-  border-radius: var(--vb-radius-md);
-  background: var(--well);
-  color: var(--ink-2);
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-lg);
+  background: var(--raised);
+  box-shadow: var(--lift);
+}
+.task-empty-icon {
+  display: grid;
+  place-items: center;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--vb-radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.task-empty-card strong {
   font-size: var(--vb-text-base);
+  font-weight: var(--vb-weight-semibold);
+  color: var(--ink);
+}
+.task-empty-card p {
+  max-width: 40em;
+  color: var(--ink-2);
+  font-size: var(--vb-text-sm);
+  line-height: 1.55;
+}
+.task-empty-cta {
+  display: none;
 }
 .task-ledger-section {
   margin-bottom: var(--vb-space-6);
@@ -143,12 +168,13 @@
   flex-direction: column;
   align-items: flex-start;
   justify-content: flex-start;
-  min-height: 96px;
-  padding: var(--vb-space-4) var(--vb-space-5);
+  min-height: 112px;
+  padding: var(--vb-space-4);
   gap: var(--vb-space-2);
-  border: 1px solid transparent;
+  border: 1px solid var(--line);
   border-radius: var(--vb-radius-md);
-  background: var(--well);
+  background: var(--raised);
+  box-shadow: var(--lift);
   font-size: var(--vb-text-base);
   font-weight: var(--vb-weight-semibold);
   text-align: left;
@@ -159,12 +185,31 @@
     box-shadow var(--quick) var(--vb-ease-out),
     transform var(--vb-dur-press) var(--vb-ease-out);
 }
+.task-preset-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--vb-radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.task-preset-icon .icon {
+  width: 17px;
+  height: 17px;
+}
+.task-preset-title {
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: var(--vb-weight-semibold);
+  line-height: 1.3;
+}
 @media (hover: hover) and (pointer: fine) {
   .task-presets .btn:hover {
     border-color: var(--accent);
     background: var(--raised);
     color: var(--ink);
-    box-shadow: var(--lift);
+    box-shadow: var(--lift-2);
   }
 }
 .task-presets small {
@@ -1113,13 +1158,144 @@ button.need:active {
 }
 @media (max-width: 760px) {
   .task-home {
-    padding: 0 var(--vb-gutter-mobile) calc(96px + var(--safe-b));
+    padding: 0 var(--vb-gutter-mobile) calc(84px + var(--safe-b));
+    background: var(--ground);
+  }
+  .task-home > .bar {
+    min-height: 54px;
+    margin: 0 calc(var(--vb-gutter-mobile) * -1) var(--vb-space-4);
+    padding: 0 var(--vb-gutter-mobile);
+  }
+  .task-home > .bar h1 {
+    font-size: 20px;
+  }
+  .task-home > .bar .btn.primary {
+    width: 36px;
+    min-height: 36px;
+    padding: 0;
+    border-radius: var(--vb-radius-pill);
+  }
+  .task-home > .bar .btn.primary > span {
+    display: none;
+  }
+  .task-empty-card {
+    justify-items: center;
+    text-align: center;
+    padding: var(--vb-space-6) var(--vb-space-5);
+    margin-bottom: var(--vb-space-5);
+  }
+  .task-empty-cta {
+    display: inline-flex;
+    margin-top: var(--vb-space-2);
+    min-height: 42px;
+    padding: 0 var(--vb-space-5);
+    border-radius: var(--vb-radius-pill);
+    font-weight: var(--vb-weight-semibold);
+  }
+  .task-filters {
+    display: flex;
+    flex-wrap: nowrap;
+    width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    border-radius: var(--vb-radius-md);
+  }
+  .task-filters::-webkit-scrollbar {
+    display: none;
+  }
+  .task-filter {
+    flex: 1 0 auto;
+    justify-content: center;
+    min-height: 36px;
+  }
+  .task-home .ledger {
+    border-radius: var(--vb-radius-md);
+  }
+  .task-home .ledger-row {
+    padding: var(--vb-space-4);
+  }
+  .task-home .ledger-row:active {
+    background: var(--well);
+  }
+  .task-secondary {
+    padding-top: var(--vb-space-3);
+    border-top: 0;
   }
   .task-presets {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--vb-space-3);
   }
   .task-presets .btn {
-    min-height: auto;
+    min-height: 118px;
+    padding: var(--vb-space-3) var(--vb-space-3) var(--vb-space-4);
+  }
+  .task-preset-title {
+    font-size: 14px;
+  }
+  .task-presets small {
+    font-size: var(--vb-text-xs);
+    line-height: 1.45;
+  }
+  .objective-list .bar {
+    position: static;
+    border-bottom: 0;
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .objective-list .bar .btn {
+    width: 100%;
+    justify-content: center;
+    border-radius: var(--vb-radius-md);
+    background: var(--raised);
+    box-shadow: var(--lift);
+  }
+
+  /* Compact Mobile Task Detail Header */
+  .task-view {
+    background: var(--sheet);
+  }
+  .title-block {
+    padding: var(--vb-space-2) var(--vb-gutter-mobile) var(--vb-space-2);
+    gap: var(--vb-space-1);
+    background: var(--glass);
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+  }
+  .task-head-main {
+    min-height: 44px;
+  }
+  .task-meta {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+  .task-meta::-webkit-scrollbar {
+    display: none;
+  }
+  .meta-chip {
+    flex: none;
+    min-height: 26px;
+    padding: 0 var(--vb-space-2);
+    border-radius: var(--vb-radius-pill);
+  }
+  .panel-nav {
+    padding: 0 var(--vb-space-2);
+    background: var(--sheet);
+  }
+  .tab {
+    height: 42px;
+    padding: 0 var(--vb-space-3);
+    font-size: var(--vb-text-sm);
+  }
+  .panel-nav .editor-switch {
+    min-height: 30px;
+    border-radius: var(--vb-radius-pill);
+  }
+  .need {
+    border-radius: var(--vb-radius-md);
+    padding: var(--vb-space-3) var(--vb-space-3);
   }
 }
 

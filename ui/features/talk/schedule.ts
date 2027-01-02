@@ -5,7 +5,7 @@ import { href } from "../../core/router";
 import { data, subscribe } from "../../core/store";
 
 /** The composer stays mounted when a schedule is opened, closed or reached with Back. */
-export function schedules(host: HTMLElement, initial?: string): View {
+export function schedules(host: HTMLElement, initial?: string, onClose?: () => void): View {
   let wanted = initial;
   let current: { id: string; scope: string; sheet: HTMLDialogElement; view: View } | undefined;
   const dismiss = () => {
@@ -40,6 +40,7 @@ export function schedules(host: HTMLElement, initial?: string): View {
       current = undefined;
       wanted = undefined;
       if (location.hash === href("talk", "schedule", next.id)) history.replaceState(null, "", href("talk"));
+      onClose?.();
     });
   };
   host.ariaLabel = tr("定期关注和提醒", "Watches and alarms");

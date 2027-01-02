@@ -17,7 +17,7 @@ import { effectiveConversation, reviewPersonEvidence } from '../src/context/talk
 import { bindHostInputs, resolvedHostInputs } from '../src/engine/host-interpretation';
 import { startHostPublisher,watchState } from '../src/engine/host-publisher';
 import { readReviewVerdict } from '../src/engine/verdict';
-import { answerEvidence, resolveAnswerEvidence, coverageProblem } from '../src/engine/delivery-coverage';
+import { answerEvidence, resolveAnswerEvidence, coverageProblem, resolveRequirementState } from '../src/engine/delivery-coverage';
 import { sanitizeDeliveredText } from '../src/answer/presentation';
 import type {Task,Run} from '../src/types';
 let home:string;
@@ -71,6 +71,12 @@ test('a source-bound change preserves unrelated counts and excludes obsolete val
   expect(view().edits.unresolved).toEqual([]);
   const current=checkoutState(t,'explore')!;
   expect(current.text).not.toContain('回收 94 份');
+  for (const role of ['plan','verify']) {
+    const handoff = checkoutState(t,role)!;
+    expect(handoff.text).toContain('Use the corrected version of a source');
+    expect(handoff.text).toContain('96 份');
+    expect(handoff.text).not.toContain('回收 94 份');
+  }
   for(const value of ['130','96','7'])expect(current.text).toContain(value+' 份');
   const goal='报告有效回收数和百分比，保留一位小数。';
   const spec={activeFacts:['发放 130 份','无效 7 份','本会话回收改为 96 份'],percentNumerator:['s4','-s3'],percentDenominator:['s1'],percentSource:goal,percentPlaces:1,supersededSourceIds:['s2']};
@@ -177,6 +183,373 @@ test('a conversation correction stays in versioned state instead of a second tas
   rememberAccepted(t.id,{decision:'pass',reason:'saved',remember:[{key:'returns',text:'Previously 105, now 109',scope:'short'}]});
   expect(db().ledgerRows(t.id).filter(r=>r.action==='memory.commit')).toHaveLength(0);
   expect(effectiveConversation(t)!.corrections).toHaveLength(1);
+});
+
+test('an adjustment adds an input without retiring or echoing the original measurement', async()=>{
+  const t=root(); say(t,'Returned 105');
+  const text='Exclude 9 duplicates from the returned count and revise the report.';
+  let previousPosition=1;
+  setSemanticServiceForTest(new SemanticService({provider:{id:'adjustment',async run(){
+    return {output:{values:{duration:'conversation',source:'Exclude 9 duplicates',operation:'adjust',previousPosition,localOnly:true,echoReplacement:true}}};
+  }},cacheTtlMs:0}));
+  const run=()=>localCorrectionDuration(text,{taskId:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    const result=await run();
+    expect(result).toEqual({duration:'conversation',localOnly:false});
+    expect(effectiveConversation(t)?.edits.retired).toHaveLength(0);
+    previousPosition=99;
+    expect(await run()).toBeNull();
+  } finally {setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a Task correction preserves the rest of a compound source unless the entire record is replaced',async()=>{
+  const t=createTask({goal:'Revise estimate',route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  say(t,'Samples rose from 42 to 62');
+  const text='Correct the second count to 57';
+  let wholeRecord:boolean|undefined;
+  setSemanticServiceForTest(new SemanticService({provider:{id:'partial-edit',async run(){
+    return {output:{values:{duration:'conversation',operation:'replace',source:text,...(wholeRecord===undefined?{}:{wholeRecord}),previousPosition:1,replacementPosition:1,localOnly:true,echoReplacement:true}}};
+  }},cacheTtlMs:0}));
+  const run=()=>localCorrectionDuration(text,{taskId:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    wholeRecord=false;
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    wholeRecord=true;
+    expect((await run())?.chairChange?.edit.operation).toBe('replace');
+  } finally {setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a verified comparison keeps the other endpoint even if a single correction claims the whole source',async()=>{
+  const goal='Sales rose from 30 to 48, report the increase';
+  const t=createTask({goal,route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,
+    contract:{constraints:[],artifacts:[],acceptance:[{id:'review',kind:'judge',rubric:'Check the increase'}]},meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  say(t,goal);
+  let source='The second value was 44';
+  setSemanticServiceForTest(new SemanticService({provider:{id:'comparison',async run({request}){
+    return {output:{values:request.requestId.endsWith(':duration')
+      ? {duration:'conversation',operation:'replace',source,wholeRecord:true,previousPosition:1,replacementPosition:1,localOnly:false}
+      : {product:'completed',quotes:['report the increase'],tests:['Report growth'],activeFacts:['Sales rose from 30 to 48']}}};
+  }},cacheTtlMs:0}));
+  try {
+    expect(await resolveRequirementState(t,goal,'baseline')).toHaveProperty('state');
+    const run=()=>localCorrectionDuration(source,{taskId:t.id},{device:'local',scope:'full'},t,db().task(t.id));
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    source='Replace both values with 35 and 44';
+    expect((await run())?.chairChange?.edit.operation).toBe('replace');
+  } finally {setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a qualifier on how to compare lists cannot retire a list as a side effect',async()=>{
+  const t=createTask({goal:'Compare cohorts',route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  const original='Group A: Rose、Fern、Moss';
+  say(t,original+', Group B: Fern、Moss、Elm');
+  const text='Identifiers are local to each group, revise the overlap';
+  let wholeRecord:boolean|undefined;
+  setSemanticServiceForTest(new SemanticService({provider:{id:'list-qualifier',async run(){
+    return {output:{values:{duration:'conversation',operation:'replace',source:'Identifiers are local to each group',previousPosition:1,replacementPosition:1,localOnly:false,...(wholeRecord===undefined?{}:{wholeRecord})}}};
+  }},cacheTtlMs:0}));
+  const run=(s:string)=>localCorrectionDuration(s,{taskId:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    expect(await run(text)).toEqual({duration:'conversation',localOnly:false});
+    wholeRecord=false;
+    expect(await run(text)).toEqual({duration:'conversation',localOnly:false});
+    wholeRecord=true;
+    const replacement='Group A: Rose、Pine, Identifiers are local to each group';
+    const change=await run(replacement);
+    expect(change?.chairChange?.edit.operation).toBe('replace');
+    addChange(t,replacement,change!.chairChange!.edit);
+    expect(bindHostInputs(effectiveConversation(t)!,{activeFacts:[original]},[replacement])).toBeNull();
+  }finally{setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a whole-record claim cannot turn a restriction into a replacement of a list',async()=>{
+  const t=createTask({goal:'Review deliveries',route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  const old='北仓代号为松、柏、杨',other='南仓代号为柳、杨、槐';
+  say(t,old+'，'+other);
+  let clause='代号只在各自仓库内有效',reply:Record<string,string>={qualifier:clause},calls=0;
+  setSemanticServiceForTest(new SemanticService({provider:{id:'list-change',async run({request}){
+    calls++;
+    if(request.requestId.includes(':replacement-source:'))return {output:{values:reply}};
+    return {output:{values:{operation:'replace',duration:'conversation',source:clause,previousPosition:1,replacementPosition:2,wholeRecord:true,localOnly:false}}};
+  }},cacheTtlMs:0}));
+  const run=()=>localCorrectionDuration('更正，'+clause+'，请修订核对表',{context:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    expect(calls).toBe(2);
+    for(reply of [{},{qualifier:'各自仓库'},{qualifier:'请修订核对表'},{previous:old,qualifier:clause}])expect(await run()).toBeNull();
+    clause='北仓完整清单改为仅柳';
+    reply={previous:other,replacement:clause};expect(await run()).toBeNull();
+    reply={previous:old,replacement:clause};expect((await run())?.chairChange?.edit.operation).toBe('replace');
+    clause='北仓完整清单改为槐、杉';calls=0;
+    expect((await run())?.chairChange?.edit.operation).toBe('replace');expect(calls).toBe(1);
+  }finally{setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a confirmed list edit with a parenthesized old value keeps the other entries available',async()=>{
+  const list='库存为东17箱、西9箱、南23箱',goal=list+'，请报告库存合计';
+  const t=createTask({goal,route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,
+    contract:{constraints:[],artifacts:[],acceptance:[{id:'review',kind:'judge',rubric:'Check stock'}]},meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  say(t,goal);
+  let source='西区应为11箱',clause='本次更正'+source+'（原为9箱）';
+  setSemanticServiceForTest(new SemanticService({provider:{id:'list-unit',async run({request}){
+    const values=request.requestId.endsWith(':duration')
+      ? {duration:'conversation',operation:'replace',source,wholeRecord:true,previousPosition:1,replacementPosition:1,localOnly:true}
+      : request.requestId.includes(':replacement-source:') ? {previous:list,replacement:clause}
+      : {product:'completed',quotes:['请报告库存合计'],tests:['计算库存总量'],activeFacts:[list]};
+    return {output:{values}};
+  }},cacheTtlMs:0}));
+  try {
+    expect(await resolveRequirementState(t,goal,'baseline')).toHaveProperty('state');
+    const run=()=>localCorrectionDuration(clause,{context:t.id},{device:'local',scope:'full'},t,db().task(t.id));
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    clause=source='库存全部改为东11箱、西12箱';
+    expect((await run())?.chairChange?.edit.operation).toBe('replace');
+    clause=source='新清单只剩西11箱和南12箱';
+    expect((await run())?.chairChange?.edit.operation).toBe('replace');
+  }finally{setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a verified single measurement remains replaceable when the rest of the message is retained',async()=>{
+  const operation='借出4本',goal='馆藏18本，'+operation+'，现存14本。请核对库存';
+  const t=createTask({goal,route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,
+    contract:{constraints:[],artifacts:[],acceptance:[{id:'review',kind:'judge',rubric:'Check inventory'}]},meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  say(t,goal);
+  const source='借出改成6本',text=source+'，请重算库存，其他记录不变';
+  let position=2;
+  setSemanticServiceForTest(new SemanticService({provider:{id:'one-field',async run({request}){
+    return {output:{values:request.requestId.endsWith(':duration')
+      ? {duration:'conversation',operation:'replace',source,wholeRecord:false,previousPosition:position,replacementPosition:1,localOnly:false}
+      : {product:'completed',quotes:['请核对库存'],tests:['核算剩余数量'],activeFacts:['馆藏18本',operation,'现存14本']}}};
+  }},cacheTtlMs:0}));
+  try {
+    expect(await resolveRequirementState(t,goal,'baseline')).toHaveProperty('state');
+    const run=()=>localCorrectionDuration(text,{context:t.id},{device:'local',scope:'full'},t,db().task(t.id));
+    position=4;expect((await run())?.chairChange).toBeUndefined();position=2;
+    const change=await run();
+    expect(change?.chairChange?.edit.operation).toBe('replace');
+    addChange(t,text,change!.chairChange!.edit);
+    const view=effectiveConversation(t)!;
+    expect(bindHostInputs(view,{activeFacts:[operation]},[text])).toBeNull();
+    expect(bindHostInputs(view,{activeFacts:['馆藏18本',source],priorResultIds:['s3']},[text])?.priorResults).toHaveLength(1);
+  }finally{setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a two-clause restriction on a list must match the contiguous source at the same position',async()=>{
+  const t=createTask({goal:'Compare stock records',route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  const old='东库编号为松、柏、杨';
+  say(t,old+'，西库编号为杨、槐');
+  const clause='编号只在各库内有效',rule=clause+'，不能合并统计';
+  let qualifier=rule,source=clause,previous='',replacement='',duration='conversation',calls=0;
+  setSemanticServiceForTest(new SemanticService({provider:{id:'list-scope',async run({request}){
+    calls++;
+    return {output:{values:request.requestId.includes(':replacement-source:')?{previous,replacement,qualifier}:
+      {operation:'replace',duration,source,previousPosition:1,replacementPosition:2,wholeRecord:true,localOnly:false}}};
+  }},cacheTtlMs:0}));
+  const run=(message=`补充，${rule}。请修订核对表`)=>localCorrectionDuration(message,{context:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    expect(calls).toBe(2);
+    expect(effectiveConversation(t)?.edits.retired).toHaveLength(0);
+    for(qualifier of [rule.slice(0,-1),clause+'，请修订核对表','补充，'+clause,'不能合并统计。请修订核对表',rule+'。请修订核对表']) expect(await run()).toBeNull();
+    qualifier=rule;
+    expect(await run(`补充，${rule}。${rule}`)).toBeNull();
+    expect(await run(`补充，${clause}，有新记录，不能合并统计`)).toBeNull();
+    source='补充';expect(await run()).toBeNull();source=clause;
+    previous=old;expect(await run()).toBeNull();previous='';
+    replacement=clause;expect(await run()).toBeNull();replacement='';
+    duration='unclear';expect(await run()).toBeNull();
+  }finally{setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a new observation in a read-only Task does not implicitly withdraw a prior result or resolve ambiguity',async()=>{
+  const t=createTask({goal:'Check continuity',route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  say(t,'Records are local to their groups');
+  const text='The reviewer supplied a mapping, revise the report';
+  let duration='conversation';
+  let previousPosition:number|undefined;
+  setSemanticServiceForTest(new SemanticService({provider:{id:'added-fact',async run(){
+    return {output:{values:{operation:'omit',duration,source:'The reviewer supplied a mapping',localOnly:false,...(previousPosition?{previousPosition}:{})}}};
+  }},cacheTtlMs:0}));
+  const run=()=>localCorrectionDuration(text,{taskId:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    duration='unclear'; expect(await run()).toBeNull();
+    duration='conversation'; previousPosition=1; expect(await run()).toBeNull();
+  } finally {setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a corrected operand leaves the previous derived result available only for comparison',()=>{
+  const t=root(); say(t,'Received 15, reviewed 6, remaining 9');
+  const message='Actually reviewed 8, recalculate the rest';
+  addChange(t,message,bindPositions(effectiveConversation(t)!.inputs,message,{operation:'replace',previousPosition:2,replacementPosition:1})!);
+  const view=effectiveConversation(t)!;
+  const values={activeSourceIds:['s1','s4'],activeFacts:['Received 15','Actually reviewed 8'],priorResultIds:['s3']};
+  const host=bindHostInputs(view,values,[message])!;
+  const current=resolvedHostInputs(t,host)!;
+  expect(current.facts.map(s=>s?.text)).toEqual(values.activeFacts);
+  expect(current.priorResults?.map(s=>s?.text)).toEqual(['remaining 9']);
+  for(const id of ['s4','s2','s99']) expect(bindHostInputs(view,{...values,priorResultIds:[id]},[message])).toBeNull();
+  expect(bindHostInputs(view,{...values,activeFacts:[...values.activeFacts,'remaining 9']},[message])).toBeNull();
+  expect(bindHostInputs(view,{...values,activeSourceIds:['s1','s3','s4']},[message])).toBeNull();
+  say(t,'Newer source'); expect(resolvedHostInputs(t,host)).toBeNull();
+});
+
+test('a threshold supplied alongside a correction stays a condition even if the secondary index selects it',()=>{
+  const t=root(); say(t,'Received 15, issued 6');
+  const text='Actually received 18, check if at least 10 remain';
+  addChange(t,text,bindPositions(effectiveConversation(t)!.inputs,text,{operation:'replace',previousPosition:1,replacementPosition:1})!);
+  const view=effectiveConversation(t)!;
+  const inputs={activeSourceIds:['s2','s3','s4'],activeFacts:['issued 6','Actually received 18'],assumptions:['if at least 10 remain']};
+  const host=bindHostInputs(view,inputs,[text]);
+  expect(host).not.toBeNull();
+  const current=resolvedHostInputs(t,host!)!;
+  expect(current.facts.map(s=>s?.text)).toEqual(inputs.activeFacts);
+  expect(current.assumptions.map(s=>s?.text)).toEqual(inputs.assumptions);
+  expect(bindHostInputs(view,{...inputs,activeFacts:[...inputs.activeFacts,'10 remain']},[text])).toBeNull();
+});
+
+test('the same scenario quoted as an assumption and a fact stays conditional, even when indexed',()=>{
+  const t=root(); say(t,'Base 82, assume 7 hours, for 6 days');
+  const view=effectiveConversation(t)!;
+  const assumptions=['assume 7 hours, for 6 days'];
+  const values={activeSourceIds:['s1','s2','s3'],activeFacts:['Base 82',...assumptions],assumptions};
+  const host=bindHostInputs(view,values,[])!;
+  const current=resolvedHostInputs(t,host)!;
+  expect(current.facts.map(s=>s?.text)).toEqual(['Base 82']);
+  expect(current.assumptions.map(s=>s?.text)).toEqual(assumptions);
+  expect(bindHostInputs(view,{...values,activeFacts:['Base 82']},[])).toBeNull();
+  expect(bindHostInputs(view,{...values,activeFacts:['Base 82','assume 7 hours']},[])).toBeNull();
+});
+
+test('a Task qualifier can omit the field operation but cannot silently discard a locator',async()=>{
+  const t=createTask({goal:'Inspect lists',route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  say(t,'Lists use codes');
+  const text='The codes are local, revise the comparison';
+  let previousPosition:number|null=null,operation='omit';
+  setSemanticServiceForTest(new SemanticService({provider:{id:'qualify',async run(){
+    return {output:{values:{operation,duration:'conversation',source:'revise the comparison',previousPosition,localOnly:null,replacementPosition:null}}};
+  }},cacheTtlMs:0}));
+  const run=()=>localCorrectionDuration(text,{context:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    previousPosition=1;expect(await run()).toBeNull();
+    previousPosition=null;operation='unclear';expect(await run()).toBeNull();
+  }finally{setSemanticServiceForTest(semanticTestService());}
+});
+
+test('supplemental Task data accompanied by an unchanged-status clause recovers via reread without retiring prior fields',async()=>{
+  const t=createTask({goal:'Compare three cohorts',route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  say(t,'三篇都只报了准确率，未交代各类占比。');
+  const added='测试集缺失率为 20%';
+  const text=`补充一条数据：乙的训练与测试均为同院，${added}；甲、丙仍未披露。请重新出表并更新发言。`;
+  let qualifier:string=added;
+  let calls=0;
+  setSemanticServiceForTest(new SemanticService({provider:{id:'supplemental-fact',async run({request}){
+    calls++;
+    if (request.requestId.includes(':replacement-source:')) {
+      expect(request.text).toContain('supplemental evidence');
+      return {output:{values:{previous:'',replacement:'',qualifier}}};
+    }
+    expect(request.text).toContain('unchanged or undisclosed');
+    return {output:{values:{operation:'replace',duration:'conversation',source:'甲、丙仍未披露',previousPosition:2,replacementPosition:null,localOnly:false}}};
+  }},cacheTtlMs:0}));
+  const run=()=>localCorrectionDuration(text,{context:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    expect(calls).toBe(2);
+    expect(effectiveConversation(t)?.edits.retired).toHaveLength(0);
+    qualifier='未出现在原文中的补充';
+    expect(await run()).toBeNull();
+  }finally{setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a change of category replaces the named field only, never guessing from a downstream request',async()=>{
+  const t=createTask({goal:'Compare three routes',route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  say(t,'甲走水路，乙走陆路，丙走空运。');
+  const text='勘误，丙也走陆路。保留甲乙，更新表格和结论。';
+  let response:Record<string,unknown>={operation:'adjust',source:'更新表格和结论',previousPosition:null,replacementPosition:null};
+  setSemanticServiceForTest(new SemanticService({provider:{id:'category',async run({request}){
+    return {output:{values:request.requestId.includes(':replacement-source:')
+      ? {previous:'',replacement:'',qualifier:''}
+      : {duration:'conversation',localOnly:false,...response}}};
+  }},cacheTtlMs:0}));
+  const run=()=>localCorrectionDuration(text,{taskId:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    expect(await run()).toBeNull();
+    response={operation:'replace',source:'丙也走陆路',previousPosition:3,replacementPosition:2,wholeRecord:true};
+    const change=await run();
+    expect(change?.chairChange?.edit.operation).toBe('replace');
+    addChange(t,text,change!.chairChange!.edit);
+    restart();
+    const view=effectiveConversation(t)!;
+    const active=editCandidates(view.inputs,view.edits.retired).prior.map(c=>c.quote);
+    expect(active).toContain('甲走水路'); expect(active).toContain('乙走陆路');
+    expect(active).toContain('丙也走陆路'); expect(active).not.toContain('丙走空运');
+  } finally {setSemanticServiceForTest(semanticTestService());}
+});
+
+test('an incomplete Task replacement can qualify an implicit premise without withdrawing a listed record',async()=>{
+  const t=createTask({goal:'Compare the lists',route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  say(t,'The two lists contain codes, check the overlap');
+  const text='Correction, the codes are local to each list, revise the comparison';
+  let quote='the codes are local to each list', mutate=false, unclear=false, adjustment=false;
+  setSemanticServiceForTest(new SemanticService({provider:{id:'premise',async run({request}){
+    if(request.requestId.includes(':replacement-source:')){
+      if(mutate)say(t,'A new record');
+      return {output:{values:{qualifier:quote}}};
+    }
+    return {output:{values:{operation:adjustment?'adjust':unclear?'unclear':'replace',duration:'conversation',source:'Correction',localOnly:false,previousPosition:unclear?null:1,replacementPosition:null}}};
+  }},cacheTtlMs:0}));
+  const run=()=>localCorrectionDuration(text,{context:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    unclear=true;
+    expect(await run()).toEqual({duration:'conversation',localOnly:false});
+    for(adjustment of [false,true]) {
+      quote='the codes are local to each list';
+      expect(await run()).toEqual({duration:'conversation',localOnly:false});
+      for(quote of ['', 'the numbers are local', 'codes'])expect(await run()).toBeNull();
+    }
+    quote='the codes are local to each list';mutate=true;expect(await run()).toBeNull();
+  }finally{setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a local Task replacement with no new index still requires the same old field and exact incoming clause',async()=>{
+  const t=createTask({goal:'Review the routes',route:'explore',role:'explore',effort:'quick',shape:'orchestrated',cwd:home,meta:{actorScope:'full',actorDevice:'local',deliveryCoverage:'1'}});
+  say(t,'North 15, South 8, East 12');
+  const text='Correction, South is 10 (was 8), update the total';
+  let previous='South 8',replacement='South is 10 (was 8)';
+  setSemanticServiceForTest(new SemanticService({provider:{id:'missing-local',async run({request}){
+    if(request.requestId.includes(':replacement-source:'))return {output:{values:{previous,replacement}}};
+    return {output:{values:{operation:'replace',duration:'conversation',source:'South is 10 (was 8)',localOnly:true,previousPosition:2}}};
+  }},cacheTtlMs:0}));
+  const run=()=>localCorrectionDuration(text,{context:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    expect((await run())?.chairChange?.edit.previous.start).toBe('North 15, '.length);
+    previous='North 15';expect(await run()).toBeNull();
+    previous='South 8';replacement='South is 10';expect(await run()).toBeNull();
+    replacement='update the total';expect(await run()).toBeNull();
+  }finally{setSemanticServiceForTest(semanticTestService());}
+});
+
+test('a crossed replacement index requires both exact sources again and cannot guess from a nearby number', async()=>{
+  const t=root(); say(t,'Invited 150, returned 102, pending 48');
+  const text='Correction: returned 108. Recalculate pending.';
+  let quote='returned 102'; let calls=0;
+  setSemanticServiceForTest(new SemanticService({provider:{id:'positions',async run({request}){
+    calls++;
+    if(request.requestId.includes(':replacement-source:'))return {output:{values:{previous:quote,replacement:'Correction: returned 108. Recalculate pending.'}}};
+    return {output:{values:{operation:'replace',duration:'conversation',source:'returned 108',localOnly:false,previousPosition:1,replacementPosition:8}}};
+  }},cacheTtlMs:0}));
+  const run=()=>localCorrectionDuration(text,{taskId:t.id},{device:'local',scope:'full'},t,t);
+  try {
+    const result=await run();
+    expect(result?.chairChange?.edit.previous.start).toBe('Invited 150, '.length);
+    quote='returned 100';
+    expect(await run()).toBeNull();
+    expect(calls).toBe(4);
+  } finally {setSemanticServiceForTest(semanticTestService());}
 });
 
 test('a requested label comes from a live field in the corrected source row',async()=>{
@@ -311,6 +684,20 @@ test('an explicitly requested old field is distinct from derived answers, scoped
     position=1;quote='另一个问题';expect((await read())?.previousValue).toBeUndefined();
     quote='更正前的收到数';mutate=true;expect((await read())?.previousValue).toBeUndefined();
     expect(effectiveConversation(t)!.corrections).toHaveLength(1);
+    mutate=false;
+    const multi='现在收了多少？更正前的收到数呢？发出几份？按顺序说三个数';
+    say(t,multi);
+    const result=await decideTalkRequestSemantics(t,multi);
+    if(!result.ok) throw Error(result.detail);
+    const historical=result.value.previousValue!;
+    expect(historical.alongsideOthers).toBeTrue();
+    expect(matchesPreviousValue('127、124、175',historical)).toBeTrue();
+    expect(matchesPreviousValue('124',historical)).toBeFalse();
+    expect(matchesPreviousValue('127、113、175',historical)).toBeFalse();
+    const current='那通过的呢，就说数字';say(t,current);quote='那通过的呢';
+    const followup=await decideTalkRequestSemantics(t,current);
+    if(!followup.ok) throw Error(followup.detail);
+    expect(followup.value.previousValue).toBeUndefined();
   }finally{setSemanticServiceForTest(semanticTestService());}
 });
 

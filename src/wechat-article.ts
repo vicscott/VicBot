@@ -114,6 +114,7 @@ export interface WechatArticle {
 }
 
 export interface ArticleFetchDeps {
+  preferHtml?: boolean;
   fetch?: typeof fetch;
   timeoutMs?: number;
 }
@@ -315,9 +316,9 @@ export async function readWechatArticle(url: string, deps: ArticleFetchDeps = {}
   if (!clean || !isWechatArticleUrl(clean)) return empty("not a public WeChat article URL");
   if (!deps.fetch) {
     const { readLink, readerMarkup } = await import('./link-reader');
-    const page = await readLink(url, { timeoutMs: deps.timeoutMs });
+    const page = await readLink(url, { timeoutMs: deps.timeoutMs, wechatFigures: deps.preferHtml });
     const html = readerMarkup(page);
-    return html ? wechatArticleFromHtml(html, clean) : empty('获取失败');
+    return html ? wechatArticleFromHtml(html, clean) : empty(page.error ?? '获取失败');
   }
   const doFetch = deps.fetch;
   const timeoutMs = Math.max(500, Math.min(15_000, deps.timeoutMs ?? 3500));

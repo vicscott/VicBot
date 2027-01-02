@@ -1,12 +1,16 @@
+import { uuid } from '../../core/uuid';
 import "./talk.css";
 import { corner } from "../../core/corner";
-import { button, h, iconButton, moreButton, patch, tr } from "../../core/dom";
+import { mobileWorkspaceButton } from '../connect/workspaces';
+import { button, h, iconButton, moreButton, patch, svg, tr } from "../../core/dom";
 import { registry, type Page, type View } from "../../core/feature";
 import { go, href } from "../../core/router";
 import { sending, waiting } from "../../core/send";
 import { api } from '../../core/connection';
 import { dialog, form } from '../../core/kit';
 import { addConversation, changed, data, listOf, subscribe, taskOf, titleOf, type Conversation } from "../../core/store";
+import { toneOf } from "../../core/status";
+import { FINAL } from "../../../src/types";
 import { openCreate } from "../task/create";
 import { mountComposer } from "../thread/composer";
 import { mountThread, waitingNode } from "../thread/index";
@@ -15,6 +19,7 @@ import { exploreReports } from './ideas';
 import { sparks } from './sparks';
 import { isDevMode } from '../../i18n';
 import { schedules } from "./schedule";
+import { mountScheduleHome } from "./schedule-home";
 
 function deskHeading(): [string, string] {
   return [
@@ -26,7 +31,7 @@ function deskHeading(): [string, string] {
 function newProjectTalk(opened:(id:string)=>void) {
   const title=tr('在项目中对话','Start a project talk');
   const choices=h('datalist');
-  choices.id='projects-'+crypto.randomUUID();
+  choices.id='projects-'+uuid();
   const names=new Set([...data.conversations.values()].map(c=>c.project).filter((p):p is string=>!!p));
   for(const project of names)choices.append(new Option(project,project));
   let pending:{id:string,project:string}|undefined;
@@ -37,7 +42,7 @@ function newProjectTalk(opened:(id:string)=>void) {
       const project=values.project!;
       if(!project || /\s{2}|[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(project) || project.toLowerCase()==='general')
         throw Error(tr('请输入有效的项目名称，避免连续空格和保留名称 General。','Enter a project name without repeated spaces. General is reserved.'));
-      if(pending?.project!==project)pending={id:crypto.randomUUID(),project};
+      if(pending?.project!==project)pending={id:uuid(),project};
       const {conversation}=await api<{conversation:Conversation}>('/v1/events',{body:{type:'talk.create',...pending}});
       if(conversation.project!==project || conversation.kind!=='standalone')throw Error(tr('项目未绑定，未发送消息。','The project was not attached. No message was sent.'));
       addConversation(conversation);changed();
@@ -73,15 +78,38 @@ function home(host: HTMLElement, panel?: string): View {
   );
   prism.setAttribute("aria-hidden", "true");
 
+  const brandMark = svg("svg", { viewBox: "0 0 32 32", class: "mobile-brand-mark", "aria-hidden": "true" });
+  brandMark.append(svg("path", { d: "M7 8 16 24 25 8" }));
+  const statusDot = h("i", "mobile-status-dot");
+  const statusLabel = h("span", "mobile-status-label", "VicBot");
+  const statusPill = h("button", "mobile-status-pill", brandMark, statusLabel, statusDot);
+  statusPill.type = "button";
+  statusPill.setAttribute("aria-label", tr("查看运行状态与待处理任务", "View live status and tasks"));
+  const workspace = document.querySelector<HTMLButtonElement>('.workspace-trigger');
+  if (workspace) {
+    statusLabel.classList.add('mobile-workspace-name');
+    statusPill.ariaLabel = tr('切换工作区','Switch workspace');
+  }
+  statusPill.onclick = (e) => {
+    e.stopPropagation();
+    window.dispatchEvent(new Event(workspace ? 'vicbot:workspaces' : 'vicbot:status-open'));
+  };
+
+  const mobileBar = h("header", "mobile-home-bar", statusPill, h('div', 'update-slot'), h("div", "mobile-home-actions", tools, corner()));
+  const scheduleSlot = h("div", "home-schedule-slot");
+  const recentHead = h("div", "home-recent-head", h("h2", "", tr("最近对话", "Recent talks")));
+  recent.append(recentHead);
+
   const focusScroll = h(
     "div",
     "focus-scroll",
     h("header", "home-head", prism, h("h1", "", title), h("p", "", subtitle)),
     outbox,
     dock,
+    scheduleSlot,
     recent,
   );
-  const focusPane = h("section", "focus-pane", corner(), tools, focusScroll);
+  const focusPane = h("section", "focus-pane", mobileBar, focusScroll);
   const studio = h("div", "talk-home focus-studio", focusPane);
   host.append(studio);
 
@@ -93,27 +121,59 @@ function home(host: HTMLElement, panel?: string): View {
       h(
         "div",
         "talk-shortcuts",
-        button("small", tr("在项目中对话", "Project talk"), () => newProjectTalk(opened), "plus"),
-        button("small", tr("从已有研究找灵感", "Explore research"), () => exploreReports(composer), "search"),
+        button("small", tr("项目对话", "Project talk"), () => newProjectTalk(opened), "plus"),
+        button("small", tr("研究灵感", "Explore research"), () => exploreReports(composer), "search"),
       ),
     );
   }
   if (extras.childElementCount) dock.append(extras);
+  const scheduleHome = mountScheduleHome(scheduleSlot);
   const list = mountTalkList(recent);
 
   const draw = () => {
     patch(outbox, waiting(null).map((item) => ({ key: item.id, sig: `${item.state}${sending(item)}`, make: () => waitingNode(item, composer, opened) })));
-    recent.hidden = !listOf("talk").length;
+    const hasRecent = listOf("talk").length > 0;
+    recent.hidden = !hasRecent;
+    studio.classList.toggle("has-recent", hasRecent);
+
+    const tasks = listOf("task");
+    const waitingCount = Math.max(
+      data.decisions.filter(item => item.source !== 'update').length,
+      tasks.filter((c) => {
+        const t = taskOf(c);
+        return t && toneOf(t.status) === "ask";
+      }).length,
+    );
+    const activeCount = tasks.filter((c) => {
+      const t = taskOf(c);
+      return t && !FINAL.includes(t.status);
+    }).length;
+    statusDot.className = "mobile-status-dot";
+    if (!data.online && !data.signedOut) {
+      statusDot.classList.add("bad");
+      statusLabel.textContent = tr("重连中…", "Offline");
+    } else if (waitingCount > 0) {
+      statusDot.classList.add("warn");
+      statusLabel.textContent = tr(`VicBot · ${waitingCount} 项待处理`, `VicBot · ${waitingCount} waiting`);
+    } else if (activeCount > 0) {
+      statusDot.classList.add("run");
+      statusLabel.textContent = tr(`VicBot · ${activeCount} 项研究中`, `VicBot · ${activeCount} active`);
+    } else {
+      statusDot.classList.add("ok");
+      statusLabel.textContent = "VicBot";
+    }
+    if (workspace) statusLabel.textContent = workspace.textContent;
   };
   draw();
   if (!matchMedia("(pointer: coarse)").matches) composer.focus();
-  const schedule = schedules(tools, panel);
+  const schedule = schedules(tools, panel, () => scheduleHome.reload());
   const stop = subscribe(draw);
   return {
     go: schedule.go,
     destroy() {
       here = false;
       schedule.destroy();
+      scheduleHome.destroy();
       stop();
       list.destroy();
       composer.destroy();
@@ -130,7 +190,7 @@ function conversation(host: HTMLElement, id: string, panelId: string | undefined
   const dock = h("div", "dock");
   const drawer = h("aside", "drawer");
   drawer.hidden = true;
-  host.append(h("div", "talk-view", h("header", "bar", back, title, tools), scroll, dock, drawer));
+  host.append(h("div", "talk-view", h("header", "bar", back, mobileWorkspaceButton(), title, h('div', 'update-slot update-compact'), tools), scroll, dock, drawer));
   const loose = id === "loose";
   // Loose messages belong to no conversation, so there is nothing to continue in.
   const composer = loose ? null : mountComposer(dock, id, tr("继续说", "Keep going"));

@@ -366,6 +366,15 @@ describe("Talk delivery semantics", () => {
     expect((await talkDelivery(root,msg,'出勤 73 人。',NO_TALK_REQUEST)).rework).toBeUndefined();
   });
 
+  test('a cross-session recall turn is not rejected by a reply-side numeric restatement against only the record ID',async()=>{
+    const root=task('t_recall_calc');db().putTask(root);
+    install(scripted(async()=>({values:{...NO_TALK_REPLY,repeatRequest:'一行列出'}})));
+    const msg='继续读书会反馈 R51。一行列出最新有效份数和占发放总数比例，一位小数。';
+    const reply='读书会反馈 R51：有效 132 份，占发放总数 60.0%。';
+    const withRecall={...NO_TALK_REQUEST,recallEarlierConversation:true};
+    expect((await talkDelivery(root,msg,reply,withRecall)).rework).toBeUndefined();
+  });
+
   test('a request to repeat only the new record excludes unrelated older numbers',async()=>{
     const root=task('t_restate');db().putTask(root);
     const question='小组 7 的场次有 219 人，请只复述本条。';say(root.id,'person',question);

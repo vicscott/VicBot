@@ -45,6 +45,23 @@ const MIXED = [
   "以上是当前记录的结论。",
 ].join("\n");
 
+test('delivered Markdown table breaks leave copyable cells and preserve code and ordinary text', () => {
+  const header='| Topic | Reply |\n| :--- | ---: |\n';
+  const row='| A | Before<br><br>“Quoted title”<BR />“Same sentence.” |';
+  const expected='| A | Before “Quoted title” “Same sentence.” |';
+  const literal='| B | `<br>` and ``a `<br>` b`` and <br title="value"> |';
+  const raw=header+row+'\n'+literal;
+  const cleaned=header+expected+'\n'+literal;
+  expect(sanitizeDeliveredText(raw)).toBe(cleaned);
+  expect(sanitizeDeliveredText(cleaned)).toBe(cleaned);
+  const shortHeader='| Topic | Reply |\n:--- | ---:\n';
+  expect(sanitizeDeliveredText(shortHeader+row)).toBe(shortHeader+expected);
+  expect(sanitizeDeliveredText(raw,{preserveProtocol:true})).toBe(raw);
+  const fenced='```md\n'+raw+'\n```';
+  expect(sanitizeDeliveredText(fenced)).toBe(fenced);
+  expect(sanitizeDeliveredText(row+'\n\nBefore<br>After')).toBe(row+'\n\nBefore<br>After');
+});
+
 test('bare internal verdict JSON is never a Talk answer',()=>{
   const record=JSON.stringify({decision:'pass',reason:'internal reason'});
   expect(sanitizeDeliveredText(record)).toBe('');

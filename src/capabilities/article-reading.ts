@@ -2,6 +2,7 @@ import { articleConversationLanguage, articleMemoryKey, renderArticleBrief } fro
 import { saveArticleMemoryState } from "../article-memory";
 import { isWechatArticleUrl } from "../wechat-article";
 import { readingConnections } from "../reading-connections";
+import { wechatRecovery } from '../wechat-recovery';
 import { articleImageStore, articleReadingContext, prepareArticleReading } from "../article-intake";
 import { failArticleUnderstanding, persistArticleUnderstanding, recordFromSource } from "../article-understanding";
 import { contentFocusPrompt, contentFollowUp, contentPlanFor, contentPrimaryOf, contentTagsOf, type ContentPlan } from "../content-plan";
@@ -333,7 +334,7 @@ export const articleReadingCapability: Capability = {
     }
     const why = task.statusReason || (language === "zh" ? "阅读任务未完成；原始日志保留了具体原因。" : "The reading task did not finish; see the raw log for the reason.");
     const label = task.status === 'blocked' ? (language === 'zh' ? '阅读已暂停' : 'Reading paused') : (language === 'zh' ? '阅读未完成' : 'Not finished');
-    return `${label} · #${task.id}\n${why}`;
+    return `${label} · #${task.id}\n${why}${wechatRecovery(task)}`;
   },
   discussion(task, says) {
     const seenUser = new Set<string>();

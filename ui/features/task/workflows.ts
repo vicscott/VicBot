@@ -85,7 +85,7 @@ export function toolPicker(saved: Workflow | undefined, source: HTMLInputElement
         : "";
   const draw = () => {
     summary.textContent =
-      tr("插件与技能", "Plugins and skills") +
+      tr("连接与扩展", "Connections and extensions") +
       " · " +
       (manual.checked ? tr(`已选 ${selected.size} 项`, `${selected.size} selected`) : tr("自动", "Automatic"));
     holder.hidden = note.hidden = !manual.checked;
@@ -116,7 +116,7 @@ export function toolPicker(saved: Workflow | undefined, source: HTMLInputElement
           "Some selections changed or were disabled. Remove unavailable items and select again.",
         )
       : !choices.length
-        ? tr("没有已启用的工具。请先到设置中的插件与技能启用。", "Enable a tool in Settings → Plugins and skills first.")
+        ? tr("没有已启用的工具。请先到设置中的连接与扩展启用。", "Enable a tool in Settings → Connections and extensions first.")
         : !selected.size
           ? tr("本次不提供可选插件或技能。", "No optional plugins or skills will be offered.")
           : "";
@@ -159,7 +159,7 @@ export function toolPicker(saved: Workflow | undefined, source: HTMLInputElement
       if (!manual.checked) return undefined;
       if (!choices || [...selected].some((k) => !choices!.some((c) => c.key === k && (save || !reason(c))))) {
         group.open = true;
-        throw Error(tr("请检查插件与技能是否可用。", "Check the selected tools and skills."));
+        throw Error(tr("请检查连接与扩展是否可用。", "Check the selected tools and skills."));
       }
       return [...selected];
     },

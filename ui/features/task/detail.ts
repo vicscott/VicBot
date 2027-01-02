@@ -1,6 +1,7 @@
 import type { Status, Task } from "../../../src/types";
 import type { Conversation } from "../../core/store";
 import { act } from "../../core/connection";
+import { mobileWorkspaceButton } from '../connect/workspaces';
 import { button, errorText, h, iconButton, patch, toast, tr, when } from "../../core/dom";
 import { registry, type PanelContext, type View } from "../../core/feature";
 import { confirmed } from "../../core/kit";
@@ -168,6 +169,7 @@ export function detail(host: HTMLElement, path: string[]): View {
             "div",
             "task-head-main",
             back,
+            mobileWorkspaceButton(),
             h("h1", "", titleOf(id)),
             statusMark(task.status),
             busy(c) && data.meta?.you.scope !== "notify" && confirmed("stop", tr("停止", "Stop"), tr("再点一次，停止全部", "Press again to stop all"), () => act({ type: "cancel", taskId })),

@@ -265,6 +265,29 @@ jobs:
         run: ls -lh artifacts/
       # Every asset's digest, published beside it. The daemon verifies a download against this before it
       # replaces its own executable, and deletes the file when a line does not match.
+      - name: Check packaged files and signing material before upload
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, zipfile
+          root = pathlib.Path('artifacts')
+          forbidden = re.compile(rb'-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|gh[pousr]_[a-zA-Z0-9]{36,}|github_pat_[a-zA-Z0-9_]{70,}|/Users/[^/\s]+/Desktop/')
+          def check(name, data):
+              if re.search(r'(?i)(?:^|/)(?:\.env(?:\..*)?|.*\.(?:jks|keystore|p12|pfx)|id_rsa|id_ed25519)$', name) or forbidden.search(data):
+                  raise SystemExit('Review required for ' + name)
+          files = list(root.iterdir())
+          if len(files) != 10:
+              raise SystemExit('Expected ten platform assets')
+          for f in files:
+              if f.stat().st_size < 100000:
+                  raise SystemExit('Unexpected asset size')
+              check(f.name, f.read_bytes())
+              if f.suffix in ('.apk', '.ipa', '.zip'):
+                  with zipfile.ZipFile(f) as z:
+                      for name in z.namelist():
+                          check(name, z.read(name))
+              print('Checked', f.name)
+          PY
       - name: Write checksums
         shell: bash
         run: |
@@ -332,7 +355,7 @@ jobs:
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
           name: VicBot ${{ needs.meta.outputs.tag }}
-          draft: false
+          draft: ${{ needs.meta.outputs.tag == 'v1.7.0' }}
           prerelease: false
           files: artifacts/*
           body_path: ${{ runner.temp }}/notes.md

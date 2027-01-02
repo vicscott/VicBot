@@ -1,4 +1,4 @@
-/* ── home  ────────────── */
+
 
 .talk-home.focus-studio {
   position: relative;
@@ -34,14 +34,32 @@
   flex-direction: column;
   justify-content: center;
 }
-.focus-pane > .corner {
+.mobile-home-bar {
   position: absolute;
-  top: var(--vb-space-2);
-  right: var(--vb-space-3);
+  top: var(--vb-space-4);
+  right: var(--vb-space-5);
   z-index: 2;
-  width: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-2);
+}
+.mobile-status-pill {
+  display: none;
+}
+.mobile-home-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-1);
+}
+.mobile-home-actions .schedule-tools {
+  position: static;
+}
+.mobile-home-actions .corner {
+  position: static;
   margin: 0;
-  padding: 0;
+}
+.home-recent-head {
+  display: none;
 }
 .home-head {
   display: grid;
@@ -191,6 +209,14 @@ html .talk-home .composer > :is(.primary, span .btn) {
   gap: var(--vb-space-3);
   margin-top: var(--vb-space-4);
 }
+.talk-sparks-wrap {
+  display: grid;
+  justify-items: center;
+  width: 100%;
+}
+.talk-sparks-head {
+  display: none;
+}
 .talk-sparks {
   display: flex;
   gap: var(--vb-space-2);
@@ -203,6 +229,18 @@ html .talk-home .composer > :is(.primary, span .btn) {
   background: var(--well);
   color: var(--ink-2);
 }
+.talk-sparks .spark-card-top {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vb-space-2);
+}
+.talk-sparks .spark-icon,
+.talk-sparks .spark-desc {
+  display: none;
+}
+.talk-sparks .spark-title {
+  font-weight: var(--vb-weight-medium);
+}
 @media (hover: hover) and (pointer: fine) {
   .talk-sparks .btn:hover {
     border-color: var(--line-2);
@@ -211,9 +249,14 @@ html .talk-home .composer > :is(.primary, span .btn) {
   }
 }
 .talk-sparks .spark-next {
+  width: var(--vb-control-sm);
+  padding: 0;
   background: transparent;
   border-color: transparent;
   color: var(--ink-3);
+}
+.talk-sparks .spark-next > span {
+  display: none;
 }
 .talk-home .talk-shortcuts {
   display: flex;
@@ -239,12 +282,6 @@ html .talk-home .composer > :is(.primary, span .btn) {
 .spark-drawer { color: var(--ink-2); font-size: var(--vb-text-sm); padding: var(--vb-space-1) var(--vb-space-2); }
 .spark-drawer summary { cursor: pointer; width: fit-content; }
 .spark-drawer .talk-sparks { justify-content: start; margin: var(--vb-space-2) 0 var(--vb-space-1); }
-@media (max-width: 760px) {
-  .home-extras { gap: var(--vb-space-2); margin-top: var(--vb-space-3); }
-  .talk-sparks { gap: var(--vb-space-2); }
-  .talk-sparks .btn.small { font-size: var(--vb-text-sm); padding-inline: var(--vb-space-3); min-height: 36px; }
-  .talk-home:has(.composer textarea:focus) .home-extras { display: none; }
-}
 .home-outbox:empty {
   display: none;
 }
@@ -264,6 +301,245 @@ html .talk-home .composer > :is(.primary, span .btn) {
 /* The rail already lists recent talks on a desktop. A phone has no rail, so its home carries them. */
 .home-recent {
   display: none;
+}
+
+/* ── Home Scheduled Services Card (Talk Home) ─────────────────────────── */
+
+.home-schedule-slot:empty {
+  display: none;
+}
+.home-schedule {
+  width: 100%;
+  margin-top: var(--vb-space-6);
+}
+.home-schedule-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--vb-space-2);
+  margin-bottom: var(--vb-space-2);
+  padding: 0 2px;
+}
+.home-schedule-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--vb-space-2);
+  min-width: 0;
+}
+.home-schedule-title h2 {
+  color: var(--ink-2);
+  font-size: var(--vb-text-sm);
+  font-weight: var(--vb-weight-semibold);
+}
+.home-schedule-count {
+  padding: 2px var(--vb-space-2);
+  border-radius: var(--vb-radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: var(--vb-weight-semibold) 11px / 1.3 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.home-schedule-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-1);
+}
+.home-schedule-link {
+  min-height: 28px;
+  padding: 0 var(--vb-space-2);
+  border-color: transparent;
+  border-radius: var(--vb-radius-pill);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: var(--vb-text-xs);
+  font-weight: var(--vb-weight-medium);
+}
+.home-schedule-link .icon {
+  width: 14px;
+  height: 14px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .home-schedule-link:hover {
+    background: var(--well);
+    color: var(--accent);
+    border-color: transparent;
+  }
+}
+.home-schedule-card {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-md);
+  background: var(--raised);
+  box-shadow: var(--lift);
+}
+.home-schedule-loading {
+  display: grid;
+  place-items: center;
+  min-height: 64px;
+  border: 1px solid var(--line);
+  border-radius: var(--vb-radius-md);
+  background: var(--raised);
+}
+.home-schedule-empty-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-3);
+  width: 100%;
+  min-height: 58px;
+  padding: var(--vb-space-3) var(--vb-space-4);
+  text-align: left;
+  transition: background-color var(--quick) var(--vb-ease-out);
+}
+.home-schedule-empty-row + .home-schedule-empty-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 60px;
+  right: 0;
+  height: 1px;
+  background: var(--line);
+}
+@media (hover: hover) and (pointer: fine) {
+  .home-schedule-empty-row:hover {
+    background: var(--well);
+  }
+}
+.home-schedule-empty-row:active {
+  background: var(--well);
+}
+.home-schedule-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: var(--vb-radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.home-schedule-icon.is-paused {
+  background: var(--well);
+  color: var(--ink-3);
+}
+.home-schedule-icon .icon {
+  width: 16px;
+  height: 16px;
+}
+.home-schedule-empty-copy {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.home-schedule-empty-copy strong {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: var(--vb-weight-semibold);
+}
+.home-schedule-empty-copy small {
+  color: var(--ink-2);
+  font-size: var(--vb-text-xs);
+  line-height: 1.4;
+}
+.home-schedule-chev {
+  color: var(--ink-3);
+  opacity: 0.65;
+  flex: none;
+}
+.home-schedule-chev .icon {
+  width: 16px;
+  height: 16px;
+}
+.home-schedule-list {
+  display: grid;
+}
+.home-schedule-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-2);
+  padding: var(--vb-space-3) var(--vb-space-3) var(--vb-space-3) var(--vb-space-4);
+}
+.home-schedule-row + .home-schedule-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 60px;
+  right: 0;
+  height: 1px;
+  background: var(--line);
+}
+.home-schedule-row.is-paused .home-schedule-info strong {
+  color: var(--ink-2);
+}
+.home-schedule-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-3);
+  text-align: left;
+  padding: 2px 0;
+}
+.home-schedule-info {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+.home-schedule-info strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: var(--vb-weight-semibold);
+}
+.home-schedule-info small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-3);
+  font-size: var(--vb-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.home-schedule-row-ops {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-1);
+  flex: none;
+}
+.home-schedule-open {
+  min-height: 30px;
+  padding: 0 var(--vb-space-2);
+  border-color: transparent;
+  border-radius: var(--vb-radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--vb-text-xs);
+  font-weight: var(--vb-weight-semibold);
+}
+.home-schedule-toggle {
+  min-height: 30px;
+  padding: 0 var(--vb-space-2);
+  border-color: transparent;
+  border-radius: var(--vb-radius-pill);
+  background: var(--well);
+  color: var(--ink-2);
+  font-size: var(--vb-text-xs);
+}
+.home-schedule-toggle .icon {
+  width: 13px;
+  height: 13px;
+}
+.home-schedule-more {
+  width: 100%;
+  margin-top: var(--vb-space-2);
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: var(--vb-text-xs);
 }
 
 /* Quiet top-right schedule links */
@@ -386,6 +662,11 @@ html .talk-home .composer > :is(.primary, span .btn) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.talk-row-time,
+.talk-row-sub,
+.talk-row > .icon {
+  display: none;
+}
 .talk-row:has(.unread) strong {
   font-weight: var(--vb-weight-semibold);
 }
@@ -476,67 +757,407 @@ html .talk-home .composer > :is(.primary, span .btn) {
 }
 
 @media (max-width: 760px) {
+  .talk-home.focus-studio {
+    background:
+      radial-gradient(120% 44% at 50% -10%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 64%),
+      var(--ground);
+  }
   .focus-pane {
     border: 0;
     border-radius: 0;
+    background: transparent;
     box-shadow: none;
   }
+
+  /* Calm, Borderless Native Mobile Top App Bar */
+  .mobile-home-bar {
+    position: sticky;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: var(--vb-z-sticky);
+    justify-content: space-between;
+    min-height: 54px;
+    padding: 0 var(--vb-gutter-mobile);
+    background: color-mix(in srgb, var(--ground) 72%, transparent);
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    border-bottom: 0;
+  }
+  .mobile-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vb-space-2);
+    max-width: 62vw;
+    min-height: 36px;
+    padding: 4px var(--vb-space-3) 4px 5px;
+    border: 1px solid var(--line);
+    border-radius: var(--vb-radius-pill);
+    background: var(--raised);
+    box-shadow: var(--lift);
+    color: var(--ink);
+    font-size: var(--vb-text-sm);
+    font-weight: var(--vb-weight-semibold);
+    transition: transform var(--vb-dur-press) var(--vb-ease-out), background-color var(--quick) var(--vb-ease-out);
+  }
+  .mobile-status-pill:active {
+    transform: scale(0.97);
+    background: var(--well);
+  }
+  .mobile-brand-mark {
+    width: 24px;
+    height: 24px;
+    flex: none;
+    padding: 5px;
+    border-radius: var(--vb-radius-pill);
+    background: var(--fill);
+    fill: none;
+    stroke: var(--fill-ink);
+    stroke-width: 3.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+  .mobile-status-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    letter-spacing: var(--vb-tracking-tight);
+  }
+  .mobile-status-dot {
+    width: 7px;
+    height: 7px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--ok);
+  }
+  .mobile-status-dot.run {
+    background: var(--run);
+    animation: breathe 1.6s ease-in-out infinite alternate;
+  }
+  .mobile-status-dot.warn {
+    background: var(--warn);
+  }
+  .mobile-status-dot.bad {
+    background: var(--bad);
+  }
+  .mobile-home-actions {
+    gap: 2px;
+    margin-right: calc(var(--vb-space-2) * -1);
+  }
+  .mobile-home-actions .schedule-tools {
+    display: none;
+  }
+
+  /* Scroll Canvas — Serene & Focused: Minimal Greeting + Scheduled Services + Recent Talks */
   .focus-scroll {
     justify-content: flex-start;
-    padding: 56px var(--vb-gutter-mobile) calc(96px + var(--safe-b));
+    padding: var(--vb-space-6) var(--vb-gutter-mobile) calc(210px + var(--safe-b));
   }
-  .focus-prism {
-    width: 68px;
-    height: 64px;
+  .talk-home.has-recent .focus-scroll {
+    padding-top: var(--vb-space-4);
+  }
+  .home-head {
+    margin-top: var(--vb-space-5);
+    margin-bottom: var(--vb-space-6);
+  }
+  .talk-home.has-recent .home-head {
+    margin-top: 0;
+    justify-items: start;
+    text-align: left;
     margin-bottom: var(--vb-space-4);
   }
+  .talk-home.has-recent .focus-prism {
+    display: none;
+  }
+  .focus-prism {
+    width: 60px;
+    height: 54px;
+    margin-bottom: var(--vb-space-3);
+  }
   .prism-stack {
-    width: 40px;
-    height: 40px;
+    width: 36px;
+    height: 36px;
   }
   .talk-home h1 {
-    font-size: var(--vb-text-xl);
+    font-size: clamp(22px, 6vw, 26px);
+    letter-spacing: -0.025em;
   }
   .home-head p {
-    font-size: var(--vb-text-sm);
+    display: none;
   }
-  .talk-home .dock {
+
+  .home-schedule {
+    margin-top: 0;
+    margin-bottom: var(--vb-space-5);
+  }
+  .home-schedule-title h2 {
+    font-size: var(--vb-text-xs);
+    color: var(--ink-3);
+    letter-spacing: 0.02em;
+  }
+  .home-schedule-toggle > span {
+    display: none;
+  }
+  .home-schedule-toggle {
+    width: 32px;
+    min-height: 32px;
     padding: 0;
   }
+
+  /* Bottom Thumb-Zone Composer Dock + Single-Row Quick Chips above it */
+  .talk-home .dock {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: calc(58px + var(--safe-b));
+    z-index: calc(var(--vb-z-overlay) - 1);
+    display: flex;
+    flex-direction: column-reverse;
+    gap: var(--vb-space-2);
+    max-width: 480px;
+    margin-inline: auto;
+    padding: var(--vb-space-5) var(--vb-gutter-mobile) var(--vb-space-3);
+    background: linear-gradient(transparent, var(--ground) 28%);
+    pointer-events: none;
+  }
+  .talk-home .dock > * {
+    pointer-events: auto;
+  }
+  .talk-home .composer {
+    padding: 10px 10px 8px 14px;
+    border: 1px solid var(--line-2);
+    border-radius: 22px;
+    background: var(--raised);
+    box-shadow: var(--lift-2);
+  }
+  .talk-home .composer:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--lift-2), 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+  .talk-home .composer textarea {
+    min-height: 30px;
+    padding: 2px 2px 4px 0;
+    font-size: 16px;
+  }
+  html .talk-home .composer > :is(.primary, span .btn) {
+    width: 34px;
+    min-height: 34px;
+    border-radius: var(--vb-radius-pill);
+  }
+  html .talk-home .composer > span .btn {
+    background: var(--well);
+    color: var(--ink-2);
+  }
+
+  /* Minimal Single-Row Horizontal Quick Chips right above the Composer */
+  .home-extras {
+    display: flex;
+    align-items: center;
+    gap: var(--vb-space-2);
+    width: calc(100% + var(--vb-gutter-mobile) * 2);
+    margin: 0 calc(var(--vb-gutter-mobile) * -1);
+    padding: 2px var(--vb-gutter-mobile);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .home-extras::-webkit-scrollbar {
+    display: none;
+  }
+  .talk-home:has(.composer textarea:focus) .home-extras {
+    display: none;
+  }
+  .talk-sparks-wrap {
+    display: contents;
+  }
+  .talk-sparks-head,
+  .talk-sparks .spark-next {
+    display: none;
+  }
+  .talk-sparks,
+  .talk-home .talk-shortcuts {
+    display: contents;
+  }
+  .talk-sparks .btn.spark-card,
+  .talk-shortcuts .btn {
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    min-height: 32px;
+    padding: 0 var(--vb-space-3);
+    border: 1px solid var(--line);
+    border-radius: var(--vb-radius-pill);
+    background: var(--raised);
+    box-shadow: none;
+    color: var(--ink-2);
+    font-size: var(--vb-text-xs);
+    font-weight: var(--vb-weight-medium);
+    white-space: nowrap;
+  }
+  .talk-sparks .btn.spark-card:active,
+  .talk-shortcuts .btn:active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .talk-sparks .spark-icon,
+  .talk-sparks .spark-desc {
+    display: none;
+  }
+  .talk-sparks .spark-title {
+    font-size: var(--vb-text-xs);
+    font-weight: var(--vb-weight-medium);
+    color: inherit;
+  }
+  .talk-shortcuts .btn .icon {
+    width: 13px;
+    height: 13px;
+  }
+
+  /* Modern Grouped Card Recent Talks */
   .talk-home > .home-recent,
   .focus-scroll > .home-recent {
     display: block;
-    margin-top: var(--vb-space-6);
+    margin-top: var(--vb-space-2);
+  }
+  .home-recent-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 var(--vb-space-1) var(--vb-space-2);
+  }
+  .home-recent-head h2 {
+    color: var(--ink-3);
+    font-size: var(--vb-text-xs);
+    font-weight: var(--vb-weight-semibold);
+    letter-spacing: 0.02em;
   }
   .home-recent .talk-list {
-    padding: var(--vb-space-1) 0 var(--vb-space-4);
+    display: grid;
+    gap: 0;
+    padding: 0;
+  }
+  .home-recent .talk-bucket {
+    padding: var(--vb-space-3) var(--vb-space-1) var(--vb-space-2);
+    color: var(--ink-3);
+    font-size: var(--vb-text-xs);
+    font-weight: var(--vb-weight-semibold);
+  }
+  .home-recent .talk-bucket:first-child {
+    padding-top: 0;
+  }
+  .home-recent .talk-list li:not(.talk-bucket) {
+    background: var(--raised);
+    border-inline: 1px solid var(--line);
+  }
+  .home-recent .talk-list li:not(.talk-bucket):first-child,
+  .home-recent .talk-list li.talk-bucket + li:not(.talk-bucket) {
+    border-top: 1px solid var(--line);
+    border-radius: var(--vb-radius-md) var(--vb-radius-md) 0 0;
+  }
+  .home-recent .talk-list li:not(.talk-bucket):last-child,
+  .home-recent .talk-list li:not(.talk-bucket):has(+ li.talk-bucket) {
+    border-bottom: 1px solid var(--line);
+    border-radius: 0 0 var(--vb-radius-md) var(--vb-radius-md);
+    box-shadow: var(--lift);
+  }
+  .home-recent .talk-list li:not(.talk-bucket):only-child,
+  .home-recent .talk-list li.talk-bucket + li:not(.talk-bucket):last-child,
+  .home-recent .talk-list li.talk-bucket + li:not(.talk-bucket):has(+ li.talk-bucket) {
+    border-radius: var(--vb-radius-md);
+  }
+  .home-recent .talk-list li:not(.talk-bucket) + li:not(.talk-bucket) .talk-row {
+    border-top: 1px solid var(--line);
   }
   .home-recent .talk-row {
-    min-height: 44px;
-    border-radius: var(--vb-radius-sm);
+    grid-template:
+      "title time mark chev" auto
+      "sub sub sub chev" auto
+      "status status status chev" auto / minmax(0, 1fr) auto auto auto;
+    gap: 3px var(--vb-space-2);
+    min-height: 58px;
+    padding: var(--vb-space-3) var(--vb-space-4);
+    border-radius: 0;
     font-size: var(--vb-text-base);
+  }
+  .home-recent .talk-row strong {
+    grid-area: title;
+    font-size: 15px;
+    font-weight: var(--vb-weight-semibold);
+    color: var(--ink);
+  }
+  .home-recent .talk-row-time {
+    display: block;
+    grid-area: time;
+    color: var(--ink-3);
+    font: var(--vb-weight-regular) var(--vb-text-xs) / 1 var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .home-recent .talk-row > :is(.ember, .unread) {
+    grid-area: mark;
+    margin-left: 0;
+  }
+  .home-recent .talk-row-sub {
+    display: -webkit-box;
+    grid-area: sub;
+    overflow: hidden;
+    color: var(--ink-2);
+    font-size: var(--vb-text-sm);
+    line-height: 1.45;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 1;
+  }
+  .home-recent .talk-row .status {
+    grid-area: status;
+    margin-top: 2px;
+  }
+  .home-recent .talk-row > .icon {
+    display: block;
+    grid-area: chev;
+    width: 16px;
+    height: 16px;
+    color: var(--ink-3);
+    opacity: 0.7;
   }
   .home-recent .talk-row:active {
     background: var(--well);
   }
+
+  /* Talk Conversation View on Mobile */
+  .talk-view {
+    background: var(--sheet);
+  }
   .talk-view > .bar {
     min-height: 56px;
-    padding: 0 var(--vb-space-2) 0 var(--vb-gutter-mobile);
+    padding: 0 var(--vb-space-3) 0 var(--vb-gutter-mobile);
   }
   .talk-view > .bar h1 {
     padding: 0;
+    color: var(--ink);
+    font-size: 15px;
+    font-weight: var(--vb-weight-semibold);
+    text-align: left;
+  }
+  .talk-view > .bar .convert {
+    border-radius: var(--vb-radius-pill);
+    background: var(--accent-soft);
+    border-color: transparent;
+    color: var(--accent);
+    font-weight: var(--vb-weight-semibold);
   }
   .talk-view > .dock {
-    padding: 0 var(--vb-space-3) calc(var(--vb-space-3) + var(--safe-b));
+    padding: var(--vb-space-2) var(--vb-space-3) calc(var(--vb-space-3) + var(--safe-b));
   }
   .talk-view > .dock::before {
-    inset: 20px -6% 0;
-    border-radius: 50% 50% 0 0 / 28px 28px 0 0;
+    inset: 0;
+    border-radius: 0;
+    background: linear-gradient(transparent, var(--sheet) 26%);
   }
   .drawer {
     inset: auto 0 0;
     width: 100%;
-    height: 78%;
+    height: 82%;
     border-radius: var(--vb-radius-stage) var(--vb-radius-stage) 0 0;
     animation-name: rise;
   }

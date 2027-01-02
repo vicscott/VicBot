@@ -59,6 +59,9 @@ input.on("line", (raw) => {
   if (m.t === "start") {
     started = true;
     knowledge = m.spec.knowledge === true;
+    const gateway=m.spec.gateway ? {...m.spec.gateway,callable:[]} : undefined;
+    const tools=mode==='unexpected-tool'?['bash']:gateway?.readers.length?['codemode']:[];
+    out({ t: 'ready',session:m.spec.resume || 'native-fake',resumed:!!m.spec.resume,tools,gateway });
     if (mode === "observe") {
       out({ t: "event", event: { kind: "notice", text: JSON.stringify({
         home: process.env.HOME, cwd: process.cwd(), agent: process.env.PI_CODING_AGENT_DIR,
@@ -67,8 +70,7 @@ input.on("line", (raw) => {
         task: process.env.VICBOT_TASK_ID ?? null, resume: m.spec.resume, knowledge: m.spec.knowledge,
         tools: m.spec.policy.tools } ) } });
     }
-    const tools = mode === "unexpected-tool" ? ["bash"] : [];
-    out({ t: "ready", session: m.spec.resume || "native-fake", resumed: !!m.spec.resume, tools });
+
     if (mode === "abort") return;
     if (mode === "knowledge" && knowledge) {
       out({ t: "knowledge_request", id: "k1", query: "what is remembered?" });
@@ -177,7 +179,7 @@ test("a no-tools run is sent as no tools and cannot carry a knowledge grant", as
   expect(notice.knowledge).toBe(false);
 });
 
-test("the host answers knowledge_query inside the task's grant", async () => {
+test('the retired knowledge_request never calls a host callback outside Code Mode', async () => {
   const seen: string[] = [];
   const events = await collect(
     create(manifest).spawn(
@@ -190,8 +192,8 @@ test("the host answers knowledge_query inside the task's grant", async () => {
       }),
     ),
   );
-  expect(seen).toEqual(["what is remembered?"]);
-  expect(events.filter((event) => event.kind === "text").map((event) => event.text)).toContain("knowledge:remembered evidence");
+  expect(seen).toEqual([]);
+  expect(events.filter((event) => event.kind === "text").map((event) => event.text)).toContain("knowledge:error");
 });
 
 test("a worker that enables a tool the policy did not grant is stopped before it reports a session", async () => {
@@ -273,7 +275,7 @@ test("SDK events map to one authoritative text, usage delta and tool lifecycle",
 
 test("protocol validation refuses a malformed start or ready line", () => {
   expect(parseStart({ t: "start", spec: { runId: "r", cwd: "/tmp", system: null, prompt: "p", policy: { tools: "none" }, resume: null, sessionDir: "/s", knowledge: true } })).toMatchObject({ knowledge: false });
-  expect(parseStart({ t: "start", spec: { runId: "r", cwd: "/tmp", system: null, prompt: "p", policy: { tools: "read" }, resume: null, sessionDir: "/s", knowledge: true } })).toMatchObject({ knowledge: true });
+  expect(parseStart({ t: "start", spec: { runId: "r", cwd: "/tmp", system: null, prompt: "p", policy: { tools: "read" }, resume: null, sessionDir: "/s", knowledge: true } })).toBeNull();
   expect(parseStart({ t: "start", spec: { runId: "r", cwd: "/tmp", system: null, prompt: "", policy: { tools: "read" }, resume: null, sessionDir: "/s" } })).toBeNull();
   expect(parseWorkerLine({ t: "ready", session: "s", resumed: true, tools: ["read"] })).toMatchObject({ tools: ["read"] });
   expect(parseWorkerLine({ t: "ready", session: "", resumed: true })).toBeNull();
@@ -312,7 +314,7 @@ describe("the real SDK worker", () => {
     }
   }, 30_000);
 
-  test("a knowledge policy exposes exactly knowledge_query", async () => {
+  test("a knowledge policy exposes only codemode", async () => {
     delete process.env.VICBOT_PI_WORKER;
     const prepared = piSdkEnv(spec({ policy: policy("knowledge") }));
     const proc = spawnJsonl(piWorkerCommand(), { cwd: prepared.home, keepStdin: true, env: prepared.env, exactEnv: true });
@@ -326,7 +328,7 @@ describe("the real SDK worker", () => {
           break;
         }
       }
-      expect(ready?.tools).toEqual(["knowledge_query"]);
+      expect(ready?.tools).toEqual(['codemode']);
     } finally {
       proc.kill();
       await proc.exited;

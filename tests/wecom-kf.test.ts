@@ -596,6 +596,91 @@ test("a long article answer keeps the conclusions, evidence gap and a route to t
   expect(wecomArticleReport(source, "读取失败")).toBe("读取失败");
 });
 
+test('WeCom failed article survives topic changes and restart, retries only the authorized task', async () => {
+  const path = join(process.env.VICBOT_MEMORY_DIR!, 'restart.sqlite');
+  useStore(new Store(path));
+  seedTemplates();
+  const { setSemanticServiceForTest } = await import('../src/semantics');
+  const { SemanticService } = await import('../src/semantics/service');
+  const { wake } = await import('../src/engine/loop');
+  const { articleReadingCapability } = await import('../src/capabilities/article-reading');
+  const { captureConversationTargetWindow } = await import('../src/answer/conversation-targets');
+  const { resolveConversationTurn } = await import('../src/answer/conversation-entry');
+  const c = cfg({ chat: true, readArticles: true });
+  const state = newWecomKfState();
+  const send = async () => true;
+  const base = { origin: 3, open_kfid: OPEN_KF_ID, external_userid: USER_ID };
+  const share = async (key: string) => {
+    await handleWecomKfMessage({ ...base, msgid: key, msgtype: 'link', link: { title: key, url: `https://mp.weixin.qq.com/s/${key}` } }, c, state, { send });
+    const task = db().tasks().find(t => t.title === key)!;
+    const prepare = articleReadingCapability.prepare;
+    articleReadingCapability.prepare = async () => prepareArticleReading(task, { page: async () => { throw Error('获取失败（地址安全检查未通过）'); } });
+    try { await wake(task.id, db().claimInbox(task.id)); } finally { articleReadingCapability.prepare = prepare; }
+    expect(db().threadFor([task.id]).find(row => row.kind === 'report')?.text).toContain(`重试阅读 #${task.id}`);
+    return db().task(task.id)!;
+  };
+  const a = await share('first-article');
+  const b = await share('second-article');
+  const actor = { device: `wecom-kf:${USER_ID}`, scope: 'standard' as const };
+  await handleWecomKfMessage({ ...base, msgid: 'new-topic', msgtype: 'text', text: { content: '/new 你是谁？' } }, c, state, { send });
+  const topic = db().task([...state.current.values()][0]!)!;
+  expect([a.id,b.id]).not.toContain(topic.id);
+  // The deterministic provider defaults to explore. Mirror the real Pi chat role.
+  db().patchTask(topic.id, { role: 'chat', status: 'done' });
+  const opts = { context: topic.id, parallel: a.meta.parallel };
+  const window = captureConversationTargetWindow(opts, actor);
+  const turn = (ids: string[], target?: string, device = actor.device) => resolveConversationTurn({ window, opts, actor: { ...actor, device },
+    plan: { language: 'zh', understanding: { intents: [], references: ids.map(targetId => ({ text: '上次的文章', targetId })), conversationRequest: { action: 'diagnose', target } } } as unknown as import('../src/semantics/intake').SemanticPlan });
+  expect(turn([a.id])).toMatchObject({ kind: 'plan', plan: { answerTaskId: topic.id, answerReply: expect.stringContaining(`重试阅读 #${a.id}`) } });
+  for (const result of [turn([a.id, b.id]), turn([a.id], 'c1'), turn([a.id], undefined, 'wecom-kf:another'), turn(['unknown'])]) {
+    expect(result).toMatchObject({ kind: 'plan', plan: { action: 'clarify' } });
+  }
+  const retry = (content: string) => handleWecomKfMessage({ ...base, msgid: content, msgtype: 'text', text: { content } }, c, newWecomKfState(), { send });
+  db().close();
+  useStore(new Store(path));
+  let targetId: string | null = null;
+  setSemanticServiceForTest(new SemanticService({ cacheTtlMs: 0, provider: { id: 'resume-article', async run() {
+    return { model: 'scripted', output: {
+      language: 'zh', intents: [{ kind: 'request', confidence: 0.99 }], entities: [],
+      references: targetId ? [{text:'第一篇', targetId}] : [], relation:'followup', informationNeed:'resume failed reading',
+      freshness:'none', conditions:[], needsClarification:false, clarification:null, capabilityIds:[],
+      conversationRequest:{action:'retry-reading'}, execution:{route:'explore',effort:'quick',shape:'single',web:false,research:false,chat:true},
+    } };
+  } } }));
+  try {
+    expect(await retry('重试阅读')).toContain('哪篇');
+    expect(db().task(a.id)?.status).toBe('blocked');
+    targetId = a.id;
+    expect(await retry('网络好了，之前第一篇现在能接着读了吗')).toContain('正在重新读取');
+    expect(await retry('网络好了，之前第一篇现在能接着读了吗')).toBeNull();
+  } finally {
+    const { semanticTestService } = await import('./semantic-stub');
+    setSemanticServiceForTest(semanticTestService());
+  }
+  expect(db().task(a.id)?.status).toBe('queued');
+  expect(db().task(b.id)?.status).toBe('blocked');
+  expect(db().claimInbox(a.id).filter(event => event.kind === 'start')).toHaveLength(1);
+  const html = '<html><head><meta property="og:title" content="重试文章"></head><body><div id="js_content"><p>网络恢复后，观察人员记录了当地公园里候鸟的数量和迁徙时间，并整理了过去三年的观察记录。</p></div></body></html>';
+  let calls = 0;
+  const recovered = await prepareArticleReading(db().task(a.id)!, {
+    page: async () => { calls++; throw Error('ECONNRESET'); },
+    recoveryDecision: async call => {
+      expect(call.prompt).toContain('连接中断');
+      return { ok:true, text:'html', reason:null, detail:null, retryable:false, runId:null, model:'scripted', usage:null };
+    },
+    recoveryPage: async url => ({ url, finalUrl: url, status: 200, contentType: 'text/html', bytes: html.length, text: null, html, blocked: false, error: null }) });
+  expect(calls).toBe(3);
+  expect(recovered.task.status).toBe('waiting_input');
+  expect(recovered.task.meta.readingAttempts).toBe('2');
+  expect(recovered.task.meta.readingSummary).toContain('候鸟');
+  expect(recovered.task.meta.articleSourceId).toBe(a.meta.articleSourceId);
+  expect(await retry(`重试阅读 #${a.id}`)).toContain('没有匹配');
+  expect(db().task(b.id)?.status).toBe('blocked');
+  const third = await share('third-article');
+  expect(await retry(`重试阅读 #${third.id}`)).toContain('正在重新读取');
+  expect(await retry(`重试阅读 #${third.id}`)).toBeNull();
+});
+
 test("article cards create a visible reading, keep share parameters off the thread and forward progress once", async () => {
   const c = cfg({ chat: true, readArticles: true });
   const state = newWecomKfState();
@@ -666,11 +751,11 @@ test("a forwarded source is readable before paper lookup and its preview survive
     expect(sent).toHaveLength(2);
     await handleWecomKfMessage({origin:3,open_kfid:OPEN_KF_ID,external_userid:USER_ID,msgid:"deep",msgtype:"text",text:{content:"2"}}, c,state,{send});
     expect(db().task(task.id)?.meta.readingPhase).toBe("deep");
-    expect(sent[2]).toContain("查找原文");
+    expect(sent[2]).toContain('不会另行查找原文');
   } finally { off(); }
 });
 
-test("abstract preview follows the WeCom choice once without replacing the card", async () => {
+test('a previously authorized WeCom abstract follows the choice once without replacing the card', async () => {
   const c = cfg({ chat: true, readArticles: true });
   const state = newWecomKfState();
   const sent: string[] = [];
@@ -679,7 +764,10 @@ test("abstract preview follows the WeCom choice once without replacing the card"
   const url = "https://mp.weixin.qq.com/s/preview-pubmed";
   try {
     await handleWecomKfMessage({ origin: 3, open_kfid: OPEN_KF_ID, external_userid: USER_ID, msgid: "abstract", msgtype: "link", link: { title: "论文解读", url } }, c, state, { send });
-    const task = db().tasks()[0]!;
+    const queued = db().tasks()[0]!;
+    expect(queued.meta.articleLookup).toBe('0');
+    // A full owner authorized this saved request. Automatic channel intake stays source-only.
+    const task = db().patchTask(queued.id,{meta:{...queued.meta, actorScope:'full', articleLookup:'1'}})!;
     const html = '<html><head><title>论文解读</title></head><body><div id="js_content"><p>研究发现，受试者在第二次随访中表现出更好的空间记忆能力，结果仍有待进一步验证。</p><p>论文来源 PMID: 41676655</p></div></body></html>';
     await prepareArticleReading(task, { page: async () => ({url, finalUrl:url, status:200, contentType:"text/html", bytes:html.length, text:null, html, error:null, blocked:false}),
       lookup: {lookupHost:async()=>[{address:"1.1.1.1"}], request:async()=>new Response('<PubmedArticle><PMID>41676655</PMID><ArticleTitle>Example study</ArticleTitle><Abstract><AbstractText>Original abstract from the paper.</AbstractText></Abstract></PubmedArticle>')} });

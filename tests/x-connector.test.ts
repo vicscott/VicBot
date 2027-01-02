@@ -109,6 +109,18 @@ test("a token that cannot read the account says so instead of echoing Unauthoriz
   await expect(handleXCallback("code-1", new URL(offer.url).searchParams.get("state")!)).rejects.toThrow(/did not grant access/);
 });
 
+test('recent search uses the authorized account and keeps query terms inside the search parameter', async () => {
+  const { xSearchRecent } = await import('../src/x');
+  const calls = stub({ '/tweets/search/recent': () => Response.json({data:[{id:'1234567890123456789',author_id:'a',text:'visible'}],includes:{users:[{id:'a',username:'source'}]}}) });
+  await saveXClient({clientId:'client-1234567'});
+  const scan = await startXScan();
+  await handleXCallback('code-1',new URL(scan.url).searchParams.get('state')!);
+  const query='topic & discussion';
+  expect((await xSearchRecent(query))[0]?.url).toBe('https://x.com/source/status/1234567890123456789');
+  expect(new URL(calls.at(-1)!.url).searchParams.get('query')).toBe(query);
+  expect(calls.at(-1)!.headers.authorization).toBe('Bearer at-1');
+});
+
 test("disconnecting forgets the account and keeps the client", async () => {
   stub();
   await saveXClient({ clientId: "client-1234567" });

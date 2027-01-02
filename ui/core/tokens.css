@@ -1,10 +1,4 @@
-/*
- * VicBot Design System — Canonical Design Tokens
- *
- * Talk & Task share one serene, cohesive visual language (Cool Mist canvas,
- * luminous floating white stage, Deep Sea Teal brand accent, soft ambient depth),
- * differing only in information density rather than switching into alien skins.
- */
+
 
 :root {
   /* ── Typography ──────────────────────────────────────────────────────── */
@@ -60,12 +54,12 @@
   --vb-control-touch: 44px;
 
   /* ── Nested Radii (inner = outer - padding, not everything is a pill) ── */
-  --vb-radius-xs: 6px;
-  --vb-radius-sm: 8px;
-  --vb-radius-md: 12px;
-  --vb-radius-lg: 16px;
-  --vb-radius-stage: 16px;
-  --vb-radius-sheet: 16px;
+  --vb-radius-xs: 8px;
+  --vb-radius-sm: 12px;
+  --vb-radius-md: 16px;
+  --vb-radius-lg: 20px;
+  --vb-radius-stage: 24px;
+  --vb-radius-sheet: 24px;
   --vb-radius-pill: 999px;
 
   /* ── Motion (single ease-out curve, deliberate durations) ────────────── */
@@ -117,7 +111,7 @@ html[lang^="zh"] :is(h1, h2, h3) {
   letter-spacing: -0.01em;
 }
 
-/* ── Focus Depth Modes  ───── */
+
 
 html[data-mode="talk"] {
   --vb-text-base: 16px;
@@ -137,23 +131,26 @@ html[data-mode="task"] {
   --settle: 200ms;
 }
 
-/* ── Unified Atmospheric Light & Dark Palettes (Talk & Task) ───────────── */
+
 
 html[data-theme="light"] {
   color-scheme: light;
   --ground: #f5f6f8;
   --sheet: #ffffff;
   --raised: #ffffff;
-  --well: #f0f2f5;
-  --glass: rgba(255, 255, 255, 0.88);
-  --me: #e8f3f6;
+  --well: #eef1f5;
+  --seg-active: #ffffff;
+  --knob: #ffffff;
+  --glass: rgba(255, 255, 255, 0.82);
+  --me: #e5f2f6;
   --arc-1: transparent;
   --arc-2: transparent;
   --ink: #12181c;
   --ink-2: #4e5962;
-  --ink-3: #6b7680;
+  --ink-3: #6c7882;
   --line: rgba(18, 24, 28, 0.08);
   --line-2: rgba(18, 24, 28, 0.14);
+  --hairline-top: rgba(255, 255, 255, 0.72);
   --accent: #0e5a6d;
   --accent-soft: #e6f2f5;
   --fill: #0e5a6d;
@@ -168,41 +165,44 @@ html[data-theme="light"] {
   --warn-soft: #fdf2e6;
   --bad: #b83227;
   --bad-soft: #fceceb;
-  --veil: rgba(14, 19, 22, 0.32);
-  --lift: 0 1px 2px rgba(18, 24, 28, 0.05);
-  --lift-2: 0 8px 24px rgba(18, 24, 28, 0.08);
+  --veil: rgba(14, 19, 22, 0.34);
+  --lift: 0 1px 2px rgba(18, 24, 28, 0.04), 0 4px 12px rgba(18, 24, 28, 0.04);
+  --lift-2: 0 10px 30px rgba(18, 24, 28, 0.10), 0 2px 6px rgba(18, 24, 28, 0.04);
 }
 
 html[data-theme="dark"] {
   color-scheme: dark;
-  --ground: #0f0f10;
-  --sheet: #141415;
-  --raised: #19191b;
-  --well: #202023;
-  --glass: rgba(20, 20, 21, 0.9);
-  --me: #13282f;
+  --ground: #000000;
+  --sheet: #0a0a0b;
+  --raised: #141416;
+  --well: #1c1c1f;
+  --seg-active: #27272b;
+  --knob: #f5f5f5;
+  --glass: rgba(18, 18, 20, 0.84);
+  --me: #112a32;
   --arc-1: transparent;
   --arc-2: transparent;
-  --ink: #ededed;
-  --ink-2: #a1a1a6;
-  --ink-3: #85858b;
-  --line: rgba(237, 237, 237, 0.08);
-  --line-2: rgba(237, 237, 237, 0.15);
+  --ink: #f5f5f5;
+  --ink-2: #a3a3a8;
+  --ink-3: #84848c;
+  --line: rgba(255, 255, 255, 0.09);
+  --line-2: rgba(255, 255, 255, 0.16);
+  --hairline-top: rgba(255, 255, 255, 0.08);
   --accent: #4db8cf;
-  --accent-soft: #13282f;
+  --accent-soft: #10252b;
   --fill: #4db8cf;
-  --fill-ink: #071317;
+  --fill-ink: #041014;
   --flame: #4db8cf;
   --moon: #8cd4e4;
   --run: #4db8cf;
-  --run-soft: #13282f;
-  --ok: #4cc38a;
-  --ok-soft: #13291e;
+  --run-soft: #10252b;
+  --ok: #5bc994;
+  --ok-soft: #11261c;
   --warn: #f0ad56;
   --warn-soft: #2b2011;
-  --bad: #e5484d;
+  --bad: #f28b82;
   --bad-soft: #301817;
-  --veil: rgba(0, 0, 0, 0.64);
-  --lift: none;
-  --lift-2: 0 12px 32px rgba(0, 0, 0, 0.48);
+  --veil: rgba(0, 0, 0, 0.68);
+  --lift: 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+  --lift-2: 0 14px 36px rgba(0, 0, 0, 0.56), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
 }

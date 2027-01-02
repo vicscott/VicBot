@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { lookup as dnsLookup } from "node:dns/promises";
 import { claimsForAnswer } from "./citations";
 import { terms } from "./engine/frame";
@@ -74,7 +76,7 @@ const defaultLookup = async (host: string): Promise<{ address: string }[]> => dn
 function privateV4(ip: string): boolean {
   const p = ip.split(".").map(Number);
   if (p.length !== 4 || p.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-  const [a, b, c] = p as [number, number, number, number];
+  const [a, b] = p as [number, number, number, number];
   return (
     a === 0 ||
     a === 10 ||
@@ -83,13 +85,8 @@ function privateV4(ip: string): boolean {
     (a === 172 && b >= 16 && b <= 31) ||
     (a === 192 && b === 168) ||
     (a === 100 && b >= 64 && b <= 127) ||
-    (a === 198 && (b === 18 || b === 19)) ||
-    // IETF protocol assignments and the three IPv4 documentation ranges; 192.0.0.192 is a
-    // cloud metadata address, and none of these hosts serve public content.
-    (a === 192 && b === 0) ||
-    (a === 198 && b === 51 && c === 100) ||
-    (a === 203 && b === 0 && c === 113) ||
-    a >= 224
+    ip === '192.0.0.192' || // host-local cloud metadata service
+    (a >= 224 && a <= 239) || ip === '255.255.255.255'
   );
 }
 
@@ -115,16 +112,32 @@ function ipv6Hextets(raw: string): number[] | null {
 
 const v4FromPair = (hi: number, lo: number) => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
 
+// Match equivalent IPv6 spellings, including addresses with a local interface scope.
+function addressKey(value: string): string {
+  const address = value.trim().replace(/^\[|\]$/g, '').split('%')[0]!;
+  return address.includes(':') ? ipv6Hextets(address)?.join(':') ?? '' : address;
+}
+
+function protectedIps(): Set<string> {
+  const addresses = new Set((process.env.VICBOT_BLOCKED_IPS ?? '').split(/[,\s]+/).filter(Boolean).map(addressKey));
+  for (const entries of Object.values(networkInterfaces())) {
+    for (const entry of entries ?? []) addresses.add(addressKey(entry.address));
+  }
+  return addresses;
+}
+
 export function privateAddress(ip: string): boolean {
-  const s = ip.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  if (!s.includes(":")) return privateV4(s);
+  const s = ip.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!isIP(s)) return true;
+  const protectedSet = protectedIps();
+  if (protectedSet.has(addressKey(s))) return true;
+  const blockedV4 = (address: string) => privateV4(address) || protectedSet.has(address);
+  if (!s.includes(':')) return privateV4(s);
   if (s === "::" || s === "::1") return true;
-  if (/^f[cd]/.test(s)) return true; // unique local
-  if (/^fe[89a-f]/.test(s)) return true; // link-local and deprecated site-local
-  if (/^ff/.test(s)) return true; // multicast
-  if (s.startsWith("2001:db8")) return true; // documentation
   const g = ipv6Hextets(s);
   if (!g) return true; // malformed IPv6: fail closed
+  const first = g[0]!;
+  if ((first & 0xfe00) === 0xfc00 || first >= 0xfe80) return true; // ULA, link/site-local and multicast
   const embedded = v4FromPair(g[6]!, g[7]!);
   const prefix = g.slice(0, 6);
   // IPv4-compatible (::a.b.c.d), IPv4-mapped (::ffff:a.b.c.d), IPv4-translated
@@ -133,10 +146,10 @@ export function privateAddress(ip: string): boolean {
   const mapped = prefix.every((x, i) => (i === 5 ? x === 0xffff : x === 0));
   const translated = prefix.every((x, i) => (i === 4 ? x === 0xffff : x === 0));
   const nat64 = g[0] === 0x64 && g[1] === 0xff9b && prefix.slice(2).every((x) => x === 0);
-  if (compatible || mapped || translated || nat64) return privateV4(embedded);
+  if (compatible || mapped || translated || nat64) return blockedV4(embedded);
   // Other 64:ff9b subprefixes are local-use NAT64 prefixes, not the global well-known prefix.
   if (g[0] === 0x64 && g[1] === 0xff9b) return true;
-  if (g[0] === 0x2002) return privateV4(v4FromPair(g[1]!, g[2]!)); // 6to4 embeds IPv4 in bits 16-47
+  if (g[0] === 0x2002) return blockedV4(v4FromPair(g[1]!, g[2]!)); // 6to4 embeds IPv4 in bits 16-47
   return false;
 }
 
@@ -179,12 +192,13 @@ export async function assertPublicUrl(raw: string, lookup: (host: string) => Pro
   if (!host || localHostname(host)) throw new Error("blocked: local hostname");
   let addrs: { address: string }[];
   try {
-    addrs = await withTimeout(lookup(host), 5_000, "blocked: DNS lookup timed out");
+    addrs = isIP(host) ? [{ address: host }] : await withTimeout(lookup(host), 5_000, "blocked: DNS lookup timed out");
   } catch (err) {
     const message = (err as Error).message;
     throw new Error(message.startsWith("blocked:") ? message : `blocked: cannot resolve ${clip(host, 100)}`);
   }
   if (!addrs.length) throw new Error("blocked: host did not resolve");
+  // Synthetic IPs are usable unless they belong to the host or the user's deny list.
   for (const a of addrs) if (privateAddress(a.address)) throw new Error("blocked: address is private, loopback or link-local");
   return u;
 }
@@ -284,7 +298,7 @@ export function extractHtmlMetadata(html: string): NonNullable<FetchedPage["meta
   };
 }
 
-async function readCapped(res: Response, maxBytes: number): Promise<{ bytes: number; text: string }> {
+export async function readCapped(res: Response, maxBytes: number): Promise<{ bytes: number; text: string }> {
   const reader = res.body?.getReader();
   if (!reader) return { bytes: 0, text: "" };
   const chunks: Uint8Array[] = [];

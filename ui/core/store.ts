@@ -62,6 +62,7 @@ export const data = {
   open: null as string | null,
   ready: false,
   online: true,
+  connectionError: '',
   signedOut: false,
 };
 
@@ -399,7 +400,8 @@ function apply(m: BusMessage): void {
 let stream: Stream | null = null;
 let retryTimer: Timer | undefined;
 
-function retrySoon(): void {
+function retrySoon(reason = ''): void {
+  data.connectionError = reason;
   data.online = false;
   changed();
   retryTimer ??= setTimeout(() => void start(), 2000);
@@ -443,7 +445,10 @@ export async function start(): Promise<void> {
     data.meta = meta;
     data.signedOut = false;
   } catch (err) {
-    if (!(err instanceof ApiError && err.status === 401)) return retrySoon();
+    if (!(err instanceof ApiError && err.status === 401)) {
+      const detail = err instanceof ApiError ? `HTTP ${err.status}` : err instanceof Error ? err.message.slice(0, 100) : '';
+      return retrySoon(`${tr('无法连接主机', 'Host connection failed')} ${detail}`);
+    }
     data.signedOut = true;
     stream?.close();
     return changed();
@@ -452,10 +457,14 @@ export async function start(): Promise<void> {
   const own = openStream(cursor, {
     open() {
       if (stream !== own) return;
+      data.connectionError = '';
       data.online = true;
       // Following first and loading second leaves no gap in which a change could be missed.
       load().catch((err) => {
-        if (!(err instanceof ApiError && err.status === 401)) retrySoon();
+        if (stream === own && !(err instanceof ApiError && err.status === 401)) {
+          const detail = err instanceof ApiError ? `HTTP ${err.status}` : err instanceof Error ? err.message.slice(0, 100) : '';
+          retrySoon(`${tr('加载工作区失败', 'Workspace load failed')} ${detail}`);
+        }
       });
     },
     message(text) {
@@ -471,7 +480,7 @@ export async function start(): Promise<void> {
       if (stream !== own) return;
       own.close();
       stream = null;
-      retrySoon();
+      retrySoon(tr('实时连接已断开，正在重试', 'Event stream disconnected, retrying'));
     },
   });
   stream = own;

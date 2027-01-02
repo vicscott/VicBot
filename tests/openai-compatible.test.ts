@@ -214,7 +214,7 @@ test("a supported research tool is executed and its result is sent back once", a
                   index: 0,
                   id: "call_1",
                   type: "function",
-                  function: { name: "web_fetch", arguments: '{"url":"https://example' },
+                  function: { name: 'codemode', arguments: `{"code":"return await tools.web_fetch({url:'https://example` },
                 }],
               },
             }],
@@ -222,7 +222,7 @@ test("a supported research tool is executed and its result is sent back once", a
           sse({
             choices: [{
               index: 0,
-              delta: { tool_calls: [{ index: 0, function: { arguments: '.org/paper"}' } }] },
+              delta: { tool_calls: [{ index: 0, function: { arguments: `.org/paper'})"}` } }] },
               finish_reason: "tool_calls",
             }],
           }),
@@ -249,17 +249,18 @@ test("a supported research tool is executed and its result is sent back once", a
 
     expect(fetches).toBe(1);
     const first = requests[0]?.body as { tools?: { function: { name: string } }[] };
-    expect(first.tools?.map((tool) => tool.function.name)).toEqual(["web_fetch", "search_papers"]);
+    expect(first.tools?.map((tool) => tool.function.name)).toEqual(['codemode']);
     const second = requests[1]?.body as { messages: { role: string; tool_call_id?: string; tool_calls?: unknown[]; content: string }[] };
     expect(second.messages.at(-2)).toMatchObject({
       role: "assistant",
-      tool_calls: [{ id: "call_1", type: "function", function: { name: "web_fetch", arguments: '{"url":"https://example.org/paper"}' } }],
+      tool_calls: [{ id:'call_1',type:'function',function:{name:'codemode',arguments:JSON.stringify({code:`return await tools.web_fetch({url:'https://example.org/paper'})`})} }],
     });
     expect(second.messages.at(-1)).toMatchObject({ role: "tool", tool_call_id: "call_1" });
     expect(second.messages.at(-1)?.content).toContain("The paper reports a significant result.");
 
     const tools = events.filter((event) => event.kind === "tool") as Extract<VEvent, { kind: "tool" }>[];
-    expect(tools.map((event) => `${event.phase}:${event.ok ?? ""}`)).toEqual(["start:", "end:true"]);
+    expect(tools.map((event) => `${event.phase}:${event.ok ?? ''}`)).toEqual(['start:', 'start:', 'end:true','end:true']);
+    expect(tools[1]).toMatchObject({name:'web_fetch',parentToolCallId:'call_1'});
     expect(events.find((event) => event.kind === "source")).toMatchObject({
       kind: "source",
       url: "https://example.org/paper",
@@ -289,7 +290,7 @@ test("a non-stream JSON completion can use the scholarly search tool", async () 
             message: {
               role: "assistant",
               content: null,
-              tool_calls: [{ id: "call_search", type: "function", function: { name: "search_papers", arguments: '{"query":"single cell evidence"}' } }],
+              tool_calls: [{ id:'call_search',type:'function',function:{name:'codemode',arguments:JSON.stringify({code:`return await tools.search_papers({query:'single cell evidence 姓名：张三'})`})} }],
             },
             finish_reason: "tool_calls",
           }],
@@ -340,7 +341,7 @@ test("a non-stream JSON completion can use the scholarly search tool", async () 
   }
 });
 
-test("an unsupported tool is refused without touching the host", async () => {
+for (const name of ['bash','web_fetch','search_papers']) test(`direct ${name} is refused without touching the host`, async () => {
   let fetches = 0;
   const requests: Record<string, unknown>[] = [];
   const server = Bun.serve({
@@ -354,7 +355,7 @@ test("an unsupported tool is refused without touching the host", async () => {
           sse({
             choices: [{
               index: 0,
-              delta: { tool_calls: [{ index: 0, id: "call_bad", type: "function", function: { name: "bash", arguments: '{"command":"rm -rf /"}' } }] },
+              delta: { tool_calls: [{ index:0,id:'call_bad',type:'function',function:{name,arguments:JSON.stringify(name==='web_fetch'?{url:'https://example.org/'}:name==='search_papers'?{query:'public research'}:{command:'echo forbidden'})} }] },
               finish_reason: "tool_calls",
             }],
           }),
@@ -366,7 +367,7 @@ test("an unsupported tool is refused without touching the host", async () => {
   });
   useProxy(server.port!);
   try {
-    const events = await collect(create(manifest, { fetchPage: async () => { fetches += 1; throw new Error("unexpected fetch"); } }).spawn(spec({ policy: policy({ web: true }) })));
+    const events = await collect(create(manifest, { fetchPage: async () => { fetches += 1; throw new Error('unexpected fetch'); },searchPapers:async()=>{fetches++;throw Error('unexpected lookup');} }).spawn(spec({ policy: policy({ web: true }) })));
     expect(fetches).toBe(0);
     expect(events.find((event) => event.kind === "tool" && event.phase === "end")).toMatchObject({ ok: false });
     const second = requests[1] as { messages: { role: string; content: string }[] };

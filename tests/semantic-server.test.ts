@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { uploadAttachment } from "../src/attachments";
-import { applyEventWithSemantics } from "../src/server";
+import { applyEventWithSemantics, savedSay } from "../src/server";
 import { setSemanticServiceForTest } from "../src/semantics";
 import { semanticTestService } from "./semantic-stub";
 import { SemanticService } from "../src/semantics/service";
@@ -21,7 +21,7 @@ import { saveSource } from "../src/library";
 import { createConversation } from "../src/conversations";
 import type { Actor } from "../src/engine/tasks";
 import { planMessage } from '../src/engine/intake';
-import { claimTrace, measureIntake, observeIntakeRun, spansFor, traceById, traceByClientMessage } from '../src/trace';
+import { claimTrace, measureIntake, observeIntakeRun, spansFor, traceById, traceByClientMessage, traceView } from '../src/trace';
 import { consumeStorageGrant } from '../src/semantics/intake';
 
 const ACTOR: Actor = { device: "test-device", scope: "full" };
@@ -155,6 +155,15 @@ describe("the HTTP message path", () => {
     expect(plan).toMatchObject({action:'followup',targetTaskId:id,understanding:{personalQuery:null}});
     expect(plan.chairChange).toBeUndefined();
     expect(plan.answerReply).toBeUndefined();
+  });
+
+  test('a correction cannot be narrowed to repeating old quantities and a character limit', async () => {
+    const ask = '把 60 人更正为 55 人，补充相对增幅，保留读书节这个限制。仍在 100 字以内，只给修改后的正文。';
+    install(scripted(0, { relation: 'followup', correctionScope: 'conversation', intents: [{kind:'correction', confidence:1}, {kind:'request', confidence:1}],
+      output: { maxChars: 100, lengthSource: '仍在 100 字以内', repeatNumbers: '只给修改后的正文' } }));
+    expect((await planMessage(ask, {}, ACTOR)).understanding.output).toEqual({ maxChars: 100 });
+    install(scripted(0, { output: {repeatNumbers: '请复述'} }));
+    expect((await planMessage('编号 21，记录 9， 请复述', {}, ACTOR)).understanding.output).toEqual({repeatNumbers:'请复述'});
   });
 
   test('only a verbatim acknowledgement in the current chat can constrain its answer', async () => {
@@ -303,6 +312,78 @@ describe("the HTTP message path", () => {
     if(committed)expect(longNotes().filter(n=>n.source===result.task.id)).toMatchObject([{text:note,visibility:'project',projectLabel:'讲座'}]);
   });
 
+  test('semantic memory correction resolves target note without regex and binds version and grounding', async () => {
+    const {conversation:c}=createConversation({type:'talk.create',project:'资料甲'},ACTOR) as {conversation:{id:string}};
+    const firstNote='R51：总样本 220 份，已核验 136 份，退回 9 份。',firstInst='请记住项目记录';
+    const firstText=`${firstInst} ${firstNote}只需要确认已记住。`;
+    const firstProvider=scripted(0,{language:'zh',memoryOnly:false,memory:{text:firstNote,storageRequest:firstInst,scope:'long',area:'general',visibility:'project'}});
+    const firstRun=firstProvider.run.bind(firstProvider);
+    firstProvider.run=async call=>{
+      if(call.request.operation==='extract' && call.request.requestId.includes(':storage-spans'))
+        return {output:{values:{instruction:firstInst,note:firstNote,complete:true}}};
+      if(call.request.operation==='classify') return {output:{label:'save_and_reply',confidence:0.98}};
+      return firstRun(call);
+    };
+    install(firstProvider);
+    const opened=await applyEventWithSemantics({type:'say',id:'project-r51-save',text:firstText,conversationId:c.id},ACTOR) as {task:{id:string}};
+    db().patchTask(opened.task.id,{status:'done',result:'已记住'});
+    const savedNote=longNotes()[0]!;
+
+    const text='把刚才那条项目记录 R51 里的已核验数更正为 141 份，并覆盖之前记住的记录。';
+    const note='项目记录 R51 里的已核验数更正为 141 份',instruction='并覆盖之前记住的记录';
+
+    // Reject invented targetId, ungrounded changedTo, and ambiguous mode without modifying the note.
+    for (const [tag, bad] of [
+      ['invented-id', {mode:'update',targetId:'note_fake',updatedText:'R51：总样本 220 份，已核验 141 份，退回 9 份。',changedTo:'141 份'}],
+      ['ungrounded', {mode:'update',targetId:savedNote.id,updatedText:'R51：总样本 220 份，已核验 999 份，退回 9 份。',changedTo:'999 份'}],
+      ['ambiguous', {mode:'ambiguous',targetId:null,updatedText:null,changedTo:null}],
+    ] as const) {
+      const badProvider=scripted(0,{language:'zh',relation:'correction',correctionScope:'project',memoryOnly:true,
+        references:[{text:'刚才那条项目记录 R51',targetId:opened.task.id}],
+        memory:{text:note,storageRequest:instruction,scope:'long',area:'general',visibility:'project',correction:true}});
+      const rawRun=badProvider.run.bind(badProvider);
+      badProvider.run=async call=>{
+        if(call.request.operation==='extract' && call.request.requestId.includes(':storage-spans'))
+          return {output:{values:{instruction,note,complete:true}}};
+        if(call.request.operation==='extract' && call.request.requestId.includes(':memory-correction'))
+          return {output:{values:bad}};
+        if(call.request.operation==='classify') return {output:{label:'save_only',confidence:0.98}};
+        return rawRun(call);
+      };
+      install(badProvider);
+      await applyEventWithSemantics({type:'say',id:`project-correction-${tag}`,text,conversationId:c.id},ACTOR);
+      expect(longNotes().map(n=>n.text)).toEqual([firstNote]);
+    }
+
+    // Valid semantic resolution updates the exact note preserving R51 and sibling fields.
+    const provider=scripted(0,{language:'zh',relation:'correction',correctionScope:'project',memoryOnly:true,
+      references:[{text:'刚才那条项目记录 R51',targetId:opened.task.id}],
+      memory:{text:note,storageRequest:instruction,scope:'long',area:'general',visibility:'project',correction:true}});
+    const run=provider.run.bind(provider);
+    let extractPayload='';
+    let correctionPayload='';
+    provider.run=async call=>{
+      if(call.request.operation==='extract' && call.request.requestId.includes(':storage-spans')){
+        extractPayload=call.request.text;
+        return {output:{values:{instruction,note,complete:true}}};
+      }
+      if(call.request.operation==='extract' && call.request.requestId.includes(':memory-correction')){
+        correctionPayload=call.request.text;
+        return {output:{values:{mode:'update',targetId:savedNote.id,updatedText:'R51：总样本 220 份，已核验 141 份，退回 9 份。',changedTo:'141 份'}}};
+      }
+      if(call.request.operation==='classify') return {output:{label:'save_only',confidence:0.98}};
+      return run(call);
+    };
+    install(provider);
+    await applyEventWithSemantics({type:'say',id:'project-correction-spans',text,conversationId:c.id},ACTOR);
+    expect(extractPayload).toContain('"correction":true');
+    expect(extractPayload).toContain('NON-OVERLAPPING');
+    expect(correctionPayload).toContain(savedNote.id);
+    expect(longNotes().map(n=>({text:n.text,vis:n.visibility,proj:n.projectLabel,v:n.version}))).toEqual([
+      {text:'R51：总样本 220 份，已核验 141 份，退回 9 份。',vis:'project',proj:'资料甲',v:2},
+    ]);
+  });
+
   for(const scenario of ['bind','label','not-quoted','unknown','changed-project'] as const) test(`a project storage instruction must bind its actual data before consent (${scenario})`,async()=>{
     const {conversation:c}=createConversation({type:'talk.create',project:'研修'},ACTOR) as {conversation:{id:string}};
     const fact='公开课 D9，报名 75 人，到场 64 人。',label='本项目的统计口径',instruction='请记住'+label;
@@ -330,6 +411,50 @@ describe("the HTTP message path", () => {
       const graph=db().db.query("SELECT n.scope FROM kag_node n JOIN kag_evidence e ON e.node_id=n.id WHERE e.source_kind='note' AND e.source_id=? AND e.status='active'").all(notes[0]!.id);
       expect(graph).toContainEqual({scope:'proj:研修'});
     }
+  });
+
+  test('an unconfirmed memory-only correction cannot launch tools or become an applied change',async()=>{
+    const {conversation:c}=createConversation({type:'talk.create'},ACTOR) as {conversation:{id:string}};
+    const note='复核完剩51份';
+    install(scripted(0,{language:'zh',memoryOnly:true,memory:{text:note,storageRequest:'请记住',scope:'long',area:'general',visibility:'global'}}));
+    const opened=await applyEventWithSemantics({type:'say',id:'save-in-chat',text:'请记住'+note,conversationId:c.id},ACTOR) as {task:{id:string}};
+    const id=opened.task.id;
+    const provider=scripted(0,{language:'zh',relation:'correction',intents:[{kind:'correction',confidence:0.95}],correctionScope:'long',memoryOnly:true,
+      memory:{text:'复核完剩49份',storageRequest:'帮我改一下长期记忆',scope:'long',area:'general',visibility:'global',correction:true}});
+    const run=provider.run.bind(provider);
+    provider.run=async call=>call.request.operation==='classify'?{output:{label:'save_only',confidence:0.88}}:run(call);
+    install(provider);
+    const result=await applyEventWithSemantics({type:'say',id:'correct-in-chat',text:'复核完剩49份，帮我改一下长期记忆',conversationId:c.id},ACTOR) as {answer?:{text:string}};
+    expect(result.answer?.text).toContain('未更改长期记忆');
+    expect(db().task(id)?.status).toBe('done');
+    expect(longNotes().map(n=>n.text)).toEqual([note]);
+  });
+
+  test('a command with a separate purpose clause and two save-only readings still stops on refused consent',async()=>{
+    const fact='调研报告叫《北坡》，有三页',storageRequest='帮我记住';
+    const provider=scripted(0,{language:'zh',relation:'followup',intents:[{kind:'command',confidence:0.95}],memoryOnly:true,
+      memory:{text:fact,storageRequest,scope:'long',area:'research',visibility:'global'}});
+    const run=provider.run.bind(provider);
+    provider.run=async call=>call.request.operation==='classify'?{output:{label:'save_only',confidence:0.62}}:run(call);
+    install(provider);
+    const {conversation:c}=createConversation({type:'talk.create'},ACTOR) as {conversation:{id:string}};
+    const result=await applyEventWithSemantics({type:'say',id:'declined-command',text:fact+'，'+storageRequest+'，周五还要用。',conversationId:c.id},ACTOR) as {task?:unknown,answer?:{text:string}};
+    expect(result.task).toBeUndefined();
+    expect(result.answer?.text).toContain('未写入长期记忆');
+    expect(longNotes()).toHaveLength(0);
+  });
+
+  test('an unconfirmed standalone save stops after the notice without starting research', async()=>{
+    const fact='行程代号是晚霞',storageRequest='帮我记住哈，下次还要用';
+    const provider=scripted(0,{language:'zh',intents:[{kind:'request',confidence:0.93}],memoryOnly:true,
+      memory:{text:fact,storageRequest,scope:'long',area:'general',visibility:'global'}});
+    const run=provider.run.bind(provider);
+    provider.run=async call=>call.request.operation==='classify'?{output:{label:'save_and_reply',confidence:0.82}}:run(call);
+    install(provider);
+    const result=await applyEventWithSemantics({type:'say',id:'save-low',text:fact+'，'+storageRequest},ACTOR) as {task?:unknown,answer?:{text:string}};
+    expect(result.task).toBeUndefined();
+    expect(result.answer?.text).toContain('未写入长期记忆');
+    expect(longNotes()).toHaveLength(0);
   });
 
   test('low-confidence mixed memory consent reports no write and never retries for a grant', async () => {
@@ -500,6 +625,50 @@ describe("the HTTP message path", () => {
       else await applyEventWithSemantics(body,ACTOR);
       expect(calls).toBe(changed?1:2);
     }
+  });
+
+  test('durable Talk accepts before planning, retains timeout, and applies one retry', async () => {
+    const actor:Actor={device:'local',scope:'full'};
+    const {conversation}=createConversation({type:'talk.create'},actor) as {conversation:{id:string}};
+    const body={type:'say',conversationId:conversation.id,id:'timeout-once',clientMsgId:'stable-id',text:'hello after timeout'};
+    const status={type:'say.status',id:body.id};
+    let calls=0;
+    install({id:'outage',async run(){calls++;throw new SemanticProviderError('timeout','timeout',false);}});
+    expect(()=>savedSay({...body,attachments:['missing']},actor)).toThrow();
+    expect(db().db.query('SELECT count(*) n FROM pending_say').get()).toEqual({n:0});
+    expect(savedSay(body,actor)).toMatchObject({receipt:{state:'queued'}});
+    expect(savedSay(body,actor)).toMatchObject({receipt:{state:'queued'}});
+    expect(savedSay({...body,id:'alternate'},actor)).toMatchObject({receipt:{state:'queued'}});
+    expect(()=>savedSay({...body,id:'alternate',clientMsgId:'different'},actor)).toThrow();
+    expect(()=>savedSay({...body,text:'changed'},actor)).toThrow();
+    expect(calls).toBe(0);
+    await Bun.sleep(40);
+    expect(savedSay(status,actor)).toMatchObject({receipt:{state:'failed',reason:'timeout',attempt:1}});
+    expect(db().db.query("SELECT json_extract(payload,'$.text') original FROM pending_say").get()).toEqual({original:body.text});
+    install(scripted());
+    for(let i=0;i<2;i++) savedSay({...status,action:'retry',attempt:1},actor);
+    await Bun.sleep(80);
+    expect(await savedSay({...status,id:'alternate'},actor)).toMatchObject({row:{text:body.text}});
+    expect(await savedSay(status,actor)).toMatchObject({row:{text:body.text}});
+    expect(await savedSay(body,actor)).toMatchObject({row:{text:body.text}});
+    expect(db().db.query("SELECT count(*) n FROM thread WHERE author='person'").get()).toEqual({n:1});
+    expect(db().db.query('SELECT attempt,payload FROM pending_say').get()).toEqual({attempt:2,payload:null});
+    const trace = traceByClientMessage(body.clientMsgId)!;
+    const attempts = traceView(trace.traceId)!.intakeAttempts;
+    expect(attempts.map(a => [a.attempt,a.state,a.reason])).toEqual([[1,'failed','timeout'],[2,'applied',null]]);
+    expect(attempts.every(a => a.queued <= a.started && a.ended !== null && a.started <= a.ended)).toBe(true);
+    expect(JSON.stringify(attempts)).not.toContain(body.text);
+  });
+
+  test('cancelling an accepted turn fences late planning and keeps other sessions live', async()=>{
+    const actor:Actor={device:'local',scope:'full'};
+    const open=()=> (createConversation({type:'talk.create'},actor) as {conversation:{id:string}}).conversation.id;
+    install(scripted(45));
+    for(const id of ['slow','other']) savedSay({type:'say',id,clientMsgId:id,text:id,conversationId:open()},actor);
+    await Bun.sleep(10);
+    expect(savedSay({type:'say.status',id:'slow',action:'cancel',attempt:1},actor)).toMatchObject({receipt:{state:'cancelled'}});
+    await Bun.sleep(180);
+    expect(db().db.query("SELECT text FROM thread WHERE author='person'").all()).toEqual([{text:'other'}]);
   });
 
   test("timed out intake is distinguished from a lost reply and retry commits once", async () => {

@@ -26,7 +26,7 @@ export function sessionGrantKey(task: Task, grant: Grant, identity: GrantIdentit
     .filter(f=>f.mime.startsWith('image/')).map(f=>[f.id,f.updatedAt,f.status]) : [];
   // An old Pi transcript may contain results or instructions from a revoked package.
   const plugins=identity.harness==='pi' ? createHash('sha256').update(JSON.stringify([
-    task.meta.readChoices,task.meta.packs,!!task.web,process.env.VICBOT_PI_WEB!=='0',capabilities(),
+    task.meta.connectionRow,task.meta.connectionNetwork,task.meta.readChoices,task.meta.packs,!!task.web,process.env.VICBOT_PI_WEB!=='0',capabilities(),
   ])).digest('hex') : null;
   const partition = [task.meta.projectBound,task.meta.projectId,task.meta.projectLabel,task.meta.parallel,plugins];
   const scriptMode=identity.harness==='pi' ? ':codemode-v8' : '';

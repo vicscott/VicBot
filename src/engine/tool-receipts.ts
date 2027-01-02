@@ -8,6 +8,7 @@ import { dependencyState } from '../workspace/dependencies';
 import { canComposeInline } from '../harness/pi-contract';
 import { db } from "../store";
 import { actionKey, inlineVersion } from '../workflows';
+import { referenceOffers } from '../reference-connections';
 import { inlineActions } from '../plugin-capabilities';
 
 // A roster can enter the read-only prompt even for a local comparison. Never
@@ -157,7 +158,7 @@ function attemptTools(taskId: string, attemptId: string | null) {
   return db()
     .db.query(
       `SELECT l.id, l.detail, r.id AS runId FROM ledger l JOIN runs r ON r.id=l.run_id AND r.task_id=l.task_id
-    WHERE l.task_id=? AND l.action='research.tool' AND l.initiator='model' AND r.status='ended'
+    WHERE l.task_id=? AND l.action IN ('research.tool','plugin.operation') AND l.initiator='model' AND r.status='ended'
     AND json_extract(r.data,'$.attemptId')=? AND json_extract(r.data,'$.purpose') IN ('work','continue','rework') ORDER BY l.id`,
     )
     .all(taskId, attemptId) as { id: number; detail: string; runId:string }[];
@@ -169,8 +170,8 @@ export function toolNameFailure(taskId: string, attemptId: string | null, answer
   const names = new Set<string>();
   for (const row of attemptTools(taskId, attemptId)) {
     const d = JSON.parse(row.detail);
-    if (d.ok !== true || d.name !== 'plugin_read' || d.plugin !== 'pi') continue;
-    for (const id of [d.label, d.action]) {
+    if (d.ok !== true || !['plugin_read','plugins__query'].includes(d.name) || d.plugin !== 'pi') continue;
+    for (const id of [d.label, d.action ?? d.operation]) {
       if (typeof id === 'string' && /^[\w.-]{1,80}$/.test(id)) names.add(id);
     }
   }
@@ -182,14 +183,30 @@ export function toolNameFailure(taskId: string, attemptId: string | null, answer
 
 export function toolReceipts(taskId: string, attemptId: string | null) {
   const lines = [];
-  const goal = db().task(taskId)?.goal ?? '';
+  const task = db().task(taskId);
+  const goal = task?.goal ?? '';
   for (const row of attemptTools(taskId, attemptId)) {
     const d = JSON.parse(row.detail);
-    if (d.ok !== true || !["plugin_read", "fetch_content", "paper_search", "web_search", "ego_read"].includes(d.name)) continue;
+    const connection = d.name === 'plugins__query';
+    if (d.ok !== true || (!connection && !["plugin_read", "fetch_content", "extract", "paper_search", "paper_metadata", "paper_read", "web_search", "ego_read"].includes(d.name))) continue;
     const stamp = createHash("sha256")
       .update(JSON.stringify([taskId, attemptId, row.id, d]))
       .digest("hex")
       .slice(0, 16);
+    if(connection){
+      const action=d.operation;
+      const reference=d.plugin==='zotero'||d.plugin==='endnote';
+      const key=actionKey(d.plugin,action,d.version);
+      const choices=task?.meta.readChoices;
+      if(!task || task.meta.actorScope!=='full' || task.parentId || task.meta.workspaceOnly==='1' ||
+        task.meta.conversationOnly==='1' || (choices!==undefined && !JSON.parse(choices).includes(key)))continue;
+      if(reference && !referenceOffers().some(o=>actionKey(o.plugin,o.action,o.version)===key))continue;
+      const verifiedQuery=reference && action==='search' && d.location ? verifiedText(goal,d.verbatimLines,d.location):undefined;
+      const scope=reference ? {source:'authorized local read-only library',
+        onlyGrantedPluginAction:choices===JSON.stringify([key]), webDisabled:d.networkDisabled===true && !task.web,verifiedQuery}:{};
+      lines.push(`[tool-${stamp}] ${JSON.stringify({operation:d.name,provider:d.plugin,action,label:d.label,success:true,...scope})}`);
+      continue;
+    }
     const shape=d.name==='plugin_read' && d.plugin==='pi' && d.textOnly===true
       ? {verifiedCall:'Core inspected the actual args and confirmed an array of one JSON object string with text as the only field.',
           verifiedText: verifiedText(goal, d.verbatimLines, d.location)} : {};

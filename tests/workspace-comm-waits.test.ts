@@ -32,6 +32,31 @@ function noteEvents(taskId: string) {
   return f.store.inbox(taskId).filter((event) => event.kind === 'note');
 }
 
+describe('communication with a dependent plan part', () => {
+  test('a high priority notice is available but cannot dispatch a part ahead of its prerequisites', () => {
+    f.store.patchTask('t_coder', {dependsOn: ['a']});
+    const sender = runFor(f.store, 't_res');
+    const update = notice({priority: 'high'});
+    expect(submitCommunication(task('t_res'), sender.id, update)).toEqual({blocking:false});
+    expect(noteEvents('t_coder')).toHaveLength(0);
+    expect(communicationForRun(task('t_coder'))).toContain('fix the table');
+    expect(task('t_coder').status).toBe('queued');
+    // An already running recipient still receives the normal signal.
+    f.store.patchTask('t_coder', {status:'working'});
+    submitCommunication(task('t_res'), sender.id, notice({priority:'high',dedupeKey:'next'}));
+    expect(noteEvents('t_coder')).toHaveLength(1);
+  });
+
+  test('an upstream sender cannot park waiting for a dependent part to start', () => {
+    f.store.patchTask('t_coder', {dependsOn: ['a']});
+    const result = submitCommunication(task('t_res'), runFor(f.store, 't_res').id, ask());
+    expect(result.blocking).toBe(false);
+    expect(waitingAskFor('t_res')).toBeNull();
+    expect(noteEvents('t_coder')).toHaveLength(0);
+    expect(messageRows(f.store)).toHaveLength(1);
+  });
+});
+
 describe('blocking Ask: park and resume', () => {
   test('a blocking Ask parks only the asker and one answer releases it exactly once', () => {
     const resRun = runFor(f.store, 't_res');

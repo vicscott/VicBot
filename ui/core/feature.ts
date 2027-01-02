@@ -15,6 +15,8 @@ export interface Page {
   /** A world sets the colour temperature and owns the rail list. Other pages keep the current one. */
   world?: "talk" | "task";
   /** On a phone it sits in the top corner, because the tab bar has room only for the places people live in. */
+  /** Deep links remain routable without adding a destination to the rail or tab bar. */
+  secondary?: boolean;
   corner?: boolean;
   /** Absent means always available. Lets a page depend on what this daemon can do. */
   when?(meta: Meta): boolean;

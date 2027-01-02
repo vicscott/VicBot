@@ -3,20 +3,23 @@ import type { BusMessage, UpdateHostView, UpdateInstallState } from "../../../sr
 import { ANDROID_UPDATE_INTERVAL_MS, checkStandaloneAndroidRelease } from "../../android-updates";
 import { clientPlatform, clientReleaseAsset, hostClientPlatform, hostDownloadAsset, hostInstallAsset, releaseNoteLines } from "../../update-asset";
 import { androidInstallOffer, cancelAndroidInstall, isNativeInstall, nativeAppVersion, resolveAndroidInstallPlan, startAndroidInstall } from "../../update-install";
-import { api } from "../../core/connection";
+import { api, current, directory, hosted } from "../../core/connection";
+import { compareSemver } from '../../../src/release-version';
 import { button, h, patch, toast, tr, type Entry, type Kid } from "../../core/dom";
 import type { Section, Service } from "../../core/feature";
-import { action, line, lines, outside } from "../../core/kit";
+import { action, dialog, line, lines, outside } from "../../core/kit";
 import { changed, data, onMessage, subscribe } from "../../core/store";
 
 type Status = Omit<Extract<BusMessage, { type: "update" }>["status"], "branch" | "upstream">;
 interface Reply {
+  enabled?: boolean;
   status?: Status | null;
   host?: UpdateHostView;
   install?: UpdateInstallState | null;
 }
 
-const DISMISSED = "vicbot.update.dismissed";
+const dismissedKey = (version: string) => `vicbot.update.later.${JSON.stringify([current.id, current.hostId, current.device, version])}`;
+let opened = false;
 const ACTIVE: string[] = ["checking", "downloading", "verifying", "self-test", "installing", "restarting"];
 
 let status: Status | null = null;
@@ -31,7 +34,12 @@ const running = () => !!install && ACTIVE.includes(install.phase);
 
 function take(view: Reply): void {
   const before = install;
-  if (view.status !== undefined) status = view.status;
+  if (view.status !== undefined) {
+    const app = nativeAppVersion();
+    status = app && view.status?.channel === 'release' && view.status.latest
+      ? { ...view.status, current: `v${app}`, behind: Number(compareSemver(view.status.latest, app) > 0) }
+      : view.status;
+  }
   host = view.host ?? host;
   // What the phone installs is its own attempt. The host's state must not replace its progress.
   if (view.install !== undefined && !isNativeInstall(install)) install = view.install;
@@ -45,14 +53,25 @@ function take(view: Reply): void {
 
 async function refresh(): Promise<void> {
   // A device that only answers questions cannot read this.
-  if (data.meta && data.meta.you.scope !== "notify") take(await api<Reply>("/v1/update"));
+  if (!data.meta || data.meta.you.scope === 'notify') return;
+  const view = await api<Reply>('/v1/update');
+  take(view);
+  if (opened || hosted || !view.enabled || data.meta.you.scope !== 'full') return;
+  opened = true;
+  try {
+    const result = await api<Reply>('/v1/update/check?trigger=open', { body: {} });
+    if (!result.status?.problem) take(result);
+  } catch {
+    opened = false;
+  }
 }
 
 /** What is on offer. After a restart the host can still announce the version it has just become. */
 function offer(): Status | null {
   if (!status?.latest || !status.behind) return null;
   const phone = androidInstallOffer(status);
-  if (!phone && bare(status.latest) === bare(data.meta?.version)) return null;
+  if (nativeAppVersion() && !clientReleaseAsset(status.assets ?? [])) return null;
+  if (!phone && !nativeAppVersion() && bare(status.latest) === bare(data.meta?.version)) return null;
   // Installed, or handed to the system's own installer: there is nothing left to press.
   if (install && ["done", "staged"].includes(install.phase) && bare(install.version) === bare(status.latest)) return phone || install.phase === "staged" ? status : null;
   return status;
@@ -100,6 +119,7 @@ function install_(now: Status): HTMLElement | string {
           });
         })
       : (phone.reason ?? "");
+  if (nativeAppVersion()) return '';
   const full = data.meta?.you.scope === "full";
   if (now.channel !== "release")
     return full && !now.dirty && !now.ahead
@@ -110,14 +130,16 @@ function install_(now: Status): HTMLElement | string {
       : "";
   if (!full) return tr("安装需要完整权限的设备。", "Installing needs a device with full access.");
   if (!host) return tr("主机上的 VicBot 较旧，只能下载安装包手动升级。", "The host runs an older VicBot. Download the installer instead.");
+  if (host.kind === 'none') return tr('请下载适合当前设备的安装包。', 'Download the installer for this device.');
   if (host.problem) return host.problem;
-  if (host.kind === "none" || !hostInstallAsset(now.assets ?? [], host)) return tr("这个平台没有可自动安装的包，请用下载链接。", "Nothing published matches this host; use the download link.");
-  return action("primary small", host.kind === "binary" ? tr("安装并重启", "Install and restart") : tr("下载并打开安装程序", "Download and open the installer"), async () => take(await api<Reply>("/v1/update/install", { body: { action: "start" } })));
+  if (!hostInstallAsset(now.assets ?? [], host)) return tr("这个平台没有可自动安装的包，请用下载链接。", "Nothing published matches this host; use the download link.");
+  const label = host.kind === 'binary' ? tr('下载、安装并重启', 'Download, install and restart') : tr('下载并打开安装程序', 'Download and open installer');
+  return action('primary small', label, async () => take(await api<Reply>('/v1/update/install', { body: { action: 'start', version: now.latest } })));
 }
 
 function card(now: Status, close: boolean): HTMLElement {
   const release = now.channel === "release";
-  const title = release ? tr(`有新版本 ${now.latest}（现在是 ${now.current ?? ""}）`, `Version ${now.latest} is available (now ${now.current ?? ""})`) : tr(`有 ${now.behind} 个新更新（${now.current} 到 ${now.latest}）`, `${now.behind} new ${now.behind === 1 ? "update" : "updates"} (${now.current} to ${now.latest})`);
+  const title = release ? tr(`VicBot ${now.latest}`, `VicBot ${now.latest}`) : tr(`有 ${now.behind} 个新更新（${now.current} 到 ${now.latest}）`, `${now.behind} new ${now.behind === 1 ? "update" : "updates"} (${now.current} to ${now.latest})`);
   const notes = release ? releaseNoteLines(now.releaseNotes, { version: now.latest!, limit: 4 }) : now.commits.slice(0, 5);
   const busy = running();
   const share = install?.phase === "downloading" && install.total ? install.bytes / install.total : null;
@@ -129,15 +151,21 @@ function card(now: Status, close: boolean): HTMLElement {
   const press = busy ? "" : install_(now);
   const stop = async () => (isNativeInstall(install) ? cancelAndroidInstall() : take(await api<Reply>("/v1/update/install", { body: { action: "cancel" } })));
   const later = () => {
-    localStorage.setItem(DISMISSED, now.latest!);
+    localStorage.setItem(dismissedKey(now.latest!), String(Date.now() + ANDROID_UPDATE_INTERVAL_MS));
+    updateDialog?.close();
     asked = false;
     changed();
   };
-  const kids: Kid[] = busy ? [install!.phase !== "restarting" && action("small", tr("取消", "Cancel"), stop)] : [press instanceof Node && press, url && outside(url, tr("下载新版本", "Download it")), close && button("small", tr("稍后", "Later"), later)];
+  const primary = press instanceof Node ? press : url && outside(url, tr('下载安装包', 'Download installer'));
+  if (primary instanceof HTMLElement) primary.classList.add('primary', 'btn');
+  const kids: Kid[] = busy
+    ? [install!.phase !== 'restarting' && action('small', tr('取消下载', 'Cancel'), stop)]
+    : [close && button('update-later', tr('稍后', 'Later'), later), primary];
   return h(
     "div",
     "update",
-    h("strong", "", title),
+    release && current.base && !nativeAppVersion() && h('span', 'hint', tr('更新目标 · ', 'Update target · ') + (directory.get(current.id)?.alias || new URL(current.base).host)),
+    h('div', 'update-version', h('strong', '', title), release && h('span', 'hint', tr(`当前 ${now.current}`, `Current ${now.current}`))),
     !install && notes.length > 0 && h("ul", "", ...notes.map((note) => h("li", "", note))),
     install && h("span", install.phase === "failed" ? "form-error" : "", progress(install)),
     busy && bar,
@@ -146,11 +174,36 @@ function card(now: Status, close: boolean): HTMLElement {
   );
 }
 
+let updateDialog: HTMLDialogElement | undefined;
+function showUpdate() {
+  if (updateDialog?.open) return;
+  const content = h('div', 'update-content');
+  const sheet = dialog(tr('软件更新', 'Software update'), content);
+  sheet.classList.add('update-sheet');
+  updateDialog = sheet;
+  const draw = () => {
+    const now = offer();
+    if (!now) return sheet.close();
+    patch(content, [{ key: 'details', sig: JSON.stringify([now.latest, host, install, data.meta?.you.scope]), make: () => card(now, true) }]);
+  };
+  const off = subscribe(draw);
+  sheet.addEventListener('close', off, { once: true });
+  draw();
+}
+
 function entries(close: boolean): Entry[] {
   const now = offer();
-  if (!now || (close && !asked && !install && localStorage.getItem(DISMISSED) === now.latest)) return [];
+  if (!now || (close && !asked && !running() && Number(localStorage.getItem(dismissedKey(now.latest!))) > Date.now())) return [];
   const at = install && [install.phase, install.bytes, install.problem];
-  return [{ key: "update", sig: JSON.stringify([now.latest, now.behind, at, host, tr("zh", "en")]), make: () => card(now, close) }];
+  const label = running() ? tr('更新中', 'Updating') : install?.phase === 'failed' ? tr('更新失败', 'Update failed') : tr('新版本', 'Update');
+  return [{ key: 'update', sig: JSON.stringify([now.latest, now.behind, at, host, label]), make: () => {
+    if (!close) return card(now, false);
+    const entry = button('update-trigger', label, showUpdate, 'download');
+    entry.ariaLabel = `${label} · VicBot ${now.latest}`;
+    entry.title = entry.ariaLabel;
+    entry.setAttribute('aria-haspopup', 'dialog');
+    return entry;
+  } }];
 }
 
 export const updates: Service = {
@@ -161,15 +214,25 @@ export const updates: Service = {
       else if (message.type === "update-install") take({ install: message.install });
     });
     // A phone without a host can be out of date all the same, so it reads the public release page itself.
+    let lastStandalone = 0;
     const alone = async () => {
       const version = nativeAppVersion();
       const platform = (window as Window & { Capacitor?: { getPlatform?(): string } }).Capacitor?.getPlatform?.();
-      if (data.meta || document.hidden || !version || platform !== "android") return;
+      if (data.meta || document.hidden || !version || platform !== 'android' || Date.now() - lastStandalone < ANDROID_UPDATE_INTERVAL_MS) return;
+      lastStandalone = Date.now();
       const found = await checkStandaloneAndroidRelease({ currentVersion: version });
       if (!found.problem) take({ status: found });
     };
     void alone();
-    setInterval(() => void alone(), ANDROID_UPDATE_INTERVAL_MS);
+    const resume = () => {
+      if (document.hidden) return;
+      if (nativeAppVersion() || matchMedia('(display-mode: standalone)').matches) opened = false;
+      void refresh().catch(() => {});
+      void alone();
+    };
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('online', () => { opened = false; resume(); });
+    setInterval(() => { void alone(); changed(); }, ANDROID_UPDATE_INTERVAL_MS);
   },
   notices: () => entries(true),
 };
@@ -185,7 +248,7 @@ export const update: Section = {
     const check = action("small", tr("检查更新", "Check for updates"), async () => {
       note.textContent = tr("正在检查更新…", "Checking for updates…");
       try {
-        const { status: found } = await api<{ status: Status }>("/v1/update/check", { body: {} });
+        const { status: found } = await api<{ status: Status }>("/v1/update/check?trigger=manual", { body: {} });
         asked = true;
         // The answer describes the release. What this host can do with it is asked separately.
         take({ ...(await api<Reply>("/v1/update").catch(() => ({}))), status: found });

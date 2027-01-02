@@ -7,6 +7,7 @@ import { outlineResultProblem } from "../src/engine/acceptance";
 import { createTask } from "../src/engine/create";
 import {
   COVERAGE_GROUP_SIZE,
+  PLAN_REQUIREMENT_MAP_META,
   readRequirementState,
   requirementsFromState,
   resolveRequirementState,
@@ -15,13 +16,16 @@ import {
 import { bindEdit } from '../src/context/chair-edits';
 import { effectiveConversation } from '../src/context/talk-frame';
 import { executionMessage } from '../src/answer/execution-message';
+import { captureBrief } from '../src/engine/brief';
+import { executionEvidence, producerProof } from '../src/engine/tool-receipts';
 import { formatFailure } from '../src/engine/host-interpretation';
 import { taskStatus } from "../src/engine/host";
 import { classifyHostReport } from "../src/engine/report-basis";
-import { answerCard, intake } from '../src/engine/tasks';
+import { answerCard, intake, message } from '../src/engine/tasks';
 import { finish, review, wake } from "../src/engine/loop";
-import { createChildren, validatePlan } from "../src/engine/plan";
+import { coordinate, createChildren, quotationInput, validatePlan } from "../src/engine/plan";
 import { planCoverageProblem, readPlanRequirementMap, selectTargetedRework, targetedReworkInstruction } from "../src/engine/plan-obligations";
+import { childBot, childGate } from '../src/bots/child';
 import { settle } from "../src/engine/settle";
 import { resetAdmissionState } from "../src/engine/spend";
 import { verify } from "../src/engine/verify";
@@ -127,7 +131,47 @@ afterEach(() => {
   rmSync(cwd, { recursive: true, force: true });
 });
 
-test('a malformed output cannot pass by existence or a positive reviewer verdict',async()=>{
+test('an exhausted requirement read cannot start a second 115 second wait', async () => {
+  const task = strictParent();
+  const now = Date.now;
+  let elapsed = 0, calls = 0;
+  setSemanticServiceForTest(new SemanticService({cacheTtlMs:0, provider:{
+    id:'exhausted-read', async run() {
+      calls++;
+      elapsed += 115_000;
+      throw new SemanticProviderError('timeout','no content',true);
+    },
+  }}));
+  try {
+    Date.now = () => now() + elapsed;
+    const result = await resolveRequirementState(task, task.goal, 'attempt-read-exhausted', () => true);
+    expect(result).toMatchObject({error:'Requirement extraction unavailable (timeout).'});
+    expect(calls).toBe(1);
+    expect(db().ledgerRows(task.id).filter(row => row.action==='requirements.retry')).toHaveLength(0);
+  } finally { Date.now = now; }
+});
+
+test("a retryable upstream failure gets one bounded requirements retry and stays distinct from refusal", async () => {
+  const task = strictParent();
+  let calls = 0;
+  setSemanticServiceForTest(new SemanticService({ cacheTtlMs: 0, provider: {
+    id: "retryable-upstream",
+    async run() {
+      calls += 1;
+      if (calls === 1) throw new SemanticProviderError("provider-failed", "HTTP 503 service unavailable", true);
+      return { output: { values: { product: "completed", quotes: lines, tests: lines.map((_, index) => `checks requirement ${index + 1}`) } } };
+    },
+  } }));
+  const result = await resolveRequirementState(task, task.goal, "attempt-upstream-retry", () => true);
+  expect(result).toHaveProperty("state");
+  expect(calls).toBe(2);
+  const retry = db().db.query("SELECT detail FROM ledger WHERE task_id=? AND action='requirements.retry'").get(task.id) as { detail: string } | null;
+  expect(retry).not.toBeNull();
+  expect(retry!.detail).toContain("provider-failed");
+  expect(executionMessage("Requirement extraction unavailable (timeout).", true)).toContain("下载和任务执行都尚未开始");
+});
+
+ test('a malformed output cannot pass by existence or a positive reviewer verdict',async()=>{
   const task=strictParent();
   const artifact='observations.json';
   const submitted={...task,result:'Delivered observations.',meta:{...task.meta,fileDelivery:'1'},contract:{...task.contract,artifacts:[artifact]}};
@@ -194,6 +238,24 @@ test("planning requirements are source-bound, reused, and survive a later reques
   expect(changed.state.items).toHaveLength(31);
   expect(changed.state.items[0]!.requirement).toBe(lines[0]!);
   expect(changed.state.items.at(-1)!.requirement).toBe(later);
+});
+
+test('a second read can bind one exact amendment to multiple tests without rewriting the original checks', async () => {
+  const task = strictParent();
+  const earlier = await established(task);
+  const latest = 'Update the counts and conclusions. Keep the original table.';
+  const inputs: string[] = [];
+  setSemanticServiceForTest(new SemanticService({ cacheTtlMs: 0, provider: { id: 'revision', async run({ request }) {
+    inputs.push(request.text);
+    return { output: { values: { product: 'completed', quotes: inputs.length === 1 ? ['Update conclusions', 'original table'] : [latest],
+      tests: ['Applies the correction', 'Preserves the table'] } } };
+  } } }));
+  const revised = await resolveRequirementState(db().task(task.id)!, latest, 'changed');
+  expect(inputs).toHaveLength(2);
+  expect(JSON.parse(inputs[1]!).repair).toContain('latestUserRequest');
+  if ('error' in revised) throw Error(revised.error);
+  expect(revised.state.items.slice(0, 30)).toEqual(earlier.items);
+  expect(revised.state.items.slice(30).map(item => [item.requirement, item.source.kind])).toEqual([[latest, 'request'], [latest, 'request']]);
 });
 
 test('an absent product with otherwise complete quotes gets one bounded retry', async () => {
@@ -301,6 +363,224 @@ test('a later explicit branch count and line count take precedence over the open
   fields = opening;
   expect(await resolveRequirementState(live(), 'Input data arrived.', 'data')).toHaveProperty('state');
   expect(readRequirementState(live())?.host).toMatchObject(expected);
+});
+
+test('an internal quotation must match a separate passage of this draft across format-only changes', async()=>{
+  const source='Quote the heading and the final sentence verbatim in the reply';
+  const goal=`Write the draft. ${source}`;
+  const root=createTask({goal,route:'explore',effort:'quick',cwd,shape:'orchestrated',meta:{deliveryCoverage:'1'},
+    contract:{acceptance:[{id:'review',kind:'judge',rubric:'Review the draft.'}],constraints:[],artifacts:[]}});
+  let bind='unprovided instruction';
+  setSemanticServiceForTest(new SemanticService({cacheTtlMs:0,provider:{id:'internal-copy',async run(){
+    return {output:{values:{product:'completed',quotes:['Write the draft',source],tests:['Provide the draft','Quote both passages'],
+      ...(bind ? {internalQuoteSource:bind,internalQuoteCount:2} : {})}}};
+  }}}));
+  const live=()=>db().task(root.id)!;
+  expect(await resolveRequirementState(root,goal,'invented')).toHaveProperty('error');
+  bind=source;
+  expect(await resolveRequirementState(live(),goal,'first')).toHaveProperty('state');
+  const draft='## Counts\nSales increased by 15.\n';
+  const answer=draft+'| 1 | “Counts” and “Sales increased by 15.” |';
+  const altered=draft+'| 1 | “Counts” and “Sales increased by 16.” |';
+  const host=()=>readRequirementState(live())!.host;
+  expect(formatFailure(answer,host())).toBeNull();
+  expect(formatFailure(altered,host())).toContain('verbatim');
+  expect(formatFailure(draft+'"Counts" and "Total sales increased by 15."',host())).toContain('verbatim');
+  expect(formatFailure(draft+'「Counts」及「Sales increased by 15.」',host())).toBeNull();
+  expect(formatFailure(altered)).toBeNull();
+  bind='';
+  expect(await resolveRequirementState(live(),'Format the reply as a table','format')).toHaveProperty('state');
+  expect(formatFailure(altered,host())).toContain('verbatim');
+  expect(await resolveRequirementState(live(),`取消“${source}”`,'revoke')).toHaveProperty('state');
+  expect(formatFailure(altered,host())).toBeNull();
+});
+
+test('a revised handoff can bind both duties to one distinct complete clause of this message',async()=>{
+  const goal='保留活动地点';
+  const parent=createTask({goal,route:'explore',effort:'quick',cwd,shape:'orchestrated',meta:{deliveryCoverage:'1'},
+    contract:{acceptance:[{id:'review',kind:'judge',rubric:'Check both duties'}],constraints:[],artifacts:[]}});
+  let values:Record<string,unknown>={quotes:[goal],tests:['注明地点']};
+  let calls=0;
+  setSemanticServiceForTest(new SemanticService({cacheTtlMs:0,provider:{id:'clause',async run(){
+    calls++;
+    return {output:{values:{product:'completed',...values}}};
+  }}}));
+  const live=()=>db().task(parent.id)!;
+  expect(await resolveRequirementState(parent,goal,'opening')).toHaveProperty('state');
+  const clause='请重新交付座位表和引用其编号的通知';
+  const latest=`现在改在小厅。${clause}，其余不变。`;
+  const pair={quotes:[clause],tests:['更新编号座位表','通知引用新表号'],handoffPairs:['1>2']};
+  for(const bad of [{quotes:['座位表']},{quotes:['请另行交付']},{handoffPairs:[]},{handoffPairs:['1>1']},{tests:['相同','相同']}]){
+    values={...pair,...bad};
+    expect(await resolveRequirementState(live(),latest,'bad')).toHaveProperty('error');
+  }
+  values=pair;
+  expect(await resolveRequirementState(live(),`${latest}${latest}`,'repeated')).toHaveProperty('error');
+  calls=0;
+  expect(await resolveRequirementState(live(),latest,'revision')).toHaveProperty('state');
+  expect(calls).toBe(1);
+  const state=readRequirementState(live())!;
+  expect(state.items.map(i=>i.requirement)).toEqual([goal,clause,clause]);
+  const parts:PlanItem[]=['table','notice'].map((key,i)=>({key,goal:key,route:'explore',effort:'quick',dependsOn:[],artifacts:[],covers:[1,i+2]}));
+  expect(planCoverageProblem(parts,state)).toContain('handoff');
+  parts[1]!.dependsOn=['table'];
+  expect(planCoverageProblem(parts,state)).toBeNull();
+});
+
+for (const separate of [false,true]) test(`a consumer must quote the delivered upstream text even if its own draft repeats an altered passage (separate duty=${separate})`,async()=>{
+  const quotes=['Write a heading and result',...(separate?['Use the delivered report']:[]),'Quote the heading and result verbatim in the response'];
+  const goal=quotes.join('. ');
+  const parent=createTask({goal,route:'explore',effort:'quick',cwd,shape:'orchestrated',meta:{deliveryCoverage:'1'},
+    contract:{acceptance:[{id:'review',kind:'judge',rubric:'Check the reply'}],constraints:[],artifacts:[]}});
+  setSemanticServiceForTest(new SemanticService({cacheTtlMs:0,provider:{id:'quote-consumer',async run(){
+    return {output:{values:{product:'completed',quotes,tests:['Supply report',...(separate?['Receive report']:[]),'Quote both passages'],handoffPairs:['1>2'],internalQuoteCount:2,internalQuoteSource:quotes.at(-1)}}};
+  }}}));
+  const live=()=>db().task(parent.id)!;
+  expect(await resolveRequirementState(parent,goal,'opening')).toHaveProperty('state');
+  const parts:PlanItem[]=['report','reply'].map((key,i)=>({key,goal:quotes[i]!,route:'explore',effort:'quick',dependsOn:i?['report']:[],artifacts:[],covers:i && separate?[2,3]:[i+1]}));
+  expect(createChildren(live(),parts)).toBeNull();
+  const part=(key:string)=>db().children(parent.id).find(c=>c.planKey===`0:${key}`)!;
+  const submit=async(key:string,text:string)=>{
+    const task=part(key);db().finishInboxFor(task.id);
+    await finish(task,null,text,false,authorise(task));
+    coordinate(live());
+  };
+  const original='## Tickets\nFour more tickets were issued.';
+  await submit('report',original);
+  const packet=db().inbox(part('reply').id)[0]!.payload.context;
+  const state=readRequirementState(live())!;
+  const upstream=()=>quotationInput(live(),part('reply'),state);
+  expect(upstream()).toBeNull();
+  db().finishInboxFor(part('reply').id);
+  expect(upstream()?.text).toBe(original);
+  expect(quotationInput({...live(),renewals:1},part('reply'),state)).toBeNull();
+  expect(quotationInput(live(),{...part('reply'),dependsOn:['0:other']},state)).toBeNull();
+  expect(quotationInput(live(),part('reply'),{...state,host:{...state.host!,internalQuotes:{source:'another source',count:2}}})).toBeNull();
+  expect(quotationInput(live(),part('reply'),{...state,host:{...state.host!,internalQuotes:{source:quotes[0]!,count:2}}})).toBeNull();
+  if(separate){
+    const other=readPlanRequirementMap(live())!;
+    other.parts[0]!.requirementIds.push(3);
+    const shared={...live(),meta:{...live().meta,[PLAN_REQUIREMENT_MAP_META]:JSON.stringify(other)}};
+    expect(quotationInput(shared,part('reply'),state)).toBeNull();
+  }
+  db().patchTask(part('report').id,{result:'unseen edit'});
+  expect(upstream()).toBeNull();
+  db().patchTask(part('report').id,{result:original});
+  expect(upstream()?.text).toBe(original);
+  await submit('reply','Tickets\nWe issued four more.\n“Tickets” and “We issued four more.”');
+  expect(part('reply')).toMatchObject({status:'queued',reworks:1});
+  const pending=db().inbox(part('reply').id).filter(e=>e.status==='pending');
+  expect(pending.map(e=>e.kind)).toEqual(['rework']);
+  expect(pending[0]!.payload.context).toEqual(packet);
+  expect(part('report')).toMatchObject({status:'done',reworks:0,result:original});
+  await submit('reply','“Tickets” and “Four more tickets were issued.”');
+  expect(part('reply').status).toBe('done');
+});
+
+test('a contradicted subtotal is returned to the producer before the dependent part starts',async()=>{
+  const quotes=['Calculate total units','use that total to schedule delivery','retain the note'];
+  const source='4 boxes, each has 7 units, 3 crates, each has 11 units, 5 loose units. '+quotes.join(', ');
+  const parent=createTask({goal:source,route:'explore',effort:'standard',cwd,shape:'orchestrated',meta:{deliveryCoverage:'1'},
+    contract:{acceptance:[{id:'review',kind:'judge',rubric:'Check the work.'}],constraints:[],artifacts:[]}});
+  db().addThread({taskId:parent.id,author:'person',kind:'say',text:source,cardId:null,pointer:null,delivery:'sent'});
+  setSemanticServiceForTest(new SemanticService({provider:{id:'subtotal',async run(){
+    return {output:{values:{product:'completed',quotes,tests:['Supply inventory','Use inventory','Keep note'],handoffPairs:['1>2'],
+      equationSource:quotes[0],activeSourceIds:['s1','s2','s3','s4','s5']}}};
+  }},cacheTtlMs:0}));
+  const live=()=>db().task(parent.id)!;
+  expect(await resolveRequirementState(parent,source,'handoff-total')).toHaveProperty('state');
+  const parts:PlanItem[]=['sum','schedule','note'].map((key,i)=>({key,goal:quotes[i]!,route:'explore',effort:'quick',dependsOn:i===1?['sum']:[],artifacts:[],covers:[i+1]}));
+  expect(createChildren(live(),parts)).toBeNull();
+  const part=(key:string)=>db().children(parent.id).find(c=>c.planKey===`0:${key}`)!;
+  const submit=async (key:string,result:string)=>{
+    const child=part(key);db().finishInboxFor(child.id);
+    await finish(child,null,result,false,authorise(child));
+    coordinate(live());
+  };
+  const pending=(key:string)=>db().inbox(part(key).id).filter(e=>e.status==='pending');
+  const prefix='4 × 7 = 28\n3 × 11 = 33\nTotal: 28 + 33 + 5 = ';
+  await submit('note','Separate note.');
+  await submit('sum',prefix+'**67 units**');
+  expect(part('sum')).toMatchObject({status:'queued',reworks:1});
+  expect(pending('sum').map(e=>e.kind)).toEqual(['rework']);
+  expect(pending('schedule')).toHaveLength(0);
+  await submit('sum',prefix+'**66 units**');
+  expect(part('sum').status).toBe('done');
+  expect(pending('schedule')).toHaveLength(1);
+  expect(JSON.stringify(pending('schedule')[0]?.payload)).toContain('66 units');
+  expect(JSON.stringify(pending('schedule')[0]?.payload)).not.toContain('67 units');
+  expect(part('note')).toMatchObject({status:'done',result:'Separate note.',reworks:0});
+});
+
+test('a shared instruction does not delegate the downstream decision to its producer',async()=>{
+  const goal='Count available seats then let the booking team compare that count to requests. Report both findings. No external calls.';
+  const parent=createTask({goal,route:'explore',effort:'quick',cwd,shape:'orchestrated',meta:{deliveryCoverage:'1'},
+    contract:{acceptance:[{id:'review',kind:'judge',rubric:'Check both findings'}],constraints:[],artifacts:[]}});
+  setSemanticServiceForTest(new SemanticService({provider:{id:'shared-checks',async run(){
+    return {output:{values:{product:'completed',quotes:[goal],tests:['Count seats','Compare demand','Report both findings','No external calls'],handoffPairs:['1>2']}}};
+  }},cacheTtlMs:0}));
+  expect(await resolveRequirementState(parent,goal,'shared')).toHaveProperty('state');
+  expect(createChildren(db().task(parent.id)!,[
+    {key:'count',goal:'Count available seats',route:'explore',effort:'quick',dependsOn:[],artifacts:[],covers:[1,3,4]},
+    {key:'booking',goal:'Compare with 79 waiting customers',route:'explore',effort:'quick',dependsOn:['count'],artifacts:[],covers:[2,3,4]},
+  ])).toBeNull();
+  const state=(key:string)=>checkoutState(db().children(parent.id).find(t=>t.planKey===`0:${key}`)!,'explore')!.text;
+  const first=state('count'),second=state('booking');
+  expect(first).toContain('"produces":["Count seats"]');
+  expect(second).toContain('"consumes":["Compare demand"]');
+  expect(first).not.toContain('79 waiting');expect(first).not.toContain('Compare demand');
+  for(const text of [first,second]) {
+    expect(text).toContain('Report both findings');expect(text).toContain('No external calls');
+    expect(text).toContain('only for your own assignment');
+  }
+  expect(checkoutState(db().task(parent.id)!,'plan')!.text).not.toContain('only for your own assignment');
+});
+
+test('an explicit handoff needs the actual producer to precede its consumer before dispatch',async()=>{
+  const quotes=['Have the analyst issue a table','have the speaker cite its codes','check the setting separately'];
+  const source=quotes.join(', ');
+  const parent=createTask({goal:source,route:'explore',effort:'quick',cwd,shape:'orchestrated',meta:{deliveryCoverage:'1'},
+    contract:{acceptance:[{id:'review',kind:'judge',rubric:'Check the work.'}],constraints:[],artifacts:[]}});
+  const live=()=>db().task(parent.id)!;
+  const extract=(handoffPairs:string[],excerpts=quotes)=>setSemanticServiceForTest(new SemanticService({provider:{id:'handoff',async run(){
+    return {output:{values:{product:'completed',quotes:excerpts,tests:['Supply table','Cite its codes','Check setting'],handoffPairs}}};
+  }},cacheTtlMs:0}));
+  for(const bad of [['1>4'],['1'],['1>1'],['0>2'],['1>2>3']]) {
+    extract(bad);
+    expect(await resolveRequirementState(parent,source,'bad-handoff')).toHaveProperty('error');
+  }
+  extract(['1>2'],[quotes[0]!, 'invented handoff',quotes[2]!]);
+  expect(await resolveRequirementState(parent,source,'bad-quote')).toHaveProperty('error');
+  // One common source can contain both duties, with distinct checks.
+  extract(['1>2'],[source]);
+  expect(await resolveRequirementState(parent,source,'real-handoff')).toHaveProperty('state');
+  const parts:PlanItem[]=['table','speech','setting'].map((key,i)=>({key,goal:key,route:'explore',effort:'quick',dependsOn:[],artifacts:[],covers:[i+1]}));
+  expect(validatePlan(parts,parent)).toBeNull();
+  for(const [index,from] of [[1,null],[0,'speech'],[1,'setting'],[2,'table']] as const){
+    const plan=parts.map((p,i)=>i===index&&from?{...p,dependsOn:[from]}:p);
+    expect(createChildren(live(),plan)).toContain('handoff');
+    expect(db().children(parent.id)).toHaveLength(0);
+  }
+  const duties=readRequirementState(live())!;
+  const renumbered={...duties,items:[duties.items[2]!,duties.items[0]!,duties.items[1]!].map((item,i)=>({...item,id:i+1}))};
+  const moved=parts.map((p,i)=>({...p,covers:[(i+1)%3+1],dependsOn:i===1?['table']:[]}));
+  expect(planCoverageProblem(moved,renumbered)).toBeNull();
+  expect(planCoverageProblem(moved,duties)).toContain('handoff');
+  const overlap=[parts[0]!,{...parts[1]!,dependsOn:['table'],covers:[1,2]},parts[2]!];
+  expect(createChildren(live(),overlap)).toContain('handoff');
+  expect(planCoverageProblem(overlap,duties)).toContain('1 in [table, speech]');
+  expect(planCoverageProblem([{...parts[0]!,covers:[1,2]},...overlap.slice(1)],duties)).toContain('2 in [table, speech]');
+  expect(db().children(parent.id)).toHaveLength(0);
+  expect(createChildren(live(),[parts[0]!,{...parts[1]!,dependsOn:['table']},parts[2]!])).toBeNull();
+  const children=db().children(parent.id);
+  expect(children.filter(k=>db().inbox(k.id).some(e=>e.kind==='start')).map(k=>k.planKey).sort()).toEqual(['0:setting','0:table']);
+  const more='Only shorten the speech, the table stays unchanged.';
+  setSemanticServiceForTest(new SemanticService({provider:{id:'consumer-only',async run(){
+    return {output:{values:{product:'completed',quotes:[more],tests:['Shorten speech'],handoffPairs:[]}}};
+  }},cacheTtlMs:0}));
+  expect(await resolveRequirementState(live(),more,'consumer-only')).toHaveProperty('state');
+  expect(readRequirementState(live())?.host?.handoffs).toBeUndefined();
+  expect(validatePlan([{...parts[1]!,covers:[1,2,3,4]}],live())).toBeNull();
 });
 
 test('a parallel obligation rejects completion dependencies and needs current overlapping work, even after review',async()=>{
@@ -516,6 +796,114 @@ for(const retry of ['card','message'] as const) test(`a plan missing both closin
   expect(()=>answerCard(card!.id,'retry',null,actor)).toThrow();
 });
 
+test('a written update after a rejected plan returns to the planner without losing the note or repeating the old work',async()=>{
+  const task=createTask({goal,shape:'orchestrated',route:'explore',effort:'standard',cwd,meta:{deliveryCoverage:'1'},
+    contract:{artifacts:[],constraints:[],acceptance:[{id:'review',kind:'judge',rubric:'All comments'}]}});
+  const state=await established(task);
+  const part:PlanItem={key:'a',goal:'Review',route:'explore',effort:'quick',dependsOn:[],artifacts:[],covers:state.items.map(i=>i.id)};
+  const live=()=>db().task(task.id)!;
+  expect(createChildren(live(),[part])).toBeNull();
+  const old=db().children(task.id)[0]!;
+  db().finishInboxFor(old.id);
+  db().transition(old.id,['queued'],'done',{result:'previous draft'});
+  coordinate(live());
+  const invalid=[{...part,covers:[1]}];
+  const worker=planner([invalid,invalid,[part]]);
+  setHarnesses([worker.installed]);
+  const actor={device:'local',scope:'full'} as const;
+  const amendment='Revise the comparison using the updated material.';
+  const active=drain(task.id);
+  message(task.id,amendment,'push',actor);
+  await active;
+  await drain(task.id);
+  await drain(task.id);
+  expect(live()).toMatchObject({status:'blocked',renewals:1});
+  const card=db().cards({taskId:task.id,open:true})[0]!;
+  expect(card.data?.retryChair).toBe('1');
+  const update='Include the corrected period in the comparison.';
+  intake(update,{taskId:task.id,followup:true},actor);
+  await drain(task.id);
+  expect(live().status).toBe('waiting_child');
+  expect(worker.prompts[2]).toContain(update);
+  expect(worker.prompts[2]).toContain(amendment);
+  expect(db().notes(task.id,'queued')).toHaveLength(0);
+  expect(db().children(task.id).map(c=>c.planKey).sort()).toEqual(['0:a','1:a']);
+  expect(db().task(old.id)).toMatchObject({status:'done',result:'previous draft'});
+  expect(()=>answerCard(card.id,'retry',null,actor)).toThrow();
+});
+
+test('a failed requirements read retries once from its own card and refuses a superseded card', async () => {
+  const task = strictParent();
+  const actor = {device:'local', scope:'full'} as const;
+  const parts: PlanItem[] = [{key:'a',goal:'Process every comment',route:'explore',effort:'quick',dependsOn:[],artifacts:[],covers:lines.map((_,i)=>i+1)}];
+  const harness = planner([parts]);
+  setHarnesses([harness.installed]);
+  setSemanticServiceForTest(new SemanticService({provider:{id:'read-failure',async run(){throw new SemanticProviderError('invalid-output','invalid',false);}}}));
+  db().enqueue(task.id,'start',{},`start:${task.id}`);
+  await drain(task.id);
+  const card = db().cards({taskId:task.id,open:true})[0]!;
+  expect(card.data?.retryRequirements).toBeTruthy();
+  expect(db().children(task.id)).toHaveLength(0);
+  expect(harness.prompts).toHaveLength(0);
+  expect(() => answerCard(card.id,'retry','changed',actor)).toThrow();
+  setSemanticServiceForTest(new SemanticService({provider:extraction(),cacheTtlMs:0}));
+  answerCard(card.id,'retry',null,actor);
+  await drain(task.id);
+  expect(harness.prompts).toHaveLength(1);
+  expect(db().task(task.id)?.status).toBe('waiting_child');
+  expect(() => answerCard(card.id,'retry',null,actor)).toThrow();
+  expect(db().children(task.id)).toHaveLength(1);
+});
+
+test('a correction during synthesis preparation returns to the planning boundary before executing the stale draft', async () => {
+  const task = createTask({goal, shape:'orchestrated', route:'explore', effort:'standard', cwd, meta:{deliveryCoverage:'1'},
+    contract: {artifacts:[], constraints:[], acceptance:[{id:'review',kind:'judge',rubric:'All comments'}]}});
+  const state = await established(task);
+  const root = db().task(task.id)!;
+  expect(createChildren(root,[{key:'first',goal:'Review',route:'explore',effort:'quick',dependsOn:[],artifacts:[],covers:state.items.map(i=>i.id)}])).toBeNull();
+  const child = db().children(task.id)[0]!;
+  db().finishInboxFor(child.id);
+  db().transition(child.id,['queued'],'done',{result:'previous version'});
+  coordinate(db().task(task.id)!);
+  const worker = planner([[]]);
+  setHarnesses([worker.installed]);
+  const active = drain(task.id);
+  const change = 'Recheck the revised denominator.';
+  message(task.id,change,'push',{device:'local',scope:'full'});
+  await active;
+  expect(db().task(task.id)).toMatchObject({status:'queued',renewals:1});
+  expect(worker.prompts).toHaveLength(0);
+  expect(db().inbox(task.id).filter(event=>event.kind==='start' && event.status==='pending').map(event=>event.payload.evidence)).toEqual([expect.stringContaining(change)]);
+});
+
+test('a follow-up after a completed plan refreshes the brief before continuing and leaves the dispatched work intact', async () => {
+  const task = strictParent();
+  const state = await established(task);
+  expect(createChildren(db().task(task.id)!, [{key:'first', goal:'Review the draft', route:'explore', effort:'quick', dependsOn:[], artifacts:[], covers:state.items.map(i=>i.id)}])).toBeNull();
+  const child = db().children(task.id)[0]!;
+  db().finishInboxFor(child.id);
+  db().transition(child.id, ['queued'], 'done', {result:'original part'});
+  coordinate(db().task(task.id)!);
+  db().finishInboxFor(task.id);
+  setHarnesses([scriptedReviewer().installed]);
+  const root = db().task(task.id)!;
+  await finish(root,null,'All comments addressed.',true,authorise(root));
+  expect(db().task(root.id)?.status).toBe('done');
+  const latest = 'Update the limitation in the final answer.';
+  const worker = planner([[]]);
+  setHarnesses([worker.installed]);
+  setSemanticServiceForTest(new SemanticService({cacheTtlMs:0,provider:{id:'continuation',async run(){
+    return {output:{values:{product:'completed',quotes:[latest],tests:['Updated limitation']}}};
+  }}}));
+  intake(latest, {taskId:task.id, followup:true}, {device:'local',scope:'full'});
+  await drain(task.id);
+  const revised = db().task(task.id)!;
+  expect(readRequirementState(revised)?.items.at(-1)?.requirement).toBe(latest);
+  expect(revised.statusReason).not.toBe('talk-source-invalid');
+  expect(worker.prompts[0]).toContain(latest);
+  expect(db().children(task.id).filter(k=>k.planKey).map(k=>k.result)).toEqual(['original part']);
+});
+
 test('a corrected percentage cannot omit the exclusion and the bounded repair separates retired sources',async()=>{
   const request='Report net yield to one decimal place';
   const task=createTask({goal:request,route:'explore',shape:'single',effort:'standard',cwd,meta:{deliveryCoverage:'1'},
@@ -538,6 +926,78 @@ test('a corrected percentage cannot omit the exclusion and the bounded repair se
   expect(JSON.parse(inputs[1]!).operandCheck).toMatchObject({currentCandidates:['s1','s3','s4'],retired:['s2']});
   expect(executionMessage(('error' in result && result.error)||'',true)).toContain('重新核对');
   expect(readRequirementState(db().task(task.id)!)).toBeNull();
+});
+
+test('a complete scenario input in the secondary index stays conditional on an initial Task',async()=>{
+  const request='Simulate a replay, use round 2, report the key';
+  const task=createTask({goal:request,route:'explore',shape:'orchestrated',effort:'standard',cwd,meta:{deliveryCoverage:'1'}});
+  db().addThread({taskId:task.id,kind:'say',author:'person',cardId:null,pointer:null,delivery:'sent',text:request});
+  setSemanticServiceForTest(new SemanticService({cacheTtlMs:0,provider:{id:'conditional-index',async run(){
+    return {output:{values:{product:'completed',quotes:[request],tests:['Report the replay key'],activeSourceIds:['s1'],activeFacts:[],assumptions:['use round 2']}}};
+  }}}));
+  const result=await resolveRequirementState(task,request,'attempt');
+  expect('state' in result && result.state.host?.facts).toEqual([]);
+  expect('state' in result && result.state.host?.assumptions).toHaveLength(1);
+});
+
+test('the existing repair rejects retired and incoming operands as historical outcomes',async()=>{
+  const request='Update the two counts';
+  for (const [invalid,reply,ok] of [['s2',[],true],['s3',[],true],['s2',['sold 6'],false],['s2',['made up'],false]] as const) {
+    const task=createTask({goal:request,route:'explore',shape:'orchestrated',effort:'standard',cwd,meta:{deliveryCoverage:'1'}});
+    const row={taskId:task.id,kind:'say' as const,author:'person' as const,cardId:null,pointer:null,delivery:'sent' as const};
+    db().addThread({...row,text:'Received 15, sold 6'});
+    const text='Actually sold 8, update both counts';
+    const chairEdit=bindEdit(effectiveConversation(task)!.inputs,text,{operation:'replace',previous:'sold 6',replacement:'Actually sold 8'})!;
+    const note=db().putNote({id:'note-'+task.id,taskId:task.id,text,chairEdit,correctionScope:'conversation',mode:'push',status:'read',device:'local',createdAt:Date.now(),readAt:Date.now()});
+    db().addThread({...row,text,frame:{decision:'continue',taskId:task.id,reason:'explicit',confidence:1,alt:null,noteId:note.id}});
+    const prompts:string[]=[];
+    setSemanticServiceForTest(new SemanticService({cacheTtlMs:0,provider:{id:'old-input',async run({request:input}) {
+      prompts.push(input.text);
+      const repair=JSON.parse(input.text).sourceRoleConflict;
+      return {output:{values:{product:'completed',quotes:[request],tests:['Show both counts'],activeFacts:['Received 15','Actually sold 8'],
+        ...(repair ? {priorResultQuotes:reply} : {priorResultIds:[invalid]})}}};
+    }}}));
+    const result=await resolveRequirementState(task,request,'attempt');
+    expect(prompts).toHaveLength(2);
+    expect(JSON.parse(prompts[1]!).sourceRoleConflict).toMatchObject({ids:[invalid],eligibleHistory:['s1']});
+    if (ok) {
+      expect('state' in result && result.state.host?.facts).toHaveLength(2);
+      expect('state' in result && result.state.host?.priorResults).toBeUndefined();
+    } else expect(result).toHaveProperty('error');
+  }
+});
+
+for (const repaired of [true, false, 'quoted','unbound','duplicate','partial','active'] as const) test(`a correction retry identifies inputs also used as historical output (repaired=${repaired})`, async () => {
+  const request = 'Report the remaining inventory';
+  const task = createTask({goal:request,route:'explore',shape:'orchestrated',effort:'standard',cwd,meta:{deliveryCoverage:'1'}});
+  const row = {taskId:task.id,kind:'say' as const,author:'person' as const,cardId:null,pointer:null,delivery:'sent' as const};
+  db().addThread({...row,text:'Received 15, sold 6, remaining 9'});
+  const text = 'Actually sold 8, recalculate the rest';
+  const chairEdit = bindEdit(effectiveConversation(task)!.inputs,text,{operation:'replace',previous:'sold 6',replacement:'Actually sold 8'})!;
+  const note = db().putNote({id:'correct',taskId:task.id,text,chairEdit,correctionScope:'conversation',mode:'push',status:'read',device:'local',createdAt:Date.now(),readAt:Date.now()});
+  db().addThread({...row,text,frame:{decision:'continue',taskId:task.id,reason:'explicit',confidence:1,alt:null,noteId:note.id}});
+  const prompts:string[] = [];
+  setSemanticServiceForTest(new SemanticService({cacheTtlMs:0,provider:{id:'conflicting-roles',async run({request:input}) {
+    prompts.push(input.text);
+    const fixed = repaired && !!JSON.parse(input.text).sourceRoleConflict;
+    const quoted = typeof repaired==='string' && fixed;
+    return {output:{values:{product:'completed',quotes:[request],tests:['Compute the remaining inventory'],supersededSourceIds:['s2'],
+      ...(quoted ? {priorResultQuotes:[repaired==='unbound'?'remaining 10':'remaining 9'],...(repaired==='active'?{activeSourceIds:['s3']}:{})} : {activeSourceIds:fixed ? ['s1','s4'] : ['s1','s3','s4'],priorResultIds:fixed ? ['s3'] : ['s1']}),
+      activeFacts:fixed ? ['Received 15','Actually sold 8',...(repaired==='duplicate'?['remaining 9']:repaired==='partial'?['ning 9']:[])] : ['Received 15','remaining 9','Actually sold 8']}}};
+  }}}));
+  const result = await resolveRequirementState(task,text,'attempt');
+  expect(prompts).toHaveLength(2);
+  expect(JSON.parse(prompts[0]!)).not.toHaveProperty('sourceRoleConflict');
+  expect(JSON.parse(prompts[1]!).sourceRoleConflict).toMatchObject({ids:['s1'], originalSequence:[
+    {quote:'Received 15',position:'before'}, {quote:'sold 6',position:'replaced'}, {quote:'remaining 9',position:'after'},
+  ],replacement:'Actually sold 8'});
+  if (repaired===true || repaired==='quoted' || repaired==='duplicate') {
+    expect('state' in result && result.state.host?.priorResults).toHaveLength(1);
+    expect('state' in result && result.state.host?.facts).toHaveLength(2);
+  } else {
+    expect(result).toMatchObject({error:'Host input quotes or calculation dependencies do not match the current source.'});
+    expect(readRequirementState(db().task(task.id)!)).toBeNull();
+  }
 });
 
 for (const repair of [true,false]) test(`exchange with extra fields gets one bounded repair before dispatch (repaired=${repair})`, async()=>{
@@ -637,6 +1097,155 @@ test('a discretionary format question continues to a verified objective without 
   expect(db().ledgerRows(id).filter(r=>r.action==='task.presentation-retry')).toHaveLength(1);
   expect(db().cards({taskId:id,open:true})).toHaveLength(0);
   expect(objectives()[0]!.complete).toBe(true);
+});
+
+test('a consumed synthesis is replaced exactly once after repair, including after restart', async () => {
+  const file = join(cwd, 'queue.sqlite');
+  useStore(new Store(file));
+  seedTemplates();
+  const task = strictParent();
+  const state = await established(task);
+  const part: PlanItem = { key: 'count', goal: 'Count', route: 'explore', effort: 'quick', dependsOn: [], artifacts: [], covers: state.items.map(x => x.id) };
+  expect(createChildren(db().task(task.id)!, [part], undefined, 'original-request')).toBeNull();
+  const [child] = db().children(task.id);
+  db().finishInboxFor(child!.id);
+  db().transition(child!.id, ['queued'], 'done', {result: 'old count'});
+  coordinate(db().task(task.id)!);
+  const first = db().claimInbox(task.id);
+  expect(first.filter(e => e.payload.synthesis)).toHaveLength(1);
+  expect(db().db.query('SELECT dedupe FROM inbox WHERE task_id=? AND kind=?').get(task.id, 'start')).toEqual({dedupe:`synthesize:${task.id}:0`});
+  db().finishInbox(first.map(e => e.id));
+  setHarnesses([scriptedReviewer(30).installed]);
+  const firstResult = db().task(task.id)!;
+  await finish(firstResult, null, 'All comments addressed.', true, authorise(firstResult));
+  expect(db().task(child!.id)?.status).toBe('queued');
+  db().finishInboxFor(child!.id);
+  db().transition(child!.id, ['queued'], 'done', {result: 'corrected count'});
+  db().close(); useStore(new Store(file));
+  const waiting = db().task(task.id)!;
+  coordinate(waiting);
+  coordinate(waiting);
+  const next = db().claimInbox(task.id).filter(e => e.payload.synthesis);
+  expect(next).toHaveLength(1);
+  expect(next[0]?.traceId).toBe('original-request');
+  expect(JSON.stringify(next[0]?.payload)).toContain('corrected count');
+  expect(JSON.stringify(next[0]?.payload)).not.toContain('old count');
+  setHarnesses([scriptedReviewer().installed]);
+  const repaired = db().task(task.id)!;
+  await finish(repaired, null, 'All comments addressed.', true, authorise(repaired));
+  expect(db().task(task.id)?.status).toBe('done');
+  expect(db().checks(task.id).map(check => check.ok)).toEqual([false,true]);
+});
+
+test('a read-only execution receipt is attempt-bound and checks tool counts even on superseded parts', () => {
+  const task = createTask({goal, shape:'orchestrated',route:'explore',effort:'standard',cwd,
+    meta:{deliveryCoverage:'1',pendingAttempt:'current',pendingResult:'revised answer'}});
+  const prior = createTask({goal:'initial',route:'explore',effort:'quick',parent:task,planKey:'0:a',cwd});
+  db().putRun(makeRun(task.id,{attemptId:'current',harness:'pi',outcome:'pass'}));
+  const part = makeRun(prior.id,{attemptId:'earlier',harness:'pi',outcome:'pass',toolCalls:1});
+  db().putRun(part);
+  const proof = () => executionEvidence({...task,renewals:1},'current');
+  expect(proof()).not.toContain('[plan-');
+  db().event(prior.id,part.id,{kind:'tool',phase:'start',name:'team_inbox',id:'read',input:'private task argument'});
+  expect(proof()).toContain('[plan-');
+  expect(proof()).not.toContain('private task argument');
+  expect(executionEvidence(task,'other')).not.toContain('[plan-');
+  db().putRun({...part,toolCalls:2});
+  db().event(prior.id,part.id,{kind:'tool',phase:'start',name:'write',id:'write',input:'file'});
+  expect(proof()).not.toContain('[plan-');
+});
+
+test('rechecking a saved plan keeps the original read-only receipt only for that authorized draft', () => {
+  const task = createTask({goal,shape:'orchestrated',route:'explore',effort:'standard',cwd,
+    meta:{deliveryCoverage:'1',pendingResult:'revised answer',pendingAttempt:'initial'}});
+  const child = createTask({goal:'prepare figures',route:'explore',effort:'quick',parent:task,planKey:'0:a',cwd});
+  const producer = db().putRun(makeRun(task.id,{attemptId:'initial',harness:'pi',outcome:'pass',brief:captureBrief(task)}));
+  const part = db().putRun(makeRun(child.id,{attemptId:'earlier',harness:'pi',outcome:'pass'}));
+  const proof = producerProof(task,producer,'revised answer')!;
+  expect(proof.text).toContain('[plan-');
+  const retry = {...task,meta:{...task.meta,pendingAttempt:'retry',pendingProducerRun:producer.id,pendingProducerProof:proof.fingerprint}};
+  db().putRun(makeRun(task.id,{attemptId:'retry',purpose:'verify',harness:'pi',outcome:'no-verdict'}));
+  expect(executionEvidence(retry,'retry')).toBe(proof.text);
+  expect(executionEvidence(retry,'initial')).not.toContain('[plan-');
+  const changes: Record<string,string>[] = [{pendingResult:'other'},{pendingProducerProof:'stale'},{actorDevice:'new'},{deliveryRequirements:'changed'}];
+  for (const change of changes) {
+    expect(executionEvidence({...retry,meta:{...retry.meta,...change}},'retry')).not.toContain('[plan-');
+  }
+  expect(executionEvidence({...retry,renewals:1},'retry')).not.toContain('[plan-');
+  expect(executionEvidence({...retry,goal:'new goal'},'retry')).not.toContain('[plan-');
+  db().putRun({...part,toolCalls:1});
+  db().event(child.id,part.id,{kind:'tool',phase:'start',name:'write',id:'write',input:'untrusted'});
+  expect(executionEvidence(retry,'retry')).not.toContain('[plan-');
+});
+
+test('a real settled part repairs under a fresh authorized child while its old instance stays closed', async () => {
+  const task = strictParent();
+  const state = await established(task);
+  expect(createChildren(db().task(task.id)!,[{key:'a',goal:'Review all comments',route:'explore',effort:'quick',dependsOn:[],artifacts:[],covers:state.items.map(i=>i.id)}],undefined,'repair-trace')).toBeNull();
+  const first = db().children(task.id)[0]!;
+  db().finishInboxFor(first.id);
+  settle(first.id,'done','delivered',{result:'The initial report about the comments.'});
+  expect(childBot(first.id)?.status).toBe('done');
+  coordinate(db().task(task.id)!);
+  db().finishInboxFor(task.id);
+  setHarnesses([scriptedReviewer(30).installed]);
+  const root = db().task(task.id)!;
+  await finish(root,null,'All comments addressed.',true,authorise(root));
+  const next = db().children(task.id).filter(k=>k.planKey==='0:a');
+  expect(next).toHaveLength(1);
+  const repair = next[0]!;
+  expect(childGate(repair).ok).toBe(true);
+  expect(repair.id).not.toBe(first.id);
+  expect(childBot(first.id)?.status).toBe('done');
+  expect(db().task(first.id)).toMatchObject({status:'done',result:'The initial report about the comments.'});
+  expect(readPlanRequirementMap(db().task(task.id)!)?.parts[0]?.taskId).toBe(repair.id);
+  expect(db().inbox(repair.id).filter(e=>e.status==='pending').map(e=>[e.kind,e.traceId])).toEqual([['rework','repair-trace']]);
+  db().finishInboxFor(repair.id);
+  settle(repair.id,'done','repaired',{result:'The corrected report for all comments.'});
+  coordinate(db().task(task.id)!);
+  const synthesis = db().claimInbox(task.id).filter(e=>e.payload.synthesis);
+  expect(synthesis).toHaveLength(1);
+  expect(JSON.stringify(synthesis)).toContain('The corrected report');
+  expect(JSON.stringify(synthesis)).not.toContain('The initial report');
+});
+
+test('upstream rework waits for fresh dependencies and preserves an independent branch', async () => {
+  const task = strictParent();
+  await established(task);
+  const part = (key: string, dependsOn: string[], covers: number[]): PlanItem => ({key, goal: key, route:'explore',effort:'quick',dependsOn,artifacts:[],covers});
+  const plan = [part('report',['analysis'],[28]),part('analysis',['data'],[29]),part('data',[],[30]),part('background',[],Array.from({length:27},(_,i)=>i+1))];
+  expect(createChildren(db().task(task.id)!,plan)).toBeNull();
+  const kids = db().children(task.id);
+  const kid = (key: string) => db().task(kids.find(c => c.planKey === `0:${key}`)!.id)!;
+  const complete = (key: string, result: string) => {
+    const child = kid(key);
+    db().finishInboxFor(child.id);
+    db().transition(child.id, ['queued'], 'done', {result});
+    coordinate(db().task(task.id)!);
+  };
+  for (const key of ['data','background','analysis','report']) complete(key, `old ${key}`);
+  db().finishInboxFor(task.id);
+  setHarnesses([scriptedReviewer(30).installed]);
+  const root = db().task(task.id)!;
+  await finish(root,null,'All comments addressed.',true,authorise(root));
+  const pending = (key: string) => db().inbox(kid(key).id).filter(e => e.status === 'pending');
+  expect(kid('background')).toMatchObject({status:'done',result:'old background'});
+  expect(kid('analysis')).toMatchObject({status:'queued',result:null});
+  expect(kid('report')).toMatchObject({status:'queued',result:null});
+  expect(pending('data').map(e=>e.kind)).toEqual(['rework']);
+  expect([...pending('analysis'),...pending('report')]).toHaveLength(0);
+  complete('data','fresh data');
+  coordinate(db().task(task.id)!);
+  expect(pending('analysis')).toHaveLength(1);
+  expect(JSON.stringify(pending('analysis'))).toContain('fresh data');
+  expect(pending('report')).toHaveLength(0);
+  complete('analysis','fresh analysis');
+  expect(JSON.stringify(pending('report'))).toContain('fresh analysis');
+  complete('report','fresh report');
+  const final = db().claimInbox(task.id).filter(e=>e.payload.synthesis);
+  expect(final).toHaveLength(1);
+  expect(JSON.stringify(final[0]!.payload)).toContain('old background');
+  expect(JSON.stringify(final[0]!.payload)).not.toMatch(/old (analysis|report|data)/);
 });
 
 test("a failed final review reruns only the plan part that owns the unmet obligation", async () => {

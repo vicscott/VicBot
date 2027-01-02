@@ -20,7 +20,7 @@ interface Pairing {
 export const wechat: Section = {
   id: "wechat",
   group: "plugins",
-  title: () => tr("微信", "WeChat"),
+  title: () => tr("微信客服", "WeChat Customer Service"),
   when: (meta) => meta.plugins.wechat === true,
   mount(host) {
     const channel = (name: string, ready: boolean) => line(name, "", ready ? h("span", "status ok", tr("已配置", "Set up")) : h("span", "status", tr("待配置", "Not set up")));
@@ -34,7 +34,7 @@ export const wechat: Section = {
 const stateText = ({ bound, syncProblem }: Pairing): string => {
   switch (syncProblem) {
     case 95011:
-      return tr("收不到消息（95011）。请管理员改用企业微信管理后台里的微信客服 Secret。", "Messages do not arrive (95011). Ask the administrator to use the customer service secret from WeCom Admin.");
+      return tr("收不到消息（95011）。请核对接入模式。企业微信联合版使用获授权的自建应用 Secret，独立版使用微信客服 Secret。", "No messages (95011). Verify the integration mode and the corresponding app or standalone service secret.");
     case 95012:
       return tr("收不到消息（95012）。请管理员改用微信客服独立版的 Secret。", "Messages do not arrive (95012). Ask the administrator to use the secret of the standalone WeChat customer service.");
     case undefined:

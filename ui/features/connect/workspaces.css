@@ -1,0 +1,108 @@
+.workspace-bar,
+.ws-row,
+.ws-actions,
+.saved-choices {
+  display: flex;
+  gap: var(--vb-space-2);
+  align-items: center;
+  max-width: 100%;
+}
+.workspace-bar .island {
+  min-width: 0;
+}
+.workspace-bar .workspace-trigger,
+.mobile-workspace-name {
+  max-width: min(22vw, var(--vb-rail-tablet));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: var(--vb-weight-medium) var(--vb-text-sm) / var(--vb-leading-normal) var(--font);
+  color: var(--accent);
+}
+.workspace-bar .workspace-trigger {
+  display: block;
+  background: var(--accent-soft);
+  height: var(--vb-control-md);
+  padding: 0 var(--vb-space-3);
+  border-radius: var(--vb-radius-sm);
+}
+.workspace-list,
+.saved-choices {
+  flex-direction: column;
+}
+.saved-choices:empty {
+  display: none;
+}
+.workspace-list {
+  display: flex;
+  gap: var(--vb-space-2);
+}
+.ws-row {
+  padding: var(--vb-space-2);
+  border-radius: var(--vb-radius-md);
+}
+.ws-row.selected {
+  background: var(--accent-soft);
+}
+.ws-row .ws-select {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--vb-space-1);
+  flex: 1;
+  min-width: 0;
+  height: auto;
+  padding: var(--vb-space-2);
+  text-align: left;
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  box-shadow: none;
+}
+.ws-select span {
+  font-size: var(--vb-text-xs);
+  color: var(--ink-2);
+}
+.ws-select .ws-status {
+  font-size: var(--vb-text-sm);
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+dialog.sheet:has(.workspace-list, .ws-management) button {
+  min-width: var(--vb-control-touch);
+  min-height: var(--vb-control-touch);
+}
+@media (pointer: coarse), (max-width: 1024px) {
+  .workspace-bar .workspace-trigger,
+  button:has(.mobile-workspace-name) {
+    min-height: var(--vb-control-touch);
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .ws-row:not(.selected):hover {
+    background: var(--well);
+  }
+}
+.btn.ws-mobile {
+  display: none;
+}
+@media (max-width: 760px) {
+  .btn.ws-mobile {
+    display: inline-flex;
+    max-width: 30vw;
+    padding-inline: var(--vb-space-2);
+    background: var(--accent-soft);
+    border: 0;
+  }
+  .ws-actions {
+    flex-direction: column;
+  }
+  .mobile-workspace-name {
+    max-width: 40vw;
+  }
+  .island-wrap.open .workspace-bar {
+    display: none;
+  }
+}

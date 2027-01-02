@@ -1,0 +1,101 @@
+.connections,
+.connection-part {
+  display: grid;
+  min-width: 0;
+  gap: var(--vb-space-6);
+}
+.connection-part:empty {
+  display: none;
+}
+.connections .lines {
+  padding: 0;
+  background: var(--well);
+  border-radius: var(--vb-radius-lg);
+}
+.connection-row {
+  display: flex;
+  align-items: center;
+  gap: var(--vb-space-3);
+  padding: var(--vb-space-3) var(--vb-space-4);
+}
+.connection-symbol {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: var(--vb-control-md);
+  height: var(--vb-control-md);
+  color: var(--accent);
+  background: var(--raised);
+  border-radius: var(--vb-radius-md);
+  box-shadow: var(--lift);
+}
+.connection-info {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.connection-info strong {
+  font-size: var(--vb-text-base);
+  font-weight: var(--vb-weight-semibold);
+  text-wrap: balance;
+}
+.connection-info p {
+  margin: var(--vb-space-1) 0 0;
+  color: var(--ink-2);
+  font-size: var(--vb-text-sm);
+  line-height: var(--vb-leading-normal);
+  text-wrap: pretty;
+}
+.connection-info .connected {
+  color: var(--ok);
+}
+.connection-more summary {
+  padding: var(--vb-space-3) 0;
+  min-height: var(--vb-control-touch);
+  font-weight: var(--vb-weight-medium);
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+}
+.connection-more summary span {
+  margin-inline-start: var(--vb-space-3);
+  color: var(--ink-2);
+  font-size: var(--vb-text-sm);
+}
+.connection-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  unicode-bidi: plaintext;
+}
+.connections .btn {
+  touch-action: manipulation;
+  user-select: none;
+}
+.connections .group > .lines:has(.connection-row) {
+  padding: var(--vb-space-1) 0;
+  box-shadow: none;
+}
+.connection-row .btn {
+  flex: none;
+}
+.connections .connection-row .btn {
+  border-color: transparent;
+  color: var(--accent);
+  background: var(--raised);
+}
+.connections .btn:active {
+  transform: scale(0.97);
+}
+@media (max-width: 760px) {
+  .connections .btn,
+  .connections .line-tools button {
+    min-height: var(--vb-control-touch);
+  }
+  .connection-row {
+    padding: var(--vb-space-3);
+    gap: var(--vb-space-2);
+  }
+  .connections input {
+    font-size: max(1rem, var(--vb-text-base));
+  }
+}

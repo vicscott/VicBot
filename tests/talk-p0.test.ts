@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { priorConversationHits, renderPriorRecall } from "../src/answer/cross-conversation";
+import { priorConversationRecall, priorConversationHits, renderPriorRecall } from "../src/answer/cross-conversation";
 import { checkTalkDelivery, talkGapReply, talkNeedsMaterial, talkRisks, type TalkMaterial } from "../src/answer/talk-check";
 import { missingUploadQuestion, talkDelivery, talkLanguage, talkTurnMaterial } from "../src/answer/talk-material";
 import { NO_TALK_REPLY, NO_TALK_REQUEST, type TalkTurnSemantics } from "../src/answer/talk-semantic";
@@ -387,6 +387,40 @@ describe("authorized cross-conversation recall", () => {
     expect((await talkDelivery(root,request,'没有找到这些解读，请把三篇标题发我。')).needsInput).toBe(true);
     expect((await talkDelivery(root,'请看这张图','没收到图片，麻烦重新发一下。')).needsInput).toBe(true);
     expect((await talkDelivery(root,request,'可以考虑以下假设，欢迎补充材料。')).needsInput).toBe(false);
+  });
+
+  test('v8 retrieves an authorized record behind thirteen newer conversations after 181 days',async()=>{
+    const previous=priorWechatConversation();
+    db().putTask({...previous,updatedAt:Date.now()-181*86400000});
+    for(let i=0;i<13;i++) {
+      const id=`t_new_${i}`;
+      db().putTask(task(id,{title:'Recent',goal:'Recent'}));
+      say(id,'person','unrelated record');
+    }
+    const root=currentConversation();
+    const recall=()=>priorConversationHits({grant:grantForTask(root),actor:ACTOR,projectId:projectOf(root),excludeRootId:root.id,query:'之前那篇泛基因组的文章主要讲了什么？'});
+    expect((await recall()).some(h=>h.rootId===previous.id)).toBeTrue();
+    db().patchTask(previous.id,{meta:{...previous.meta,conversationOnly:'1'}});
+    expect((await recall()).some(h=>h.rootId===previous.id)).toBeFalse();
+  });
+
+  test('local recall reaches an older page before one relevance call and rejects a withdrawn selection',async()=>{
+    const previous=priorWechatConversation();
+    db().putTask({...previous,updatedAt:Date.now()-365*86400000});
+    for(let i=0;i<125;i++) {
+      const id=`t_page_${i}`;
+      db().putTask(task(id,{title:'Recent',goal:'Recent'}));
+      say(id,'person','unrelated record');
+    }
+    const root=currentConversation();
+    const input={grant:grantForTask(root),actor:ACTOR,projectId:projectOf(root),excludeRootId:root.id,query:'之前那篇泛基因组的文章主要讲了什么？'};
+    const found=await priorConversationRecall(input);
+    expect(found.coverage?.scanned).toBeGreaterThan(120);
+    expect(found.coverage?.offered).toBeLessThanOrEqual(40);
+    const hit=found.hits.find(h=>h.rootId===previous.id)!;
+    expect(hit).toBeDefined();
+    db().patchTask(previous.id,{meta:{...previous.meta,conversationOnly:'1'}});
+    expect((await priorConversationRecall({...input,previous:[{id:String(hit.rowId),version:String(hit.at)}]})).state).toBe('failed');
   });
 
   test('prior recall excludes an unrelated parallel even on the same device',async()=>{

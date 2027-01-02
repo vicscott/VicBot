@@ -92,6 +92,12 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
+test('production registry excludes CLIs that always bring their own native tools',async()=>{
+  const {nativeToolConflict}=await import('../src/harness/registry');
+  for(const id of ['codex','deepseek'] as const)expect(nativeToolConflict(plugin(id).manifest)).toContain('Code Mode');
+  expect(nativeToolConflict({id:'pi',entry:{kind:'in-process',module:'pi',cmd:[]}})).toBeNull();
+});
+
 test("both optional plugins install under their preserved ids", () => {
   const userDir = join(root, "user-harness");
   mkdirSync(userDir);
@@ -147,7 +153,9 @@ test("both plugins ask for one bounded project context and pass it to the CLI", 
     expect(prompt).toContain("Authorized project context from the host");
     expect(prompt).toContain("keep the cohort scoped");
     expect(prompt.endsWith("do it")).toBe(true);
-    expect(events.filter((event) => event.kind === "tool").map((event) => (event as { phase: string }).phase)).toEqual(["start", "end"]);
+    const trace=events.filter(event=>event.kind==='tool');
+    expect(trace.map(event=>[event.name,event.phase])).toEqual([['codemode','start'],['project_context','start'],['project_context','end'],['codemode','end']]);
+    expect(trace[1]?.parentToolCallId).toBe(trace[0]?.id);
   }
 });
 

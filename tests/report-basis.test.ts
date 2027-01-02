@@ -163,7 +163,7 @@ describe("Host report classification and evidence", () => {
       expect(classifyHostReport(paused)).toMatchObject({ outcome: "paused", missingInputs: [] });
     }
     expect(handoffSheet(root.id)!.markdown).toContain("已暂停");
-    for (const statusReason of ["Requirement extraction unavailable (provider-failed).", "Requirement extraction unavailable (invalid-output).", "timeout", "执行超时"]) {
+    for (const statusReason of ["Requirement extraction unavailable (provider-failed).", "Requirement extraction unavailable (invalid-output).", "timeout", "执行超时", "budget: the run reached its 3 min ceiling"]) {
       const blocked = db().patchTask(root.id, { status: "blocked", statusReason })!;
       expect(classifyHostReport(blocked)).toMatchObject({ outcome: "execution_failed", missingInputs: [] });
     }

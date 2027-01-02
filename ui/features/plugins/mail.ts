@@ -26,7 +26,7 @@ const PROVIDER: Record<Typed, () => [string, string]> = {
   proton: () => ["Proton Mail", tr("通过这台主机上的 Proton Mail Bridge 收发，需要付费方案。密码填 Bridge 显示的那个，不是 Proton 账户密码；Bridge 的端口保持 1143 和 1025。", "Goes through Proton Mail Bridge on this host, which needs a paid plan. The password is the one Bridge shows, not your Proton password. Keep Bridge's ports 1143 and 1025.")],
   net163: () => [tr("163 邮箱", "163 Mail"), tr("先开启 IMAP/SMTP。密码填客户端授权密码。", "Turn on IMAP/SMTP first. The password is a client authorization password.")],
   net126: () => [tr("126 邮箱", "126 Mail"), tr("先开启 IMAP/SMTP。密码填客户端授权密码。", "Turn on IMAP/SMTP first. The password is a client authorization password.")],
-  outlook: () => ["Outlook / Microsoft 365", tr("先在主机上运行 vic outlook login 登录微软账号。这里不需要密码，也不会保存密码。", "Sign in on the host with vic outlook login first. No password is needed or stored here.")],
+  outlook: () => ["Outlook / Microsoft 365", tr("优先用上方的微软扫码连接。已在主机登录的账号可以直接添加。", "Use Microsoft sign-in above. If already signed in on the host, add that account here.")],
   custom: () => [tr("其他邮箱（IMAP）", "Another mailbox (IMAP)"), tr("填服务商给的 IMAP 和 SMTP 主机，端口用 993 和 465。密码一般是授权码或应用专用密码。", "Enter the IMAP and SMTP hosts your provider gives; the ports are 993 and 465. The password is usually an authorization code or app password.")],
 };
 export const providerName = (provider: string): string => (provider === "qq-oauth" ? tr("腾讯 Agent Mail", "Tencent Agent Mail") : (PROVIDER[provider as Typed]?.()[0] ?? provider));
@@ -90,10 +90,28 @@ export const mail: Section = {
           await view.reload();
         },
       );
-      const explain = () => void (needs.textContent = PROVIDER[new FormData(node).get("provider") as Typed]()[1]);
-      node.addEventListener("input", explain);
+      const provider = node.elements.namedItem('provider') as HTMLSelectElement;
+      const address = node.elements.namedItem('email') as HTMLInputElement;
+      const secret = node.elements.namedItem('password') as HTMLInputElement;
+      const domains:Record<string,Typed> = {'qq.com':'qq','foxmail.com':'qq','gmail.com':'gmail','googlemail.com':'gmail','163.com':'net163','126.com':'net126','proton.me':'proton','protonmail.com':'proton','pm.me':'proton'};
+      let manual = false;
+      provider.onchange = () => { manual = true; secret.value = ''; };
+      address.addEventListener('input',()=>{
+        if (manual) return;
+        const domain=address.value.trim().split('@')[1]?.toLowerCase() ?? '';
+        const guessed=Object.hasOwn(domains,domain) ? domains[domain] : undefined;
+        if (guessed && guessed!==provider.value) { provider.value=guessed; secret.value=''; }
+      });
+      const explain = () => {
+        const key=provider.value as Typed;
+        needs.replaceChildren(PROVIDER[key]()[1]);
+        if(key==='gmail') needs.append(' ',outside('https://myaccount.google.com/apppasswords',tr('获取应用专用密码','Get an app password')));
+        if(key==='proton') needs.append(' ',outside('https://proton.me/mail/bridge',tr('获取 Bridge','Get Bridge')));
+      };
+      node.addEventListener('input',explain);
       explain();
-      return group(tr("用密码添加", "Add with a password"), "", needs, node);
+      secret.closest('label')?.before(needs);
+      return group(tr('添加已有邮箱', 'Add an existing mailbox'), '', node);
     };
 
     const view: Loaded = blocks(host, () => api<MailView>(MAIL), ({ accounts, outlookReady, scans }) => {

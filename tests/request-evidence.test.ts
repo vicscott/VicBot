@@ -2,7 +2,13 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {issueDevice,revokeDevice} from '../src/auth';
+import {readTurnFile,turnFiles} from '../src/engine/turn-file';
+import {claimForTask,resolveForMessage,uploadAttachment} from '../src/attachments';
+import {captureCallReads} from '../src/governance/read-ledger';
 import { createTask } from "../src/engine/create";
+import { delegate, PERSON, revokeDelegation } from '../src/context/delegation';
+import { bindApprovedWrite } from '../src/continuity/request-evidence';
 import { openAttempt } from "../src/engine/attempt";
 import { settle } from "../src/engine/settle";
 import { resetAdmissionState } from "../src/engine/spend";
@@ -19,7 +25,7 @@ import {
 } from "../src/continuity/request-evidence";
 import { db, Store, useStore } from "../src/store";
 import { seedTemplates } from "../src/templates";
-import { claimTrace, linkTrace } from "../src/trace";
+import { claimTrace, linkTrace, withTrace } from "../src/trace";
 import type { SavedSource, Task } from "../src/types";
 import { ensureMemory } from "../src/wake/memory";
 
@@ -57,11 +63,11 @@ function saved(updatedAt = 100): SavedSource {
   };
 }
 
-function workingTask(): { task: Task; trace: string; attemptId: string; key: string } {
+function workingTask(role:'chat'|'explore'='chat', upload?:string,device='test'): { task: Task; trace: string; attemptId: string; key: string } {
   const task = createTask({
     goal: "继续读书会反馈 R51。原始发放 220，回收 136，无效 9。",
-    role: "chat", route: "explore", effort: "quick", shape: "single", trust: "read",
-    meta: { actorDevice: "test", actorScope: "full", readChoices: "[]", packs: "[]" },
+    role, route: "explore", effort: "quick", shape: "single", trust: "read",
+    meta: { actorDevice: device, actorScope: "full", readChoices: "[]", packs: "[]" },
   });
   const moved = db().transition(task.id, ["queued"], "working", {}, "test work");
   expect(moved).not.toBeNull();
@@ -70,15 +76,64 @@ function workingTask(): { task: Task; trace: string; attemptId: string; key: str
   linkTrace(traceId, task.id);
   const attempt = openAttempt(live, Date.now(), "work", "work", traceId);
   const key = requestEvidenceKey(live, { traceId });
+  const actor={device,scope:'full' as const};
+  const row=upload && withTrace(traceId,()=>db().addThread({taskId:task.id,author:'person',kind:'say',text:live.goal,cardId:null,pointer:null,delivery:'sent',attachments:claimForTask(resolveForMessage([upload],actor),task.id,actor)}));
   beginRequestEvidence(live, {
     key,
-    identity: { traceId, personRowId: null },
+    identity: { traceId, personRowId: row ? row.id : null },
     attemptId: attempt.attemptId,
     purpose: "work",
     requestText: live.goal,
   });
   return { task: live, trace: traceId, attemptId: attempt.attemptId, key };
 }
+
+test('script upload reads bind current person row, device, attempt and version',async()=>{
+  const {device}=issueDevice('test','full');
+  const file=await uploadAttachment(new Request('http://test.local/',{method:'POST',headers:{'content-type':'text/plain','x-vicbot-name':'inventory.txt'},body:'corrected to 29'}),{device:device.id});
+  const {task,attemptId,key}=workingTask('chat',file.id,device.id);
+  const bound=turnFiles(task.id,attemptId);
+  expect(bound).toHaveLength(1);
+  const read=()=>readTurnFile(task.id,attemptId,bound,{index:1});
+  const data=await captureCallReads(read,refs=>expect(refs).toEqual([{kind:'attachment',id:file.id,version:bound[0]!.version}]));
+  expect(JSON.parse(data).result.text).toBe('corrected to 29');
+  expect(()=>readTurnFile(task.id,attemptId,bound,{index:2})).toThrow();
+  expect(()=>readTurnFile(task.id,workingTask().attemptId,bound,{index:1})).toThrow();
+  db().patchTask(task.id,{meta:{...task.meta,actorDevice:'elsewhere'}});
+  expect(read).toThrow();
+  db().patchTask(task.id,{meta:task.meta});
+  db().updateDevice({...device,scope:'standard'});
+  expect(read).toThrow();
+  db().updateDevice(device);
+  expect(read).not.toThrow();
+  db().db.query('UPDATE attachments SET updated_at=updated_at+1 WHERE id=?').run(file.id);
+  expect(read).toThrow();
+  const refreshed=turnFiles(task.id,attemptId);
+  expect(refreshed).toHaveLength(1);
+  expect(requestEvidenceProblem(task,key,{attemptId}).ok).toBeTrue();
+  revokeDevice(device.id,{device:'local',scope:'full'});
+  expect(()=>readTurnFile(task.id,attemptId,refreshed,{index:1})).toThrow();
+  expect(requestEvidenceProblem(task,key,{attemptId}).reasons).toContain('device authorization changed');
+});
+
+test('an approved folder write applies only to the new attempt and cannot survive revocation and regrant',()=>{
+  const {task,key,trace,attemptId}=workingTask('explore');
+  const lend=()=>delegate({from:PERSON,to:task,caps:['write'],workspace:task.cwd,minutes:60,by:'person',reason:'approved handoff'});
+  const loan=lend();
+  if(!loan.ok)throw Error(loan.reason);
+  bindApprovedWrite(task,key,loan.delegation.id);
+  const next=openAttempt(task,Date.now(),'rework','rework',trace);
+  const record=beginRequestEvidence(task,{key,attemptId:next.attemptId,purpose:'rework',requestText:task.goal});
+  expect(record.authorization.caps.write).toBeFalse();
+  expect(record.attempts.at(-1)?.caps.write).toBeTrue();
+  expect(requestEvidenceProblem(task,key,{attemptId}).ok).toBeFalse();
+  const check=()=>requestEvidenceProblem(task,key,{attemptId:next.attemptId});
+  expect(check().reasons).toEqual([]);
+  revokeDelegation(loan.delegation.id,'no longer approved');
+  expect(check().ok).toBeFalse();
+  expect(lend().ok).toBeTrue();
+  expect(check().ok).toBeFalse();
+});
 
 test("a rework reuses the frozen reading and authority but records another attempt", () => {
   db().putSavedSource(saved());

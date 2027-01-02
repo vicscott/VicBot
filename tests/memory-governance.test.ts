@@ -118,6 +118,19 @@ test('a resumed run records just the references it was given, including repeated
   expect(()=>recordSessionReads(session,[fresh],{sessionId:'other'})).toThrow();
 });
 
+test('same-version changes to a file note invalidate the persisted read, without storing the note body',()=>{
+  const t=task({id:'t1'});db().putTask(t);
+  const own=note('own-key','The sample was 44.');
+  const session=liveSession(t,[{kind:'note',id:own.id,version:String(own.version)}]);
+  const saved=db().session(t.id,'pi')!;
+  expect(saved.reads?.[0]?.noteDigest).toHaveLength(64);
+  expect(JSON.stringify(saved.reads)).not.toContain('sample');
+  expect(runningMemoryCurrent(t,session)).toBeTrue();
+  const path=join(memoryDir(),'long','notes',`${own.id}.md`);
+  writeFileSync(path,require('node:fs').readFileSync(path,'utf8').replace('sample was 44','sample was 55'));
+  expect(runningMemoryCurrent(t,saved)).toBeFalse();
+});
+
 test("active execution revalidates actual reads and authority when another Talk changes memory", () => {
   const t = task({ id: "t1" });
   db().putTask(t);

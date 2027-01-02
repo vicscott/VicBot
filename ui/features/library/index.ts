@@ -37,6 +37,7 @@ function read([first, second]: string[]): Place {
 
 export const library: Page = {
   id: "library",
+  secondary: true,
   icon: "library",
   title: () => tr("文献库", "Library"),
   when: (meta) => meta.capabilities.library === true,

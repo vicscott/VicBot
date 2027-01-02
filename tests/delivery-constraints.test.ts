@@ -4,6 +4,16 @@ import { sanitizeDeliveredText } from '../src/answer/presentation';
 import { coverageInstruction, coverageProblem, readRequirements } from '../src/engine/delivery-coverage';
 import { normalize } from '../src/engine/verdict';
 
+test('explicit bare counts omit a unit without changing other count requests',()=>{
+  const ask='那通过的呢，就说数字';
+  const req={countOnly:'就说数字'};
+  expect(constrainedOutput('63份',req,false,ask)).toBe('63');
+  expect(constrainedOutput('63份',{countOnly:'只说份数'},false,'只说份数')).toBe('63份');
+  expect(constrainedOutput('63%',req,false,ask)).toBeNull();
+  expect(constrainedOutput('63或64',req,false,ask)).toBeNull();
+  expect(constrainedOutput('63份',req,false,'别就说数字')).toBe('63份');
+});
+
 test('a new answer length ceiling needs its own instruction, and survives replay',()=>{
   const calculation='Show the formula and round to 3 decimal places.';
   expect(outputRequest({maxChars:3,lines:1},calculation)).toEqual({lines:1});
@@ -135,6 +145,13 @@ test('the requested content alone is delivered and invalid counts never cut sent
   expect(constrainedOutput('收到？',short,false,'请返回“收到”')).toBeNull();
   expect(constrainedOutput('收到。',short)).toBeNull();
   expect(constrainedOutput('甲\n\n丙',{lines:3})).toBeNull();
+  const oneZh = outputRequest({language:'zh',sentences:1})!;
+  const draftAsk = '请压缩成一句给导师的严谨短句草稿，只写一句。';
+  expect(constrainedOutput('草稿：\n\n「全部 200 名参与者的满意度为 60%，完成全部回访的 50 人为 80%，两者口径不同。」',oneZh,false,draftAsk)).toBeNull();
+  expect(constrainedOutput('草稿：全部 200 名参与者的满意度为 60%，完成全部回访的 50 人为 80%，两者口径不同。',oneZh,false,draftAsk)).toBeNull();
+  expect(constrainedOutput('「全部 200 名参与者的满意度为 60%，完成全部回访的 50 人为 80%，两者口径不同。」',oneZh,false,draftAsk)).toBeNull();
+  expect(constrainedOutput('全部 200 名参与者的满意度为 60%，而完成全部回访的 50 人为 80%，两者统计口径不同。',oneZh,false,draftAsk))
+    .toBe('全部 200 名参与者的满意度为 60%，而完成全部回访的 50 人为 80%，两者统计口径不同。');
   expect(constrainedOutput(answer,{},true)).toBeNull();
   expect(constrainedOutput(`notes\n<delivery>${answer}</delivery>\nlog`,{lines:1},true)).toBe(answer);
   expect(constrainedOutput('<delivery>甲\n乙</delivery>',{lines:1},true)).toBeNull();
@@ -197,6 +214,20 @@ test('an explicit request for the replacement number rejects an acknowledgement 
   expect(constrainedOutput('88',req,false,ask)).toBe('88');
   expect(constrainedOutput('88',req,false,'Next message')).toBeNull();
   expect(outputRequest({echoNumber:'88'},ask)).toBeUndefined();
+});
+
+test('an instruction clause is not the literal acknowledgement, and independent limits still apply', () => {
+  const ask = '把 60 人更正为 55 人，补充相对增幅，保留读书节这个限制。仍在 100 字以内，只给修改后的正文。';
+  const req = outputRequest({ maxChars: 100, lengthSource: '仍在 100 字以内', exactReply: '只给修改后的正文' }, ask);
+  expect(req).toEqual({ maxChars: 100 });
+  const revised = '首月傍晚日均来访人数从40人增至55人，增长37.5%。同期举办了读书节，因此不能将增长都归因于延时。';
+  expect(constrainedOutput(`<delivery>${revised}</delivery>`, req!, false, ask)).toBe(revised);
+  expect(constrainedOutput('甲'.repeat(101), req!, false, ask)).toBeNull();
+  expect(outputRequest({ exactReply: 'Return only the draft' }, 'Rewrite this. Return only the draft.')).toBeUndefined();
+  expect(outputRequest({ exactReply: '只给修改后的正文' }, '只回复“只给修改后的正文”。')).toEqual({ exactReply: '只给修改后的正文' });
+  expect(outputRequest({ exactReply: '收到' }, '回复：收到。')).toEqual({ exactReply: '收到' });
+  expect(outputRequest({ exactReply: 'OK' }, 'Reply only:\nOK')).toEqual({ exactReply: 'OK' });
+  expect(outputRequest({ exactReply: '收到' })).toEqual({ exactReply: '收到' });
 });
 
 test('verbatim acknowledgement is limited to the current turn and cannot supply a missing answer',()=>{

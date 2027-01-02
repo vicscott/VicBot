@@ -137,7 +137,7 @@ const WRITE = false;
 
 function missing(installed: boolean, configured: boolean, connected: boolean, items: string[]): PluginStatusView {
   const out: string[] = [];
-  if (!installed) out.push("install it from Settings → Plugin marketplace");
+  if (!installed) out.push("enable it in Settings → Connections and extensions");
   else {
     if (!configured) out.push("configure it");
     if (!connected) out.push("connect an account or chat");
@@ -159,7 +159,7 @@ function telegramStatus(): PluginStatusView {
   const sources = listTelegramSources();
   const conditions: string[] = [];
   if (!installed) {
-    conditions.push("install it from Settings → Plugin marketplace");
+    conditions.push("enable Telegram in Settings → Connections and extensions");
   } else {
     if (!configured) conditions.push("no bot token; optional for public channel sources");
     if (!connected) conditions.push("no private chat connected; optional for public channel sources");
@@ -310,12 +310,12 @@ function outlookSources(): PluginSourceView[] {
 
 function alarmsStatus(): PluginStatusView {
   const installed = alarmsInstalled();
-  return { installed, configured: installed, connected: installed, missing: installed ? [] : ["install it from Settings → Plugin marketplace"], problem: null };
+  return { installed, configured: installed, connected: installed, missing: installed ? [] : ["enable alarms in Settings → Connections and extensions → Other services"], problem: null };
 }
 
 function libraryImportStatus(): PluginStatusView {
   const installed = libraryImportInstalled();
-  return { installed, configured: installed, connected: installed, missing: installed ? [] : ["install it from Settings → Plugin marketplace"], problem: null };
+  return { installed, configured: installed, connected: installed, missing: installed ? [] : ["choose Import references in Settings → Connections and extensions"], problem: null };
 }
 
 function wechatStatus(): PluginStatusView {
@@ -361,7 +361,7 @@ const BUILTINS: PluginDefinition[] = [
     keywords: ["小红书", "xiaohongshu", "rednote", "xhslink"],
     status: () => {
       const { installed, browserAvailable } = xhsPluginView();
-      return { installed, configured: browserAvailable, connected: installed && browserAvailable, missing: !installed ? ["Enable Xiaohongshu in the plugin marketplace"] : !browserAvailable ? ["Ego-Lite is unavailable"] : [], problem: null };
+      return { installed, configured: browserAvailable, connected: installed && browserAvailable, missing: !installed ? ["Enable Xiaohongshu in Settings → Connections and extensions → Other services"] : !browserAvailable ? ["Ego-Lite is unavailable"] : [], problem: null };
     },
     actions: [
       action("read", "Save and read the supplied note in Ego-Lite", "vic social xhs read <link>", WRITE),
@@ -666,8 +666,8 @@ export function resolvePluginCapabilities(text: string, opts: { includePersonal?
     const pretty = selected.map((source) => `${source.title} (${source.locator})`).join(", ");
     if (!plugin.status.installed) {
       return withAction(plugin, "sources", [], "the Telegram plugin is not installed", [], baseMissing, ask(text,
-        "Telegram 插件还没有安装。请先在「设置 → 插件市场」安装 Telegram，然后发我频道的公开链接（例如 https://t.me/s/<频道名>），我会读取公告并列出商品、价格和公告时间。",
-        "The Telegram plugin is not installed. Install it in Settings → Plugin marketplace, then send the public channel link (for example https://t.me/s/<channel>); I will read its announcements and list the products, prices and post times."));
+        "请先在「设置 → 连接与扩展」启用 Telegram，然后发我频道的公开链接（例如 https://t.me/s/<频道名>），我会读取公告并列出商品、价格和公告时间。",
+        "Enable Telegram in Settings → Connections and extensions, then send the public channel link (for example https://t.me/s/<channel>); I will read its announcements and list the products, prices and post times."));
     }
     if (candidateSource) {
       return withAction(plugin, "sources", [], `public source ${candidateSource} is not stored yet`, [], ["the public channel is not stored yet"], null, false, candidateSource);
@@ -705,8 +705,8 @@ export function resolvePluginCapabilities(text: string, opts: { includePersonal?
     const link = /https?:\/\/(?:www\.)?(?:x|twitter)\.com\/[^\s/]+\/status\/\d+[^\s]*/i.exec(text)?.[0] ?? null;
     if (!plugin.status.installed || !plugin.status.configured || !plugin.status.connected) {
       return withAction(plugin, "timeline", [], "X is not connected", [], baseMissing, ask(text,
-        "X 插件已安装，但还没有连接账号。请在「设置 → 插件市场 → X」扫码授权后再让我读取推文或本人时间线。",
-        "The X plugin is installed but no account is connected. Connect it in Settings → Plugin marketplace → X, then ask again."));
+        "X 插件已安装，但还没有连接账号。请在「设置 → 连接与扩展 → X」授权后再让我读取推文或本人时间线。",
+        "The X plugin is installed but no account is connected. Connect it in Settings → Connections and extensions → X, then ask again."));
     }
     if (link) return withAction(plugin, "read", [link], "one X post link", plugin.sources);
     return withAction(plugin, "timeline", [], "the connected account timeline", plugin.sources);
@@ -715,8 +715,8 @@ export function resolvePluginCapabilities(text: string, opts: { includePersonal?
   if (plugin.id === "mail") {
     if (!plugin.status.installed) {
       return withAction(plugin, "accounts", [], "the mailbox plugin is not installed", [], baseMissing, ask(text,
-        "邮箱插件还没有安装。请先在「设置 → 插件市场」安装 Mailbox，并添加一个邮箱账号。",
-        "The mailbox plugin is not installed. Install Mailbox in Settings → Plugin marketplace and add an account first."));
+        "请先在「设置 → 连接与扩展 → 电子邮箱」添加账号。",
+        "Add your account in Settings → Connections and extensions → Email."));
     }
     if (!plugin.sources.length) {
       return withAction(plugin, "accounts", [], "no mail account is configured", [], ["no mail account is configured"], ask(text,
@@ -971,7 +971,7 @@ function formatTelegramSources(sources: TelegramSourceView[], warnings: string[]
 async function runTelegram(actionId: string, args: string[], ctx: PluginRunContext, opts: RunOptions): Promise<PluginRunResult> {
   const includePersonal = ctx.scope === "full" && ctx.includePersonal;
   const sourceList = listTelegramSources({ includePersonal });
-  if (!telegramInstalled()) throw new Error("the Telegram plugin is not installed; install it from Settings → Plugin marketplace first");
+  if (!telegramInstalled()) throw new Error("the Telegram plugin is not installed. Enable it in Settings → Connections and extensions");
   const parsed = flags(args);
   const select = (): TelegramSourceView[] => {
     if (!parsed.rest.length) return sourceList;
@@ -1057,7 +1057,7 @@ async function runX(actionId: string, args: string[], ctx: PluginRunContext): Pr
   workerContext(ctx);
   if (!xInstalled()) throw new Error("the X plugin is not installed");
   if (!xConfigured()) throw new Error("the X plugin has no OAuth client id");
-  if (!xConnected()) throw new Error("the X plugin has no connected account; connect it in Settings → Plugin marketplace → X");
+  if (!xConnected()) throw new Error("the X plugin has no connected account; connect it in Settings → Connections and extensions → X");
   if (actionId === "read") {
     const ref = args[0];
     if (!ref) throw new Error("usage: vic plugins run x read <link|id>");
@@ -1088,7 +1088,7 @@ async function runMail(actionId: string, args: string[], ctx: PluginRunContext):
     if (!accounts.length) lines.push("No mail account is configured.");
     return { plugin: "mail", action: actionId, text: lines.join("\n"), data: { accounts: accounts.map((entry) => ({ id: entry.id, provider: entry.provider, label: entry.label })) }, sourceIds: accounts.map((entry) => `mail:${entry.id}`) };
   }
-  if (!accounts.length) throw new Error("no mail account is configured; add one in Settings → Plugin marketplace → Mailbox");
+  if (!accounts.length) throw new Error("no mail account is configured; add one in Settings → Connections and extensions → Email");
   const accountId = args[0] && !args[0].startsWith("--") ? args[0] : "";
   const account = accountId ? accounts.find((entry) => entry.id === accountId) : accounts.length === 1 ? accounts[0] : undefined;
   if (!account) throw new Error(accountId ? `no such mail account: ${accountId}` : "name one mail account id (see `vic plugins run mail accounts`)");
@@ -1354,7 +1354,7 @@ async function probePluginContextSemantic(text: string, ctx: PluginRunContext, o
   if (!chosen) return null;
   const { plugin, action } = chosen;
   const missingQuestion = (): PluginProbe => probeFromResult(text, ctx, plugin, action, plugin.sources, null,
-    plugin.status.installed ? (plugin.status.missing.length ? plugin.status.missing.join("; ") : `The ${plugin.name} read has no usable source yet. Add or connect one first.`) : `The ${plugin.name} plugin is not installed. Install it in Settings → Plugin marketplace, then ask again.`,
+    plugin.status.installed ? (plugin.status.missing.length ? plugin.status.missing.join("; ") : `The ${plugin.name} read has no usable source yet. Add or connect one first.`) : `The ${plugin.name} plugin is not installed. Enable it in Settings → Connections and extensions, then ask again.`,
     "semantic plugin choice needs installed/configured/connected state");
   if (!plugin.status.installed) return missingQuestion();
   if (plugin.id === "telegram" && action.id === "sources" && !plugin.sources.length) {

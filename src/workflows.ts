@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { db, newId } from "./store";
 import { enabledSkills } from "./pi-catalog";
 import { piActions } from "./pi-ecosystem";
+import { connectionOffers } from './connection-actions';
 import { inlineActions } from "./plugin-capabilities";
 import { validateContract } from "./engine/contract";
 import { digestPack } from "./market";
@@ -29,6 +30,8 @@ export function capabilities() {
   const choices: Choice[] = [];
   for (const a of inlineActions())
     choices.push({ key: actionKey(a.plugin, a.action, inlineVersion(a)), title: a.title, source: a.plugin, web: false, personal: false });
+  for (const a of connectionOffers())
+    choices.push({key:actionKey(a.plugin,a.action,a.version),title:a.description,source:a.plugin,web:a.web,personal:true});
   for (const a of piActions())
     choices.push({ key: actionKey("pi", a.id, a.sha256), title: a.tool, source: a.package, web: a.web, personal: true });
   for (const s of enabledSkills())

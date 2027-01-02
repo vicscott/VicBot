@@ -38,8 +38,35 @@ beforeEach(() => {
   path = join(mkdtempSync(join(tmpdir(), "talk-")), "db");
   useStore(new Store(path));
 });
+test('public research is optional and independent of file delivery and conversion',()=>{
+  for(const web of [undefined,true,false]){
+    const request={goal:'Check figures',...(web===undefined?{}:{web})};
+    const mode=String(web);
+    const made=applyEvent({...request,type:'task.create',id:'files-'+mode,cwd:join(path,'..'),taskWorkspace:true,outputs:['report.txt']},actor) as {task:{cwd:string;meta:Record<string,string>}};
+    expect(made.task.cwd).not.toBe(made.task.meta.inputDir);
+    expect(made.task.meta.inputDir).toBeTruthy();
+    expect(made).toMatchObject({task:{web:web!==false,meta:{taskWorkspace:'1'}}});
+    const {conversation:c}=applyEvent({type:'talk.create',id:'talk-'+mode},actor) as {conversation:{id:string;revision:number}};
+    expect(applyEvent({...request,type:'talk.convert',id:'convert-'+mode,conversationId:c.id,expectedRevision:c.revision},actor)).toMatchObject({task:{web:web!==false}});
+  }
+});
+
+test('only an explicit isolated delivery can use a new task workspace for output',()=>{
+  const request={type:'task.create',id:'temp-files',goal:'Calculate the mean',taskWorkspace:true,outputs:['mean.csv']};
+  for(const bad of [{taskWorkspace:undefined},{outputs:[]},{outputs:['../outside']},{cwd:path},{cwd:''},{web:'yes'},{strategy:'orchestrated'}])
+    expect(()=>applyEvent({...request,...bad},actor)).toThrow();
+  expect(()=>applyEvent(request,{...actor,scope:'notify'})).toThrow();
+  const {task}=applyEvent(request,actor) as {task:{id:string}};
+  const saved=db().task(task.id)!;
+  expect(saved.cwd.endsWith('/'+task.id)).toBe(true);
+  expect(saved.meta).toMatchObject({workspaceOnly:'1',fileDelivery:'1'});
+  expect(saved.contract.artifacts).toEqual(['mean.csv']);
+  expect(saved.shape).toBe('single');
+  expect(saved.trust).toBe('workspace');
+  expect(()=>applyEvent({...request,taskWorkspace:false},actor)).toThrow();
+});
 for (const enabled of [undefined,false,true]) test(`Host sets citation support to ${String(enabled)} without new permissions`,()=>{
-  const request={type:'task.create',id:'review-options',goal:'Summarize the paper',citationSupport:enabled};
+  const request={type:'task.create',id:'review-options',web:false,goal:'Summarize the paper',citationSupport:enabled};
   const {task}=applyEvent(request,actor) as {task:{id:string}};
   restart();
   const live=db().task(task.id)!;
@@ -126,7 +153,7 @@ test('converting a Talk binds the new goal and queue to one replayable trace',()
 });
 
 test('custom work strategy, effort and acceptance criteria survive restart without widening permissions', () => {
-  const request = {type:'task.create',id:'custom1',goal:'Compare three approaches',effort:'deep',strategy:'single',criteria:['Show sources','List tradeoffs']};
+  const request = {type:'task.create',id:'custom1',web:false,goal:'Compare three approaches',effort:'deep',strategy:'single',criteria:['Show sources','List tradeoffs']};
   const made = applyEvent(request,actor) as {task:{id:string}};
   restart();
   expect(db().task(made.task.id)).toMatchObject({effort:'deep',shape:'single',web:false,trust:'read',contract:{constraints:request.criteria,acceptance:[{kind:'judge'}]}});

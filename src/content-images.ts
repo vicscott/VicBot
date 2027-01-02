@@ -53,7 +53,7 @@ function stripInactive(html: string): string {
 }
 
 /** The inside of the article body, or null when the page has no `js_content` element. */
-function bodyContent(html: string): string | null {
+export function bodyContent(html: string, requireComplete = false): string | null {
   const cleaned = stripInactive(html);
   const marker = /<([a-z][\w:-]*)\b[^>]*\sid\s*=\s*(?:"js_content"|'js_content'|js_content)(?=[\s/>])[^>]*>/i.exec(cleaned);
   if (!marker) return null;
@@ -70,7 +70,7 @@ function bodyContent(html: string): string | null {
       depth += 1;
     }
   }
-  return rest;
+  return requireComplete ? null : rest;
 }
 
 function bodyText(html: string): string {

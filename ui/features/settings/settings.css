@@ -25,6 +25,7 @@
 .settings-side a {
   display: flex;
   align-items: center;
+  gap: var(--vb-space-2);
   min-height: 38px;
   padding: 0 var(--vb-space-3);
   border-radius: var(--vb-radius-sm);
@@ -32,6 +33,31 @@
   font-size: var(--vb-text-sm);
   text-decoration: none;
   transition: background-color var(--quick) var(--vb-ease-out), color var(--quick) var(--vb-ease-out);
+}
+.settings-row-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  border-radius: var(--vb-radius-xs);
+  color: var(--ink-3);
+}
+.settings-row-icon .icon {
+  width: 15px;
+  height: 15px;
+}
+.settings-row-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.settings-chevron {
+  display: none;
+  flex: none;
+  color: var(--ink-3);
 }
 @media (hover: hover) and (pointer: fine) {
   .settings-side a:hover {
@@ -42,6 +68,9 @@
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: var(--vb-weight-semibold);
+}
+.settings-side a[aria-current] .settings-row-icon {
+  color: var(--accent);
 }
 .settings-body {
   min-height: 0;
@@ -129,42 +158,94 @@
   .settings {
     display: block;
     overflow-y: auto;
+    overscroll-behavior: contain;
+    background: var(--ground);
   }
   .settings-side,
   .settings-body {
     overflow: visible;
   }
   .settings-side {
-    padding: 0 var(--vb-gutter-mobile) calc(96px + var(--safe-b));
+    padding: 0 var(--vb-gutter-mobile) calc(var(--vb-space-10) + var(--safe-b));
     border-right: 0;
   }
-  .settings-side .bar {
-    min-height: 60px;
-    padding: 0;
+  .settings-side .bar,
+  .settings-body > .bar {
+    min-height: 56px;
+    margin: 0 calc(var(--vb-gutter-mobile) * -1) var(--vb-space-4);
+    padding: 0 var(--vb-gutter-mobile);
   }
-  .settings-side a {
-    min-height: 50px;
-    padding: 0 var(--vb-space-4);
-    border-radius: 0;
-    font-size: 16px;
+  .settings-side .bar h1,
+  .settings-body > .bar h2 {
+    font-size: var(--vb-text-lg);
   }
-  .settings-side a + a {
-    border-top: 1px solid var(--line);
+  .settings-side section {
+    margin-bottom: var(--vb-space-4);
+  }
+  .settings-side h2 {
+    padding: var(--vb-space-1) var(--vb-space-2) var(--vb-space-2);
+    color: var(--ink-3);
+    font-size: var(--vb-text-xs);
+    font-weight: var(--vb-weight-semibold);
+    letter-spacing: 0.02em;
   }
   .settings-side section > div {
     overflow: hidden;
     border: 1px solid var(--line);
     border-radius: var(--vb-radius-md);
+    background: var(--raised);
+    box-shadow: var(--lift);
+  }
+  .settings-side a {
+    position: relative;
+    gap: var(--vb-space-3);
+    min-height: 54px;
+    padding: 0 var(--vb-space-4);
+    border-radius: 0;
+    font-size: 15px;
+    font-weight: var(--vb-weight-medium);
+  }
+  .settings-side a:active {
     background: var(--well);
   }
-  .settings-side h2 {
-    padding-inline: var(--vb-space-2);
+  /* Native iOS inset hairline separator aligned to text start */
+  .settings-side a + a {
+    border-top: 0;
+  }
+  .settings-side a + a::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 58px;
+    right: 0;
+    height: 1px;
+    background: var(--line);
+  }
+  .settings-row-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--vb-radius-xs);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .settings-row-icon .icon {
+    width: 16px;
+    height: 16px;
+  }
+  .settings-chevron {
+    display: grid;
+    place-items: center;
+    opacity: 0.65;
+  }
+  .settings-chevron .icon {
+    width: 16px;
+    height: 16px;
   }
   .settings-body {
-    padding: 0 var(--vb-gutter-mobile) calc(96px + var(--safe-b));
+    padding: 0 var(--vb-gutter-mobile) calc(var(--vb-space-10) + var(--safe-b));
   }
-  .settings-body > .bar {
-    min-height: 60px;
+  .section {
+    gap: var(--vb-space-5);
   }
   .settings.on-section .settings-side,
   .settings:not(.on-section) .settings-body {

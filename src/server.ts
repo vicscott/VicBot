@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import index from "../ui/index.html";
 import { allowedHosts, authenticate, createPairCode, redeemPairCode, revokeDevice } from "./auth";
+import { officialRoute, officialStatus, resumeOfficial, setOfficial, stopOfficial } from "./daemon/official-relay";
 import { pairingOffer } from "./pairing";
 import { deliveredBytes } from './engine/task-delivery';
 import { ATTACHMENTS, AttachmentError, attachmentPage, blobPath, indexRefs, previewAttachments, removeAttachment, searchAttachments, startupAttachments, taskAttachments, unclaimedView, uploadAttachment } from "./attachments";
@@ -12,7 +13,7 @@ import { refreshReadingAccessCards } from "./reading-flow";
 import { academicStatus, clearAcademic, closeAcademic, probeAcademic } from "./academic-browser";
 import { browserView, closeBrowsers, grantFor, runBrowserAction, setTaskBrowser, BrowserError } from "./browser";
 import { mailGet, mailPost } from "./mailbox-http";
-import { mailboxInstalled } from "./mailbox";
+import { mailAccounts, mailboxInstalled } from "./mailbox";
 import { alarmPluginView, alarmsInstalled, createAlarm, listAlarms, pauseAlarm, removeAlarm, resumeAlarm, setAlarmsInstalled } from "./alarms";
 import { importBuffer, LIBRARY_IMPORT_MAX_BYTES, libraryImportInstalled, libraryImportView, LibraryImportError, setLibraryImportInstalled } from "./library-import";
 import { reconcileReceipt } from './receipt-delivery';
@@ -67,6 +68,8 @@ import { lookupPapers, parseLookupQuery } from "./lookup";
 import { wechatInbox } from "./wechat-intake";
 import { articleDetail, understandArticle } from "./article-view";
 import { wechatConfigured } from "./wechat-config";
+import { referenceConnections, setReferenceConnection } from './reference-connections';
+import { reviewDrafts, reviewDraft } from './connection-drafts';
 import { safeWecomError, wecomKfConfigured } from "./wecom-kf-config";
 import { activeWecomKfConfig, offerWecomKfPairing, unbindWecomKf, wecomKfBinding } from "./wecom-kf";
 import { wechatPluginInstalled, wechatPluginRuntime, wechatPluginView } from "./wechat-plugin";
@@ -128,6 +131,7 @@ import { sharesIn, type ShareKind } from "./share-intake";
 import { handleIncomingMessage } from "./message-intake";
 import { seedTemplates } from "./templates";
 import { usageRequests, usageView } from "./usage";
+import { hostId, workspaceSummary } from "./workspace-summary";
 import { EFFORTS, ROUTES, TRUSTS, type BusMessage, type Effort, type Route, type Scope, type Trust } from "./types";
 import { runKeeper } from "./wake/keeper";
 import { deferWake } from "./wake/kick";
@@ -141,7 +145,7 @@ import { scheduleWarmContext } from './context/manager';
 import { enterForeground } from './wake/background';
 import type { ServeRole } from "./harness/types";
 import { submitFeedback } from "./feedback";
-import { applyUpdate, blockedReason, checkForUpdate, lastUpdateStatus, offerUpdate, scheduleStartupUpdateCheck, setRestart, updateCheckEnabled } from "./update";
+import { applyUpdate, blockedReason, checkForUpdate, checkPackages, lastUpdateStatus, offerUpdate, scheduleStartupUpdateCheck, setRestart, updateCheckEnabled } from "./update";
 import { cancelInstall, installRunning, installState, startInstall, updateHostView } from "./update-install";
 import { buildTelemetryReport, setTelemetry, shouldAskTelemetry, telemetryStatus } from "./telemetry";
 import { refreshHarnesses, startHarnessWatch, stopHarnessWatch } from "./harness/watch";
@@ -213,12 +217,13 @@ function withCors(req: Request, res: Response): Response {
   const headers = new Headers(res.headers);
   headers.set("access-control-allow-origin", origin);
   headers.set("vary", "Origin");
-  headers.set("access-control-allow-headers", "Authorization, Content-Type, X-Filename");
+  headers.set("access-control-allow-headers", "Authorization, Content-Type, X-Filename, X-Vicbot-Name");
   headers.set("access-control-allow-methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-function corsPreflight(req: Request): Response {
+/** Exported for the preflight contract test; the daemon mounts it beside every API route. */
+export function corsPreflight(req: Request): Response {
   const host = req.headers.get("host") ?? "";
   if (!allowedHosts().includes(host)) return new Response("Bad host", { status: 403 });
   const origin = req.headers.get("origin");
@@ -230,7 +235,7 @@ function corsPreflight(req: Request): Response {
     headers: {
       "access-control-allow-origin": origin,
       vary: "Origin",
-      "access-control-allow-headers": "Authorization, Content-Type, X-Filename",
+      "access-control-allow-headers": "Authorization, Content-Type, X-Filename, X-Vicbot-Name",
       "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
       "access-control-max-age": "600",
     },
@@ -240,7 +245,7 @@ function corsPreflight(req: Request): Response {
 /**
  * Host pins against DNS rebinding, Origin against CSRF, and every call needs an actor: the local
  * machine, or a paired device token. Mobile native shells (Capacitor) are permitted over CORS
- * while still requiring valid device-token authentication on non-loopback hosts.
+ * while still requiring valid device-token authentication for remote callers.
  */
 function guard(req: Request, server: Server<unknown>, open = false): Actor | Response {
   const host = req.headers.get("host") ?? "";
@@ -254,10 +259,26 @@ function guard(req: Request, server: Server<unknown>, open = false): Actor | Res
   return actor ?? { device: "anonymous", scope: "notify" };
 }
 
+/**
+ * A client may pin the workspace it paired with by sending `_workspace=<hostId>:<device>`. A stale
+ * value means the host identity or the device token changed underneath a cached credential, and the
+ * client must re-read the workspace instead of acting on the old one. Omitting the parameter stays
+ * compatible with every existing client.
+ */
+function workspaceChanged(req: Request, actor: Actor): Response | null {
+  const pin = new URL(req.url).searchParams.get("_workspace");
+  if (pin === null || pin === `${hostId()}:${actor.device}`) return null;
+  return Response.json({ code: "workspace_changed", error: "Workspace changed" }, { status: 409 });
+}
+
 function api(fn: Handler, opts: { scope?: Scope; open?: boolean } = {}) {
   const handler = async (req: Request & { params: Record<string, string> }, server: Server<unknown>): Promise<Response> => {
     const actor = guard(req, server, opts.open);
     if (actor instanceof Response) return withCors(req, actor);
+    if (!opts.open) {
+      const changed = workspaceChanged(req, actor);
+      if (changed) return withCors(req, changed);
+    }
     if (opts.scope === "full" && actor.scope !== "full") return withCors(req, Response.json({ error: "needs a full-scope device" }, { status: 403 }));
     if (opts.scope === "standard" && actor.scope === "notify") return withCors(req, Response.json({ error: "needs a standard or full device" }, { status: 403 }));
     if (stopping() && req.method !== "GET") return withCors(req, Response.json({ error: "VicBot is shutting down" }, { status: 503 }));
@@ -530,8 +551,7 @@ function meta(actor: Actor) {
         return { enabled: !!cfg, maxBytes: cfg?.maxBytes ?? TRANSCRIPTION.defaultBytes, model: cfg?.model ?? null };
       })(),
     },
-    // Optional plugins: the market is the only entry until the person installs one, so every other
-    // surface asks this state before showing its own entry.
+    // Installed services retain their individual settings and legacy deep links.
     plugins: {
       wechat: wechatInstalled,
       alarms: alarmsInstalled(),
@@ -626,6 +646,7 @@ export function sayOptions(b: Record<string, unknown>, actor: Actor): IntakeOpti
   }
   if (c && b.quote && db().threadRow(Number((b.quote as {rowId:number}).rowId))?.conversationId!==c.id) throw new HttpError(403,'quote outside conversation');
   if(b.web!==undefined && (typeof b.web!=='boolean' || !c || c.kind!=='standalone' || b.browser || b.mode==='unattended' || b.share || b.read || typeof b.text!=='string' || b.text.trimStart().startsWith('/')))throw new HttpError(400,'Choose public search on an ordinary Talk message');
+  if(b.connections!==undefined && (b.connections!==true || actor.scope!=='full' || !c || c.kind!=='standalone' || b.browser || b.mode==='unattended' || b.share || b.read || typeof b.text!=='string' || b.text.trimStart().startsWith('/')))throw new HttpError(400,'Choose connections on an ordinary Talk message');
   if(b.web===false && c?.executionId && db().task(c.executionId)?.meta.articleReading)throw new HttpError(409,'An active article reader requires a separate offline Talk');
   const quote=quoteOf(b.quote);
   if (quote?.revision && (!c || b.type!=='say' || typeof b.text!=='string' || b.text.trimStart().startsWith('/'))) throw new HttpError(400,'revision requires a conversation message');
@@ -655,6 +676,7 @@ export function sayOptions(b: Record<string, unknown>, actor: Actor): IntakeOpti
     browserMode: b.browserMode === "headful" ? "headful" : b.browserMode === "headless" ? "headless" : undefined,
     snapshot: typeof b.snapshot === "boolean" ? b.snapshot : undefined,
     model: explicitModel(b.model),
+    ...(b.connections===true?{connections:true}:{}),
     ...(typeof b.web==='boolean'?{web:b.web}:{}),
     ...(c ? {conversationId:c.id,context:c.executionId??undefined,fresh:!c.executionId,cwd:c.cwd??undefined} : {}),
   };
@@ -724,6 +746,7 @@ export async function applyEventWithSemantics(b: Record<string, unknown>, actor:
       return running.work;
     }
   }
+  if (options.connections && !eligibleHostPlanC(text, options, actor)) throw new HttpError(409,'Connected services require a direct Talk message. Start a new Talk without files, quotes or routing options.');
   if (options.quote?.revision) {
     if (signal?.aborted || signal && !stillAuthorized(actor)) throw new HttpError(409,'revision cancelled');
     return applyEvent(request,actor);
@@ -1192,6 +1215,8 @@ async function postEvent(req: Request, actor: Actor): Promise<unknown> {
 function stream(req: Request, server: Server<unknown>): Response {
   const actor = guard(req, server);
   if (actor instanceof Response) return actor;
+  const changed = workspaceChanged(req, actor);
+  if (changed) return withCors(req, changed);
   const cursor = Number(new URL(req.url).searchParams.get("cursor") ?? 0) || 0;
   const enc = new TextEncoder();
   let off = () => {};
@@ -1280,9 +1305,44 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
     /** For service managers and phones checking whether the daemon is up; reveals nothing private. */
     "/healthz": api(() => ({ ok: true, version: VERSION, pid: process.pid, uptimeSec: Math.round(process.uptime()), busy: busy() }), { open: true }),
     "/v1/meta": api((_req, actor) => meta(actor)),
+    "/v1/workspace": api((_req, actor) => workspaceSummary(actor)),
     /** The client contract. Open because it contains only route shapes, never conversation data. */
     "/v1/openapi.json": api(() => openApiDocument(routes()), { open: true }),
     "/v1/system": api(() => systemView()),
+    '/v1/connections': {
+      GET: api(() => {
+        const cfg=activeWecomKfConfig();
+        const kf=cfg && wecomKfBinding(cfg);
+        return {
+          wechat:{connected:!!kf?.bound,problem:!!kf?.syncProblem,configured:wechatPluginView().customerService},
+          telegram:{connected:telegramReady() || userAccountView().authorized}, x:{connected:xView().connected},
+          feishu:{connected:!!feishuView().users.length},
+          mail:{connected:mailAccounts().some(a=>a.connected)},
+        };
+      },{scope:'full'}),
+    },
+    '/v1/connections/references': {
+      GET: api(() => referenceConnections(), {scope:'full'}),
+      POST: api(async (req,actor) => {
+        const {id,connected,token}=await body(req);
+        if((id!=='zotero' && id!=='endnote') || typeof connected!=='boolean' || typeof token!=='string' || !token) throw new HttpError(400,'Invalid reference connection');
+        let result;
+        try { result=setReferenceConnection(id,connected,token); }
+        catch { throw new HttpError(409,'本机文献库不可用，请检查软件版本、文件位置和读取权限。'); }
+        db().ledger({taskId:null,runId:null,action:'connection.reference',device:actor.device,initiator:'person',detail:{id,connected}});
+        return result;
+      }, {scope:'full'}),
+    },
+    '/v1/connections/drafts': {
+      GET: api((_req,actor) => ({drafts:reviewDrafts(actor.device)}), {scope:'full'}),
+      POST: api(async (req,actor) => {
+        const {id,version,send}=await body(req);
+        if(typeof id!=='string' || typeof version!=='number' || !Number.isSafeInteger(version) || typeof send!=='boolean') throw new HttpError(400,'Invalid review');
+        const result=await reviewDraft(actor.device,id,version,send);
+        db().ledger({taskId:null,runId:null,action:'connection.review',device:actor.device,initiator:'person',detail:{id,version,state:result.state}});
+        return result;
+      }, {scope:'full'}),
+    },
     "/v1/wecom-kf/pair": {
       GET: api(() => {
         const cfg = activeWecomKfConfig();
@@ -1427,9 +1487,12 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
       { scope: "standard" },
     ),
     "/v1/update/check": {
-      POST: api(async () => {
-        const status = await checkForUpdate();
-        if (status.behind > 0) offerUpdate(status);
+      POST: api(async (req) => {
+        const trigger = new URL(req.url).searchParams.get('trigger');
+        const status = trigger === 'open' || trigger === 'manual'
+          ? await checkPackages(Date.now(), {}, trigger === 'manual')
+          : await checkForUpdate();
+        if (status.behind > 0 && !trigger) offerUpdate(status);
         return { status, blocked: blockedReason(status) };
       }, { scope: "full" }),
     },
@@ -1448,7 +1511,11 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
         if (b.action === "cancel") return { install: cancelInstall() };
         if (b.action !== undefined && b.action !== "start") throw new HttpError(400, "action must be start or cancel");
         if (installRunning()) throw new HttpError(409, "an install is already running");
-        return { install: startInstall({ allowUnverified: b.allowUnverified === true }) };
+        const selected = lastUpdateStatus();
+        if (b.version !== undefined && (typeof b.version !== 'string' || selected?.channel !== 'release' || selected.latest !== b.version || !selected.behind)) {
+          throw new HttpError(409, 'The offered version changed. Check for updates again.');
+        }
+        return { install: startInstall({ status: b.version ? selected : undefined, allowUnverified: b.allowUnverified === true }) };
       }, { scope: "full" }),
     },
     /** Usage statistics: the stored answer and the exact report that would be sent next. */
@@ -2557,7 +2624,7 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
     "/v1/library/import": {
       // Raw bytes with the file name in the query, so a large zotero.sqlite is not inflated by base64.
       POST: api(async (req) => {
-        if (!libraryImportInstalled()) throw new LibraryImportError("the Library import plugin is not installed; install it from Settings → Plugin marketplace first", 403);
+        if (!libraryImportInstalled()) throw new LibraryImportError("the Library import plugin is not installed. Choose Settings → Connections and extensions → Import references first", 403);
         const name = new URL(req.url).searchParams.get("name")?.trim() || "import";
         const bytes = new Uint8Array(await req.arrayBuffer());
         if (bytes.byteLength > LIBRARY_IMPORT_MAX_BYTES) throw new LibraryImportError("the export is larger than 64 MB", 413);
@@ -2836,11 +2903,23 @@ export function routes(setWechatInstalled?: (installed: boolean) => void): Recor
     },
     "/v1/events": { POST: api(postEvent) },
     "/v1/devices": api(() => db().devices(), { scope: "full" }),
+    "/v1/devices/relay": {
+      GET: api(() => officialStatus(), { scope: "full" }),
+      POST: api(async (req, actor) => {
+        if (actor.device !== "local") throw new HttpError(403, "Change Relay on the host computer.");
+        const { enabled } = await body(req);
+        if (typeof enabled !== "boolean") throw new HttpError(400, "enabled must be boolean");
+        return setOfficial(enabled);
+      }, { scope: "full" }),
+    },
     "/v1/devices/code": {
       POST: api(
         async (req) => {
-          const code = createPairCode(opt<Scope>((await body(req)).scope, ["full", "standard", "notify"], "scope") ?? "standard");
-          return pairingOffer(req, code);
+          const input = await body(req);
+          const route = input.official === true ? officialRoute() : null;
+          if (input.official === true && !route) throw new HttpError(503, "官方中继未连接，请稍后重试。");
+          const code = createPairCode(opt<Scope>(input.scope, ["full", "standard", "notify"], "scope") ?? "standard");
+          return pairingOffer(req, code, route);
         },
         { scope: "full" },
       ),
@@ -2964,7 +3043,7 @@ export async function serve() {
   const lifecycle = {
     server: { stop: (force?: boolean) => server?.stop(force) },
     lock: { path: lock.path, release: () => { try { closeControl?.(); } finally { lock.release(); } } },
-    services: [() => stopHostPublisher?.(), () => stopWikiMaintenance?.(), () => stopProjectIndexer?.(), () => stopLibraryCardBackfill(), () => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), wechat.stop, feishuPlugin.stop, () => relay?.stop(), () => closeAcademic(), () => closeBrowsers()],
+    services: [() => stopHostPublisher?.(), () => stopWikiMaintenance?.(), () => stopProjectIndexer?.(), () => stopLibraryCardBackfill(), () => stopHarnessWatch(), () => stopUpdateCheck?.(), () => telegram?.stop(), wechat.stop, feishuPlugin.stop, stopOfficial, () => relay?.stop(), () => closeAcademic(), () => closeBrowsers()],
   };
   installLifecycle(lifecycle);
   try {
@@ -3067,6 +3146,7 @@ export async function serve() {
     startTimers();
     startHarnessWatch();
     relay = startRelay(relaySettings);
+    resumeOfficial();
     askTelemetry();
     setRestart(restartDaemon);
     // A newly connected chat needs the bridge rebuilt; the plugin page has no other way to apply it.

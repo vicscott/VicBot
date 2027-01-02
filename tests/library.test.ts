@@ -100,8 +100,6 @@ test("saving refuses local, credentialed and otherwise unfetchable URLs", () => 
     "file:///etc/passwd",
     "https://user:pw@example.com/x",
     "https://example.com:8443/x",
-    "http://192.0.2.1/x",
-    "http://198.51.100.1/x",
     "https://example.com/truncated…",
   ]) {
     expect(() => saveSource({ url })).toThrow();
@@ -109,6 +107,9 @@ test("saving refuses local, credentialed and otherwise unfetchable URLs", () => 
   expect(() => saveSource({ url: "https://user:pw@example.com/x" })).toThrow("credentials");
   expect(() => saveSource({ url: "https://example.com:8443/x" })).toThrow("ports 80");
   expect(() => saveSource({ url: "http://10.0.0.5/x" })).toThrow("local and private");
+  for (const url of ['http://192.0.2.1/x', 'http://198.51.100.1/x', 'https://198.18.1.134/x']) {
+    expect(saveSource({ url }).item.url).toBe(url);
+  }
   expect(saveableUrl("https://EXAMPLE.com")).toBe("https://example.com/");
   expect(saveableUrl("https://example.com/a#frag")).toBe("https://example.com/a");
 });

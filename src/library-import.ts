@@ -312,7 +312,7 @@ export function libraryImportView(): { installed: boolean } {
 
 export function requireLibraryImport(): void {
   if (!libraryImportInstalled()) {
-    throw new LibraryImportError("the Library import plugin is not installed; install it from Settings → Plugin marketplace first", 403);
+    throw new LibraryImportError("the Library import plugin is not installed. Choose Settings → Connections and extensions → Import references first", 403);
   }
 }
 

@@ -134,7 +134,7 @@
 .live .btn {
   margin-left: auto;
 }
-/* Live-streamed Host response  */
+
 .msg.vic.streaming .stream-body {
   text-wrap: pretty;
 }
@@ -403,7 +403,7 @@ html[data-mode="talk"] .vic .msg-tools {
   }
 }
 
-/* Task: a structured transcript within the workspace. */
+
 html[data-mode="task"] .thread {
   width: 100%;
 }
@@ -679,20 +679,121 @@ p.card-body {
 
 @media (max-width: 760px) {
   html[data-mode="talk"] .thread {
-    padding: 14px 18px 24px;
+    gap: var(--vb-space-5);
+    padding: var(--vb-space-4) var(--vb-gutter-mobile) var(--vb-space-6);
   }
   html[data-mode="talk"] .me {
-    max-width: 86%;
+    max-width: 84%;
+  }
+  html[data-mode="talk"] .bubble {
+    padding: 10px 15px;
+    border-radius: 20px 20px 6px 20px;
+    font-size: 15px;
+    line-height: 1.55;
+  }
+  html[data-mode="talk"] .vic,
+  html[data-mode="talk"] .note {
+    padding-left: 0;
+  }
+  html[data-mode="talk"] .vic::before {
+    display: none;
+  }
+  html[data-mode="talk"] .vic .msg-tools {
+    position: static;
+    display: flex;
+    gap: var(--vb-space-1);
+    margin-top: var(--vb-space-2);
+    opacity: 0.85;
+  }
+  html[data-mode="talk"] .me .msg-tools {
+    bottom: -28px;
+  }
+  /* Modern 2-tier AI App Composer Capsule (full-width input above, clean action bar below) */
+  .composer {
+    display: grid;
+    grid-template:
+      "with with" auto
+      "input input" auto
+      "add send" auto / auto 1fr;
+    align-items: center;
+    gap: 6px 8px;
+    padding: 10px 10px 8px 14px;
+    border: 1px solid var(--line-2);
+    border-radius: 22px;
+    background: var(--raised);
+    box-shadow: var(--lift-2);
+  }
+  html[data-mode="talk"] .composer {
+    border-radius: 22px;
+  }
+  .composer > .with {
+    grid-area: with;
+    padding: 0 0 2px;
+  }
+  .composer > textarea {
+    grid-area: input;
+    width: 100%;
+    min-height: 30px;
+    padding: 2px 2px 4px 0;
+    font-size: 16px;
+    line-height: 1.5;
+  }
+  .composer > span {
+    grid-area: add;
+    justify-self: start;
+  }
+  .composer > .primary {
+    grid-area: send;
+    justify-self: end;
+  }
+  .composer > .primary,
+  .composer > span .btn.icon-only {
+    width: 34px;
+    min-height: 34px;
+    border-radius: var(--vb-radius-pill);
+  }
+  html[data-mode] .composer > span .btn.icon-only,
+  html[data-mode] .composer > span .btn.icon-only:not(:hover) {
+    background: var(--well);
+    color: var(--ink-2);
+  }
+  .composer > .primary:disabled {
+    background: var(--well);
+    color: var(--ink-3);
+    opacity: 0.65;
   }
   .dock {
-    padding: 0 12px calc(12px + var(--safe-b));
+    padding: 0 var(--vb-space-3) calc(var(--vb-space-3) + var(--safe-b));
   }
   html[data-mode="task"] .dock {
-    padding: 10px 12px calc(12px + var(--safe-b));
+    padding: var(--vb-space-2) var(--vb-space-3) calc(var(--vb-space-3) + var(--safe-b));
     background: var(--sheet);
   }
   /* 16px keeps iOS from zooming the page when the field takes focus. */
   html[data-mode="task"] .composer textarea {
     font-size: 16px;
+  }
+  .spark-drawer {
+    padding: 0 var(--vb-space-1) var(--vb-space-2);
+  }
+  .spark-drawer summary {
+    display: inline-flex;
+    align-items: center;
+    min-height: 30px;
+    padding: 0 var(--vb-space-3);
+    border-radius: var(--vb-radius-pill);
+    background: var(--well);
+    color: var(--ink-2);
+    font-size: var(--vb-text-xs);
+    font-weight: var(--vb-weight-medium);
+  }
+  .card {
+    padding: var(--vb-space-4);
+    border-radius: var(--vb-radius-md);
+  }
+  .card-options .btn {
+    min-height: 42px;
+    padding: 8px var(--vb-space-4);
+    border-radius: var(--vb-radius-sm);
   }
 }

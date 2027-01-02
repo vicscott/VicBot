@@ -9,6 +9,7 @@ export interface Options {
   route: Route | "";
   effort: Effort | "";
   web?: boolean;
+  connections?: boolean;
   browser: boolean;
   snapshot: boolean;
 }
@@ -23,6 +24,7 @@ export const effortName = (effort: Effort): string => EFFORT[effort]();
 /** What differs from the usual, in words. */
 export function changesOf(options: Options): { key: keyof Options; label: string }[] {
   const found: { key: keyof Options; label: string }[] = [];
+  if(options.connections)found.push({key:'connections',label:tr('使用已连接服务','Connected services')});
   if(options.web===false)found.push({key:'web',label:tr('不联网查找','Web research off')});
   if (options.route) found.push({ key: "route", label: routeName(options.route) });
   if (options.effort) found.push({ key: "effort", label: effortName(options.effort) });

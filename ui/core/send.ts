@@ -1,8 +1,9 @@
 import type { Attachment, Quote, Task, ThreadRow } from "../../src/types";
 import { createOutboxItem, EVENT_TIMEOUT_MS, normalizeOutbox, OUTBOX_SENDING_STALE_MS, outboxRetryAllowed, type OutboxItem } from "../outbox";
 import { openOutboxStore, type OutboxStore } from "../outbox-store";
-import { api, token } from "./connection";
+import { api, storageScope, token } from "./connection";
 import { deliver, homeOf } from "./deliver";
+import { uuid } from './uuid';
 import { errorText, toast, tr } from "./dom";
 import { ask } from "./kit";
 import { addRow, addTask, changed, conversationOfTask, data, refreshConversation, type Meta } from "./store";
@@ -70,7 +71,7 @@ export function awaitingReply(conversationId: string, rows: readonly ThreadRow[]
   return true;
 }
 
-const disk: Promise<OutboxStore | null> = openOutboxStore().catch(() => null);
+const disk: Promise<OutboxStore | null> = storageScope.then(openOutboxStore).catch(() => null);
 let later: Timer | undefined;
 /** Another window may have sent, changed or discarded a message since this one last looked. */
 async function reread(): Promise<void> {
@@ -195,7 +196,7 @@ async function attempt(id: string, from: number, action?: 'cancel'|'retry'): Pro
  * and the person would rather keep the words. It throws when it cannot be sent at all. `onOpen` learns
  * which Talk a first message started.
  */
-export async function say({ text, quote, files = [], more, id = crypto.randomUUID() }: Message, conversationId: string | null, onOpen?: (conversationId: string) => void): Promise<boolean> {
+export async function say({ text, quote, files = [], more, id = uuid() }: Message, conversationId: string | null, onOpen?: (conversationId: string) => void): Promise<boolean> {
   let item: OutboxItem;
   try {
     item = createOutboxItem({

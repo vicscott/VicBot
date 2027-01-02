@@ -6,7 +6,8 @@ import { Store, db, useStore } from "../src/store";
 import { capabilities, manageWorkflow, workflows, pinChoices } from "../src/workflows";
 import { exploreIdea, ideaReports } from "../src/ideas";
 import { readRegistry } from "../src/engine/read-registry";
-import { inlineTextLocation, toolNameFailure, toolReceipts } from "../src/engine/tool-receipts";
+import { executionEvidence, inlineTextLocation, localScriptProof, toolNameFailure, toolReceipts } from '../src/engine/tool-receipts';
+import { captureBrief } from '../src/engine/brief';
 import { createTask } from "../src/engine/create";
 import { setProfessionalPluginInstalled } from "../src/professional/install";
 import { applyEvent } from "../src/server";
@@ -119,6 +120,43 @@ test('the verifier gets an exact locator only for a unique, current inline Pi in
   expect(toolReceipts(task.id,'different')).toBe('');
   db().patchTask(task.id,{goal:goal.replace('private','another')});
   expect(toolReceipts(task.id,'here')).not.toContain('verifiedText');
+});
+
+test('verification retries have only the candidate-bound local script receipt, never raw inputs or unrelated attempts',()=>{
+  setProfessionalPluginInstalled('documents',true);
+  const other = db().putTask(makeTask({id:'roster',title:'PRIVATE CONVERSATION'}));
+  const choices = [capabilities().find(a => a.source === 'documents')!.key];
+  const task=db().putTask(makeTask({id:'candidate',goal:'Compare revisions',web:false,trust:'read',meta:{readChoices:JSON.stringify(choices)}}));
+  const run=db().putRun(makeRun(task.id,{harness:'pi',attemptId:'producer',brief:captureBrief(task),trust:'read',status:'ended',outcome:'pass',toolCalls:3,
+    privateInputs:true,readRefs:[{kind:'task-summary',id:other.id,version:String(other.updatedAt)}]}));
+  const version=readRegistry({task,run,scope:'full',personal:false,web:false}).catalog[0]!.version;
+  const event=(id:string,phase:'start'|'end')=>db().event(task.id,run.id,{kind:'tool',id,name:id==='script'?'codemode':'plugin_read',phase,input:'SECRET',...(id==='script'?{}:{parentToolCallId:'script'}),...(phase==='end'?{ok:true}:{})});
+  event('script','start');
+  for(const id of ['a','b']){
+    event(id,'start');
+    db().ledger({taskId:task.id,runId:run.id,action:'research.tool',initiator:'model',device:'local',detail:{name:'plugin_read',plugin:'documents',action:'diff',version,ok:true}});
+    event(id,'end');
+  }
+  event('script','end');
+  const proof=localScriptProof(task,run,'answer')!;
+  const pinned={...task,meta:{...task.meta,pendingAttempt:'verification',pendingResult:'answer',pendingProducerRun:run.id,pendingProducerProof:proof.fingerprint}};
+  const evidence=executionEvidence(pinned,'verification');
+  expect(evidence).toContain('one successful Code Mode script with 2 nested');expect(evidence).toContain('documents.diff');
+  expect(evidence).not.toContain('SECRET');expect(toolReceipts(task.id,'verification')).toBe('');
+  expect(executionEvidence(pinned,'unrelated')).not.toContain('nested');
+  const changes: Record<string,string>[] = [{pendingResult:'changed'},{actorDevice:'another'},{readChoices:'[]'},{pendingProducerProof:'forged'}];
+  for (const meta of changes)
+    expect(executionEvidence({...pinned,meta:{...pinned.meta,...meta}},'verification')).not.toContain('nested');
+  expect(executionEvidence({...pinned,web:true},'verification')).not.toContain('nested');
+  expect(executionEvidence({...pinned,goal:'New request'},'verification')).not.toContain('nested');
+  expect(evidence).not.toContain('PRIVATE CONVERSATION');
+  expect(localScriptProof(task,{...run,toolCalls:4},'answer')).toBeNull();
+  expect(localScriptProof(task,{...run,readRefs:[{kind:'note',id:'private',version:'1'}]},'answer')).toBeNull();
+  setProfessionalPluginInstalled('documents',false);
+  expect(executionEvidence(pinned,'verification')).not.toContain('nested');
+  setProfessionalPluginInstalled('documents',true);
+  db().putTask({...other,updatedAt:other.updatedAt+1});
+  expect(executionEvidence(pinned,'verification')).not.toContain('nested');
 });
 
 test("review only receives successful tools from its own work attempt, excluding arguments", () => {

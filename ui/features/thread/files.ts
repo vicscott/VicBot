@@ -1,4 +1,5 @@
 import type { Attachment, AttachmentRef } from "../../../src/types";
+import { uuid } from '../../core/uuid';
 import { api, ApiError } from "../../core/connection";
 import { errorText, fileSize, h, iconButton, patch, toast, tr } from "../../core/dom";
 import { data, onMessage } from "../../core/store";
@@ -99,7 +100,7 @@ export function mountTray(changed: () => void): Tray {
       const room = most - items.length;
       if (list.length > room) toast(tr(`一条消息最多带 ${most} 个文件。`, `A message holds at most ${most} files.`));
       for (const body of list.slice(0, Math.max(0, room))) {
-        const item: Item = { key: crypto.randomUUID(), name: body.name, file: null, problem: null, stop: new AbortController() };
+        const item: Item = { key: uuid(), name: body.name, file: null, problem: null, stop: new AbortController() };
         items.push(item);
         line = line.then(() => upload(item, body));
       }

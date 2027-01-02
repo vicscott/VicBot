@@ -77,8 +77,10 @@ describe("knowledge-only tool policy", () => {
       t: "start",
       spec: { runId: "r", cwd: "/tmp", system: null, prompt: "q", policy: { tools: "knowledge" }, resume: null, sessionDir: "/s", knowledge: true },
     };
-    expect(parseStart(start)).toMatchObject({ knowledge: true, policy: { tools: "knowledge" } });
-    expect(parseStart({ ...start, spec: { ...start.spec, knowledge: false } })).toMatchObject({ knowledge: false });
+    expect(parseStart(start)).toBeNull();
+    const gateway = {version:2,readers:['knowledge_query']};
+    expect(parseStart({...start,spec:{...start.spec,gateway,tools:['knowledge_query']}})).toMatchObject({ knowledge:true,policy:{tools:'knowledge'} });
+    expect(parseStart({...start,spec:{...start.spec,knowledge:false,tools:[],gateway:{...gateway,readers:[]}}})).toMatchObject({knowledge:false});
     expect(parseStart({ ...start, spec: { ...start.spec, policy: { tools: "none" }, knowledge: true } })).toMatchObject({ knowledge: false });
   });
 

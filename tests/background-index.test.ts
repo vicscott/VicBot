@@ -21,7 +21,9 @@ function open() { store = useStore(new Store(join(home,'test.db'))); }
 function page(n:number,project='Alpha',body=`Orbit ${n}`) {
   return writePage({kind:'projects',title:`Study ${n}`,project,scope:`proj:${project}`,body,origin:'person',sources:[{kind:'person',id:'test',version:'1'}]}).page!;
 }
+let rejectBatch=false;
 beforeEach(()=>{
+  rejectBatch=false;
   clear();
   home = mkdtempSync(join(tmpdir(),'vic-index-'));
   calls = []; change = undefined;
@@ -29,6 +31,7 @@ beforeEach(()=>{
     const request = await req.json() as typeof calls[number];
     calls.push(request);
     change?.();
+    if (rejectBatch) return Response.json({error:'temporary outage'},{status:503});
     const embedding = [1,...Array(4095).fill(0)];
     return Response.json({model:QWEN_MODEL,data:request.input.map((_,index)=>({index,embedding}))});
   }});
@@ -70,6 +73,22 @@ test('a correction re-encodes only its own document and a full purge still clear
   expect(calls[1]?.input).toEqual(['choice\ncorrected']);
   dropDerivedCaches();
   expect(store.db.query('SELECT * FROM project_vector').all()).toHaveLength(0);
+});
+
+test('failed project batches stop after three attempts across restart and resume on a new version',async()=>{
+  process.env.VICBOT_QWEN_BACKGROUND_SCOPES='proj:Alpha';
+  page(1); rejectBatch=true;
+  for(let i=0;i<3;i++) {
+    await expect(tick()).rejects.toThrow();
+    closeDb(); open();
+  }
+  expect(await tick()).toMatchObject({requests:0,ready:0});
+  expect(calls).toHaveLength(3);
+  expect(associativeRecallBudget()?.calls).toBe(3);
+  rejectBatch=false;
+  page(1,'Alpha','Revised');
+  expect(await tick()).toMatchObject({requests:1,ready:1});
+  expect(store.db.query('SELECT * FROM background_index_attempt').all()).toHaveLength(0);
 });
 
 test('revocation while encoding prevents publication',async()=>{

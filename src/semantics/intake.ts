@@ -522,7 +522,7 @@ export function conversationCandidates(
     out.push({
       id: task.id,
       kind: "conversation",
-      title: `${prefix}${task.title.slice(0, 200)}`.slice(0, 500),
+      title: `${prefix}${task.meta.articleReading === '1' && task.meta.readingStage === 'failed' ? '[failed reading] ' : ''}${task.title.slice(0, 200)}`.slice(0, 500),
       text: conversationText(task, task.id === context && !externalChannelActor(actor) &&
         (actor.scope === "full" || task.meta.actorDevice === actor.device)).slice(0, 2_400),
     });

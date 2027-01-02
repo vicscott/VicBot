@@ -1,7 +1,9 @@
+import { mounted } from './core/startup';
 import "./shell.css";
 import "./features/index";
 import { applyRootAttrs, onUiPrefsChange } from "./i18n";
-import { base, hosted, isNative, onSignedOut } from "./core/connection";
+import { hosted, isNative, onSignedOut, workspaceQuery } from "./core/connection";
+import { workspaceButton } from './features/connect/workspaces';
 import { button, errorText, h, icon, iconButton, patch, svg, toast, tr, type Entry } from "./core/dom";
 import { registry, usable, type Page, type View } from "./core/feature";
 import { openAt } from "./core/open";
@@ -45,7 +47,7 @@ function navLink(page: Page, current: boolean, compact = false): HTMLElement {
   return link;
 }
 
-// ── frame  ──
+
 
 const brand = h("a", "brand", mark(), h("span", "sr", "VicBot"));
 brand.href = href("talk");
@@ -112,17 +114,27 @@ islandTrigger.setAttribute("aria-expanded", "false");
 const islandBody = h("div", "island-drawer-body");
 const islandDrawer = h("div", "island-drawer", islandBody);
 islandDrawer.hidden = true;
+const islandScrim = h("div", "island-scrim");
+islandScrim.hidden = true;
 
-const islandWrap = h("div", "island-wrap", islandTrigger, islandDrawer);
+const updateSlot = h('div', 'update-slot');
+const islandWrap = h("div", "island-wrap", h('div','workspace-bar',!hosted && workspaceButton(openConnect),islandTrigger,updateSlot), islandDrawer);
 
 function setIsland(open: boolean): void {
   islandOpen = open;
   islandDrawer.hidden = !open;
+  islandScrim.hidden = !open;
+  islandWrap.classList.toggle("open", open);
   islandTrigger.setAttribute("aria-expanded", String(open));
   islandTrigger.classList.toggle("open", open);
 }
 islandTrigger.addEventListener("click", (e) => {
   e.stopPropagation();
+  setIsland(!islandOpen);
+  if (islandOpen) drawIslandDrawer();
+});
+islandScrim.addEventListener("click", () => setIsland(false));
+window.addEventListener("vicbot:status-open", () => {
   setIsland(!islandOpen);
   if (islandOpen) drawIslandDrawer();
 });
@@ -138,7 +150,7 @@ window.addEventListener("keydown", (e) => {
 
 const notice = h("div", "notice");
 notice.setAttribute("role", "status");
-document.body.append(drawerBackdrop, railDrawer, islandWrap, notice);
+document.body.append(drawerBackdrop, railDrawer, islandScrim, islandWrap, notice);
 
 let page: Page | null = null;
 let view: View | null = null;
@@ -200,17 +212,26 @@ function drawIslandDrawer(): void {
 
 function drawIsland(): void {
   const { tasks, waitingTasks, activeTasks } = summarizeStatus();
-  const waitCount = Math.max(waitingTasks.length, data.decisions.length);
+  const decisions = data.decisions.filter(item => item.source !== 'update');
+  const waitCount = Math.max(waitingTasks.length, decisions.length);
   const activeCount = waitingTasks.length + activeTasks.length;
 
   islandDot.className = "island-pulse";
-  if (!data.online && !data.signedOut) {
+  if (data.signedOut) {
+    islandDot.classList.add('warn');
+    islandSummary.textContent = tr('等待设备配对', 'Pairing required');
+    islandMeta.textContent = '';
+  } else if (!data.online) {
     islandDot.classList.add("bad");
     islandSummary.textContent = tr("连接中断，正在重连…", "Reconnecting to host…");
     islandMeta.textContent = tr("离线", "Offline");
+  } else if (!data.ready || !view) {
+    islandDot.classList.add('run');
+    islandSummary.textContent = tr('正在加载…', 'Loading…');
+    islandMeta.textContent = '';
   } else if (waitCount > 0) {
     islandDot.classList.add("warn");
-    const headTitle = waitingTasks[0] ? titleOf(waitingTasks[0].id) : data.decisions[0]?.title ?? "";
+    const headTitle = waitingTasks[0] ? titleOf(waitingTasks[0].id) : decisions[0]?.title ?? "";
     const short = headTitle.length > 18 ? `${headTitle.slice(0, 18)}…` : headTitle;
     islandSummary.textContent = short
       ? tr(`${waitCount} 项待你拍板 · ${short}`, `${waitCount} waiting · ${short}`)
@@ -243,7 +264,7 @@ function frame(): void {
     make: () => navLink(item, item.id === here, false),
   });
   patch(worlds, pages().filter((item) => item.world).map(railNav));
-  patch(tools, pages().filter((item) => !item.world).map(railNav));
+  patch(tools, pages().filter((item) => !item.world && !item.secondary).map(railNav));
   patch(
     offered,
     usable(registry.tools).map((tool) => ({
@@ -272,26 +293,32 @@ function frame(): void {
   drawerTitle.textContent = world() === "task" ? tr("任务列表", "Tasks") : tr("对话列表", "Talks");
   drawerBtn.title = drawerTitle.textContent;
   drawerBtn.setAttribute("aria-label", drawerTitle.textContent);
-  patch(tabs, pages().filter((item) => !item.corner).map(tabNav));
+  patch(tabs, pages().filter((item) => !item.corner && !item.secondary).map(tabNav));
+  const notices = registry.services.flatMap(service => service.notices?.() ?? []);
+  const updateEntries = path().join('/') === 'settings/devices' ? [] : notices.filter(item => item.key === 'update');
+  const mobileSlot = document.querySelector<HTMLElement>('.mobile-home-bar .update-slot, .update-compact');
+  patch(updateSlot, updateEntries);
+  if (mobileSlot) patch(mobileSlot, updateEntries);
   patch(notice, [
     ...(data.online || data.signedOut
       ? []
       : [
           {
             key: "offline",
-            sig: tr("zh", "en"),
+            sig: tr("zh", "en") + data.connectionError,
             make: () =>
               h(
                 "p",
                 "",
                 h("i", "ember"),
-                tr("连不上 VicBot，正在重试", "Can't reach VicBot, retrying"),
+                data.connectionError || tr("连不上 VicBot，正在重试", "Can't reach VicBot, retrying"),
                 button("small", tr("现在重试", "Retry now"), () => void start(), "retry"),
-                !data.ready && (base !== "" || isNative) && button("small", tr("换一台主机", "Another host"), () => openConnect()),
+                !data.ready && !hosted && button('small', tr('切换工作区','Switch workspace'), () => window.dispatchEvent(new Event('vicbot:workspaces'))),
               ),
           },
         ]),
-    ...registry.services.flatMap((service) => service.notices?.() ?? []),
+    ...notices.filter(item => item.key !== 'update'),
+    ...(!data.ready && !mobileSlot ? updateEntries : []),
   ]);
   drawIsland();
 }
@@ -320,6 +347,7 @@ function show(): void {
   };
   const isFocusHome = next.id === "talk" && (!rest.length || rest[0] === "schedule");
   document.documentElement.dataset.focusHome = isFocusHome ? "1" : "";
+  document.documentElement.dataset.page = next.id;
   if (next === page && view?.go?.(rest)) {
     land();
     return frame();
@@ -329,7 +357,7 @@ function show(): void {
     stage.replaceChildren();
     page = next;
     const homeOverlay = next.id === "talk" && rest[0] === "schedule";
-    document.documentElement.dataset.deep = rest.length && !homeOverlay ? "1" : "";
+    document.documentElement.dataset.deep = (rest.length && !homeOverlay) || next.id === "settings" ? "1" : "";
     const owner = next.rail ? next : (railOf ?? pages().find((item) => item.world === world()));
     if (owner?.rail && owner !== railOf) {
       railView?.destroy();
@@ -342,13 +370,15 @@ function show(): void {
     stage.ariaLabel = next.title();
     frame();
     land();
+    mounted();
   });
 }
 
 // ── start ────────────────────────────────────────────────────────────────
 
 const { pairCode, to } = readOldAddress(location.search, location.hash);
-if (to) history.replaceState(null, "", location.pathname + to);
+const incomingRelay = isNative && location.pathname === "/relay/" && pairCode ? location.href : "";
+if (to) history.replaceState(null, "", location.pathname + workspaceQuery + to);
 
 applyRootAttrs();
 onSignedOut(() => {
@@ -397,5 +427,6 @@ enter(path()[0] === "task" ? "task" : "talk", () => {});
 for (const service of registry.services) service.start?.();
 frame();
 void start();
+if (incomingRelay) openConnect(incomingRelay);
 if (!isNative && !hosted && isSecureContext)
   void navigator.serviceWorker?.register("/sw.js", { scope: "/", updateViaCache: "none" }).catch((err) => console.warn("service worker registration failed", err));

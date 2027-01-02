@@ -1,12 +1,6 @@
 @import "./core/tokens.css";
 
-/*
- * VicBot Core — Application Shell
- *
- * Talk & Task share one serene, luminous visual language (Cool Mist ground,
- * floating 24px white stage sheet, Deep Sea Teal brand accent, restrained frosted
- * floating chrome), differing smoothly in density rather than switching skins.
- */
+
 
 /* ── base ─────────────────────────────────────────────────────────────── */
 
@@ -947,6 +941,10 @@ html .stage > .ember {
   gap: var(--vb-space-2);
 }
 
+.island-scrim {
+  display: none;
+}
+
 /* ── phone & touch ────────────────────────────────────────────────────── */
 
 @media (pointer: coarse) {
@@ -957,7 +955,7 @@ html .stage > .ember {
     width: var(--vb-control-touch);
   }
   .btn.small {
-    min-height: 36px;
+    min-height: 38px;
   }
 }
 @media (max-width: 760px) {
@@ -965,20 +963,79 @@ html .stage > .ember {
     display: grid;
     grid-template: minmax(0, 1fr) / minmax(0, 1fr);
     padding: var(--safe-t) 0 0;
-    background: var(--sheet);
+    background: var(--ground);
   }
   .rail,
   .rail-drawer,
-  .drawer-backdrop,
+  .drawer-backdrop {
+    display: none;
+  }
+  /* Status island becomes a native bottom sheet when triggered from the mobile header */
   .island-wrap {
     display: none;
+  }
+  .island-wrap.open {
+    display: block;
+    position: fixed;
+    inset: auto 0 0;
+    left: 0;
+    top: auto;
+    transform: none;
+    max-width: none;
+    width: 100%;
+    z-index: calc(var(--vb-z-modal) + 1);
+  }
+  .island-wrap.open .island {
+    display: none;
+  }
+  .island-scrim:not([hidden]) {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: var(--vb-z-modal);
+    background: var(--veil);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+  }
+  .island-wrap.open .island-drawer {
+    position: relative;
+    width: 100%;
+    max-width: none;
+    max-height: 76dvh;
+    overflow-y: auto;
+    padding: var(--vb-space-6) var(--vb-space-5) calc(var(--vb-space-6) + var(--safe-b));
+    border: 0;
+    border-top: 1px solid var(--line-2);
+    border-radius: var(--vb-radius-stage) var(--vb-radius-stage) 0 0;
+    background: var(--raised);
+    box-shadow: var(--lift-2);
+    animation: rise var(--vb-dur-base) var(--vb-ease-out);
+  }
+  .island-wrap.open .island-drawer::before {
+    content: "";
+    display: block;
+    width: 36px;
+    height: 4px;
+    margin: calc(var(--vb-space-3) * -1) auto var(--vb-space-4);
+    border-radius: var(--vb-radius-pill);
+    background: var(--line-2);
+  }
+  .island-wrap.open .island-actions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(0, 1fr));
+    gap: var(--vb-space-2);
+    padding-top: var(--vb-space-3);
+  }
+  .island-wrap.open .island-actions .btn {
+    min-height: var(--vb-control-touch);
+    border-radius: var(--vb-radius-sm);
   }
   .stage,
   html[data-focus-home="1"] .stage {
     margin: 0;
     border: 0;
     border-radius: 0;
-    background: var(--sheet);
+    background: var(--ground);
     box-shadow: none;
     overflow: hidden;
   }
@@ -987,114 +1044,162 @@ html .stage > .ember {
   }
   .back {
     display: inline-flex;
-    margin-left: -10px;
-    background: transparent;
+    width: var(--vb-control-touch);
+    min-height: var(--vb-control-touch);
+    margin-left: calc(var(--vb-space-2) * -1);
     border-color: transparent;
+    border-radius: var(--vb-radius-pill);
+    background: transparent;
+    color: var(--ink);
+  }
+  .back:active {
+    background: var(--well);
   }
   .bar {
+    position: sticky;
+    top: 0;
+    z-index: var(--vb-z-sticky);
     min-height: 56px;
     padding: 0 var(--vb-gutter-mobile);
+    gap: var(--vb-space-2);
+    background: var(--glass);
+    backdrop-filter: blur(20px) saturate(160%);
+    -webkit-backdrop-filter: blur(20px) saturate(160%);
+    border-bottom: 1px solid var(--line);
+  }
+  .bar h1,
+  .bar h2 {
+    font-size: var(--vb-text-lg);
+    font-weight: var(--vb-weight-semibold);
+    letter-spacing: var(--vb-tracking-tight);
   }
   .corner {
     display: flex;
-    margin-right: -10px;
+    align-items: center;
+    gap: var(--vb-space-1);
+    margin-right: calc(var(--vb-space-2) * -1);
   }
   html .corner .btn {
+    width: 40px;
+    min-height: 40px;
     border-color: transparent;
+    border-radius: var(--vb-radius-pill);
     background: transparent;
     color: var(--ink-2);
   }
+  html .corner .btn:active {
+    background: var(--well);
+    color: var(--ink);
+  }
   .page {
-    padding: 0 var(--vb-gutter-mobile) calc(96px + var(--safe-b));
+    padding: 0 var(--vb-gutter-mobile) calc(104px + var(--safe-b));
+  }
+  .page > .bar {
+    min-height: 56px;
+    margin: 0 calc(var(--vb-gutter-mobile) * -1) var(--vb-space-4);
+    padding: 0 var(--vb-gutter-mobile);
+  }
+  .page > .bar h1 {
+    font-size: var(--vb-text-lg);
   }
   .notice {
     top: auto;
     left: var(--vb-gutter-mobile);
     right: var(--vb-gutter-mobile);
-    bottom: calc(96px + var(--safe-b));
+    bottom: calc(92px + var(--safe-b));
     width: auto;
     max-width: none;
     justify-items: stretch;
   }
   html[data-deep="1"] .notice {
     top: auto;
-    bottom: calc(108px + var(--safe-b));
+    bottom: calc(96px + var(--safe-b));
   }
 
-  /* Mobile Floating Navigation Dock (legitimate frosted overlay over scrolling content) */
+  /* Native Edge-to-Edge Translucent Bottom Tab Bar (eliminates double-pill stacking) */
   .tabs {
     position: fixed;
-    left: 50%;
-    bottom: calc(var(--vb-space-3) + var(--safe-b));
-    transform: translateX(-50%);
+    left: 0;
+    right: 0;
+    bottom: 0;
+    transform: none;
     z-index: var(--vb-z-overlay);
-    display: inline-flex;
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     align-items: center;
     gap: var(--vb-space-1);
-    max-width: calc(100vw - var(--vb-space-6));
-    padding: var(--vb-space-1);
-    border: 1px solid var(--line-2);
-    border-radius: var(--vb-radius-lg);
+    max-width: none;
+    margin: 0;
+    padding: 6px var(--vb-space-3) calc(6px + var(--safe-b));
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
     background: var(--glass);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    box-shadow: var(--lift-2);
+    backdrop-filter: blur(28px) saturate(180%);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+    box-shadow: none;
   }
   html[data-deep="1"] .tabs {
     display: none;
   }
   .tabs .nav-link {
     position: relative;
-    flex-direction: row;
-    gap: 0;
-    min-width: var(--vb-control-touch);
-    height: var(--vb-control-touch);
-    padding: 0 var(--vb-space-3);
-    border-radius: var(--vb-radius-md);
-    color: var(--ink-2);
-    font-size: var(--vb-text-sm);
+    flex-direction: column;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    height: 46px;
+    padding: 2px var(--vb-space-2);
+    border-radius: var(--vb-radius-sm);
+    color: var(--ink-3);
+    font-size: 11px;
     font-weight: var(--vb-weight-medium);
+    line-height: 1.1;
     transition:
-      background-color var(--quick) var(--vb-ease-out),
       color var(--quick) var(--vb-ease-out),
-      padding var(--quick) var(--vb-ease-out),
       transform var(--vb-dur-press) var(--vb-ease-out);
   }
   .tabs .nav-link:active {
-    transform: scale(0.97);
+    transform: scale(0.94);
   }
   .tabs .nav-link .icon {
-    width: 18px;
-    height: 18px;
-    padding: 0;
-    border-radius: 0;
+    width: 22px;
+    height: 22px;
+    padding: 2px;
+    border-radius: var(--vb-radius-pill);
+    stroke-width: 1.65;
+    transition: background-color var(--quick) var(--vb-ease-out), color var(--quick) var(--vb-ease-out);
   }
   .tabs .nav-link > span {
-    display: none;
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .tabs .nav-link[aria-current] {
-    gap: var(--vb-space-2);
-    padding: 0 var(--vb-space-4);
-    background: var(--accent-soft);
+    background: transparent;
     color: var(--accent);
     font-weight: var(--vb-weight-semibold);
   }
-  .tabs .nav-link[aria-current] > span {
-    display: inline;
-  }
   .tabs .nav-link[aria-current] .icon {
-    background: transparent;
+    width: 44px;
+    height: 26px;
+    padding: 3px 11px;
+    background: var(--accent-soft);
     color: var(--accent);
+    stroke-width: 1.9;
   }
   .tabs .badge {
     position: absolute;
-    top: 4px;
-    right: 4px;
+    top: 1px;
+    right: calc(50% - 20px);
     left: auto;
     min-width: 16px;
     height: 16px;
     padding: 0 4px;
-    border-radius: var(--vb-radius-xs);
+    border-radius: var(--vb-radius-pill);
     background: var(--accent);
     color: var(--fill-ink);
     box-shadow: 0 0 0 2px var(--sheet);
@@ -1102,24 +1207,54 @@ html .stage > .ember {
     line-height: 16px;
   }
   .tabs .nav-link[aria-current] .badge {
-    position: static;
-    background: var(--accent);
-    color: var(--fill-ink);
-    box-shadow: none;
+    right: calc(50% - 24px);
+    box-shadow: 0 0 0 2px var(--sheet);
   }
+
+  /* Native Mobile Bottom Sheets with Grabber Handle */
   .sheet {
+    position: fixed;
+    inset: auto 0 0;
     width: 100%;
     max-width: none;
-    margin: auto 0 0;
+    max-height: 88dvh;
+    margin: 0;
     border-width: 1px 0 0;
     border-radius: var(--vb-radius-stage) var(--vb-radius-stage) 0 0;
+    background: var(--raised);
+    overflow-y: auto;
+  }
+  .sheet[open] {
+    animation: rise var(--vb-dur-base) var(--vb-ease-out);
+  }
+  .sheet::before {
+    content: "";
+    display: block;
+    width: 36px;
+    height: 4px;
+    margin: 10px auto 0;
+    border-radius: var(--vb-radius-pill);
+    background: var(--line-2);
   }
   .sheet > form,
   .sheet-body {
-    padding: var(--vb-space-5) var(--vb-space-5) calc(var(--vb-space-5) + var(--safe-b));
+    padding: var(--vb-space-4) var(--vb-space-5) calc(var(--vb-space-5) + var(--safe-b));
+  }
+  .sheet .bar {
+    position: static;
+    border-bottom: 0;
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .sheet footer {
+    gap: var(--vb-space-3);
+    padding-top: var(--vb-space-2);
   }
   .sheet footer .btn {
     flex: 1;
+    min-height: var(--vb-control-touch);
+    border-radius: var(--vb-radius-sm);
   }
 }
 @keyframes push {

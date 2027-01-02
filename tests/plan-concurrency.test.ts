@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTask } from "../src/engine/create";
-import { createChildren } from "../src/engine/plan";
+import { createChildren, PLAN_REUSE_BASIS_META, PLAN_REUSE_SOURCE_META } from "../src/engine/plan";
 import { admitRun, resetAdmissionState } from "../src/engine/spend";
 import { wake } from "../src/engine/loop";
 import { parseManifest } from "../src/harness/manifest";
@@ -64,7 +64,65 @@ afterEach(() => {
   resetAdmissionState();
 });
 
-test("parallelPlanReader admits only independent, direct, read-only plan explore parts", () => {
+test("a later plan round reuses only a matching completed read-only result", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vicbot-plan-reuse-"));
+  const parent = parentTask(dir);
+  const part: PlanItem = { key: "read", goal: "Read source A and summarize its findings", route: "explore", effort: "quick", dependsOn: [], artifacts: [] };
+  expect(createChildren(parent, [part])).toBeNull();
+  const first = db().children(parent.id)[0]!;
+  expect(first.meta[PLAN_REUSE_BASIS_META]).toBeTruthy();
+  db().patchTask(first.id, { result: "A checked finding from source A." });
+  db().transition(first.id, ["queued"], "done", {}, "fixture completion");
+
+  const live = db().task(parent.id)!;
+  db().patchTask(parent.id, { renewals: 1 });
+  expect(createChildren(db().task(parent.id)!, [part])).toBeNull();
+  const reused = db().children(parent.id).find(child => child.planKey === "1:read")!;
+  expect(reused.status).toBe("done");
+  expect(db().inbox(reused.id).some(event => event.kind === 'start')).toBe(false);
+  expect(db().inbox(parent.id).some(event => event.kind === 'child')).toBe(true);
+  expect(reused.meta[PLAN_REUSE_BASIS_META]).toMatch(/^[0-9a-f]{64}$/);
+  expect(reused.result).toBe("A checked finding from source A.");
+  expect(reused.meta[PLAN_REUSE_SOURCE_META]).toBe(first.id);
+  expect(reused.meta[PLAN_REUSE_BASIS_META]).toBe(first.meta[PLAN_REUSE_BASIS_META]);
+  expect(db().task(live.id)?.renewals).toBe(1);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("revoked web authorization prevents reuse of the earlier result", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vicbot-plan-revoked-reuse-"));
+  const parent = parentTask(dir);
+  const part: PlanItem = { key: "read", goal: "Read source A and summarize its findings", route: "explore", effort: "quick", dependsOn: [], artifacts: [] };
+  expect(createChildren(parent, [part])).toBeNull();
+  const first = db().children(parent.id)[0]!;
+  db().patchTask(first.id, { result: "Earlier local finding." });
+  db().transition(first.id, ["queued"], "done", {}, "fixture completion");
+  db().patchTask(parent.id, { renewals: 1, web: true });
+  expect(createChildren(db().task(parent.id)!, [part])).toBeNull();
+  const replacement = db().children(parent.id).find(child => child.planKey === "1:read")!;
+  expect(replacement.status).toBe("queued");
+  expect(replacement.meta[PLAN_REUSE_SOURCE_META]).toBeUndefined();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("a changed plan goal cannot reuse an earlier read-only result", () => {
+  const dir = mkdtempSync(join(tmpdir(), "vicbot-plan-no-reuse-"));
+  const parent = parentTask(dir);
+  const part: PlanItem = { key: "read", goal: "Read source A and summarize its findings", route: "explore", effort: "quick", dependsOn: [], artifacts: [] };
+  expect(createChildren(parent, [part])).toBeNull();
+  const first = db().children(parent.id)[0]!;
+  db().patchTask(first.id, { result: "Old source finding." });
+  db().transition(first.id, ["queued"], "done", {}, "fixture completion");
+  db().patchTask(parent.id, { renewals: 1 });
+  expect(createChildren(db().task(parent.id)!, [{ ...part, goal: "Read source B and summarize its findings" }])).toBeNull();
+  const replacement = db().children(parent.id).find(child => child.planKey === "1:read")!;
+  expect(replacement.status).toBe("queued");
+  expect(replacement.result).toBeNull();
+  expect(replacement.meta[PLAN_REUSE_SOURCE_META]).toBeUndefined();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+ test("parallelPlanReader admits only independent, direct, read-only plan explore parts", () => {
   const dir = mkdtempSync(join(tmpdir(), "vicbot-plan-reader-"));
   const parent = parentTask(dir);
   const reader = readerTask(parent);

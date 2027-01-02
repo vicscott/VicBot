@@ -1,8 +1,12 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { answerFromRecord } from "../src/answer/semantic-record";
 import { createTask } from "../src/engine/create";
 import { personSaid } from "../src/engine/host";
-import { ensureMemory, longNotes } from "../src/wake/memory";
+import { controlMemory, correctMemory, setMemoryDeleted } from '../src/memory-commit';
+import { ensureMemory, longNotes, noteReads, remember } from "../src/wake/memory";
 import { intakeMessage } from "../src/engine/intake";
 import { setSemanticServiceForTest } from "../src/semantics";
 import { semanticTestService } from "./semantic-stub";
@@ -78,13 +82,65 @@ function seeded(text = "队列甲主分析样本量定为 44", actorDevice = "te
 }
 
 describe("semantic record answers", () => {
+  let previous:string|undefined;
+  let home:string;
   beforeEach(() => {
+    previous=process.env.VICBOT_MEMORY_DIR;
+    home=mkdtempSync(join(tmpdir(),'vic-record-'));
+    process.env.VICBOT_MEMORY_DIR=home;
     useStore(new Store(":memory:"));
     ensureMemory();
     setSemanticServiceForTest(null);
   });
   afterEach(() => {
+    if(previous===undefined)delete process.env.VICBOT_MEMORY_DIR;
+    else process.env.VICBOT_MEMORY_DIR=previous;
+    rmSync(home,{recursive:true,force:true});
     setSemanticServiceForTest(semanticTestService());
+  });
+
+  test('multi-subject lookup scans notes once per synchronous evidence boundary',async()=>{
+    const task=seeded();
+    remember(task.id,{key:'scan-check',subject:'样本量',text:'队列甲样本量 44',origin:'person',scope:'long',visibility:'global'});
+    install(provider());
+    const before=noteReads.passes;
+    const outcome=await answerFromRecord('队列甲样本量',{context:task.id},ACTOR,task,understanding({entities:[{text:'样本量',type:'topic'},{text:'队列甲',type:'topic'}]}));
+    expect(outcome.status).toBe('answered');
+    expect(noteReads.passes-before).toBeLessThanOrEqual(3);
+  });
+
+  for (const action of ['pause','edit','delete'] as const) test(`a note ${action} during generation invalidates even an uncited candidate`,async()=>{
+    const task=seeded('队列甲样本量说明');
+    const key=`rank-${action}`;
+    remember(task.id,{key,subject:'队列甲样本量',text:'队列甲样本量 661',origin:'person',scope:'long',visibility:'global'});
+    let exposed=false;
+    install(provider({answer:request=>{
+      const candidates=request.candidates!;
+      const other=candidates.find(c=>c.text && !c.text.includes('661'));
+      exposed=!!other && candidates.some(c=>c.text?.includes('661'));
+      if(action==='pause') controlMemory(key,{recall:false},ACTOR);
+      if(action==='edit') correctMemory(key,'队列甲样本量 662',ACTOR);
+      if(action==='delete') setMemoryDeleted(key,true,ACTOR);
+      return {format:'answer',reply:'661',usedIds:[other!.id],gaps:[],confident:true};
+    }}));
+    const outcome=await answerFromRecord('队列甲样本量',{context:task.id},ACTOR,task,understanding());
+    expect(exposed).toBeTrue();
+    expect(outcome.status).toBe('notice');
+    expect(JSON.stringify(outcome)).not.toContain('661');
+  });
+
+  for (const stage of ['rank','answer'] as const) test(`withdrawn evidence during ${stage} cannot reach a later model or the reply`,async()=>{
+    const task=seeded();
+    const p=provider({[stage]:(request:SemanticRequest)=>{
+      db().db.query("UPDATE thread SET delivery='suppressed' WHERE task_id=?").run(task.id);
+      const ids=request.candidates!.map(c=>c.id);
+      return stage==='rank' ? {order:ids} : {format:'answer',reply:'44 [e1]',usedIds:[ids[0]],gaps:[],confident:true};
+    }});
+    install(p);
+    const outcome=await answerFromRecord('队列甲的样本量是多少？',{context:task.id},ACTOR,task,understanding());
+    expect(p.calls.map(c=>c.operation)).toEqual(stage==='rank'?['rank']:['rank','answer']);
+    expect(outcome.status).toBe('notice');
+    expect(JSON.stringify(outcome)).not.toContain('44');
   });
 
   test("a record question is ranked and answered from its authorized evidence", async () => {

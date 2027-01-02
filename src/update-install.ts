@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { accessSync, chmodSync, constants, mkdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { bus } from "./bus";
-import { HOME, VERSION } from "./config";
+import { COMPILED, HOME, VERSION } from "./config";
 import { hostSay } from "./engine/host";
 import { chooseInstallerAsset } from "./release-asset";
 import { CHECKSUM_ASSET_NAME, MAX_CHECKSUM_MANIFEST_BYTES, normalizeSha256, parseChecksumManifest } from "./release-manifest";
@@ -115,6 +115,9 @@ export interface InstallTarget {
  * inside. That install belongs to the .dmg.
  */
 export function installTargetFor(exec: string = process.execPath, platform: string = process.platform): InstallTarget {
+  if (!COMPILED && exec === process.execPath) {
+    return { kind: 'none', path: null, target: basename(exec), problem: 'Source checkout: download the installer separately.' };
+  }
   let real = exec;
   try {
     real = realpathSync(exec);

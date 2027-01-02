@@ -691,7 +691,7 @@ function authCheck(token: string | undefined, meta: Probe | null, actor: ActorIn
       "not authenticated",
       token
         ? "VICBOT_TOKEN was rejected (revoked, mistyped or issued by another host). Create a new pairing code on the host with vic pair, then pair this client again."
-        : "This client has no token. Pair it on the host with vic pair, or set VICBOT_TOKEN. On a loopback client, local trust may be disabled with VICBOT_LOCAL_TRUST=0.",
+        : "This client has no token. Pair it on the host with vic pair, or set VICBOT_TOKEN. On this machine, local trust may be disabled with VICBOT_LOCAL_TRUST=0.",
     );
   }
   if (meta.status === 403) {
@@ -707,8 +707,8 @@ function authCheck(token: string | undefined, meta: Probe | null, actor: ActorIn
       status: "ok",
       summary: "local machine actor · full scope",
       detail: token
-        ? "Loopback local trust authenticated this request; VICBOT_TOKEN was not needed."
-        : "Loopback local trust authenticated this request; it is not a paired device and cannot be revoked.",
+        ? "Local trust authenticated this request; VICBOT_TOKEN was not needed."
+        : "Local trust authenticated this request; it is not a paired device and cannot be revoked.",
     };
   }
   return {

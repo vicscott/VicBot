@@ -1,5 +1,5 @@
 import "./settings.css";
-import { h, iconButton, patch, tr } from "../../core/dom";
+import { h, icon, iconButton, patch, tr, type IconName } from "../../core/dom";
 import { registry, usable, type Page, type Section, type View } from "../../core/feature";
 import { go, href } from "../../core/router";
 import { subscribe } from "../../core/store";
@@ -8,9 +8,24 @@ import { world } from "../../core/theme";
 const GROUPS: [Section["group"], () => string][] = [
   ["app", () => tr("基本", "Basics")],
   ["skills", () => tr("能力", "Abilities")],
-  ["plugins", () => tr("插件", "Plugins")],
+  ["plugins", () => tr("服务", "Services")],
   ["host", () => tr("主机", "Host")],
 ];
+
+const SECTION_ICONS: Record<string, IconName> = {
+  general: "settings",
+  profile: "user",
+  memory: "memory",
+  engines: "cpu",
+  reading: "book",
+  followups: "globe",
+  plugins: "plug",
+  usage: "chart",
+  devices: "devices",
+  system: "shield",
+  feedback: "talk",
+};
+
 /** A phone shows the list or one section; a desktop shows both. */
 const phone = matchMedia("(max-width: 760px)");
 
@@ -44,7 +59,7 @@ export const settings: Page = {
         root.classList.toggle("on-section", !!next);
         if (next) {
           const nested=next.group==='plugins'&&next.id!=='plugins';
-          const back = iconButton('back',nested?tr('返回插件与技能','Back to plugins and skills'):tr('返回设置','Back to settings'),()=>nested?go('settings','plugins'):go('settings'));
+          const back = iconButton('back',nested?tr('返回连接与扩展','Back to connections and extensions'):tr('返回设置','Back to settings'),()=>nested?go('settings','plugins'):go('settings'));
           back.classList.add("back");
           const content = h("div", "section");
           body.append(h("header", "bar", back, h("h2", "", next.title())), content);
@@ -54,7 +69,14 @@ export const settings: Page = {
       patch(list, GROUPS.flatMap(([group, label]) => {
         const items = open.filter(item=>item.group===group && (group!=='plugins'||item.id==='plugins'));
         const link = (item: Section) => {
-          const node = h("a", "", item.title());
+          const glyph = SECTION_ICONS[item.id] ?? "settings";
+          const node = h(
+            "a",
+            "",
+            h("span", "settings-row-icon", icon(glyph)),
+            h("span", "settings-row-label", item.title()),
+            h("span", "settings-chevron", icon("chevron")),
+          );
           node.href = href("settings", item.id);
           if (item === section || item.id==='plugins'&&section?.group==='plugins') node.ariaCurrent = 'page';
           return node;

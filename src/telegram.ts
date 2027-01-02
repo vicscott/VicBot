@@ -711,7 +711,7 @@ export async function handleTelegramUpdate(
       return;
     }
     if (bind === "expired") {
-      await send(chatId, "That connection code has expired. Open Settings → Plugin marketplace → Telegram, press Connect a chat, and scan the fresh code.");
+      await send(chatId, "That connection code has expired. Open Settings → Connections and extensions → Telegram, press Connect a chat, and scan the fresh code.");
       return;
     }
   }
@@ -722,7 +722,7 @@ export async function handleTelegramUpdate(
     return;
   }
   if (!allowed) {
-    await send(chatId, `This VicBot is private. Ask the owner to connect this chat from Settings → Plugin marketplace → Telegram (its id is ${chatId}).`);
+    await send(chatId, `This VicBot is private. Ask the owner to connect this chat from Settings → Connections and extensions → Telegram (its id is ${chatId}).`);
     return;
   }
 

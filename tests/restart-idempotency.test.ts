@@ -84,6 +84,19 @@ function run(over: Partial<Run> = {}): Run {
   };
 }
 
+test('restart retires the interrupted intake once, preserving the run for accounting', () => {
+  const store = db();
+  store.putTask(task('t_root', {status:'queued',meta:{kind:'semantic-intake'}}));
+  store.putRun(run());
+  for (let boot=0; boot<2; boot++) {
+    expect(settleOrphans()).toBe(0);
+    expect(store.task('t_root')).toMatchObject({status:'cancelled',meta:{semanticIntakeDone:'1'}});
+    expect(store.run('r_running')).toMatchObject({status:'ended',outcome:'orphaned'});
+    expect(store.task('t_root')!.used.cost).toBeCloseTo(0.4,6);
+    expect(store.pendingTasks()).toEqual([]);
+  }
+});
+
 test("boot reconciliation charges an orphaned run to its root exactly once", () => {
   const store = db();
   const root = task("t_root", { status: "working" });

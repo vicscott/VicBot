@@ -66,6 +66,8 @@ export interface HarnessPolicy {
    * `knowledge` is the restricted Q&A mode: only host-executed memory tools, no filesystem,
    * session-store or database inspection. It is read-only by definition.
    */
+  /** The direct Talk host may add the explicitly granted service namespace for this message. */
+  connectedTalk?: true;
   tools: "none" | "read" | "knowledge" | "edit" | "all";
   approvals: "never";
   modelDecision?: import('../bots/model-manager').Decision;

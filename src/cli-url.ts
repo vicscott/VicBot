@@ -1,8 +1,17 @@
 import { PORT } from "./config";
+import { localDaemonUrl } from './daemon/control';
+import { localAddress } from './local-address';
+
+function defaultUrl(): string {
+  const local = new URL(localDaemonUrl());
+  // Keep explicit port selection and never follow a stale lease to a different machine.
+  if ((!process.env.VICBOT_PORT || Number(local.port || 80) === PORT) && daemonIsLocal(local.href)) return local.origin;
+  return `http://127.0.0.1:${PORT}`;
+}
 
 /** VICBOT_URL may omit the scheme; normalize it once and reject nonsense with a clear message. */
 export function base(): string {
-  const raw = process.env.VICBOT_URL ?? `http://127.0.0.1:${PORT}`;
+  const raw = process.env.VICBOT_URL ?? defaultUrl();
   const withScheme = raw.includes("://") ? raw : `http://${raw}`;
   let url: URL;
   try {
@@ -23,7 +32,8 @@ const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
  */
 export function daemonIsLocal(url: string): boolean {
   try {
-    return LOOPBACK.has(new URL(url).hostname.toLowerCase().replace(/\.$/, ""));
+    const host = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
+    return LOOPBACK.has(host) || !!localAddress(host.replace(/^\[|\]$/g, ''));
   } catch {
     return false;
   }

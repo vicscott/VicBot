@@ -1,6 +1,7 @@
 import "./task.css";
 import { corner } from "../../core/corner";
-import { button, h, patch, tr, when, type Entry } from "../../core/dom";
+import { mobileWorkspaceButton } from '../connect/workspaces';
+import { button, h, icon, patch, tr, when, type Entry } from "../../core/dom";
 import type { Page, View } from "../../core/feature";
 import { go, href } from "../../core/router";
 import { statusMark, toneOf } from "../../core/status";
@@ -86,10 +87,18 @@ function home(host: HTMLElement): View {
   const filters = h("div", "task-filters");
   filters.setAttribute("role", "tablist");
   filters.setAttribute("aria-label", tr("按状态筛选任务", "Filter tasks by status"));
-  const empty = h('p', 'hint', tr('任务开始后，可以在这里查看进度和交付结果。', 'Track progress and review deliverables here once you start.'));
+  const empty = h(
+    'div',
+    'task-empty-card',
+    h('span', 'task-empty-icon', icon('task')),
+    h('strong', '', tr('还没有进行中的任务', 'No tracked tasks yet')),
+    h('p', '', tr('选一个研究模板直接开始，或新建自定义任务交给 VicBot 持续推进。', 'Pick a starter below or create a custom task for VicBot to run.')),
+    writes && button('primary task-empty-cta', tr('新建研究任务', 'New research task'), () => openCreate(), 'plus'),
+  );
   const templates = h('details', 'task-starters', h('summary', '', tr('从模板开始', 'Start from a template')), h('div', 'task-presets', ...taskTemplates().map(p => {
-    const b = button('', p.name, () => openCreate(undefined, p));
-    b.append(h('small', '', p.about));
+    const b = h('button', 'btn task-preset-card', h('span', 'task-preset-icon', icon(p.icon)), h('span', 'task-preset-title', p.name), h('small', '', p.about));
+    b.type = 'button';
+    b.onclick = () => openCreate(undefined, p);
     return b;
   })));
   templates.open = !listOf('task').length;
@@ -106,7 +115,7 @@ function home(host: HTMLElement): View {
   const body = h(
     'div',
     'task-home',
-    h('header', 'bar', h('h1', '', tr('任务', 'Tasks')), writes && button('primary', tr('新建任务', 'New task'), () => openCreate(), 'plus'), corner()),
+    h('header', 'bar', mobileWorkspaceButton(), h('h1', '', tr('任务', 'Tasks')), h('div', 'update-slot update-compact'), writes && button('primary', tr('新建任务', 'New task'), () => openCreate(), 'plus'), corner()),
     empty,
     ledgerHost,
     secondary,

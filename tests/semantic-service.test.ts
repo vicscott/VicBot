@@ -73,6 +73,57 @@ describe("unified semantic service", () => {
     expect(provider.calls).toHaveLength(1);
   });
 
+  test('the orchestrated shape alone cannot request a return to a delivered branch',async()=>{
+    const phrase='请回到证据讨论';
+    for(const revisitSource of [undefined,'重做分析',phrase]){
+      const service=new SemanticService({provider:fake(async()=>understanding({
+        execution:{...understanding().execution,shape:'orchestrated'},relation:'correction',correctionScope:'conversation',revisitSource,
+      }))});
+      const result=await service.understand(request('understand',{text:`样本量更正，${phrase}，更新表格。`}));
+      expect(result.ok).toBeTrue();
+      if(result.ok)expect(result.value.revisitSource).toBe(revisitSource===phrase?phrase:undefined);
+    }
+  });
+
+  test('a scoped follow-up can request an explicit handoff, never by shape or an ambiguous quote alone',async()=>{
+    const phrase='请核对方重出对账单，解读方收到后引用本次表号';
+    const current=async(text:string,override:Partial<SemanticUnderstanding>={})=>{
+      const service=new SemanticService({provider:fake(async()=>understanding({
+        intents:[{kind:'correction',confidence:1},{kind:'request',confidence:1}],
+        relation:'followup',correctionScope:'conversation',revisitSource:phrase,
+        execution:{...understanding().execution,shape:'orchestrated'},...override,
+      }))});
+      const result=await service.understand(request('understand',{text}));
+      expect(result.ok).toBeTrue();
+      return result.ok ? result.value.revisitSource : undefined;
+    };
+    const text=`更正第一行，${phrase}。`;
+    expect(await current(text)).toBe(phrase);
+    expect(await current(text+phrase)).toBeUndefined();
+    expect(await current('只修改表格样式')).toBeUndefined();
+    expect(await current(text,{correctionScope:'turn'})).toBeUndefined();
+    expect(await current(text,{relation:'ambiguous'})).toBeUndefined();
+    expect(await current(text,{intents:[{kind:'question',confidence:1}]})).toBeUndefined();
+    expect(await current(text,{execution:{...understanding().execution,web:true}})).toBeUndefined();
+  });
+
+  test('a quoted text handoff may request a draft but cannot reopen a file or operating job',async()=>{
+    const text='请编辑修订结果，再由回复方逐字引用新标题';
+    const read=async(route:'build'|'operate',chat:boolean)=>{
+      const service=new SemanticService({provider:fake(async()=>understanding({
+        execution:{...understanding().execution,route,chat,shape:'orchestrated'},
+        intents:[{kind:'correction',confidence:1},{kind:'request',confidence:1}],
+        relation:'correction',correctionScope:'conversation',revisitSource:text,
+      }))});
+      const result=await service.understand(request('understand',{text}));
+      expect(result.ok).toBeTrue();
+      return result.ok ? result.value.revisitSource : undefined;
+    };
+    expect(await read('build',true)).toBe(text);
+    expect(await read('build',false)).toBeUndefined();
+    expect(await read('operate',true)).toBeUndefined();
+  });
+
   test("validates the semantic memory correction flag", async () => {
     const service = new SemanticService({ provider: fake(async () => understanding({
       memory: { text: "样本量", scope: "long", area: "general", visibility: "project", correction: true },
@@ -341,6 +392,43 @@ describe("real Pi semantic adapter", () => {
     });
     const result=await provider.run({request:request('classify',{text,labels:['save_only','save_and_reply','session_only'],maxItems:1}),signal:new AbortController().signal,timeoutMs:5000});
     expect(result.output).toEqual({label:'session_only',confidence:1});
+  });
+
+  for(const repaired of [true,false]) test(`a malformed delivery extraction gets only one validated structural repair (valid=${repaired})`,async()=>{
+    let calls=0;
+    const provider=new PiSemanticProvider(async call=>{
+      calls++;
+      if(calls===2) expect(call.prompt).toContain('<validation_error>');
+      return {ok:true,text:calls===1?'{"values":{"tests":["answer"]]}}':repaired?'{"values":{"tests":["answer"]}}':'{"values":{"tests":123}}',
+        reason:null,detail:null,retryable:false,runId:`r${calls}`,model:'pi',usage:{input:1,output:1,cacheRead:0,cost:0}};
+    });
+    const service=new SemanticService({provider,cacheTtlMs:0});
+    const result=await service.extract({requestId:'deliverable-v2:test',text:'Prepare the answer',authorization:AUTH,
+      fields:[{name:'tests',type:'string[]',description:'Tests'}]});
+    expect(calls).toBe(2);
+    expect(result.ok).toBe(repaired);
+    if(!result.ok) expect(result.reason).toBe('invalid-output');
+  });
+
+  test('duplicate routing fields require a fresh understanding even when the last value is null',async()=>{
+    const phrase='请回到核对讨论',text=`日期有误，${phrase}，再把结果给主持方。`;
+    const valid=JSON.stringify(understanding({relation:'correction',correctionScope:'conversation',revisitSource:phrase,
+      execution:{...understanding().execution,shape:'orchestrated'},entities:[{type:'topic',text:'"revisitSource":null'},{type:'topic',text:'日期'}]}));
+    const conflict=valid.slice(0,-1)+',"revisitSource":null}';
+    for(const [first,second,expected] of [[conflict,valid,2],[valid,conflict,1],[conflict,conflict,2],
+      [conflict.replace('"revisitSource":null}',String.raw`"revisit\u0053ource":null}`),valid,2]] as const){
+      let calls=0;
+      const provider=new PiSemanticProvider(async call=>{
+        if(++calls===2)expect(call.prompt).toContain('<validation_error>');
+        return {ok:true,text:calls===1?first:second,reason:null,detail:null,retryable:false,
+          model:'pi',runId:`r${calls}`,usage:{input:1,output:1,cacheRead:0,cost:0}};
+      });
+      const result=await new SemanticService({provider,cacheTtlMs:0}).understand(request('understand',{text}));
+      expect(calls).toBe(expected);
+      expect(result.ok).toBe(first===valid || second===valid);
+      if(result.ok)expect(result.value.revisitSource).toBe(phrase);
+      else expect(result.reason).toBe('invalid-output');
+    }
   });
 
   test("builds a tool-free prompt and parses the model's JSON", async () => {

@@ -451,7 +451,7 @@ test("执行阶段接线：工具事件触发自动召回，经 Pi 的 steer 回
   expect(steered[0]).toContain("队列甲口径");
   expect(steered[0]).toContain(`v${note.version}`);
   expect(steered[0]).toContain('<external source="memory-note"');
-  expect(sessionRow.reads).toContainEqual({ kind: "note", id: note.id, version: String(note.version) });
+  expect(sessionRow.reads).toContainEqual({kind:'note',id:note.id,version:String(note.version),noteDigest:expect.stringMatching(/^[a-f0-9]{64}$/)});
   const search = db().events(made.id, 0)
     .map((row) => row.event as { kind: string; action?: string; stage?: string })
     .filter((event) => event.kind === "memory" && event.action === "search" && event.stage === "execution");
@@ -560,7 +560,7 @@ test("turnBody 生产接线：bundle 前期成功后，执行期召回通过 ste
   expect(steered.join("\n")).toContain("队列甲口径");
   const session = db().sessions(made.id).find((row) => row.harness === "dyn-loop");
   const note = longNotes().find((entry) => entry.key === "队列甲口径")!;
-  expect(session?.reads).toContainEqual({ kind: "note", id: note.id, version: String(note.version) });
+  expect(session?.reads).toContainEqual({kind:'note',id:note.id,version:String(note.version),noteDigest:expect.stringMatching(/^[a-f0-9]{64}$/)});
   const injection = db().db.query("SELECT detail FROM ledger WHERE action = 'dynamic-recall.inject'").all() as { detail: string }[];
   expect(JSON.parse(injection.at(-1)!.detail)).toMatchObject({ ok: true, reason: "steer" });
 });

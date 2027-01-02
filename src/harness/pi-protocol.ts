@@ -63,12 +63,13 @@ export function sameNames(a:string[]|undefined,b:string[]) {
   return validNames(a) && validNames(b) && a.length===b.length && a.every(n=>b.includes(n));
 }
 function workerDirectory(names:string[],policy:HarnessPolicy){
-  const granted=names.filter(n=>n!=='ego_read' && (policy.web || !['web_search','paper_search','fetch_content'].includes(n)) &&
-    (policy.tools!=='knowledge'||!['plugin_read','web_search','paper_search','fetch_content'].includes(n)));
+  const granted=names.filter(n=>n!=='ego_read' && (!n.startsWith('plugins__') || policy.tools==='read') && (policy.web || !['web_search','extract','paper_search','paper_metadata','paper_read','fetch_content'].includes(n)) &&
+    (policy.tools!=='knowledge'||!['plugin_read','web_search','extract','paper_search','paper_metadata','paper_read','fetch_content'].includes(n)));
   if((policy.tools==='edit'||policy.tools==='all') && (policy.trust==='read'||policy.sandbox==='read-only'))return [];
   return piToolNames(policy.tools,granted);
 }
 export function validGateway(names:string[], readers:string[], policy:HarnessPolicy,host=false) {
+  if(policy.connectedTalk && (!host || policy.tools!=='knowledge' || policy.web || policy.network)) return false;
   return validNames(names) && names.length<=64 && names.every(n=>![...PI_EDIT_TOOL_NAMES as readonly string[],SCRIPT_NAME].includes(n)) &&
     validNames(readers) && sameNames(readers,host ? hostReaders(names,policy) : workerDirectory(names,policy));
 }

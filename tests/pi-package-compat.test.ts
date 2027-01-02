@@ -34,6 +34,23 @@ test("runPiAction executes two installed Pi native extensions and rechecks permi
     const fs = await import('node:fs');
     const actionPath = process.env.TEST_APPROVAL;
     const mode = process.argv[2];
+    if (mode==='codemode') {
+      const load=name=>import(${JSON.stringify(project)}+'/'+name+'.ts');
+      const {db,Store,useStore}=await load('src/store');
+      const {makeRun,makeTask}=await load('tests/workspace-comm-support');
+      const {researchBridge}=await load('src/engine/research-bridge');
+      const {codeTool}=await load('src/harness/pi-codemode');
+      useStore(new Store(':memory:'));
+      const task=db().putTask(makeTask({id:'test-pi',role:'chat',web:false,meta:{actorDevice:'local',actorScope:'full'}}));
+      const run=makeRun(task.id,{harness:'pi',templateRole:'chat'});
+      const bridge=researchBridge(task,run,{policy:{web:false,maxToolCalls:5,tools:'read'}},()=>task);
+      const tool=codeTool(bridge.names.filter(n=>n==='plugins__query'),async()=>{},async(_,name,input)=>
+        JSON.parse(await bridge.call(name,input,{script:true,current:()=>true})));
+      const code='const {actions}=(await tools.plugins.query({plugin:"pi"})).result;const counts=[];for(const {plugin,action,version} of actions){ const {result}=await tools.plugins.query({plugin,action,version,args:[JSON.stringify({text:"one two three"})]});counts.push(result.text);}return counts.join("/");';
+      const result=await tool.execute('test',{code});
+      console.log(result.content[0].text);
+      process.exit(0);
+    }
     if (mode==='registry') {
       const load=name=>import(${JSON.stringify(project)}+'/'+name+'.ts');
       const {db,Store,useStore}=await load('src/store');
@@ -90,6 +107,9 @@ test("runPiAction executes two installed Pi native extensions and rechecks permi
     expect(second.code).toBe(0);
     expect(second.stdout).toContain("RESULT:1");
 
+    const composed=await run('codemode');
+    expect(composed.stderr).toBe('');
+    expect(composed.stdout).toContain('3/1');
     const original = readFileSync(approvalPath, "utf8");
     const registry=await run('registry');
     expect(registry.stderr).toBe('');

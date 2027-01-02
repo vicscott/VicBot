@@ -3,7 +3,7 @@ import { workState } from "../../work-state";
 import type { OutboxItem } from "../../outbox";
 import type { Quote, ThreadRow } from "../../../src/types";
 import { copyToClipboard, linkifyText, markdown } from "../../markdown";
-import { act, api } from "../../core/connection";
+import { act, api, restoreScroll } from "../../core/connection";
 import type { memoryLinks } from '../../../src/home-continuation';
 import { button, clock, errorText, h, icon, iconButton, patch, toast, tr, when, type Entry } from "../../core/dom";
 import type { View } from "../../core/feature";
@@ -377,8 +377,10 @@ export function mountThread(host: HTMLElement, id: string, composer: Composer | 
     older.hidden = !history?.hasOlder;
     // Follow new words only for someone already reading the end, or who just spoke.
     const spoke = queue.length > 0 && entries.length > shown;
-    if (!shown || near || spoke) host.scrollTop = host.scrollHeight;
-    else if (entries.length > shown) news = true;
+    if (!shown || near || spoke) {
+      host.scrollTop = host.scrollHeight;
+      if (!shown && entries.length) restoreScroll(host);
+    } else if (entries.length > shown) news = true;
     shown = entries.length;
 
     const wanted = wantedIn(id);

@@ -124,6 +124,77 @@ function writeCatalog(models: unknown, settings: unknown = null): void {
   if (settings) writeFileSync(join(dir, "settings.json"), JSON.stringify(settings));
 }
 
+import { checkFixedEffort, observedEffort } from '../src/harness/pi-thinking';
+import { managedModel, modelPolicyView, runOperation } from '../src/bots/model-manager';
+import { withRequestBudget } from '../src/semantics/request-budget';
+
+describe('operation policy',()=>{
+  test('wire evidence distinguishes omitted and conflicting effort fields and never echoes arbitrary provider values',()=>{
+    expect(observedEffort(undefined,{})).toBe('unobserved');
+    expect(observedEffort(undefined,{reasoning_effort:'private-canary'})).toBe('unobserved');
+    expect(observedEffort(undefined,{reasoning:{effort:'low'},reasoning_effort:'high'})).toBe('conflicting');
+    expect(observedEffort(undefined,{reasoning:{effort:'minimal'}})).toBe('minimal');
+    expect(observedEffort(undefined,{reasoning_effort:'none'})).toBe('none');
+  });
+  test('maintenance and tune use background policy while planning and verification retain their own policy',()=>{
+    expect(runOperation('explore','worker',true)).toBe('background.organize');
+    expect(runOperation('tune','tune',false)).toBe('background.organize');
+    expect(runOperation('explore','worker',false)).toBe('research.analyse');
+    expect(runOperation('chat','worker',false)).toBe('talk.answer');
+    expect(runOperation('explore','verify',true)).toBe('review.verify');
+    expect(runOperation('explore','chair',true)).toBe('task.plan');
+    expect(runOperation('operate','plan',false)).toBe('task.plan');
+    expect(runOperation('operate','worker',false)).toBe('task.execute');
+  });
+  test('only explicit, matching wire levels may be fixed and the preview discloses an unavailable default',()=>{
+    const map={off:null,minimal:null,low:null,medium:null,high:'high',xhigh:null,max:null};
+    writeCatalog({providers:{local:{models:[{id:'only',thinkingLevelMap:map},{id:'ambiguous',thinkingLevelMap:{low:'high',medium:'custom',off:'none'}}]}}},
+      {defaultProvider:'local',defaultModel:'only',defaultThinkingLevel:'minimal'});
+    const view=modelPolicyView(true);
+    expect(view.models.find(m=>m.ref==='local/ambiguous')?.levels).toEqual(['off']);
+    const op=view.operations.find(o=>o.id==='talk.answer')!;
+    expect(op.limitation).toContain('minimal');
+    expect(op.thinking).toBe('high');
+    expect(op.expectedEffort).toBe('high');
+    for(const [model,thinking] of [['local/only','minimal'],['local/ambiguous','low'],['local/ambiguous','medium']]){
+      expect(()=>modelPolicyView(true,{version:view.version,policy:{global:{model,thinking}}})).toThrow();
+    }
+    expect(modelPolicyView(true).policy).toEqual({});
+  });
+  test('preview, preview-only limitations, stable in-flight decisions and restoration',async()=>{
+    writeCatalog({providers:{local:{models:[{id:'a',thinkingLevelMap:{low:'low',high:'high'}},{id:'b'}]}}},
+      {defaultProvider:'local',defaultModel:'a',defaultThinkingLevel:'high'});
+    const opts={taskRole:'chat',serveRole:'worker' as const,harness:piManifest};
+    const view=modelPolicyView(true);
+    const policy={global:{model:'local/b'},task:{model:'local/a'},talk:{model:'local/a'},'talk.answer':{thinking:'low'}};
+    const preview=modelPolicyView(true,{version:view.version,policy,preview:true});
+    expect(preview.operations.find(o=>o.id==='talk.answer')).toMatchObject({model:'local/a',thinking:'low',fixed:true,modelSource:'talk'});
+    expect(modelPolicyView(false).policy).toEqual({});
+    expect(()=>modelPolicyView(false,{version:view.version,policy})).toThrow();
+    expect(()=>modelPolicyView(true,{version:view.version,policy:{global:{model:'local/b',thinking:'low'}}})).toThrow();
+    await withRequestBudget({ms:5000},()=>{
+      expect(managedModel(opts,'talk.answer').decision.thinking).toBe('high');
+      modelPolicyView(true,{version:view.version,policy});
+      expect(managedModel(opts,'talk.answer').decision.version).toBe(view.version);
+    });
+    expect(managedModel({...opts,explicit:'local/b'},'task.execute').decision.model).toBe('local/b');
+    const fixed=managedModel(opts,'talk.answer').decision;
+    expect(fixed.thinking).toBe('low');
+    expect(()=>checkFixedEffort(fixed,'low')).not.toThrow();
+    expect(()=>checkFixedEffort(fixed,'high')).toThrow('fixed reasoning');
+    expect(()=>observedEffort(fixed,{reasoning:{effort:'low'},reasoning_effort:'high'})).toThrow('fixed reasoning');
+    expect(observedEffort(fixed,{})).toBe('unobserved');
+    expect(()=>checkFixedEffort(fixed,undefined)).not.toThrow();
+    expect(()=>checkFixedEffort({...fixed,fixed:false},'high')).not.toThrow();
+    expect(managedModel({...opts,explicit:'local/b'},'talk.answer').decision.model).toBe('local/b');
+    expect(()=>modelPolicyView(true,{version:view.version,policy:{}})).toThrow('Stale');
+    setModelPreference('bot','host','local/b');
+    expect(managedModel(opts,'talk.answer').decision.model).toBe('local/b');
+    modelPolicyView(true,{version:modelPolicyView(true).version,policy:{}});
+    expect(managedModel(opts,'talk.answer').decision.modelSource).toBe('bot');
+  });
+});
+
 describe("model selection precedence and persistence", () => {
   test("task > bot > profile > engine default, and clearing returns to the inherited value", () => {
     setModelPreference("profile", "verification", "provider/profile");
@@ -257,6 +328,30 @@ describe("the deployment model catalog", () => {
     writeFileSync(join(process.env.VICBOT_PI_AGENT_DIR!, "models.json"), "{oops");
     expect(modelCatalog().problem).toContain("not valid JSON");
     expect(modelCatalog().providers).toEqual([]);
+  });
+
+  test("Pi receives the displayed default after clearing overrides, without faking a task choice", () => {
+    const ref = "local/group/luna";
+    writeCatalog({ providers: { local: { models: [{ id: "group/luna" }] } } }, { defaultProvider: "local", defaultModel: "group/luna" });
+    const run = (explicit?: string) => modelForRun({ taskRole: "chat", serveRole: "worker", harness: piManifest, explicit });
+    setModelPreference("bot", "host", "p/chat");
+    expect(run().effective?.ref).toBe("p/chat");
+    setModelPreference("all", "all", null);
+    expect(run().source).toBe("default");
+    expect(run().selected).toBeNull();
+    expect(run().effective).toEqual({ provider: "local", id: "group/luna", ref });
+    expect(run().effective?.ref).toBe(modelSettingsView().bots[0]!.effective.model!);
+    expect(run("p/explicit").effective?.ref).toBe("p/explicit");
+    expect(modelForRun({ taskRole: "chat", serveRole: "worker", harness: { ...piManifest, id: "unrelated" } }).effective).toBeNull();
+    expect(modelForRun({ taskRole: "chat", serveRole: "worker", harness: codexManifest }).effective).toBeNull();
+  });
+
+  test("the picker only offers usable provider and model references", () => {
+    writeCatalog({ providers: {
+      "bad/id": { models: [{ id: "q" }] },
+      local: { models: [{ id: "invalid name" }, { id: "group/model" }, { id: "x".repeat(161) }] },
+    } });
+    expect(modelCatalog().providers).toEqual([{ id: "local", name: "local", models: [{ id: "group/model", name: null }] }]);
   });
 
   test("Pi's startup settings are shown as the inherited default without credentials", () => {
@@ -584,6 +679,35 @@ describe("model settings API and contract", () => {
       { params: {} },
     );
   }
+
+  test("one catalog choice applies to all roles atomically and can be reset", async () => {
+    const ref = "local/group/luna";
+    writeCatalog({ providers: { local: { models: [{ id: "group/luna" }] } } });
+    setModelPreference("bot", "host", "p/chat");
+    setModelPreference("bot", "librarian", "p/legacy");
+    setModelPreference("profile", "coding", "p/old");
+    const original = readModelState();
+    const full = redeemPairCode(createPairCode("full").code, "laptop").token;
+    const standard = redeemPairCode(createPairCode("standard").code, "phone").token;
+    const api = handlers();
+    const put = (token: string, model: string | null, id = "all") => api.PUT(request("PUT", token, { scope: "all", id, model }), remote);
+    expect((await put(standard, ref)).status).toBe(403);
+    expect((await put(full, ref, "host")).status).toBe(400);
+    expect((await put(full, "local/gone")).status).toBe(400);
+    expect(readModelState()).toEqual(original);
+    const result = await put(full, ref);
+    expect(result.status).toBe(200);
+    const view = await result.json() as ReturnType<typeof modelSettingsView>;
+    expect(view.selection.bots).toEqual({});
+    expect(view.bots.every(b => b.effective.model === ref)).toBe(true);
+    expect(view.profiles.every(p => p.configured === ref)).toBe(true);
+    expect(modelForRun({ taskRole: "tune", serveRole: "worker", harness: piManifest }).effective?.ref).toBe(ref);
+    expect(resolveModelSelection({ bot: "host", explicit: "p/task" }).selected?.ref).toBe("p/task");
+    setModelPreference("bot", "researcher", "p/custom");
+    expect(resolveModelSelection({ bot: "researcher" }).selected?.ref).toBe("p/custom");
+    expect((await put(full, null)).status).toBe(200);
+    expect(readModelState()).toEqual({ bots: {}, profiles: {} });
+  });
 
   test("paired devices read, full scope writes, and invalid input is a 400", async () => {
     setHarnesses([installed(piManifest), installed(codexManifest)]);

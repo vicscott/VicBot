@@ -11,16 +11,15 @@
  * The page is a browser module: no Node imports and no daemon routes.
  */
 
+import { OFFICIAL_REPO, packagedRelease, UPDATE_DAY_MS } from '../src/tagged-release';
 import { normalizeSha256 } from "../src/release-manifest";
 import { compareSemver } from "../src/release-version";
 import type { UpdateAsset } from "./update-asset";
 
 /** The public release feed the packaged installs follow. */
-export const ANDROID_RELEASE_REPO = "vicscott/VicBot";
-export const ANDROID_RELEASE_FEED = `https://api.github.com/repos/${ANDROID_RELEASE_REPO}/releases/latest`;
-
-/** The daemon checks every 30 minutes; an unpaired phone keeps the same rhythm while the page is open. */
-export const ANDROID_UPDATE_INTERVAL_MS = 30 * 60_000;
+export const ANDROID_RELEASE_REPO = OFFICIAL_REPO;
+export const ANDROID_RELEASE_FEED = `https://api.github.com/repos/${ANDROID_RELEASE_REPO}/releases?per_page=100`;
+export const ANDROID_UPDATE_INTERVAL_MS = UPDATE_DAY_MS;
 
 /**
  * The subset of an `UpdateStatus` the banner renders. It is the daemon's release shape, filled from
@@ -166,7 +165,8 @@ export async function checkStandaloneAndroidRelease(opts: {
         problem: `release check returned HTTP ${res.status}`,
       };
     }
-    return androidReleaseStatus(await res.json(), current, now);
+    const result = await res.json();
+    return androidReleaseStatus(Array.isArray(result) ? packagedRelease(result, undefined, true) ?? { tag_name: current } : result, current, now);
   } catch (error) {
     return {
       ...androidReleaseStatus({}, current, now),

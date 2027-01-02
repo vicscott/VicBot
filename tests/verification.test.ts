@@ -223,6 +223,16 @@ function eventHarness(id: string, make: () => AsyncGenerator<VEvent>): Installed
   };
 }
 
+test('active reviewer protocol retains the Host scope, format priority and evidence boundaries', () => {
+  const {text}=pick('verify');
+  expect(text).toContain('Format and completeness come first');
+  expect(text).toContain('Flag incidental, unmistakable factual errors');
+  expect(text).toContain('Do not independently fact-check, recompute results');
+  expect(text).toContain('If workspace tools are available');
+  expect(text).toContain('Citation support is disabled by default');
+  expect(text).toContain('match the requested operation and version to Host receipts');
+});
+
 test("a review bundle keeps long supplied records and the full answer", () => {
   const t = task();
   const answer = `${"detail ".repeat(1500)}ANSWER-END`;
@@ -262,11 +272,8 @@ test("a review sees the latest follow-up in its bundle", async () => {
   store.putNote(note(t.id, "把刚才的报告精简成三句话，发到科室群"));
   let prompt = "";
   setHarnesses([
-    fakeHarness("reviewer", (dir, seen) => {
-      prompt = seen;
-      mkdirSync(join(dir, ".vicbot"), { recursive: true });
-      writeFileSync(join(dir, ".vicbot", "verdict.json"), JSON.stringify({ decision: "pass", reason: "matches the follow-up" }));
-    }),
+    fakeHarness('reviewer', (_, seen) => { prompt = seen; },
+      '<verdict>{"decision":"pass","reason":"matches the follow-up"}</verdict>'),
   ]);
   await finish(t, null, "The original long answer.", false, authorise(t));
   expect(prompt).toContain("Latest request from the person");
@@ -362,13 +369,20 @@ test("a reviewer that times out without a verdict blocks instead of marking the 
     roles: ["worker", "verify"],
     serves: [],
   });
+  const limits: number[] = [];
   const slow: Installed = {
     manifest,
     adapter: {
       manifest,
-      spawn: () => ({
+      spawn: (spec) => ({
         events: (async function* () {
+          limits.push(spec.policy.maxMinutes);
           yield { kind: "session" as const, id: "slow-review", state: "live" as const };
+          if (limits.length > 1) {
+            yield { kind: 'text' as const, text: '<verdict>{"decision":"pass","reason":"checked saved answer"}</verdict>' };
+            yield { kind: 'exit' as const, code: 0 };
+            return;
+          }
           yield { kind: "text" as const, text: "I reviewed it, but I did not file a verdict." };
           await Bun.sleep(100);
           yield { kind: "exit" as const, code: 0 };
@@ -400,6 +414,14 @@ test("a reviewer that times out without a verdict blocks instead of marking the 
   expect(reviews).toHaveLength(1);
   expect(reviews[0]).toMatchObject({ outcome: "timeout" });
   expect(store.cards({ taskId: t.id, open: true })).toHaveLength(1);
+  const card = store.cards({ taskId: t.id, open: true })[0]!;
+  answerCard(card.id, 'retry', null, { device: 'test', scope: 'full' });
+  const retry = store.claimInbox(t.id);
+  await wake(t.id, retry);
+  store.finishInbox(retry.map(event => event.id));
+  expect(limits).toEqual([1, 2]);
+  expect(store.runs(t.id).map(r => r.purpose)).toEqual(['verify', 'verify']);
+  expect(store.task(t.id)).toMatchObject({ status: 'done', result: 'the answer' });
 });
 
 test("a review that hits its tool ceiling blocks once instead of retrying or blaming the work", async () => {
@@ -526,10 +548,27 @@ for (const enabled of [false,true]) test(`review request inherits Host scope, ci
   expect(prompts[0]).not.toContain('recompute from the supplied inputs independently');
 });
 
+test('a tool-free reviewer cannot approve work through a verdict file alone', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'vicbot-text-review-'));
+  try {
+    const t = task({ cwd });
+    db().putTask(t);
+    setHarnesses([fakeHarness('reviewer', dir => {
+      mkdirSync(join(dir, '.vicbot'), { recursive:true });
+      writeFileSync(join(dir, '.vicbot', 'verdict.json'), JSON.stringify({decision:'pass',reason:'solid, the source matches'}));
+    })]);
+    await finish(t, null, 'the answer', false, authorise(t));
+    expect(db().task(t.id)!.status).toBe('blocked');
+    expect(db().checks(t.id).at(-1)).toMatchObject({checkId:'review',ok:false});
+  } finally { rmSync(cwd, {recursive:true,force:true}); }
+});
+
 test("a reviewer that files a pass lets the task finish done", async () => {
   const store = db();
   const cwd = mkdtempSync(join(tmpdir(), "vicbot-review-"));
   const t = task({ cwd });
+  t.contract.artifacts = ['result.txt'];
+  writeFileSync(join(cwd,'result.txt'),'the answer');
   store.putTask(t);
   setHarnesses([
     fakeHarness("reviewer", (dir) => {

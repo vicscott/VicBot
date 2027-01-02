@@ -27,6 +27,7 @@
  * 3. The handler must not write during planning/preview and must not call back into a second
  *    semantic decision. It owns its own idempotency and token checks.
  */
+import { wechatRecovery } from '../wechat-recovery';
 import { db } from "../store";
 import type { Actor, IntakeOptions } from "../engine/tasks";
 import type { ConversationRequest, SemanticCandidate } from "../semantics/types";
@@ -221,7 +222,7 @@ function diagnosisPlan(plan: SemanticPlan, resolution: ResolvedConversationReque
     targetTaskId: null,
     answerTaskId: destination,
     capabilityIds: [],
-    answerReply: reply,
+    answerReply: reply + (task && compact && plan.language === 'zh' ? wechatRecovery(task) : ''),
     answerEvidence: [],
     answerGaps: [],
     clarification: null,
@@ -272,8 +273,54 @@ export function resolveConversationTurn(input: {
   if (!input.window) return { kind: "plan", plan: clarifyPlan(plan, unauthorizedTarget(plan)) };
 
   let window = input.window;
-  for (const code of targetCodes(window, request)) {
-    const revalidated = revalidateConversationTarget(window, code, opts, actor);
+  let selected = request;
+  let targetOpts = opts;
+  // References are validated conversation ids. Recheck failed readings even when no
+  // preview was delivered. Requeueing itself belongs to the executing host only.
+  const retry = request.action === 'retry-reading';
+  if (retry && !actor.device.startsWith('wecom-kf:')) return { kind: 'plan', plan: refuseConversationAction(plan) };
+  if ((retry || request.action === 'diagnose' || request.action === 'status') && actor.device.startsWith('wecom-kf:')) {
+    const refs = new Set(plan.understanding.references.map(ref => {
+      const projected = input.window?.targets.find(t => t.code === ref.targetId && t.kind === 'conversation');
+      return projected?.taskId ?? ref.targetId;
+    }).filter(Boolean));
+    const [id] = refs;
+    const clarify = (): ConversationTurn => ({ kind: 'plan', plan: clarifyPlan(plan, plan.language === 'zh'
+      ? '无法唯一确认你指的是哪篇文章，请说明标题或重新发送链接。'
+      : 'Please identify the article by title or resend its link.') });
+    if (retry) {
+      if (refs.size > 1 || request.target != null || plan.understanding.references.some(r => !r.targetId) ||
+          plan.understanding.intents.some(i => i.kind === 'cancellation')) return clarify();
+      const failed = window.recoveryCandidates ?? [];
+      const match = id ? failed.find(t => t.taskId === id) : failed.length === 1 ? failed[0] : null;
+      if (!match || revalidateConversationTarget(window, 'c1', opts, actor).kind !== 'resolved') return clarify();
+      const current = captureConversationTargetWindow(opts, actor)?.recoveryCandidates ?? [];
+      const fresh = current.find(t => t.taskId === match.taskId);
+      if ((!id && current.length !== 1) || !fresh || fresh.permission !== match.permission || fresh.request !== match.request ||
+          fresh.attempt !== match.attempt || fresh.sourceId !== match.sourceId || fresh.version !== match.version) return clarify();
+      targetOpts = { ...opts, context: match.taskId, taskId: match.taskId };
+      const historical = captureConversationTargetWindow(targetOpts, actor);
+      if (!historical || historical.memoryEpoch !== window.memoryEpoch || historical.permission !== match.permission) return clarify();
+      window = historical;
+      selected = { ...request, target: 'c1' };
+    } else if (refs.size > 1 || (!id && request.target == null && plan.understanding.references.length && window.readingHistory?.length)) return clarify();
+    else if (id && request.target != null) {
+      if (window.targets.find(t => t.code === request.target)?.taskId !== id) return clarify();
+    } else if (id && id !== window.rootTaskId && id !== window.taskId) {
+      const saved = window.readingHistory?.find(item => item.taskId === id);
+      if (!saved || revalidateConversationTarget(window, 'c1', opts, actor).kind !== 'resolved') return clarify();
+      const fresh = captureConversationTargetWindow(opts, actor)?.readingHistory?.find(item => item.taskId === id);
+      if (!fresh || fresh.permission !== saved.permission || fresh.request !== saved.request ||
+          fresh.sourceId !== saved.sourceId || fresh.version !== saved.version) return clarify();
+      targetOpts = { ...opts, context: id, taskId: id };
+      const historical = captureConversationTargetWindow(targetOpts, actor);
+      if (!historical || historical.permission !== saved.permission || historical.memoryEpoch !== window.memoryEpoch) return clarify();
+      window = historical;
+      selected = { ...request, target: 'c1' };
+    }
+  }
+  for (const code of targetCodes(window, selected)) {
+    const revalidated = revalidateConversationTarget(window, code, targetOpts, actor);
     if (revalidated.kind !== "resolved") {
       return { kind: "plan", plan: clarifyPlan(plan, unauthorizedTarget(plan)) };
     }
@@ -281,7 +328,7 @@ export function resolveConversationTurn(input: {
   }
 
   const resolution = resolveConversationRequest({
-    understanding: plan.understanding,
+    understanding: { ...plan.understanding, conversationRequest: selected },
     targets: conversationRequestTargets(window),
     current: window.currentCode,
     language: plan.language,

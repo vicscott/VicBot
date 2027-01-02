@@ -392,6 +392,23 @@ export async function xReadPost(ref: string): Promise<XPost> {
   };
 }
 
+// Recent search requires the connected account's X API plan to include this endpoint.
+export async function xSearchRecent(query: string) {
+  const term = query.trim();
+  if (!term || term.length > 512) throw new XError('Invalid X search query', 400);
+  const params = new URLSearchParams({ query: term, max_results: '10', 'tweet.fields': 'created_at,author_id', expansions: 'author_id', 'user.fields': 'username' });
+  const data = await call(`/tweets/search/recent?${params}`, {
+    headers: { authorization: `Bearer ${await accessToken()}` },
+  });
+  const rows = Array.isArray(data.data) ? data.data as Record<string,unknown>[] : [];
+  const users = (data.includes as {users?: {id:string;username:string}[]})?.users;
+  return rows.slice(0,10).flatMap(row => {
+    if(typeof row.id !== 'string' || !/^\d+$/.test(row.id) || typeof row.text !== 'string') return [];
+    const username = Array.isArray(users) ? users.find(user=>user.id===row.author_id)?.username : undefined;
+    return [{id:row.id, url:xPostUrl(row.id,username), text:row.text.slice(0,1000), createdAt:String(row.created_at??'')}];
+  });
+}
+
 export async function xTimeline(limit = 10): Promise<{ id: string; text: string; createdAt: string; url: string }[]> {
   const row = stored();
   if (!row.user) throw new XError("X is not connected", 409);

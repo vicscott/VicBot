@@ -1,3 +1,4 @@
+import { retryRead, networkFailure } from './engine/retry-read';
 import { readLink, readerMarkup, readableBody } from './link-reader';
 import { articleConversationLanguage } from "./article-brief";
 import { articleReadingGoal, articleReadingMeta, articleReadingRequest, type ArticleReadingRequest } from "./article-reading";
@@ -55,6 +56,8 @@ export function paperUrlFromArticleText(text: string): string | null {
 export interface ArticlePreparationDeps {
   traceId?: string | null;
   vision?: import("./reading-images").ImageVision;
+  recoveryDecision?: typeof import('./engine/model-call').runToolFreeModel;
+  recoveryPage?: typeof fetchPage;
   page?: typeof fetchPage;
   image?: (url: string) => Promise<Uint8Array | { bytes: Uint8Array; mime?: string | null }>;
   /** Host hook that stores a downloaded original before vision; it owns authorization and versioning. */
@@ -237,6 +240,8 @@ export const WECHAT_PAGE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) A
 /** A wall dressed as a page: WeChat's verification prompt, a rate limit, or a withdrawn article. */
 const PAGE_WALL = /^(?:请先登录|登录后(?:即可|才能)?(?:查看|阅读)|请完成验证|请在微信客户端打开链接|环境异常|当前环境异常|参数错误|访问过于频繁|该内容已被发布者删除|此内容因违规无法查看)/u;
 
+class BlockedArticleRead extends Error {}
+
 /**
  * The link to read a WeChat article from, when it is not the one on file.
  *
@@ -257,13 +262,16 @@ function signedWechatUrl(task: Task, source: SavedSource): string | null {
   return a && b && a === b ? sent : null;
 }
 
-async function readHtml(source: SavedSource, deps: ArticlePreparationDeps = {}, acquisition?: { active: () => boolean; stage: (name: string) => void }): Promise<FetchedArticle> {
+async function readHtml(source: SavedSource, deps: ArticlePreparationDeps = {}, acquisition?: { active: () => boolean; stage: (name: string) => void; onRetry?: (reason: string, retry: number) => void; htmlSignal?: AbortSignal }): Promise<FetchedArticle> {
   const wechat = isWechatArticleUrl(source.url);
-  const load = () => deps.page ? deps.page(source.url, { maxBytes: 2_000_000,
-    ...(wechat ? { userAgent: WECHAT_PAGE_UA, timeoutMs: 15_000 } : {}) })
-    : readLink(source.url, { maxBytes: 2_000_000, active: acquisition?.active });
+  const load = () => deps.page ? retryRead(() => deps.page!(source.url, { maxBytes: 2_000_000,
+    ...(wechat ? { userAgent: WECHAT_PAGE_UA, timeoutMs: 15_000 } : {}) }), {
+      active: acquisition?.active ?? (() => true), error: page => page.error, onRetry: acquisition?.onRetry,
+    }) : readLink(source.url, { maxBytes: 2_000_000, active: acquisition?.active, onRetry: acquisition?.onRetry,
+      htmlOnly: !!acquisition?.htmlSignal, signal: acquisition?.htmlSignal });
   const result = acquisition ? await articleNetwork.run(load, acquisition.active) : await load();
   const page = { ...result, html: readerMarkup(result) };
+  if (page.blocked) throw new BlockedArticleRead(page.error ?? '获取失败（地址安全检查未通过）');
   if (!page.html) throw new Error(page.error ?? "the page had no readable HTML content");
   const finalUrl = page.finalUrl ?? source.url;
   const parsed = parseArticleContent(page.html, finalUrl);
@@ -550,7 +558,9 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
   const initialAttempt = current.meta.readingAttempts?.trim() ?? "";
   let readingAttempt = /^\d+$/.test(initialAttempt) ? Number(initialAttempt) : null;
   if (requestId) {
-    const attempts = String(Number(current.meta.readingAttempts ?? "0") + 1);
+    // retryReadingTask reserves its attempt number when enqueueing the retry.
+    const attempts = current.meta.readingRetryReserved === initialAttempt && initialAttempt
+      ? initialAttempt : String(Number(current.meta.readingAttempts ?? '0') + 1);
     readingAttempt = Number(attempts);
     db().patchTask(task.id, {
       meta: {
@@ -559,6 +569,7 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
         articleStage: "fetch",
         readingStage: "fetch",
         readingAttempts: attempts,
+        readingRetryReserved: '',
         readingStartedAt: current.meta.readingStartedAt || String(Date.now()),
         readingUpdatedAt: String(Date.now()),
         readingError: "",
@@ -727,11 +738,31 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
     const isPdf = /\.pdf(?:$|[?#])/i.test(source.url);
     const signedUrl = isPdf ? null : signedWechatUrl(task, source);
     const readSource = signedUrl ? { ...source, url: signedUrl, articleUrl: signedUrl } : source;
+    let retries = 0;
+    const onRetry = (reason: string, retry: number) => {
+      retries = retry;
+      db().ledger({ taskId: task.id, runId: null, device: task.meta.actorDevice ?? null, initiator: 'engine',
+        action: 'reading.retry', detail: { reason, retry, attempt: readingAttempt } });
+    };
+    const canRead = () => active() && (!sourceKind || resolveContentReading(sourceKind).allowed);
     try {
       // A public reader gets only the canonical address. A private share
       // reference is reserved for the already authorized local browser.
       if (!isPdf) {
-        fetched = await readHtml(deps.page ? readSource : source, deps, { active, stage });
+        const original = source;
+        try {
+          fetched = await readHtml(deps.page ? readSource : original, deps, { active: canRead, stage, onRetry });
+        } catch (err) {
+          if (!isWechat || err instanceof BlockedArticleRead || !canRead() || (deps.page && !deps.recoveryPage)) throw err;
+          const { alternateArticle } = await import('./engine/alternate-article');
+          const problem = networkFailure(err);
+          const reason = problem ? `${problem}（已自动重试 ${retries} 次）` : (err as Error).message;
+          const alternative = await alternateArticle(task, reason, canRead, htmlSignal =>
+            readHtml(original, { ...deps, page: deps.recoveryPage }, { active: canRead, stage, onRetry, htmlSignal }), deps.recoveryDecision)
+            .catch(() => { throw new BlockedArticleRead(`正文读取失败（${redactSensitiveText(reason)}），备用 HTML 读取也未取得可核实正文。`); });
+          if (!alternative) throw Error(reason);
+          fetched = alternative;
+        }
         record = fetched.record;
       } else {
         stage("pdf");
@@ -739,7 +770,7 @@ async function prepareArticleReadingInner(task: Task, deps: ArticlePreparationDe
       }
     } catch (err) {
       failure = redactSensitiveText((err as Error).message);
-      if (failure.includes('地址安全检查未通过')) throw Error(failure);
+      if (err instanceof BlockedArticleRead || failure.includes('地址安全检查未通过')) throw Error(failure);
       if (!active()) throw new Error("the article request was replaced before preparation finished");
       if (scoped && (db().task(task.id)?.meta.browser !== '1' || task.meta.actorScope !== 'full')) {
         const reason = /address is private, loopback or link-local/iu.test(failure)

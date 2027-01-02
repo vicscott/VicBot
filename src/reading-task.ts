@@ -273,6 +273,8 @@ export function retryReadingTask(taskId: string, actor: Actor): Task | null {
         readingStage: "queued",
         readingImageNote: "",
         readingAttempts: attempts,
+        readingRetryReserved: attempts,
+        readingFinishedAt: '',
         readingUpdatedAt: String(Date.now()),
         readingError: "",
       },

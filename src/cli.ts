@@ -1203,7 +1203,7 @@ async function main(argv: string[]): Promise<void> {
         if (!file) throw new Error(`usage: vic library ${sub} <path>`);
         const { importZotero, importEndNote, libraryImportInstalled } = await import("./library-import");
         if (!libraryImportInstalled()) {
-          throw new Error("the Library import plugin is not installed. Install it from Settings → Plugin marketplace → 文献导入, then retry.");
+          throw new Error("the Library import plugin is not installed. Choose Settings → Connections and extensions → Import references, then retry.");
         }
         const result = sub === "import-zotero" ? importZotero(file) : importEndNote(file);
         console.log(`Imported ${result.imported} new, merged ${result.merged}, skipped ${result.skipped}.`);

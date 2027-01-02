@@ -31,9 +31,10 @@ function classifyAs(primary: ContentPrimary, tags: ContentPrimary[] = []): void 
     },
   }}));
 }
-async function start(key:string, text=sample) {
+const authorizedReader = {device:'local',scope:'full' as const};
+async function start(key:string, text=sample, reader: typeof actor | typeof authorizedReader = actor) {
   const url=`https://mp.weixin.qq.com/s/${key}`;
-  const {id}=queueWechatReading(url,'文献点评',actor,'wechat:test');
+  const {id}=queueWechatReading(url,'文献点评',reader,reader.device);
   const task=db().task(id)!;
   let calls=0;
   const result=await prepareArticleReading(task,{page:async u=>{calls++;return page(u,`<html><head><title>文献点评</title></head><body><div id="js_content">${text.split('\n').map(t=>`<p>${t}</p>`).join('')}</div></body></html>`)},lookup:offline});
@@ -111,8 +112,17 @@ test('guided worker releases its lease without an analysis run',async()=>{
     expect(db().inbox(id).every(e=>e.status==='done')).toBe(true);
   } finally {stopWorker();articleReadingCapability.prepare=prepare;}
 });
+test('a standard channel can continue with the article without fetching any linked paper', async()=>{
+  const {id}=await start('restricted');
+  routeReading('2',actor,()=>true);
+  let calls=0;
+  const result=await prepareArticleReading(db().task(id)!,{lookup:{...offline,request:async()=>{calls++;return new Response('');}}});
+  expect(result.task.meta.articleLookup).toBe('0');
+  expect(result.task.meta.readingPhase).toBe('analysis');
+  expect(calls).toBe(0);
+});
 test('guided failure, retry, upload and stop preserve the preview', async()=>{
-  const {id}=await start('retry');const choose=(s:string)=>routeReading(s,actor,()=>true);
+  const {id}=await start('retry',sample,authorizedReader);const choose=(s:string)=>routeReading(s,authorizedReader,()=>true);
   for(const action of ['2','1']) { choose(action); const next=await prepareArticleReading(db().task(id)!,{lookup:offline});expect(next.task.meta.readingPhase).toBe('failed');expect(db().cards({open:true})[0]?.options).toHaveLength(3); }
   choose('2');expect(db().task(id)?.meta.readingPhase).toBe('upload');choose('停止');expect(db().task(id)?.result).toContain(title);
 });
@@ -156,8 +166,8 @@ test('a practical reading offers its own follow-up on the card and resumes the s
 });
 const dir=process.env.READING_FIXTURE;
 test.skipIf(!dir)('guided replay with original article, Crossref, OpenAlex locations and PMC HTML',async()=>{
-  const {id,message}=await start('real',(await Bun.file(`${dir}/source.md`).text()).split('---').at(-1)!);console.log(message);
-  routeReading('2',actor,()=>true);
+  const {id,message}=await start('real',(await Bun.file(`${dir}/source.md`).text()).split('---').at(-1)!,authorizedReader);console.log(message);
+  routeReading('2',authorizedReader,()=>true);
   const next=await prepareArticleReading(db().task(id)!,{lookup:{...offline,request:async u=>new Response(await Bun.file(`${dir}/${u.includes('crossref')?'cr.json':'api.openalex.org_works_https:__doi.org_10.64898_2026.02.04.702084'}`).text(),{headers:{'content-type':'application/json'}})},page:async u=>page(u,await Bun.file(`${dir}/pmc.ncbi.nlm.nih.gov_articles_PMC12889636_`).text())});
   const source=db().savedSource(next.task.meta.articleSourceId!)!;
   expect(source.articlePaper?.doi).toBe('10.64898/2026.02.04.702084');expect(next.task.meta.readingPhase).toBe('analysis');expect(next.task.meta.contentCoverage).toBe('paper-excerpts');expect(next.context.text).toContain('paper:Results');

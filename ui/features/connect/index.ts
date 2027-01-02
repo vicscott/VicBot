@@ -2,12 +2,14 @@ import "./connect.css";
 import jsQR from "jsqr";
 import { connectionBase, directAddress, relayPairLink } from "../../../src/connection";
 import { buildCloudAuthUrl, capacitorBrowser, injectedCloudOrigin, openCloudAuth, rememberCloudOrigin, savedCloudOrigin, workspaceIdentity, type CloudAction } from "../../cloud";
-import { folds } from "../settings/folds";
 import { base, changeConnection, hosted, isNative, pair, token } from "../../core/connection";
-import { button, h, patch, toast, tr } from "../../core/dom";
+import { button, h, icon, iconButton, patch, svg, toast, tr } from "../../core/dom";
 import type { Section, Service } from "../../core/feature";
 import { action, choice, confirmed, dialog, form, line, lines } from "../../core/kit";
-import { data, start, subscribe } from "../../core/store";
+import { savedChoices } from './workspaces';
+import { data, subscribe } from "../../core/store";
+import { isDark, setBrightness } from "../../core/theme";
+import { getLang, setLang } from "../../i18n";
 import { updates } from "../updates/index";
 
 /** The name this device gets in the host's own list. */
@@ -49,9 +51,11 @@ function readLink(text: string): { base: string; code: string } {
 }
 
 /** Reads a pairing link through the camera or out of a picture. */
-function scanner(found: (text: string) => void): HTMLElement {
+function scanner(found: (text: string) => void, primaryLabel?: string): HTMLElement {
   const video = h("video");
-  video.muted = video.playsInline = video.hidden = true;
+  video.muted = video.playsInline = true;
+  const viewfinder = h("div", "scan-frame", video, h("div", "scan-reticle", h("span"), h("span"), h("span"), h("span")));
+  viewfinder.hidden = true;
   const canvas = h("canvas");
   let stream: MediaStream | null = null;
   const read = (image: CanvasImageSource, width: number, height: number): string => {
@@ -63,12 +67,13 @@ function scanner(found: (text: string) => void): HTMLElement {
     const { data: pixels, width: w, height: hh } = paper.getImageData(0, 0, canvas.width, canvas.height);
     return jsQR(pixels, w, hh)?.data ?? "";
   };
-  const camera = action("", tr("扫描二维码", "Scan a code"), () => (stream ? stop() : watch()));
-  const label = () => (camera.querySelector("span")!.textContent = stream ? tr("停止扫描", "Stop scanning") : tr("扫描二维码", "Scan a code"));
+  const scanTitle = primaryLabel ?? tr("扫码连接", "Scan to connect");
+  const camera = action("primary scan-cta", scanTitle, () => (stream ? stop() : watch()), "qr");
+  const label = () => (camera.querySelector("span")!.textContent = stream ? tr("停止扫描", "Stop scanning") : scanTitle);
   const stop = () => {
     for (const track of stream?.getTracks() ?? []) track.stop();
     stream = video.srcObject = null;
-    video.hidden = true;
+    viewfinder.hidden = true;
     label();
   };
   const watch = async () => {
@@ -80,7 +85,7 @@ function scanner(found: (text: string) => void): HTMLElement {
     const mine = stream;
     let refused = "";
     video.srcObject = mine;
-    video.hidden = false;
+    viewfinder.hidden = false;
     label();
     const look = () => {
       if (stream !== mine) return;
@@ -114,7 +119,66 @@ function scanner(found: (text: string) => void): HTMLElement {
       toast(tr("没在这张图片里找到 VicBot 的配对二维码。", "No VicBot pairing code was found in that picture."));
     }
   };
-  return h("div", "", video, h("div", "tools", camera, button("", tr("从相册选择", "Choose a picture"), () => picker.click())), picker);
+  return h("div", "scanner-box", viewfinder, h("div", "tools scan-actions", camera, button("scan-album", tr("从相册选择", "From photos"), () => picker.click(), "image")), picker);
+}
+
+function cloudAuthPanel(compact = false): HTMLElement {
+  const fixed = injectedCloudOrigin();
+  const initial = fixed ?? savedCloudOrigin() ?? "";
+  let editing = !initial;
+  const wrap = h("div", "cloud-auth-panel");
+  const problem = h("p", "form-error");
+  problem.role = "alert";
+  const addrInput = h("input", "field");
+  addrInput.type = "url";
+  addrInput.placeholder = "https://cloud.vicbot.app";
+  addrInput.value = initial;
+  addrInput.autocomplete = "url" as AutoFill;
+
+  const launch = (how: CloudAction) => {
+    problem.textContent = "";
+    const raw = fixed ?? addrInput.value;
+    const to = fixed ?? rememberCloudOrigin(raw);
+    if (!to) {
+      editing = true;
+      draw();
+      addrInput.focus();
+      problem.textContent = tr("请先填写 VicBot Cloud 的 HTTPS 地址。", "Enter a valid HTTPS VicBot Cloud address first.");
+      return;
+    }
+    openCloudAuth(buildCloudAuthUrl(to, how, { returnTo: location.href, switching: data.ready }), { native: isNative, browser: capacitorBrowser() });
+    toast(tr("在打开的网页里继续登录，这里的工作区不受影响。", "Go on in the page that opened. This workspace stays as it is."));
+  };
+
+  const draw = () => {
+    const current = fixed ?? savedCloudOrigin();
+    const addrField = !fixed && editing
+      ? h("label", "cloud-addr-field", h("span", "", tr("Cloud 服务地址", "Cloud server URL")), addrInput)
+      : !fixed && current
+        ? h(
+            "div",
+            "cloud-addr-saved",
+            h("span", "", current.replace(/^https:\/\//i, "")),
+            button("small", tr("更换", "Change"), () => {
+              editing = true;
+              draw();
+              addrInput.focus();
+            }),
+          )
+        : null;
+    wrap.replaceChildren(
+      ...(addrField ? [addrField] : []),
+      problem,
+      h(
+        "div",
+        "cloud-auth-buttons",
+        button(compact ? "primary" : "", tr("登录 Cloud", "Sign in"), () => launch("login")),
+        button("", tr("注册新账号", "Create account"), () => launch("register")),
+      ),
+    );
+  };
+  draw();
+  return wrap;
 }
 
 const WAYS = {
@@ -128,7 +192,10 @@ const WAYS = {
       readLink(text);
       fields.querySelector("input")!.value = text;
     };
-    return h("div", "", h("p", "hint", tr("在主机的“设置 → 设备”里生成配对链接或二维码，在外面也能用。", "Create the link or the code under Settings, Devices on the host. It also works away from home.")), scanner(take), fields);
+    const launch = given && location.pathname === "/relay/" ? button("", tr("在 VicBot App 中打开", "Open in VicBot app"), () => {
+      location.href = `vicbot://connect?link=${encodeURIComponent(given)}`;
+    }) : null;
+    return h("div", "connect-pane", h("p", "hint", tr("在电脑端打开“设置 → 设备与连接”，生成官方中继二维码。扫码后确认连接，手机和电脑无需在同一网络。", "Open Settings → Devices and connections on your computer and create an official Relay code. Scan and confirm to connect across networks.")), scanner(take), fields, launch);
   },
   direct: () =>
     form(
@@ -171,31 +238,18 @@ const WAYS = {
         const res = await reach(`${to}/v1/meta`, { headers: own ? { authorization: `Bearer ${own}` } : {} });
         if (res.status === 401) throw new Error(tr("这台主机要先配对，请填上配对码。", "This host asks for pairing first. Enter a pairing code."));
         if (!res.ok || !((await res.json().catch(() => null)) as { you?: unknown } | null)?.you) throw new Error(tr("这个地址上没有 VicBot。", "There is no VicBot at this address."));
-        changeConnection(to, own);
+        await changeConnection(to, own);
       },
     ),
-  cloud() {
-    const fixed = injectedCloudOrigin();
-    return form(
-      [
-        ...(fixed ? [] : [{ name: "address", label: tr("Cloud 地址", "Cloud address"), value: savedCloudOrigin() ?? "", placeholder: "https://" }]),
-        { name: "how", label: tr("要做什么", "What to do"), options: [["login", tr("登录", "Sign in")], ["register", tr("注册账户", "Create an account")]] as [string, string][] },
-      ],
-      tr("打开 VicBot Cloud", "Open VicBot Cloud"),
-      ({ address, how }) => {
-        const to = fixed ?? rememberCloudOrigin(address);
-        if (!to) throw new Error(tr("请填写 VicBot Cloud 的 HTTPS 地址。", "Enter the HTTPS address of VicBot Cloud."));
-        openCloudAuth(buildCloudAuthUrl(to, how as CloudAction, { returnTo: location.href, switching: data.ready }), { native: isNative, browser: capacitorBrowser() });
-        toast(tr("在打开的网页里继续登录，这里的工作区不受影响。", "Go on in the page that opened. This workspace stays as it is."));
-      },
-    );
-  },
+  cloud: () => cloudAuthPanel(true),
 };
 type Way = keyof typeof WAYS;
 
 function connectForms(given = ""): HTMLElement {
   const ways: [Way, string][] = [
-    ...((isNative ? [["link", tr("扫码或链接", "Code or link")], ["direct", tr("地址和账号", "Address and account")]] : [["address", tr("另一台主机", "Another host")]]) as [Way, string][]),
+    ["link", tr("扫码连接", "Scan to connect")],
+    ["address", tr("配对码", "Pairing code")],
+    ["direct", tr("直连账号", "Account")],
     ["cloud", "VicBot Cloud"],
   ];
   const body = h("div");
@@ -204,13 +258,141 @@ function connectForms(given = ""): HTMLElement {
   return h("div", "connect-ways", choice<Way>("way", tr("怎么连接", "How to connect"), ways, ways[0]![0], show), body);
 }
 
+/** Full-screen native mobile welcome & onboarding experience when no host is paired yet. */
+function buildMobileOnboarding(given: string, news: HTMLElement): HTMLElement {
+  const mark = svg("svg", { viewBox: "0 0 32 32", class: "onboard-mark", "aria-hidden": "true" });
+  mark.append(svg("path", { d: "M7 8 16 24 25 8" }));
+
+  const langBtn = button("small onboard-chip", getLang() === "zh" ? "EN" : "中文", () => {
+    setLang(getLang() === "zh" ? "en" : "zh");
+    openConnect(given);
+  });
+  const themeBtn = iconButton(isDark() ? "sun" : "moon", isDark() ? tr("切换浅色", "Light mode") : tr("切换深色", "Dark mode"), () => {
+    setBrightness(isDark() ? "light" : "dark");
+    themeBtn.replaceChildren(icon(isDark() ? "sun" : "moon"));
+  });
+  themeBtn.classList.add("onboard-icon-btn");
+
+  const topBar = h(
+    "header",
+    "onboard-top",
+    h("span", "onboard-brand", mark, h("strong", "", "VicBot")),
+    h("div", "onboard-top-tools", langBtn, themeBtn),
+  );
+
+  const prism = h(
+    "div",
+    "focus-prism onboard-prism",
+    h(
+      "div",
+      "prism-stack",
+      h("span", "prism-plane p1"),
+      h("span", "prism-plane p2", h("i", "prism-line l1"), h("i", "prism-line l2")),
+      h("span", "prism-plane p3", h("i", "prism-pin")),
+    ),
+    h("span", "prism-shadow"),
+  );
+  prism.setAttribute("aria-hidden", "true");
+
+  const hero = h(
+    "div",
+    "onboard-hero",
+    prism,
+    h("h1", "", tr("连接你的研究主机", "Connect your research host")),
+    h("p", "", tr("扫码配对电脑端 VicBot，跨网络随时继续对话与任务；也可以直接登录 VicBot Cloud。", "Scan your desktop VicBot QR code from any network, or sign in to VicBot Cloud.")),
+  );
+
+  // Scanned link confirmation card (hidden until a QR code or incoming link is present)
+  const linkForm = form(
+    [{ name: "link", label: tr("配对链接", "Pairing link"), value: given, placeholder: "https://" }],
+    tr("确认连接主机", "Confirm & connect"),
+    ({ link }) => {
+      const { base: to, code } = readLink(link!);
+      return join(to, "pair", { code });
+    },
+  );
+  const manualDetails = h(
+    "details",
+    "onboard-more",
+    h("summary", "", tr("手动粘贴链接或局域网直连", "Paste link or connect by IP")),
+    h(
+      "div",
+      "onboard-more-body",
+      linkForm,
+      h("div", "onboard-sub-divider", h("span", "", tr("局域网 / VPN 直连", "Direct LAN / VPN"))),
+      WAYS.direct(),
+      WAYS.address(),
+    ),
+  );
+  if (given) manualDetails.open = true;
+
+  const take = (text: string) => {
+    readLink(text);
+    linkForm.querySelector("input")!.value = text;
+    manualDetails.open = true;
+    toast(tr("已识别配对码，请点击确认连接。", "Pairing code recognized. Tap Confirm & connect."));
+    linkForm.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+
+  const hostCard = h(
+    "section",
+    "onboard-card",
+    h(
+      "div",
+      "onboard-card-head",
+      h("span", "onboard-badge", icon("qr")),
+      h(
+        "div",
+        "",
+        h("h2", "", tr("已有电脑端主机", "Pair your desktop host")),
+        h("p", "", tr("在电脑端打开「设置 → 设备与连接」生成中继二维码", "Open Settings → Devices & connections on your computer")),
+      ),
+    ),
+    scanner(take, tr("扫码配对主机", "Scan QR to pair")),
+    manualDetails,
+  );
+
+  const cloudCard = h(
+    "section",
+    "onboard-card onboard-cloud-card",
+    h(
+      "div",
+      "onboard-card-head",
+      h("span", "onboard-badge", icon("cloud")),
+      h(
+        "div",
+        "",
+        h("h2", "", "VicBot Cloud"),
+        h("p", "", tr("无需自建主机，使用云端托管工作区", "Use a managed cloud workspace with no local setup")),
+      ),
+    ),
+    cloudAuthPanel(false),
+  );
+
+  return h("div", "onboard-screen", topBar, h("div", "onboard-scroll", news, savedChoices(), hero, hostCard, h("div", "onboard-or", h("span", "", tr("或", "or"))), cloudCard));
+}
+
 const home = () => changeConnection("", null);
 
 export function openConnect(given = ""): void {
   document.querySelector<HTMLDialogElement>("dialog.connect")?.close();
   // An app that still has no host can be out of date all the same, and nothing behind this window can be reached.
-  const news = h("div");
+  const news = h("div", "onboard-news");
   const stop = subscribe(() => patch(news, isNative && !data.ready ? updates.notices!() : []));
+
+  if (isNative && data.signedOut) {
+    const node = h("dialog", "sheet connect onboarding", buildMobileOnboarding(given, news));
+    node.setAttribute("aria-label", tr("连接 VicBot", "Connect to VicBot"));
+    node.addEventListener("close", () => {
+      stop();
+      node.remove();
+    });
+    document.body.append(node);
+    node.showModal();
+    hold(node);
+    return;
+  }
+
   const node = dialog(tr("连接 VicBot", "Connect to VicBot"), news, connectForms(given), !isNative && base && h("div", "tools", button("", tr("回到这台电脑", "Back to this computer"), home)));
   node.classList.add("connect");
   node.addEventListener("close", stop);
@@ -228,15 +410,14 @@ function hold(node: HTMLDialogElement): void {
 export function askPairing(code: string): void {
   if (document.querySelector("dialog.connect")) return;
   if (isNative) return openConnect();
+  const switchHost = button("primary", tr("扫码连接其他主机", "Scan to connect to another host"), () => openConnect());
   const node = dialog(
     tr("先认识一下这台设备", "Pair this device first"),
     h("p", "hint", tr("在主机上运行 vic pair，把配对码填在这里。", "Run vic pair on the host, then enter the code here.")),
     form([{ name: "code", label: tr("配对码", "Pairing code"), value: code, autocomplete: "one-time-code" }], tr("配对", "Pair"), async ({ code }) => {
       await pair(code!.toUpperCase(), NAME);
-      node.close();
-      await start();
     }),
-    button("small", tr("连接别的主机", "Connect to another host"), () => openConnect()),
+    savedChoices(), switchHost,
   );
   node.classList.add("connect");
   hold(node);
@@ -248,9 +429,9 @@ export const connection: Section = {
   title: () => tr("连接", "Connection"),
   when: () => !hosted,
   mount(host) {
-    const fold = folds();
     const { kind, host: at } = workspaceIdentity(base, location.origin, hosted);
     host.append(
+      button('',tr('切换工作区','Switch workspace'),() => window.dispatchEvent(new Event('vicbot:workspaces'))),
       lines(
         line(
           kind === "remote" ? tr("远程主机", "Another host") : tr("这台电脑", "This computer"),
@@ -258,7 +439,7 @@ export const connection: Section = {
           base && (isNative ? confirmed("small", tr("断开", "Disconnect"), tr("再点一次就断开", "Press again to disconnect"), home) : action("small", tr("回到这台电脑", "Back to this computer"), home)),
         ),
       ),
-      fold(tr("换一个工作区", "Switch workspace"), tr("每个工作区分开保存自己的凭据和还没发出的消息。", "Each workspace keeps its own credentials and unsent messages."), connectForms()),
+      connectForms(),
     );
     return { destroy() {} };
   },

@@ -366,6 +366,10 @@ export function resolveConversationRequest(input: ConversationRequestResolutionI
       confirmedDelivery: false,
     };
   }
+  if (request.action === 'retry-reading') {
+    return { kind: 'resolved', action: request.action, target: target.target, ordinals: [], all: false,
+      confirmation: 'none', readOnly: false, confirmedDelivery: false };
+  }
   const media = mediaPositions(request, target.target, language);
   if (!media.ok) return { kind: "refused", text: media.text };
   return {

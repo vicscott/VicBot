@@ -12,7 +12,7 @@ import type { LookupDeps } from '../src/lookup';
 const title = 'Signatures of sex ratio distortion in humans';
 const doi = '10.64898/2026.02.04.702084';
 const article = '研究发现，家系中的实际比例存在差异，遗传机制尚未得到验证。\n参考资料：\n[1] Baldwin‑Brown, J. G., et al. (2026). '+title+'. bioRxiv .\n[2] Callaway, E. (2026, February 27). Another story? Nature [News]. doi:10.1038/d41586‑026‑00505‑z';
-const actor = {device:'wechat:test',scope:'standard' as const};
+const actor = {device:'local',scope:'full' as const};
 const url = 'https://mp.weixin.qq.com/s/sample';
 const lookupHost = async () => [{address:'1.1.1.1'}];
 const xml = `<PubmedArticle><MedlineCitation><PMID Version="1">41676655</PMID><Article><ArticleTitle>${title}.</ArticleTitle><Abstract><AbstractText Label="Results">An author abstract &amp; important findings.</AbstractText><AbstractText Label="Limitations">${'Limits. '.repeat(350)}</AbstractText></Abstract></Article></MedlineCitation><PubmedData><ArticleIdList><ArticleId IdType="doi">${doi}</ArticleId></ArticleIdList></PubmedData></PubmedArticle>`;
@@ -27,6 +27,17 @@ async function preview(request:LookupDeps['request']) {
   await prepareArticleReading(task,{lookup:{lookupHost,request}});
   return id;
 }
+test('new standard channel reads keep the preview but cannot make optional catalogue requests', async () => {
+  const {id}=queueWechatReading(url,'文献点评',{device:'wechat:test',scope:'standard'});
+  const task=db().task(id)!;
+  updateArticleSource(task.meta.articleSourceId!,{articleEvidence:record().evidence});
+  let sent=0;
+  await prepareArticleReading(task,{lookup:{lookupHost,request:async()=>{ sent++; throw Error('unexpected external request'); }}});
+  expect(db().task(id)?.result).toContain('公众号速览');
+  expect(db().task(id)?.meta.articleLookup).toBe('0');
+  expect(sent).toBe(0);
+});
+
 test('abstract preview delivers original labeled text and a bounded PubMed message without reading the paper',async()=>{
   const calls:string[]=[];
   const id=await preview(async u=>{calls.push(u);return u.includes('esearch')?Response.json({esearchresult:{idlist:['41676655']}}):new Response(xml)});

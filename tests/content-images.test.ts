@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { wechatBodyImages } from "../src/content-images";
+import { bodyContent, wechatBodyImages } from "../src/content-images";
+
+test('WeChat may have a complete nested article before megabytes of unrelated scripts', () => {
+  const html = '<div id="js_content">Study<div>Figure 1</div>Results</div><script>' + 'x'.repeat(1100000);
+  expect(bodyContent(html.slice(0,1000000), true)).toBe('Study<div>Figure 1</div>Results');
+  expect(bodyContent(html.slice(0,html.indexOf('Results')), true)).toBeNull();
+});
 
 const QPIC = "https://mmbiz.qpic.cn";
 const QLOGO = "https://mmbiz.qlogo.cn";

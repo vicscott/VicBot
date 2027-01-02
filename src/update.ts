@@ -4,6 +4,7 @@ import { bus } from "./bus";
 import { COMPILED, ROOT, VERSION } from "./config";
 import { hostSay, openCard } from "./engine/host";
 import { CHECKSUM_ASSET_NAME, MAX_CHECKSUM_MANIFEST_BYTES, normalizeSha256, parseChecksumManifest } from "./release-manifest";
+import { OFFICIAL_REPO, taggedRelease, UPDATE_DAY_MS } from './tagged-release';
 import { compareSemver } from "./release-version";
 import { db } from "./store";
 import { busy } from "./wake/worker";
@@ -54,7 +55,7 @@ export const UPDATE_ENV_KEYS = [
   "VICBOT_UPDATE_FEED_URL",
 ] as const;
 
-const DEFAULT_INTERVAL_MIN = 30; // a tagged release reaches idle clients within half an hour
+const DEFAULT_INTERVAL_MIN = UPDATE_DAY_MS / 60_000;
 let last: UpdateStatus | null = null;
 let busyUpdating = false;
 let startupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -196,16 +197,16 @@ export function pickReleaseAsset(
 }
 
 /** A compiled installer has no git upstream, so it needs a release feed to discover new builds. */
-export const DEFAULT_RELEASE_REPO = "vicscott/VicBot";
+export const DEFAULT_RELEASE_REPO = OFFICIAL_REPO;
 
 function releaseFeedUrl(): string | null {
   const custom = process.env.VICBOT_UPDATE_FEED_URL?.trim();
   if (custom && /^https?:\/\//i.test(custom)) return custom;
   // A packaged install has no `.git`; checking the public release feed is the only update channel
   // it can use without extra configuration. A custom repo still wins.
-  const repo = process.env.VICBOT_UPDATE_REPO?.trim() || (COMPILED ? DEFAULT_RELEASE_REPO : "");
+  const repo = process.env.VICBOT_UPDATE_REPO?.trim() || DEFAULT_RELEASE_REPO;
   if (repo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
-    return `https://api.github.com/repos/${repo}/releases/latest`;
+    return `https://api.github.com/repos/${repo}/tags?per_page=100`;
   }
   return null;
 }
@@ -221,12 +222,17 @@ export async function checkReleaseFeed(opts: { feedUrl?: string | null; currentV
   if (!url) return empty("set VICBOT_UPDATE_REPO (owner/repo) or VICBOT_UPDATE_FEED_URL to check packaged releases", false, "release");
   try {
     const doFetch = opts.fetch ?? fetch;
-    const res = await doFetch(url, {
-      headers: { Accept: "application/vnd.github+json", "User-Agent": `VicBot/${cur}` },
-      signal: AbortSignal.timeout(12_000),
-    });
-    if (!res.ok) return empty(`release check returned HTTP ${res.status}`, true, "release");
-    const data = (await res.json()) as {
+    const github = url.startsWith('https://api.github.com/repos/') && url.endsWith('/tags?per_page=100');
+    const readFeed = async () => {
+      if (github) return taggedRelease(url, cur, doFetch);
+      const res = await doFetch(url, {
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': `VicBot/${cur}` },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    };
+    const data = (await readFeed()) as {
       tag_name?: string;
       version?: string;
       html_url?: string;
@@ -239,7 +245,7 @@ export async function checkReleaseFeed(opts: { feedUrl?: string | null; currentV
     const rawLatest = (data.tag_name ?? data.version ?? "").trim();
     if (!rawLatest) return empty("release feed returned no version", true, "release");
     const latest = rawLatest.replace(/^v/i, "");
-    const newer = compareSemver(latest, cur) > 0;
+    const newer = compareSemver(latest, cur) > 0 && (!!data.assetUrl || !!data.assets?.some(a => a.name && !CHECKSUM_ASSET_NAME.test(a.name) && /^https?:\/\//i.test(a.browser_download_url ?? a.url ?? '')));
     const notesRaw = (data.body ?? data.notes ?? "").trim();
     const noteLines = notesRaw
       ? notesRaw
@@ -345,6 +351,7 @@ export function lastUpdateStatus(): UpdateStatus | null {
 export function resetUpdateState(): void {
   last = null;
   checkedAt = 0;
+  retryAt = 0;
   if (startupTimer) {
     clearTimeout(startupTimer);
     startupTimer = null;
@@ -455,10 +462,38 @@ export function offerUpdate(s: UpdateStatus): void {
 }
 
 let checkedAt = 0;
+let retryAt = 0;
+let checking: Promise<UpdateStatus> | undefined;
+
+/** A browser opening, the boot timer and the daily timer share a single release lookup. */
+export function checkPackages(now = Date.now(), opts: { fetch?: typeof fetch } = {}, manual = false): Promise<UpdateStatus> {
+  if (checking) return checking;
+  if (!manual && !updateCheckEnabled()) return Promise.resolve(last ?? empty('Automatic checks disabled'));
+  if (!manual && !retryAt && last?.channel === 'release' && !last.problem && now - checkedAt < 60_000) return Promise.resolve(last);
+  checkedAt = now;
+  checking = checkReleaseFeed(opts).then(result => {
+    if (!result.problem) {
+      retryAt = 0;
+      last = result;
+      pushUpdate(result);
+      if (result.behind) offerUpdate(result);
+      else for (const card of db().cards({ open: true })) {
+        if (card.kind === 'update' && card.data?.latest?.startsWith('v')) db().putCard({ ...card, status: 'expired' });
+      }
+    } else {
+      if (!last) last = result;
+      // The next open can recover immediately after a failed offline lookup.
+      retryAt = now + Math.min(15 * 60_000, updateIntervalMs());
+    }
+    return result;
+  }).finally(() => { checking = undefined; });
+  return checking;
+}
 
 /** Timer hook: checks on the configured interval; pushes SSE + opens card (or auto-applies when idle). */
 export async function updateTick(now = Date.now(), opts: { fetch?: typeof fetch } = {}): Promise<UpdateStatus | null> {
-  if (!updateCheckEnabled() || now - checkedAt < updateIntervalMs()) return null;
+  if (!updateCheckEnabled() || (retryAt ? now < retryAt : checkedAt && now - checkedAt < updateIntervalMs())) return null;
+  if (process.env.VICBOT_AUTO_UPDATE !== '1' || COMPILED || process.env.VICBOT_UPDATE_FEED_URL) return checkPackages(now, opts);
   checkedAt = now;
   const s = await checkForUpdate(opts);
   if (!s.behind) return s;
