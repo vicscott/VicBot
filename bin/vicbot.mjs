@@ -10,11 +10,11 @@ const pkgRoot = resolve(here, "..");
 const args = process.argv.slice(2);
 
 const PLATFORM_PACKAGES = {
-  "linux-x64": { pkg: "@vicbot/cli-linux-x64", bin: "bin/vicbot" },
-  "linux-arm64": { pkg: "@vicbot/cli-linux-arm64", bin: "bin/vicbot" },
-  "darwin-arm64": { pkg: "@vicbot/cli-darwin-arm64", bin: "bin/vicbot" },
-  "darwin-x64": { pkg: "@vicbot/cli-darwin-x64", bin: "bin/vicbot" },
-  "win32-x64": { pkg: "@vicbot/cli-win32-x64", bin: "bin/vicbot.exe" },
+  "linux-x64": { pkg: "vicbot-cli-linux-x64", bin: "bin/vicbot" },
+  "linux-arm64": { pkg: "vicbot-cli-linux-arm64", bin: "bin/vicbot" },
+  "darwin-arm64": { pkg: "vicbot-cli-darwin-arm64", bin: "bin/vicbot" },
+  "darwin-x64": { pkg: "vicbot-cli-darwin-x64", bin: "bin/vicbot" },
+  "win32-x64": { pkg: "vicbot-cli-win32-x64", bin: "bin/vicbot.exe" },
 };
 
 function run(cmd, argv) {

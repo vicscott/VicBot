@@ -34,11 +34,11 @@ interface PlatformSpec {
 }
 
 const PLATFORMS: PlatformSpec[] = [
-  { id: "linux-x64", pkgName: "@vicbot/cli-linux-x64", os: "linux", cpu: "x64", bunTarget: "bun-linux-x64", releaseAsset: "vicbot-linux-x64", binName: "vicbot" },
-  { id: "linux-arm64", pkgName: "@vicbot/cli-linux-arm64", os: "linux", cpu: "arm64", bunTarget: "bun-linux-arm64", releaseAsset: "vicbot-linux-arm64", binName: "vicbot" },
-  { id: "darwin-arm64", pkgName: "@vicbot/cli-darwin-arm64", os: "darwin", cpu: "arm64", bunTarget: "bun-darwin-arm64", releaseAsset: "vicbot-darwin-arm64", binName: "vicbot" },
-  { id: "darwin-x64", pkgName: "@vicbot/cli-darwin-x64", os: "darwin", cpu: "x64", bunTarget: "bun-darwin-x64", releaseAsset: "vicbot-darwin-x64", binName: "vicbot" },
-  { id: "win32-x64", pkgName: "@vicbot/cli-win32-x64", os: "win32", cpu: "x64", bunTarget: "bun-windows-x64", releaseAsset: "vicbot-win32-x64.exe", binName: "vicbot.exe" },
+  { id: "linux-x64", pkgName: "vicbot-cli-linux-x64", os: "linux", cpu: "x64", bunTarget: "bun-linux-x64", releaseAsset: "vicbot-linux-x64", binName: "vicbot" },
+  { id: "linux-arm64", pkgName: "vicbot-cli-linux-arm64", os: "linux", cpu: "arm64", bunTarget: "bun-linux-arm64", releaseAsset: "vicbot-linux-arm64", binName: "vicbot" },
+  { id: "darwin-arm64", pkgName: "vicbot-cli-darwin-arm64", os: "darwin", cpu: "arm64", bunTarget: "bun-darwin-arm64", releaseAsset: "vicbot-darwin-arm64", binName: "vicbot" },
+  { id: "darwin-x64", pkgName: "vicbot-cli-darwin-x64", os: "darwin", cpu: "x64", bunTarget: "bun-darwin-x64", releaseAsset: "vicbot-darwin-x64", binName: "vicbot" },
+  { id: "win32-x64", pkgName: "vicbot-cli-win32-x64", os: "win32", cpu: "x64", bunTarget: "bun-windows-x64", releaseAsset: "vicbot-win32-x64.exe", binName: "vicbot.exe" },
 ];
 
 const fromDirArg = process.argv.find((a) => a.startsWith("--from-dir="))?.split("=")[1];

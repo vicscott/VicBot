@@ -4,6 +4,7 @@ import type { Section } from "../../core/feature";
 import { action, choice, line, lines, toggle } from "../../core/kit";
 import { changed, data, subscribe } from "../../core/store";
 import { brightness, setBrightness, type Brightness } from "../../core/theme";
+import { nativeAppVersion } from "../../update-install";
 
 /** The browser offers this once, before any page of settings is open. */
 let offer: (Event & { prompt(): Promise<unknown> }) | null = null;
@@ -38,9 +39,25 @@ export const general: Section = {
     const draw = () => {
       const { meta, online } = data;
       const device = meta?.you.device === "local" ? tr("本机", "This computer") : (meta?.you.device ?? "");
+      const appVer = nativeAppVersion();
       patch(facts, [
         ...(offer ? [{ key: "install", sig: "", make: () => lines(line(tr("安装为应用", "Install as an app"), tr("让 VicBot 在自己的窗口里打开。", "Opens VicBot in a window of its own."), action("small", tr("安装", "Install"), installApp))) }] : []),
-        { key: "host", sig: `${online}${meta?.version}`, make: () => h("dl", "facts", h("dt", "", tr("主机", "Host")), h("dd", "", online ? tr("已连接", "Connected") : tr("连接中断", "Disconnected")), h("dt", "", tr("版本", "Version")), h("dd", "", h("code", "", meta?.version ?? "")), h("dt", "", tr("这台设备", "This device")), h("dd", "", device)) },
+        {
+          key: "host",
+          sig: `${online}${meta?.version}${appVer ?? ""}`,
+          make: () =>
+            h(
+              "dl",
+              "facts",
+              h("dt", "", tr("主机", "Host")),
+              h("dd", "", online ? tr("已连接", "Connected") : tr("连接中断", "Disconnected")),
+              h("dt", "", tr("主机版本", "Host version")),
+              h("dd", "", h("code", "", meta?.version ?? "")),
+              ...(appVer ? [h("dt", "", tr("客户端版本", "App version")), h("dd", "", h("code", "", appVer))] : []),
+              h("dt", "", tr("这台设备", "This device")),
+              h("dd", "", device),
+            ),
+        },
       ]);
     };
     draw();

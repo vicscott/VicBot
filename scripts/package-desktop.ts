@@ -156,6 +156,8 @@ const builderArgs = [
   join(DESKTOP, "node_modules", ".bin", "electron-builder"),
   "--config",
   "electron-builder.yml",
+  "--publish",
+  "never",
   dirOnly ? "--dir" : PLATFORM === "mac" ? "--mac" : PLATFORM === "win" ? "--win" : "--linux",
   `--${ARCH}`,
 ];

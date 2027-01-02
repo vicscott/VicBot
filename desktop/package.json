@@ -2,6 +2,7 @@
   "name": "@vicbot/desktop",
   "version": "1.8.0",
   "private": true,
+  "author": "VicBot",
   "description": "VicBot standalone Electron desktop client (Windows, macOS, Linux)",
   "main": "src/main.mjs",
   "type": "module",

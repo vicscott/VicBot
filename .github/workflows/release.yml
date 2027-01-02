@@ -62,7 +62,6 @@ jobs:
       - run: bun scripts/package-macos.ts --arch=${{ matrix.arch }}
       - name: Build standalone Electron Desktop (.dmg)
         run: |
-          bun --cwd desktop install
           bun scripts/package-desktop.ts --platform=mac --arch=${{ matrix.arch }}
           mkdir -p dist/release
           cp dist/desktop/*.dmg dist/release/ 2>/dev/null || true
@@ -97,7 +96,6 @@ jobs:
       - name: Build standalone Electron Desktop (Windows Setup.exe)
         shell: pwsh
         run: |
-          bun --cwd desktop install
           bun scripts/package-desktop.ts --platform=win --arch=x64
           Get-ChildItem dist\desktop\*.exe -ErrorAction SilentlyContinue | Copy-Item -Destination dist\release\
       - uses: actions/upload-artifact@v4
@@ -106,7 +104,7 @@ jobs:
           path: |
             dist/release/VicBot-*-Windows-x64-Setup.exe
             dist/release/VicBot-*-Windows-x64.zip
-            dist/release/VicBot*Setup*.exe
+            dist/release/VicBot-Desktop-*.exe
           if-no-files-found: error
 
   binaries:
